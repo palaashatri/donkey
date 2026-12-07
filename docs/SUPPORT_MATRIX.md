@@ -31,6 +31,12 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   interpreted; an entry with UNWIND_IS_NOT_FUNCTION_START (a range inside a function) is not a
   start. The personality array is bounds-checked and not read; the index's LSDA offsets are not
   read or checked.
+- Gap starts (G24, x86 and x86-64 only, `from_gap`): code in `.text` that no function reaches,
+  after a return, trap or padding (or, 16-aligned, an unconditional jump), opening with `endbr64`,
+  `push` or `sub rsp`, outside every unwind range and not a jump target, is a function start. Without
+  `.eh_frame` on R1 x86-64 it lifts recall of named functions (lua -O2 70.2% to 90.5%, sqlite3 -O2
+  64.9% to 90.9%); with `.eh_frame` it adds no wrong start. It is a heuristic: a computed-goto
+  interpreter (lua -O2) gets 63 handler blocks wrongly marked.
 - ELF initialisation and termination functions (G24): `DT_INIT`, `DT_FINI`, the entries of
   `DT_INIT_ARRAY`, `DT_FINI_ARRAY` and `DT_PREINIT_ARRAY` (and of the matching sections), and the
   starts of `.init` and `.fini` seed functions, marked `from_init_fini`. An array entry takes its
