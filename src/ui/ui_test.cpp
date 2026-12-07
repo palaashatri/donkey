@@ -437,6 +437,7 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     hover_stops_ = 0;
     hover_conflicts_ = 0;
     hover_finishing_ = 0;
+    hover_frames_ = 0;
     return false;
   }
   if (c.name == "sweep") {
@@ -1089,11 +1090,16 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
 void UiScriptRunner::after_frame(UiTestHost& host, double cpu_ms,
                                  std::chrono::steady_clock::time_point submitted) {
   ++frames_;
-  // Dear ImGui reports a conflict two frames after the hover, so a report in the first two frames
-  // after the first motion belongs to a position before the sweep.
-  if (hover_command_ != nullptr && hover_stops_ >= 3 && ImGui::GetCurrentContext() != nullptr &&
-      ImGui::GetCurrentContext()->DebugDrawIdConflictsId != 0) {
-    ++hover_conflicts_;
+  if (hover_command_ != nullptr && hover_stops_ > 0) {
+    // Dear ImGui reports a conflict two frames after the hover, so a report in the first two
+    // frames after the first motion belongs to a position before the sweep. Frames are counted
+    // from the first motion, not stops: a sweep of one or two stops is still checked at its drain
+    // frames.
+    ++hover_frames_;
+    if (hover_frames_ >= 3 && ImGui::GetCurrentContext() != nullptr &&
+        ImGui::GetCurrentContext()->DebugDrawIdConflictsId != 0) {
+      ++hover_conflicts_;
+    }
   }
   samples_["frame"].push_back(cpu_ms);
   const auto now = std::chrono::steady_clock::now();

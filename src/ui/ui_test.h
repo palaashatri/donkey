@@ -139,6 +139,7 @@ class UiScriptRunner {
   int hover_stops_ = 0;
   int hover_conflicts_ = 0;
   int hover_finishing_ = 0;
+  int hover_frames_ = 0;
 
   std::vector<std::thread> load_threads_;
   std::shared_ptr<std::atomic<bool>> load_stop_;
