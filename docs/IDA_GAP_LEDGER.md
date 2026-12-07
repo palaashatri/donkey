@@ -2106,6 +2106,8 @@ they stay Partial and so do their callers. Baseline: 1,009 of the
   function whose result ISO C fully defines, checked against the host's C
   library, so a caller of the function can be executed and compared with its
   compiled code. Plan and result below.
+- **T8 [oracle].** The stack-protector canary on x86-64: `fs:0x28` is read as a fixed value that the function
+  does not write, so a canary function can be executed and compared. Plan below.
 
 **Done when.** No R1 function is Partial only because it calls, and the
 corpus has call-heavy functions verified by execution.
@@ -2479,6 +2481,98 @@ longer counts it as a parameter read (`Ir.AZeroingIdiomAfterACallReadsNoClobbere
 `Ir.AZeroingIdiomIsNotAParameterRead`). `c_lib_memcpy_sum` above -O0 is now Complete and verified, so all 44
 `c_lib_*` results are (`DecompilerCorpus.CompleteResultsAgreeWithTheCompiledCode` requires the 44). On the fixed
 sample: Complete 180 → 183, gotos unchanged (13,758 in 913 functions).
+
+#### G21-T8 The stack-protector canary on x86-64 (plan written 2026-12-07, before any code)
+
+**Why now.** The tutorial walkthroughs (`docs/TUTORIAL_WALKTHROUGHS.md`, F7) found that 5 of the 11 Partial
+functions of the programs a beginner opens are Partial first because of `fs:0x28`, and the G20 census counted 1,646
+Partial x86-64 functions on R1 with it as their first specific note. Distribution compilers turn the protector on
+(`-fstack-protector-strong`), so most real functions with a local array carry it. It is the largest single reason
+after calls.
+
+**What the code does today.** `src/ir/lift.cpp` (around line 3381) sees an operand with a segment override on any
+instruction except `lea`, emits `Unsupported`, marks the function Partial with `kSegmentRelativeNote`, and sets the
+flags state to unknown. That refusal is correct and stays for every access except the one idiom below. The decoder
+already carries `memory.segment` (`src/decode/decode.cpp`, 418 to 436).
+
+**The idiom.** GCC and Clang on x86-64 Linux emit, in the prologue, `mov %fs:0x28, %rax` (or `%rcx`, `%rdx`)
+followed by a store of that register to a frame slot, and in each epilogue a reload of the slot, a `sub %fs:0x28, %reg`
+(or `xor`/`cmp`) and a `jne` to a block that calls `__stack_chk_fail`. Windows and macOS x86-64 use other
+mechanisms (`__security_cookie`, `___stack_chk_guard` read through a GOT slot), neither of them a segment access,
+and the AArch64 Linux guard is read from a GOT slot with `adrp`/`ldr`. This task does not touch them; T1 measures
+how many functions each causes.
+
+**The model.** A read of exactly `fs:0x28`, 8 bytes wide, on an ELF x86-64 image, as a load into a register or as
+the source of `sub`, `xor` or `cmp`, is a load of one opaque, thread-constant 64-bit value. Nothing else is
+accepted: another offset, a write, `gs`, a 32-bit access, a read through an index register, or an ELF image for
+another operating system keeps today's Unsupported and Partial.
+
+- IR: a new operand form, `IrOperandKind::ThreadCanary`, rather than a `Memory` operand with a segment, so no
+  pass can mistake it for ordinary memory and the verifier can say what it may appear in (source only, 8 bytes).
+  The printer shows it as `__stack_chk_guard` (a name, with the note "stack-protector canary"), never as an address.
+- The check stays visible. The epilogue compare and the call of `__stack_chk_fail` are ordinary IR (the call is the
+  no-return import of G21-T5), so the pseudocode shows `if (canary != saved) __stack_chk_fail();`. Dropping the
+  check from the output is a readability choice for a later task, because it is only correct when the slot is
+  provably unwritten by the function's own stores; T8 does not make it.
+- The slot must be unwritten. The model is sound only if the function does not overwrite the saved copy (that is
+  what the check detects). The evaluator reads the saved slot back like any other frame slot, so a function whose
+  own stores clobber it takes the failure branch in the oracle, and the oracle fails that comparison; nothing is
+  assumed.
+
+**The oracle.** `Complete` still means executed and compared with the compiled code, so the harness must give
+the evaluator the same value the compiled code reads.
+
+- `IrEvalOptions` gains `thread_canary`, an optional 64-bit value. A `ThreadCanary` read with no value set is
+  `ir.eval_unsupported`, so no test passes by reading an invented zero.
+- The differential harness (`tests/unit/decompiler_corpus_test.cpp`) reads the real value in the test process with
+  inline `mov %fs:0x28, %rax` and passes it. The native call and the IR run then see the same canary on every
+  platform that has one; on others the canary tests skip with a stated reason, they do not pass vacuously.
+- New corpus targets build with `-fstack-protector-all` at `-O0`, `-O2` and `-O3`
+  (`tests/CMakeLists.txt` today passes `-fno-stack-protector` to every corpus target so nothing exercises the
+  check). Functions: a function with a local array indexed by an argument, one with a loop writing a local buffer
+  within bounds, one that calls a same-image callee that has its own canary, one that returns early before the
+  epilogue check, and one with two returns. Each is compared on several arguments, including ones that make a
+  path through the loop vary.
+- A failing path is not compared: if the canary check were to fail, the compiled code aborts, so the harness only
+  runs inputs within bounds, and a test asserts the IR run of an input that corrupts the saved slot (a store
+  through a hand-built IR, not a real overflow) reaches the `__stack_chk_fail` call and stops with the no-return
+  result.
+
+**Tests (names to add).**
+- `Lift.ACanaryReadIsOneOpaqueValueAndNotMemory0x28` from bytes of the GCC prologue and epilogue: no
+  Unsupported, no `kSegmentRelativeNote`.
+- `Lift.OtherSegmentAccessesStayUnsupported`: `fs:0x30`, `gs:0x28`, `fs:0x28` as a 4-byte read, `fs:[rax]`, a write
+  to `fs:0x28`, and `mov %fs:0x0, %rax` (the TLS base).
+- `Lift.ACanaryReadOnANonElfImageStaysPartial` (PE and Mach-O).
+- `Ir.TheVerifierRejectsACanaryOperandAsADestination`.
+- `Ir.EvaluatingACanaryReadWithoutAValueFails`.
+- `DecompilerCorpus.CanaryFunctionsAgreeWithTheCompiledCode` at the three levels, with `Complete` required for the
+  functions that call nothing else (the ones that call `__stack_chk_fail` only on the failing path).
+- `Ir.ACorruptedSavedCanaryTakesTheFailurePath`.
+- The existing ratchet: R1 must not drop in any binary.
+
+**Measured first.** Before the code, T8's first commit counts, on R1 and on the walkthrough programs, the functions
+whose first specific note is the segment note, split by offset and width, and the number whose only blocker is
+that note. If the idiom above covers fewer than 90% of the segment-noted functions, the plan is revised before
+any lifting code. The number goes in the PR.
+
+**Expected effect.** The 5 walkthrough functions become Complete only if nothing else blocks them; the walkthrough
+file says 5 of 11 Partial functions have this as their first reason, and the second reason is not yet measured.
+The R1 gain is bounded by the 1,646 first-note functions; many also call imports, and those stay Partial for
+G21's call reasons. The PR states the measured gain and does not predict it here.
+
+**Pitfalls.**
+- A model that reads a constant would be wrong: the value is random per process, so any test that passes with a
+  fixed constant proves nothing. The harness uses the real value and a second value, to show the result does not
+  depend on it.
+- Treating every `fs` access as the canary would hide real thread-local variables (`errno` reads are `fs:` with a
+  negative offset). Only `fs:0x28`, 8 bytes, stays exact. The offset is the glibc and musl x86-64 value; it is
+  recorded in one constant with that comment, and a binary for another libc is not assumed.
+- Printing the check as always true would be a fabricated result. T8 keeps the check in the output.
+
+**Done when.** The tests pass at Debug and Release, R1 is measured before and after with every binary not lower, the
+walkthrough programs are re-measured and `docs/TUTORIAL_WALKTHROUGHS.md` is updated with the new count, and the
+G21 row, `docs/SUPPORT_MATRIX.md` and `docs/DESIGN.md` §17.2 say what is now modelled.
 
 ### G22 Type libraries (P1)
 
