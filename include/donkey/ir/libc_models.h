@@ -12,8 +12,8 @@
 // for a character outside ASCII), rather than guess. Every model is checked against the host's C
 // library on random inputs (LibcModels.AgreeWithTheHostCLibrary).
 //
-// A function whose result ISO C leaves partly to the implementation (memcmp, strcmp and strncmp give
-// only a sign: C libraries return -1 and 1, or the difference of two bytes) has a sign-only
+// A function whose result ISO C leaves partly to the implementation (memcmp, strcmp and strncmp
+// give only a sign: C libraries return -1 and 1, or the difference of two bytes) has a sign-only
 // model: it returns -1, 0 or 1, which is a valid result, but not the one every C library gives. A
 // caller is verified against the compiled code only if it uses the result in nothing but a test
 // against zero (check_sign_only_results in lift.cpp); any other use leaves it Partial. Sign-only

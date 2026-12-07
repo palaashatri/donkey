@@ -3320,8 +3320,7 @@ void check_sign_only_results_impl(IrFunction& function) {
     }
     return false;
   };
-  const auto write_junk = [&](Junk& state, const IrOperand& dest, std::uint64_t value,
-                              bool merge) {
+  const auto write_junk = [&](Junk& state, const IrOperand& dest, std::uint64_t value, bool merge) {
     const std::string family = internal::register_family(dest.reg);
     const std::uint64_t old = state.contains(family) ? state[family] : 0;
     std::uint64_t result = 0;
@@ -3444,8 +3443,8 @@ void check_sign_only_results_impl(IrFunction& function) {
           } else if (statement.b.constant >= 64) {
             value = 0;
           } else {
-            value = statement.op == IrOp::Shl ? ja << statement.b.constant
-                                              : ja >> statement.b.constant;
+            value =
+                statement.op == IrOp::Shl ? ja << statement.b.constant : ja >> statement.b.constant;
           }
           break;
         case IrOp::CondAssign:
@@ -3466,9 +3465,8 @@ void check_sign_only_results_impl(IrFunction& function) {
           break;
       }
       const bool copy = (statement.op == IrOp::Assign || statement.op == IrOp::ZeroExtend) &&
-                        statement.a.kind == IrOperandKind::Register &&
-                        statement.a.width >= 4 && statement.dest.width >= 4 &&
-                        holds_whole(state, statement.a);
+                        statement.a.kind == IrOperandKind::Register && statement.a.width >= 4 &&
+                        statement.dest.width >= 4 && holds_whole(state, statement.a);
       write_junk(state, statement.dest, value, merge);
       const std::string family = internal::register_family(statement.dest.reg);
       const auto written = state.find(family);
