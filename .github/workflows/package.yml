@@ -8,7 +8,6 @@ name: package
 #   macOS    .dmg, .zip           arm64 (macOS >= 11)
 #   Windows  setup .exe (NSIS), portable .zip   x86_64 (MinGW-w64 GCC) and
 #            arm64 (llvm-mingw), fully static
-#   FreeBSD  .pkg, .tar.gz        x86_64 (amd64) and arm64 (aarch64)
 
 on:
   push:
@@ -323,113 +322,13 @@ jobs:
         if: always()
         run: cmake "-DREPORT=build/package-windows/tests/decompiler-corpus-report.json" -P cmake/checks/corpus_summary.cmake
 
-  freebsd:
-    name: FreeBSD packages (${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x86_64
-            vm_arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            vm_arch: aarch64
-            runner: ubuntu-24.04-arm
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build, test and package in a FreeBSD VM
-        uses: vmactions/freebsd-vm@v1
-        with:
-          release: "14.3"
-          arch: ${{ matrix.vm_arch }}
-          usesh: true
-          prepare: |
-            pkg install -y cmake ninja git pkgconf python3 xorg-vfbserver xauth dejavu
-            for p in libX11 libXext libXrandr libXcursor libXi libXScrnSaver libXfixes \
-                     libXtst libxkbcommon wayland wayland-protocols vulkan-headers \
-                     vulkan-loader evdev-proto libinotify; do
-              pkg install -y "$p" || echo "optional package $p unavailable"
-            done
-          run: |
-            set -e
-            git config --global --add safe.directory '*'
-            # The emulated aarch64 VM sometimes stops as a whole for about 35 minutes while its
-            # clock keeps running (twice in November 2026: no line was printed for 35 minutes, and
-            # the test running then was charged the whole stop, past CTest's 1500 s, while the test
-            # that had just ended reported 1.73 s). On that VM every test may run for an hour; a
-            # test that really hangs still fails.
-            floor=''
-            if [ "${{ matrix.vm_arch }}" = aarch64 ]; then
-              floor=3600
-            fi
-            cmake --preset package-freebsd ${floor:+-DDONKEY_TEST_TIMEOUT_FLOOR=$floor}
-            cmake --build --preset package-freebsd --parallel
-            # What analysis reports about the test debuggee (status, diagnostics).
-            build/package-freebsd/apps/donkey-cli/donkey-cli analyze \
-              build/package-freebsd/tests/donkey_test_debuggee --json \
-              | grep -E '"status"|"code"' || true
-            # Diagnostic: the code this compiler emits for the jump-table fixture. The
-            # DecompilerCorpus.JumpTable* tests fail on this host only, and the fixture is
-            # not kept after the build.
-            for f in $(find build/package-freebsd/tests -name '*jump_table_O2*' -type f); do
-              echo "== disassembly of $f"
-              (llvm-objdump -d "$f" 2>/dev/null || objdump -d "$f" 2>/dev/null || echo "no objdump") \
-                | sed -n '/<jt_dispatch16>:/,/^$/p' | head -48
-            done
-            Xvfb :99 -screen 0 1280x800x24 >/dev/null 2>&1 &
-            sleep 2
-            # The aarch64 VM runs without hardware virtualisation (about two hours against
-            # about ten minutes for amd64), so frame-time limits mean nothing there. The
-            # UI scripts' timing limits are reported but not enforced (DONKEY_UI_NO_TIMING),
-            # tests/CMakeLists.txt raises their CTest limit to 600 s on this platform, and
-            # the two scripts that only measure timing are excluded, so they run on amd64
-            # only. Every other test and assertion runs.
-            exclude=''
-            if [ "${{ matrix.vm_arch }}" = aarch64 ]; then
-              exclude='ui[.]script_(virtualization|responsiveness)'
-              export DONKEY_UI_NO_TIMING=1
-            fi
-            DISPLAY=:99 ctest --preset package-freebsd --parallel 2 --output-on-failure \
-              ${floor:+--timeout $floor} ${exclude:+-E "$exclude"}
-            mkdir -p screenshots
-            cp build/package-freebsd/tests/screenshots/*.bmp screenshots/ || true
-            (cd build/package-freebsd && cpack)
-            mkdir -p dist
-            cp build/package-freebsd/donkey-*.tar.gz build/package-freebsd/donkey-*.sha256 dist/
-            cp build/package-freebsd/donkey.spdx.json "dist/donkey-freebsd-${{ matrix.arch }}.spdx.json"
-            sh packaging/freebsd/make-pkg.sh build/package-freebsd dist
-            pkg add dist/donkey-*.pkg
-            donkey --version
-            donkey-cli --version
-            donkey-cli info /usr/local/bin/donkey-cli | head -6
-            DISPLAY=:99 donkey --renderer software /usr/local/bin/donkey-cli --exit-after-frames 30
-            pkg delete -y donkey
-            # sh caches command paths, so test the files rather than `command -v`.
-            for f in /usr/local/bin/donkey /usr/local/bin/donkey-cli /usr/local/share/doc/donkey/LICENSE; do
-              if [ -e "$f" ]; then echo "left behind: $f"; exit 1; fi
-            done
-            (cd dist && for f in *.pkg; do sha256 -q "$f" > "$f.sha256"; done)
-            ls -l dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: donkey-freebsd-${{ matrix.arch }}
-          path: dist/*
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: screenshots-freebsd-${{ matrix.arch }}
-          path: screenshots/*.bmp
-          if-no-files-found: warn
-
   # On manual runs only: commit the screenshots every platform captured to
   # docs/images/screenshots/ on the branch that was built. Pushes made with
   # GITHUB_TOKEN do not start new workflow runs.
   screenshots:
     name: Commit documentation screenshots
     if: always() && github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
-    needs: [linux, macos, windows, freebsd]
+    needs: [linux, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -463,7 +362,7 @@ jobs:
   release:
     name: Publish GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, linux-verify, macos, windows, freebsd]
+    needs: [linux, linux-verify, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -148,21 +148,6 @@
       }
     },
     {
-      "name": "headless-freebsd",
-      "inherits": "base",
-      "displayName": "FreeBSD headless core + CLI (Debug)",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Debug",
-        "DONKEY_BUILD_UI": "OFF",
-        "DONKEY_WARNINGS_AS_ERRORS": "ON"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "FreeBSD"
-      }
-    },
-    {
       "name": "package-linux",
       "inherits": "base",
       "displayName": "Linux release packages (DEB, RPM, TGZ)",
@@ -214,23 +199,6 @@
         "lhs": "${hostSystemName}",
         "rhs": "Windows"
       }
-    },
-    {
-      "name": "package-freebsd",
-      "inherits": "base",
-      "displayName": "FreeBSD release packages (pkg, TGZ)",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "DONKEY_BUILD_UI": "ON",
-        "DONKEY_STATIC_RUNTIME": "ON",
-        "DONKEY_WARNINGS_AS_ERRORS": "ON",
-        "DONKEY_UI_SMOKE_TEST": "ON"
-      },
-      "condition": {
-        "type": "equals",
-        "lhs": "${hostSystemName}",
-        "rhs": "FreeBSD"
-      }
     }
   ],
   "buildPresets": [
@@ -271,10 +239,6 @@
       "configurePreset": "dev-windows"
     },
     {
-      "name": "headless-freebsd",
-      "configurePreset": "headless-freebsd"
-    },
-    {
       "name": "package-linux",
       "configurePreset": "package-linux"
     },
@@ -285,10 +249,6 @@
     {
       "name": "package-windows",
       "configurePreset": "package-windows"
-    },
-    {
-      "name": "package-freebsd",
-      "configurePreset": "package-freebsd"
     }
   ],
   "testPresets": [
@@ -349,13 +309,6 @@
       }
     },
     {
-      "name": "headless-freebsd",
-      "configurePreset": "headless-freebsd",
-      "output": {
-        "outputOnFailure": true
-      }
-    },
-    {
       "name": "package-linux",
       "configurePreset": "package-linux",
       "output": {
@@ -375,13 +328,6 @@
       "output": {
         "outputOnFailure": true
       }
-    },
-    {
-      "name": "package-freebsd",
-      "configurePreset": "package-freebsd",
-      "output": {
-        "outputOnFailure": true
-      }
     }
   ],
   "packagePresets": [
@@ -396,10 +342,6 @@
     {
       "name": "package-windows",
       "configurePreset": "package-windows"
-    },
-    {
-      "name": "package-freebsd",
-      "configurePreset": "package-freebsd"
     }
   ]
 }

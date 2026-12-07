@@ -157,13 +157,12 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 | macOS arm64 (11+) | .dmg .zip | yes | yes | no |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
 | Windows arm64 | setup .exe, .zip | yes | yes | no |
-| FreeBSD amd64 / aarch64 | .pkg .tar.gz | yes (X11) | yes | no |
 
 Package installation, running and removal are checked by
 `.github/workflows/package.yml`: Ubuntu 22.04/24.04, Debian 12, Fedora 41 and
 Arch Linux (x86_64 only) for Linux; NSIS silent install/uninstall on
-Windows; DMG mount and `lipo`/`codesign` checks on macOS; `pkg add`/`pkg
-delete` on FreeBSD. Where a platform has no native debugger, the debugger
+Windows; DMG mount and `lipo`/`codesign` checks on macOS. FreeBSD is not a
+target (dropped 2026-12-07). Where a platform has no native debugger, the debugger
 panel and `donkey-cli debug` say so; nothing is simulated.
 
 ## Formats
