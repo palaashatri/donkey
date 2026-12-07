@@ -49,14 +49,14 @@ Status words for Donkey: **Usable**, **Basic**, **None** as in `PARITY.md`, or "
 
 | Area | IDA 9.5 (public docs) | Donkey today | Where it is planned |
 |---|---|---|---|
-| Executable loaders | PE, ELF, Mach-O and many others; Apple dyld shared cache; Apple kernelcache (expanded in 9.5); UEFI firmware images with protocol-call recovery; transparent zstd; VDEX/DEX 040; WebAssembly | ELF, PE, Mach-O, raw; relocatable objects, Intel HEX, S-records, ELF cores, minidumps; archives are listed. Dyld shared cache, kernelcache, UEFI, WebAssembly: not on main | G15, G30. **UEFI, kernelcache and DSC are not named in the ledger: proposed G33** |
+| Executable loaders | PE, ELF, Mach-O and many others; Apple dyld shared cache; Apple kernelcache (expanded in 9.5); UEFI firmware images with protocol-call recovery; transparent zstd; VDEX/DEX 040; WebAssembly | ELF, PE, Mach-O, raw; relocatable objects, Intel HEX, S-records, ELF cores, minidumps; archives are listed. Dyld shared cache, kernelcache, UEFI, WebAssembly: not on main | G15, G30 (the dyld shared cache and Mach-O kernel collections are G30-T2; WebAssembly is G30-T4). **UEFI firmware images are not named in the ledger: proposed G33** |
 | Processors (disassembly) | Several dozen families | x86, x86-64, AArch64 (Capstone); ARM32, RV64GC, MIPS, PowerPC decoded | G13, G26 |
 | Decompilers | 15 families, listed above | x86-64, x86-32, AArch64 integer and scalar floating point | G13, G26 |
 | Bitfield recovery | Shows member accesses instead of shift and mask arithmetic, on every decompiled architecture, including the dedicated extract and insert instructions; bit order can be flipped per type | None. **Proposed G34** (a type-system task: needs applied struct types, G05) | G05, G04 |
 | SIMD in the decompiler | An AVX lifter turns AVX, AVX2 and AVX-512 into native operations or intrinsics; SSE/AVX loads and stores print as assignments; XMM/YMM/ZMM modelled as views of one register | None (SIMD is Partial or Unsupported). | G08 |
 | x87 and other numeric details | Better x87 handling; register-variable splitting; scattered pairs | Scalar floating point only | G01, G08 |
 | Control-flow recovery | Smarter switch-case recovery; register values tracked across loops; jump to function-pointer targets | x86 and AArch64 jump tables; no register tracking across loops | G24, G04 |
-| Exceptions | Correct exception-handling stack levels; robust try blocks | `.eh_frame` and `.pdata` function starts only | G23 |
+| Exceptions | Correct exception-handling stack levels; robust try blocks | `.eh_frame`, PE x64 `.pdata` and Mach-O compact unwind (`__unwind_info`) function starts only; the unwind data itself (CFI programs, LSDA, `.xdata`) is not read | G23 |
 | Types | Clang is the default C parser; version-matched XNU type libraries; local types; bitfields | Bounded C declaration parser; one musl type library; struct layouts behind pointer arguments | G05, G22 |
 | Library identification | FLIRT 2.0 (cross-module information, byte-range patterns), FLAIR to build signatures, a pattern generator for any database; refreshed MSVC runtime coverage | Format, matcher and a generator for x86-64 ELF objects and archives; one shipped set (musl 1.2.4) | G09 |
 | Shared function database | Lumina: server-side recognition, now an add-on | None. The owner decision is "local first, no shared database for now" | not planned |
@@ -67,20 +67,21 @@ Status words for Donkey: **Usable**, **Basic**, **None** as in `PARITY.md`, or "
 | Emulation | The Bochs debugger (x86 and x64 only) is listed among the debuggers; other emulation: phase 2 | None | G27 |
 | Listing and graph views | New HTML listing renderer; linked Pathfinder and xref graph; quick filter | Desktop windows for search, symbols, the xref graph and classes, with a command palette | G17 |
 | Whole-program export | Recursive "Create C file" export of decompiled code | Per-function pseudocode only. **Proposed G36** | not planned |
-| Scripting and API | IDAPython, IDC, C++ SDK, a Domain API, idalib, a class API, installation manifests for extensions | JSON-RPC server with batch mode, optional Python client; plugins as a process-isolated C ABI | G31 |
+| Scripting and API | IDAPython, IDC, C++ SDK, a Domain API, idalib, a class API, installation manifests for extensions | JSON-RPC server (it rejects JSON-RPC batch arrays; `donkey-cli batch` runs a script of requests in one session instead), optional Python client; plugins through a versioned C ABI, run in the host process by default and in an isolated process only with `--isolate`, on POSIX hosts | G31 |
 | Agent interfaces | IDA MCP server; headless licence for agent workflows | JSON-RPC only. **An MCP adapter over the existing RPC server is proposed G37** | G31 |
 | Collaboration | Teams (Git and Vault) | None | G32 |
 | Malware and assist add-ons | Malware Analysis and Assist add-ons exist | phase 2: their scope has not been read | phase 2 |
 | Patching and assembly | phase 2: not read | Safe byte patching (CLI and GUI hex editor); no assembler | G29 |
-| Performance | Less memory and fewer stalls on large binaries in 9.5 (DWARF, dyld caches, RTTI, decompiler) | Mapped loading; a 1 GiB file stays inside a 48 MiB budget (tested). No real-program scale benchmark | G16 |
+| Performance | Less memory and fewer stalls on large binaries in 9.5 (DWARF, dyld caches, RTTI, decompiler) | Files of 64 MiB and more are memory-mapped. One test extends a tiny ELF to 1 GiB and stays inside a 48 MiB anonymous-memory budget; it is a loader test, not a budget for analysing any 1 GiB binary. Benchmarks on real programs: the 123 MB `libLLVM.so.1` (every run stopped at an instruction or block bound before the analysis finished) and the stripped 8.3 MB own CLI (2.15 s, 645 MiB peak RSS); see `BENCHMARKS.md` and `PARITY.md` row 22 | G16 |
 
 ## Proposed gaps (not yet in the ledger)
 
 These have no row in `IDA_GAP_LEDGER.md`. Each needs a T0 plan after reading the code it touches, in its
 own PR, before any code.
 
-- **G33. Firmware and kernel container loaders:** UEFI images with protocol-call recovery, Apple kernelcache,
-  dyld shared cache.
+- **G33. UEFI firmware images** with protocol-call recovery. (The dyld shared cache and Mach-O kernel
+  collections, which cover the Apple kernelcache form, are G30-T2. G30-T3 is a raw firmware loader, which is a
+  different task.)
 - **G34. Bitfield member recovery** in the decompiler, with a per-type bit-order override. Needs G05.
 - **G35. Trace and replay debugging** on top of emulation. Needs G27.
 - **G36. Whole-program decompiled export** to a C file set.
