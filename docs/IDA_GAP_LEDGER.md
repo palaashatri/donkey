@@ -2172,12 +2172,12 @@ are the lever this measurement finds. The imports at the end of the most cascade
 (436), `isatty` (436), `_setjmp` (424), `getenv` (341), `localeconv` (298), `fputs` (212), `__longjmp_chk` (207),
 `snprintf` (182) and `strncmp` (151).
 
-`strcmp`, `memcmp` and `strncmp` have no model on purpose: ISO C gives only the sign of their result, and C libraries return
-different values (the difference of two bytes, or -1 and 1). A model that returns one of them would let the oracle accept a
-caller that stores or returns the value. A sound task is a sign-only model, used only when the IR shows the result is
-consumed solely by a test against zero or a sign comparison, with the host C library as the check; any other use keeps the
-caller Partial. This is not built yet; the measured gain is an upper bound (callers whose only blocker is one of the three),
-to be counted before the task is written.
+`strcmp`, `memcmp` and `strncmp` have only a sign-only model (G21-T7, 2026-12-07): ISO C gives only the sign of their
+result, and C libraries return different values, so the model returns -1, 0 or 1 and a caller is Complete only where a
+bit-level taint check over the IR shows the result reaches nothing but a test of eax against zero (copies and `sete al`
+are followed). Measured on R1: 2,505 to 2,531 Complete (x86-64 1,323 to 1,349), against an upper bound of +151: the compiler
+often uses `cmp $1, %eax; sbb` or spills the result to the stack at -O0, which the check does not follow, so those callers
+stay Partial.
 
 #### G21-T0 task-level plan (written 2026-11-14, before any G21 code)
 
@@ -2477,8 +2477,8 @@ memcpy, memmove, memset. Each reads and writes exactly the bytes ISO C says, cou
 and fails on undefined input (an overlapping memcpy: `ir.eval_model`; an unmapped byte:
 `ir.eval_memory`), and on input where C libraries differ: memchr, strchr and strrchr search only
 for an ASCII character (Microsoft's strrchr, on the Windows CI host, does not find a character
-whose `int` has bits above the low byte, where glibc's does). memcmp, strcmp and strncmp have no model: ISO C defines only the sign of their
-result, and the oracle compares exact values.
+whose `int` has bits above the low byte, where glibc's does). memcmp, strcmp and strncmp have sign-only models (x86-64 only; see G21-T7 sign-only models, above): the
+model gives -1, 0 or 1, and a caller that uses the result other than in a test against zero stays Partial.
 
 **IR.** `IrStatement::call_model` names the function. The arguments come from its prototype (System V
 `rdi, rsi, rdx` or Win64 `rcx, rdx, r8`, an `int` in the low 32 bits), the result is all of `rax`,

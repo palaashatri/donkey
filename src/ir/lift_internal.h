@@ -30,6 +30,10 @@ void canonicalise_registers(IrFunction& function, Architecture architecture);
 /// runs it on its replayed passes, so both see the same IR.
 void check_call_clobbers(IrFunction& function, Architecture architecture = Architecture::X86_64);
 
+/// A caller of a sign-only model (strcmp, strncmp, memcmp) is Partial unless it uses the result in
+/// nothing but a test against zero (G21-T7). x86-64.
+void check_sign_only_results(IrFunction& function);
+
 /// The registers a call may change under System V x86-64 (rax, rcx, rdx, rsi, rdi, r8-r11 and
 /// xmm0-xmm15, which hold every Win64 caller-saved register too) and under AAPCS64 (x0-x18, x30,
 /// v0-v7 and v16-v31; v8-v15 keep their low 64 bits), as register families.

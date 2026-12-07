@@ -3236,6 +3236,302 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
 
 }  // namespace
 
+namespace {
+
+/// Checks that the result of a sign-only model call (strcmp, strncmp, memcmp; G21-T7) is used in
+/// nothing but a 32-bit test against zero. The model returns -1, 0 or 1, and a C library any
+/// int with the same sign, so the interpreter's run and the compiled code's agree only where the
+/// result is never read as a value. A forward dataflow over the blocks: the call makes rax hold
+/// the result; a read of rax while it holds one is allowed only as `test eax, eax` or
+/// `cmp eax, 0`; a write of the whole register, or any other call, ends it. A return, a read of
+/// another kind (a copy, arithmetic, a store, a switch) leaves the function Partial. x86-64 only.
+void check_sign_only_results_impl(IrFunction& function) {
+  const std::size_t count = function.blocks.size();
+  bool has_model = false;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op == IrOp::Call && !statement.call_model.empty()) {
+        const LibcModel* model = find_libc_model(statement.call_model);
+        has_model = has_model || (model != nullptr && model->sign_only);
+      }
+    }
+  }
+  if (!has_model) {
+    return;
+  }
+  std::vector<std::vector<std::size_t>> successors(count);
+  for (std::size_t b = 0; b < count; ++b) {
+    const auto& statements = function.blocks[b].statements;
+    if (statements.empty()) {
+      continue;
+    }
+    const IrStatement& terminator = statements.back();
+    const auto add = [&](std::size_t target) {
+      if (target < count) {
+        successors[b].push_back(target);
+      }
+    };
+    if (terminator.op == IrOp::Branch && terminator.a.kind == IrOperandKind::Block) {
+      add(terminator.a.block);
+    } else if (terminator.op == IrOp::CondBranch) {
+      if (terminator.b.kind == IrOperandKind::Block) add(terminator.b.block);
+      add(b + 1);
+    } else if (terminator.op == IrOp::Switch) {
+      if (terminator.a.kind == IrOperandKind::Block) add(terminator.a.block);
+      for (const IrSwitchCase& sc : terminator.switch_cases) add(sc.target_block);
+    }
+  }
+  // Taint by bit. `Junk` maps a register to the bits whose value depends on a sign-only result:
+  // the library's int and the model's -1 or 1 differ there, and agree everywhere else. A result is
+  // used soundly if no tainted bit reaches anything but a test of eax against zero (the sign and
+  // zero flags are the same for both). Partial writes (`sete al`, which the lifter writes as a mask
+  // and an or into rax) and moves are followed; any other read of a tainted bit is a use.
+  using Junk = std::map<std::string, std::uint64_t>;
+  const auto width_mask = [](std::uint8_t width) {
+    return width == 0 || width >= 8 ? ~std::uint64_t{0} : (std::uint64_t{1} << (8U * width)) - 1;
+  };
+  const auto is_high_byte = [](const IrOperand& operand) {
+    return operand.reg.size() == 2 && operand.reg[1] == 'h';
+  };
+  const auto read_junk = [&](const Junk& state, const IrOperand& operand) -> std::uint64_t {
+    if (operand.kind != IrOperandKind::Register || operand.reg.empty()) {
+      return 0;
+    }
+    const auto found = state.find(internal::register_family(operand.reg));
+    if (found == state.end()) {
+      return 0;
+    }
+    if (is_high_byte(operand)) {
+      return (found->second & 0xff00U) != 0 ? 0xffU : 0;
+    }
+    return found->second & width_mask(operand.width);
+  };
+  const auto address_junk = [&](const Junk& state, const IrOperand& operand) {
+    if (operand.kind != IrOperandKind::Memory) {
+      return false;
+    }
+    for (const std::string* reg : {&operand.reg, &operand.index}) {
+      if (!reg->empty()) {
+        const auto found = state.find(internal::register_family(*reg));
+        if (found != state.end() && found->second != 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  const auto write_junk = [&](Junk& state, const IrOperand& dest, std::uint64_t value,
+                              bool merge) {
+    const std::string family = internal::register_family(dest.reg);
+    const std::uint64_t old = state.contains(family) ? state[family] : 0;
+    std::uint64_t result = 0;
+    if (is_high_byte(dest)) {
+      result = old | (value != 0 ? 0xff00U : 0);
+    } else {
+      const std::uint64_t m = width_mask(dest.width);
+      const std::uint64_t v = value & m;
+      result = dest.width == 4 ? v : (old & ~m) | v;
+      if (merge) {
+        result |= old;
+      }
+    }
+    if (result == 0) {
+      state.erase(family);
+    } else {
+      state[family] = result;
+    }
+  };
+  // The key "=" + register in `state` marks a register that holds the whole result, copied: a test
+  // of its low 32 bits against zero gives the same flags for the library's int and the model's.
+  const auto holds_whole = [&](const Junk& state, const IrOperand& operand) {
+    if (operand.kind != IrOperandKind::Register || operand.reg.empty() || is_high_byte(operand)) {
+      return false;
+    }
+    const std::string family = internal::register_family(operand.reg);
+    const auto junk = state.find(family);
+    return state.contains("=" + family) && junk != state.end() && junk->second == 0xffff'ffffU;
+  };
+  const auto is_whole = [&](const Junk& state, const IrOperand& operand) {
+    return operand.width == 4 && holds_whole(state, operand);
+  };
+  // Runs one block from `state`. Returns true when a tainted bit is used.
+  const auto simulate = [&](const IrBlock& block, Junk& state) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op == IrOp::Call) {
+        const LibcModel* model =
+            statement.call_model.empty() ? nullptr : find_libc_model(statement.call_model);
+        for (const IrOperand& argument : statement.call_arguments) {
+          if (read_junk(state, argument) != 0) {
+            return true;
+          }
+        }
+        if (address_junk(state, statement.a)) {
+          return true;
+        }
+        if (model != nullptr && model->sign_only) {
+          state["rax"] = 0xffff'ffffU;
+          state["=rax"] = 1;
+        } else {
+          state.erase("rax");
+          state.erase("=rax");  // any other call defines rax or leaves nothing to read
+        }
+        continue;
+      }
+      if (state.empty()) {
+        continue;
+      }
+      if (address_junk(state, statement.a) || address_junk(state, statement.b) ||
+          address_junk(state, statement.c) || address_junk(state, statement.dest)) {
+        return true;
+      }
+      const std::uint64_t ja = read_junk(state, statement.a);
+      const std::uint64_t jb = read_junk(state, statement.b);
+      const std::uint64_t jc = read_junk(state, statement.c);
+      const bool any = (ja | jb | jc) != 0;
+      if (statement.op == IrOp::Test || statement.op == IrOp::Compare) {
+        const bool zero_test =
+            (statement.op == IrOp::Test && is_whole(state, statement.a) &&
+             statement.b.kind == IrOperandKind::Register && statement.a.reg == statement.b.reg &&
+             statement.a.width == statement.b.width) ||
+            (statement.op == IrOp::Compare && is_whole(state, statement.a) &&
+             statement.b.kind == IrOperandKind::Constant && statement.b.constant == 0);
+        if (any && !zero_test) {
+          return true;
+        }
+        continue;
+      }
+      if (statement.op == IrOp::Return || statement.op == IrOp::Switch) {
+        const auto rax = state.find("rax");
+        if (any || (rax != state.end() && rax->second != 0)) {
+          return true;
+        }
+        continue;
+      }
+      if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
+        if (any) {
+          return true;  // a store, or an operation with no register result
+        }
+        continue;
+      }
+      std::uint64_t value = 0;
+      bool merge = false;
+      switch (statement.op) {
+        case IrOp::Assign:
+          value = ja;
+          break;
+        case IrOp::And:
+          value = statement.b.kind == IrOperandKind::Constant   ? ja & statement.b.constant
+                  : statement.a.kind == IrOperandKind::Constant ? jb & statement.a.constant
+                                                                : ja | jb;
+          break;
+        case IrOp::Or:
+          value = ja | jb;
+          break;
+        case IrOp::Xor:
+          value = statement.a.kind == IrOperandKind::Register &&
+                          statement.b.kind == IrOperandKind::Register &&
+                          statement.a.reg == statement.b.reg
+                      ? 0
+                      : (ja | jb);
+          break;
+        case IrOp::ZeroExtend:
+          value = ja;
+          break;
+        case IrOp::Shl:
+        case IrOp::Shr:
+          if (jb != 0 || statement.b.kind != IrOperandKind::Constant) {
+            value = any ? ~std::uint64_t{0} : 0;
+          } else if (statement.b.constant >= 64) {
+            value = 0;
+          } else {
+            value = statement.op == IrOp::Shl ? ja << statement.b.constant
+                                              : ja >> statement.b.constant;
+          }
+          break;
+        case IrOp::CondAssign:
+          value = ja;
+          merge = true;
+          break;
+        case IrOp::Add:
+        case IrOp::Sub:
+        case IrOp::Mul:
+        case IrOp::SignExtend:
+        case IrOp::Sar:
+          value = any ? ~std::uint64_t{0} : 0;
+          break;
+        default:
+          if (any) {
+            return true;  // an operation the check does not follow reads a tainted bit
+          }
+          break;
+      }
+      const bool copy = (statement.op == IrOp::Assign || statement.op == IrOp::ZeroExtend) &&
+                        statement.a.kind == IrOperandKind::Register &&
+                        statement.a.width >= 4 && statement.dest.width >= 4 &&
+                        holds_whole(state, statement.a);
+      write_junk(state, statement.dest, value, merge);
+      const std::string family = internal::register_family(statement.dest.reg);
+      const auto written = state.find(family);
+      if (copy && !is_high_byte(statement.dest) && written != state.end() &&
+          written->second == 0xffff'ffffU) {
+        state["=" + family] = 1;
+      } else {
+        state.erase("=" + family);
+      }
+    }
+    return false;
+  };
+  std::vector<Junk> in(count);
+  std::vector<bool> reached(count, false);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (std::size_t b = 0; b < count; ++b) {
+      Junk state = in[b];
+      simulate(function.blocks[b], state);
+      for (const std::size_t successor : successors[b]) {
+        Junk& target = in[successor];
+        if (!reached[successor]) {
+          reached[successor] = true;
+          target = state;
+          changed = true;
+          continue;
+        }
+        // Tainted bits join by union; a register holds the whole result only on every path.
+        for (const auto& [reg, bits] : state) {
+          if (reg[0] == '=') {
+            continue;
+          }
+          std::uint64_t& slot = target[reg];
+          if ((slot | bits) != slot) {
+            slot |= bits;
+            changed = true;
+          }
+        }
+        for (auto it = target.begin(); it != target.end();) {
+          if (it->first[0] == '=' && !state.contains(it->first)) {
+            it = target.erase(it);
+            changed = true;
+          } else {
+            ++it;
+          }
+        }
+      }
+    }
+  }
+  for (std::size_t b = 0; b < count; ++b) {
+    Junk state = in[b];
+    if (simulate(function.blocks[b], state)) {
+      function.partial = true;
+      function.notes.push_back(
+          "the result of strcmp, strncmp or memcmp is used other than in a test against zero; the "
+          "model gives its sign only, so the function is not Complete");
+      return;
+    }
+  }
+}
+}  // namespace
+
 namespace internal {
 
 bool end_block_at_no_return_call(const AnalysisResult& analysis, IrBlock& block,
@@ -3266,6 +3562,9 @@ bool end_block_at_no_return_call(const AnalysisResult& analysis, IrBlock& block,
 void check_call_clobbers(IrFunction& function, Architecture architecture) {
   check_call_clobbers_impl(function, architecture);
 }
+void check_sign_only_results(IrFunction& function) {
+  check_sign_only_results_impl(function);
+}
 
 const LibcModel* modelled_libc_call(const BinaryImage& image, const AnalysisResult& analysis,
                                     const IrOperand& target) {
@@ -3281,7 +3580,11 @@ const LibcModel* modelled_libc_call(const BinaryImage& image, const AnalysisResu
     return nullptr;
   }
   const auto bound = analysis.c_library_imports.find(target.constant);
-  return bound == analysis.c_library_imports.end() ? nullptr : find_libc_model(bound->second.name);
+  const LibcModel* model =
+      bound == analysis.c_library_imports.end() ? nullptr : find_libc_model(bound->second.name);
+  // A sign-only model (strcmp, strncmp, memcmp) is sound only where the result is used in a test
+  // against zero, which check_sign_only_results shows on x86-64 only.
+  return model != nullptr && model->sign_only && !x86_64 ? nullptr : model;
 }
 
 namespace {
@@ -3993,6 +4296,10 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
     if (image.architecture == Architecture::X86_64) {
       internal::check_call_clobbers(lifter.out);
     }
+  }
+  // With the passes or without them: the model's result must not be read as a value in either form.
+  if (image.architecture == Architecture::X86_64) {
+    internal::check_sign_only_results(lifter.out);
   }
   return lifter.out;
 }

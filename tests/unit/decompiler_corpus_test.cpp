@@ -120,6 +120,14 @@ constexpr CorpusFunction kCorpus[] = {
     {"c_lib_memcpy_sum", 'l', "OPn"},
     {"c_lib_memset_first", 'i', "Oin"},
     {"c_lib_memmove_shift", 'i', "Zn"},
+    {"c_sign_streq", 'i', "ZY"},
+    {"c_sign_order", 'i', "ZY"},
+    {"c_sign_prefix", 'i', "ZY"},
+    {"c_sign_memcmp", 'i', "ZY"},
+    {"c_sign_loop", 'i', "ZY"},
+    {"c_sign_raw", 'i', "ZY"},
+    {"c_sign_raw_sum", 'i', "ZY"},
+    {"c_sign_biased", 'i', "ZY"},
     {"c_many_args", 'l', "lllllllll"},
     {"c_narrow_args", 'i', "csbw"},
     {"c_add128_hi", 'U', "UUUU"},
@@ -692,6 +700,9 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         outcome.verdict = complete ? "WRONG" : "differs";
       } else {
         outcome.verdict = complete ? "verified" : "agrees";
+        if (!complete && !lifted.value().notes.empty()) {
+          outcome.detail = lifted.value().notes.back();  // why it is Partial
+        }
       }
       outcomes.push_back(outcome);
     }
@@ -801,6 +812,31 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
       EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
     }
     EXPECT_EQ(checked, 11U * std::size(kLibraries));
+  }
+  // Calls of strcmp, strncmp and memcmp, which have sign-only models (G21-T7): a caller that only
+  // tests the result against zero is verified against the compiled code, whose C library returns a
+  // different int with the same sign. A caller that returns the value, or adds to it, reads more
+  // than its sign: it must be Partial (the model's -1 or 1 is not what the library gives). Other
+  // callers (c_sign_order, c_sign_prefix, c_sign_memcmp) are Complete or Partial depending on how
+  // the compiler tests the result: `cmp $1, %eax` then `sbb`, and a spill to the stack at -O0, are
+  // not followed, so they are not asserted; the check of every result above still holds them.
+  if (gcc13_linux && host_convention() == donkey::IrCallingConvention::SysV64) {
+    std::size_t verified = 0;
+    std::size_t partial = 0;
+    for (const Outcome& o : outcomes) {
+      const std::string_view name = o.function;
+      if (name == "c_sign_raw" || name == "c_sign_raw_sum" || name == "c_sign_biased") {
+        ++partial;
+        EXPECT_EQ(o.lift, "Partial") << o.level << " " << o.function << ": " << o.detail;
+      } else if (name == "c_sign_streq" || name == "c_sign_loop") {
+        ++verified;
+        EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
+        EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
+        EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
+      }
+    }
+    EXPECT_EQ(verified, 2U * std::size(kLibraries));
+    EXPECT_EQ(partial, 3U * std::size(kLibraries));
   }
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -1088,6 +1124,13 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
           loaded.value().image.architecture == donkey::Architecture::AArch64) {
         donkey::internal::check_call_clobbers(piped, loaded.value().image.architecture);
       }
+      if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
+        // The lift without passes ran this check on the raw IR; production runs it on the final IR.
+        std::erase_if(piped.notes, [](const std::string& note) {
+          return note.find("strcmp, strncmp or memcmp") != std::string::npos;
+        });
+        donkey::internal::check_sign_only_results(piped);
+      }
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1187,6 +1230,13 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       if (loaded.value().image.architecture == donkey::Architecture::X86_64 ||
           loaded.value().image.architecture == donkey::Architecture::AArch64) {
         donkey::internal::check_call_clobbers(piped, loaded.value().image.architecture);
+      }
+      if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
+        // The lift without passes ran this check on the raw IR; production runs it on the final IR.
+        std::erase_if(piped.notes, [](const std::string& note) {
+          return note.find("strcmp, strncmp or memcmp") != std::string::npos;
+        });
+        donkey::internal::check_sign_only_results(piped);
       }
 
       std::vector<std::string> passes;
