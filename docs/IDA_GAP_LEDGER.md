@@ -2485,8 +2485,9 @@ sample: Complete 180 → 183, gotos unchanged (13,758 in 913 functions).
 #### G21-T8 The stack-protector canary on x86-64 (plan written 2026-12-07, before any code)
 
 **Why now.** The tutorial walkthroughs (`docs/TUTORIAL_WALKTHROUGHS.md`, F7) found that 5 of the 11 Partial
-functions of the programs a beginner opens are Partial first because of `fs:0x28`, and the G20 census counted 1,646
-Partial x86-64 functions on R1 with it as their first specific note. Distribution compilers turn the protector on
+functions of the programs a beginner opens are Partial first because of `fs:0x28`. The pre-R1 spike of G20 counted
+1,646 Partial functions, across its seven x86-64 builds, whose first specific note is an `fs`- or `gs`-relative access
+of any offset (the table at the top of G20); how many of those are `fs:0x28` is the measurement T8 does first. Distribution compilers turn the protector on
 (`-fstack-protector-strong`), so most real functions with a local array carry it. It is the largest single reason
 after calls.
 
@@ -2514,10 +2515,20 @@ another operating system keeps today's Unsupported and Partial.
   no-return import of G21-T5), so the pseudocode shows `if (canary != saved) __stack_chk_fail();`. Dropping the
   check from the output is a readability choice for a later task, because it is only correct when the slot is
   provably unwritten by the function's own stores; T8 does not make it.
-- The slot must be unwritten. The model is sound only if the function does not overwrite the saved copy (that is
-  what the check detects). The evaluator reads the saved slot back like any other frame slot, so a function whose
-  own stores clobber it takes the failure branch in the oracle, and the oracle fails that comparison; nothing is
-  assumed.
+- What the model assumes, and what the oracle compares. The model is sound only for executions in which nothing
+  changes the canary or the saved copy between the prologue and the check. The oracle cannot test the opposite: an
+  execution that reaches `__stack_chk_fail` stops with `ir.eval_no_return` and is not compared (G21-T5), and the
+  harness runs only in-bounds inputs. So the claim a `Complete` canary function carries is "equal to the compiled
+  code on every input on which the compiled code returns", the same claim every other function carries, and it
+  says nothing about corrupting inputs. Two cases leave that claim open and are handled by rule, not by hope:
+  - *Stores through a pointer.* A function that is handed a pointer could, in principle, store to the thread
+    block, and native code would then abort at the check while the IR returns. T8 does not claim to exclude it. A
+    canary function with a store through a pointer the analysis cannot show to be a frame slot, an argument buffer
+    or an image section keeps the labelled assumption "the canary is assumed unmodified" in its notes, printed
+    with the result like `signature_inferred`; a function with no such store carries none. The assumption is
+    visible and counted, not silent.
+  - *The saved slot's address.* A `lea` of the saved slot (its address taken) makes the function Partial, because the
+    slot could then be written through a pointer the frame model does not follow.
 
 **The oracle.** `Complete` still means executed and compared with the compiled code, so the harness must give
 the evaluator the same value the compiled code reads.
@@ -2548,7 +2559,9 @@ the evaluator the same value the compiled code reads.
 - `Ir.EvaluatingACanaryReadWithoutAValueFails`.
 - `DecompilerCorpus.CanaryFunctionsAgreeWithTheCompiledCode` at the three levels, with `Complete` required for the
   functions that call nothing else (the ones that call `__stack_chk_fail` only on the failing path).
-- `Ir.ACorruptedSavedCanaryTakesTheFailurePath`.
+- `Ir.ACorruptedSavedCanaryTakesTheFailurePath`: stops with the no-return result and is not compared.
+- `Lift.ALeaOfTheSavedCanarySlotMakesTheFunctionPartial`.
+- `Lift.AStoreThroughAnArgumentPointerCarriesTheCanaryAssumption` and `Lift.AFrameOnlyFunctionCarriesNone`.
 - The existing ratchet: R1 must not drop in any binary.
 
 **Measured first.** Before the code, T8's first commit counts, on R1 and on the walkthrough programs, the functions
@@ -2558,8 +2571,10 @@ any lifting code. The number goes in the PR.
 
 **Expected effect.** The 5 walkthrough functions become Complete only if nothing else blocks them; the walkthrough
 file says 5 of 11 Partial functions have this as their first reason, and the second reason is not yet measured.
-The R1 gain is bounded by the 1,646 first-note functions; many also call imports, and those stay Partial for
-G21's call reasons. The PR states the measured gain and does not predict it here.
+The R1 gain counts every function that becomes Complete, including callers that resolve through a callee that
+completes (a call resolves only when its callee is Complete, G21-T2), so it is not bounded by the count of first
+notes. Functions that also call imports stay Partial for G21's call reasons. The PR states the measured gain, the
+number of Complete functions that carry the "canary assumed unmodified" assumption, and does not predict either here.
 
 **Pitfalls.**
 - A model that reads a constant would be wrong: the value is random per process, so any test that passes with a
