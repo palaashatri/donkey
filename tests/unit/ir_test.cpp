@@ -7699,6 +7699,36 @@ TEST(Ir, AStoreThroughRbpThatIsAnArgumentCarriesTheAssumption) {
   EXPECT_FALSE(has_note(frame, kCanaryAssumption));
 }
 
+TEST(Ir, ALeaBeforeTheStoreThatSavesTheCanaryStillMakesTheFunctionPartial) {
+  // guard->rax; lea rcx, [rsp-8]; mov [rsp-8], rax; ret
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as(
+      canary_prologue_then({0x48, 0x8d, 0x4c, 0x24, 0xf8, 0x48, 0x89, 0x44, 0x24, 0xf8, 0xc3}),
+      donkey::BinaryFormat::Elf, f));
+  EXPECT_TRUE(f.partial);
+  EXPECT_TRUE(has_note(f, "the address of the saved stack-protector canary is taken"));
+}
+
+TEST(Ir, AStackPointerChangeInAReturningBlockIsFollowedInThatBlock) {
+  // guard->rax; mov [rsp-8], rax; jmp next; next: sub rsp, 16; lea rdi, [rsp+8]; add rsp, 16; ret
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as(
+      canary_prologue_then({0x48, 0x89, 0x44, 0x24, 0xf8, 0xeb, 0x00, 0x48, 0x83, 0xec, 0x10,
+                            0x48, 0x8d, 0x7c, 0x24, 0x08, 0x48, 0x83, 0xc4, 0x10, 0xc3}),
+      donkey::BinaryFormat::Elf, f));
+  EXPECT_TRUE(f.partial);
+  EXPECT_TRUE(has_note(f, "the address of the saved stack-protector canary is taken"));
+}
+
+TEST(Ir, AnRbpWriteInAReturningBlockIsNotAFrameBase) {
+  // guard->rax; mov [rsp-8], rax; jmp next; next: mov rbp, rdi; mov [rbp], rsi; ret
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as(canary_prologue_then({0x48, 0x89, 0x44, 0x24, 0xf8, 0xeb, 0x00, 0x48,
+                                                   0x89, 0xfd, 0x48, 0x89, 0x75, 0x00, 0xc3}),
+                             donkey::BinaryFormat::Elf, f));
+  EXPECT_TRUE(has_note(f, kCanaryAssumption));
+}
+
 TEST(Ir, ACanaryAsAMemoryBaseWithNoCanaryValueFailsTheEvaluation) {
   // rax = guard; *(rax + 0x10000000) = 1; rax = 0; return rax. Copy propagation can put the guard
   // in an address; without a canary value the evaluation must stop, not succeed.

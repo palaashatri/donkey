@@ -425,7 +425,7 @@ void note_canary_assumptions(IrFunction& function) {
   std::vector<std::int64_t> saved_slots;  // entry-relative addresses of saved canary copies
   bool saved_unresolved = false;          // a copy was stored through an unresolved frame address
   bool wild_store = false;
-  bool slot_address_taken = false;
+  std::vector<std::int64_t> lea_addresses;  // every resolved frame address taken by a lea
   bool frame_lea_unresolved = false;
 
   // The entry-relative address of a frame-based memory operand, when it is one and resolvable.
@@ -452,6 +452,8 @@ void note_canary_assumptions(IrFunction& function) {
     const IrBlock& block = function.blocks[block_index];
     const bool entry = block_index == 0;
     const bool returning = !block.statements.empty() && block.statements.back().op == IrOp::Return;
+    const bool rsp_known_before = rsp_known;
+    const bool rbp_known_before = rbp_known;
     for (const IrStatement& statement : block.statements) {
       // Reads first: stores and address-taking use the state before this statement's write.
       if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory) {
@@ -469,9 +471,7 @@ void note_canary_assumptions(IrFunction& function) {
       if (statement.op == IrOp::Lea && statement.a.kind == IrOperandKind::Memory) {
         const std::optional<std::int64_t> address = frame_address(statement.a);
         if (address.has_value()) {
-          for (const std::int64_t slot : saved_slots) {
-            slot_address_taken = slot_address_taken || *address == slot;
-          }
+          lea_addresses.push_back(*address);
         } else if (is_frame_register(statement.a)) {
           frame_lea_unresolved = true;
         }
@@ -500,7 +500,7 @@ void note_canary_assumptions(IrFunction& function) {
           const auto amount = static_cast<std::int64_t>(statement.b.constant);
           rsp_delta += statement.op == IrOp::Sub ? -amount : amount;
         } else if (!entry && returning) {
-          // epilogue: the frame is gone after this point
+          rsp_known = false;  // an epilogue: unresolved to the block's end, restored after it
         } else {
           rsp_known = false;
         }
@@ -510,10 +510,21 @@ void note_canary_assumptions(IrFunction& function) {
             internal::register_family(statement.a.reg) == "rsp") {
           rbp_known = true;
           rbp_delta = rsp_delta;
-        } else if (!(!entry && returning)) {
-          rbp_known = false;
+        } else {
+          rbp_known = false;  // in a returning block this lasts to the block's end only
         }
       }
+    }
+    if (!entry && returning) {
+      rsp_known = rsp_known_before;
+      rbp_known = rbp_known_before;
+    }
+  }
+  // A lea may come before the store that saves the canary, so compare after the whole scan.
+  bool slot_address_taken = false;
+  for (const std::int64_t address : lea_addresses) {
+    for (const std::int64_t slot : saved_slots) {
+      slot_address_taken = slot_address_taken || address == slot;
     }
   }
   if (slot_address_taken ||
