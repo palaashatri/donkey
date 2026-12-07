@@ -2179,6 +2179,31 @@ consumed solely by a test against zero or a sign comparison, with the host C lib
 caller Partial. This is not built yet; the measured gain is an upper bound (callers whose only blocker is one of the three),
 to be counted before the task is written.
 
+**Upper bounds per blocker (2026-12-07).** How many more x86-64 functions could be Complete if one class of blocker were
+resolved, counted over the unstripped R1 builds (8,406 functions, 1,323 Complete). A function counts when every note it
+carries is one of the call-related ones (the call note, the clobber read, the undetermined return register after a call,
+the inferred-signature and debug-name notes, the stack-protector assumption, and the generic notes every x86-64 lift
+carries: "x86-64 subset; locals are not recovered" and the resolved-tail-call notes), and every unresolved call it makes is of the
+resolved class or goes to a callee that would then be Complete (a fixpoint). These are upper bounds: nothing here is lifted
+or executed, so a function may still fail the oracle.
+
+| If this were resolved | Functions that could become Complete |
+|---|---|
+| `strcmp`, `memcmp` and `strncmp` calls | +151 |
+| those and `fileno`, `isatty`, `getenv`, `localeconv`, `fputs`, `snprintf`, `strpbrk`, `floor` | +163 |
+| every import call | +259 |
+| direct self-recursion | +136 |
+| tail calls | +117 |
+| indirect calls | +666 |
+| every one of these | +1,315 (1,323 to 2,638) |
+
+Reading it: no single class is large; the three C library comparison functions are worth +151 (1.8 points of 8,406),
+all imports +259. Indirect calls are the largest class (+666) but cannot be resolved by a model: the target is data. The
+first count of this section (2026-12-07, earlier the same day) said only 5 functions were Partial because of those three
+calls; that count left the debug-name and return-register notes out of its filter and was wrong, which this table corrects.
+The order this gives for G21: the sign-only comparison models (+151 is an optimistic bound, not the sound model's gain: callers that use the comparison result beyond its sign stay Partial; measured later, it was +26), direct
+self-recursion (+136, the function's own inferred signature), then tail calls (+117); indirect calls need a design of their own.
+
 #### G21-T0 task-level plan (written 2026-11-14, before any G21 code)
 
 Checked against: `src/ir/lift.cpp` (`lift_call`, the Call handling that marks the function Partial
