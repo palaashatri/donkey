@@ -56,9 +56,8 @@ std::vector<std::byte> layout() {
 }
 
 const donkey::Function* find(const donkey::AnalysisResult& result, std::uint64_t address) {
-  const auto found =
-      std::find_if(result.functions.begin(), result.functions.end(),
-                   [&](const donkey::Function& f) { return f.address == address; });
+  const auto found = std::find_if(result.functions.begin(), result.functions.end(),
+                                  [&](const donkey::Function& f) { return f.address == address; });
   return found == result.functions.end() ? nullptr : &*found;
 }
 
