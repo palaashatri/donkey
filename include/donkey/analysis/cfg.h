@@ -31,6 +31,10 @@ struct Function {
   /// The start is an ELF initialisation or termination function (G24): DT_INIT, DT_FINI, an entry
   /// of an init, fini or preinit array, or the start of `.init` or `.fini`.
   bool from_init_fini = false;
+  /// The start was found in a gap (G24): code no other function reaches, after a return, trap
+  /// or padding, that no jump targets and that decodes to a terminator. No table or symbol names
+  /// it, so it is a guess checked only by the measurement in docs/IDA_GAP_LEDGER.md.
+  bool from_gap = false;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds

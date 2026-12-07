@@ -67,6 +67,130 @@ std::string synthetic_function_name(std::uint64_t address) {
   return out;
 }
 
+/// Gap function starts (G24): addresses of code that no function of `cfg` reaches and that begin
+/// a function by layout. A candidate follows a return, a trap (`ud2`, `int3`, `hlt`) or, when it
+/// is 16-aligned, an unconditional jump, with only padding between; no direct jump or
+/// conditional jump anywhere in the image targets it (that would make it a block of a function);
+/// and a straight run of valid instructions from it reaches a terminator within 4096 bytes. x86
+/// only, and only in `.text` (`__text`): other instruction sets have no such layout rule here.
+std::vector<std::uint64_t> gap_function_starts(
+    const BinaryImage& image, const AnalysisResult& result, const ControlFlowGraph& cfg,
+    const std::set<std::uint64_t>& known,
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
+  // A candidate inside a range an unwind table gave is part of that function (a case block or a
+  // cold part laid out after a return), not a start.
+  std::sort(ranges.begin(), ranges.end());
+  const auto in_unwind_range = [&](std::uint64_t address) {
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
+                               [](std::uint64_t value, const auto& r) { return value < r.first; });
+    // Ranges may nest or overlap (cold parts), so look back over a bounded number of them.
+    for (int back = 0; back < 8 && it != ranges.begin(); ++back) {
+      --it;
+      if (address >= it->first && address < it->second && address != it->first) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+  covered.reserve(cfg.blocks.size());
+  for (const BasicBlock& block : cfg.blocks) {
+    covered.emplace_back(block.address, block.end_address);
+  }
+  std::sort(covered.begin(), covered.end());
+  const auto is_covered = [&](std::uint64_t address) {
+    auto it = std::upper_bound(
+        covered.begin(), covered.end(), address,
+        [](std::uint64_t value, const auto& range) { return value < range.first; });
+    if (it == covered.begin()) {
+      return false;
+    }
+    --it;
+    return address < it->second;
+  };
+  std::unordered_set<std::uint64_t> jumped_to;
+  for (const Instruction& instruction : result.instructions) {
+    if ((instruction.classification == InstructionClass::Jump ||
+         instruction.classification == InstructionClass::ConditionalJump) &&
+        instruction.direct_target.has_value()) {
+      jumped_to.insert(*instruction.direct_target);
+    }
+  }
+  const auto is_padding = [](const Instruction& instruction) {
+    const std::string& m = instruction.mnemonic;
+    return m.rfind("nop", 0) == 0 || m == "int3" || m == "data16" || m == "cs" || m == "xchg" ||
+           m == "fnop";
+  };
+  std::vector<std::uint64_t> found;
+  const std::vector<Instruction>& all = result.instructions;
+  // The kind of the last non-padding instruction before the current one, when the instructions
+  // between are contiguous: 0 none, 1 return or trap, 2 unconditional jump.
+  int before = 0;
+  std::uint64_t expected = 0;
+  for (std::size_t index = 0; index < all.size(); ++index) {
+    const Instruction& instruction = all[index];
+    if (instruction.address != expected) {
+      before = 0;  // a gap in the decoded bytes (invalid bytes, a section boundary)
+    }
+    expected = instruction.address + instruction.length;
+    if (instruction.classification == InstructionClass::Unknown) {
+      before = 0;
+      continue;
+    }
+    if (is_padding(instruction)) {
+      continue;
+    }
+    const bool start_candidate = before == 1 || (before == 2 && instruction.address % 16 == 0);
+    // Only the program's own code sections: lazy PLT entries, `.init` and linker stubs are
+    // not functions a layout rule can tell from their neighbours.
+    const Section* section = image.section_for_va(instruction.address);
+    const bool in_text =
+        section != nullptr && (section->name == ".text" || section->name == "__text" ||
+                               section->name.rfind(".text.", 0) == 0);
+    // The first instruction of a function opens a frame or lands an indirect branch; a case block
+    // of a jump table (which the first graph may not have reached) rarely does.
+    const bool opens_function =
+        instruction.mnemonic == "endbr64" || instruction.mnemonic == "endbr32" ||
+        instruction.mnemonic == "push" ||
+        (instruction.mnemonic == "sub" && (instruction.operands.rfind("rsp,", 0) == 0 ||
+                                           instruction.operands.rfind("esp,", 0) == 0));
+    if (start_candidate && in_text && opens_function && !in_unwind_range(instruction.address) &&
+        !known.contains(instruction.address) && !is_covered(instruction.address) &&
+        !jumped_to.contains(instruction.address)) {
+      // A straight run of valid instructions to a terminator.
+      bool terminated = false;
+      std::uint64_t at = instruction.address;
+      for (std::size_t look = index; look < all.size() && at - instruction.address < 4096; ++look) {
+        const Instruction& step = all[look];
+        if (step.address != at || step.classification == InstructionClass::Unknown) {
+          break;
+        }
+        at += step.length;
+        if (step.classification == InstructionClass::Return ||
+            step.classification == InstructionClass::Jump) {
+          terminated = true;
+          break;
+        }
+        if (step.classification == InstructionClass::Interrupt) {
+          break;
+        }
+      }
+      if (terminated) {
+        found.push_back(instruction.address);
+      }
+    }
+    if (instruction.classification == InstructionClass::Return ||
+        instruction.classification == InstructionClass::Interrupt) {
+      before = 1;
+    } else if (instruction.classification == InstructionClass::Jump) {
+      before = 2;
+    } else {
+      before = 0;
+    }
+  }
+  return found;
+}
+
 /// Thunks (G24-T4): a function whose one block is an unconditional direct jump to another
 /// function's start, after an optional `endbr64`. The jump is a tail call, so the function only
 /// forwards to its target: it is marked `thunk` and, unless a symbol names it, named `j_` and the
@@ -747,12 +871,15 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
   // A table that could not be read in full may leave function starts out, so the result is
   // Partial and says why.
   std::set<std::uint64_t> unwind_starts;
+  // Address ranges the unwind tables give (G24): code inside one belongs to that function.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> unwind_ranges;
   if (auto frames = read_eh_frame_of_image(image, file); frames) {
     for (const EhFrameFunction& frame : frames.value().functions) {
       if (executable_contains(image, frame.start)) {
         seeds.insert(frame.start);
         unwind_starts.insert(frame.start);
       }
+      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
     }
     if (frames.value().malformed_records > 0 || frames.value().truncated) {
       result.partial = true;
@@ -825,6 +952,7 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
         seeds.insert(frame.start);
         unwind_starts.insert(frame.start);
       }
+      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
     }
     if (pdata.value().malformed > 0 || pdata.value().truncated) {
       result.partial = true;
@@ -962,6 +1090,36 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
 
   if (options.build_control_flow) {
     auto graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
+    // Gap starts (G24): code no known function reaches, laid out like a function start. The
+    // graph is built again with them as seeds.
+    if (graph && options.gap_function_starts &&
+        (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
+      std::set<std::uint64_t> known;
+      for (const Function& function : result.functions) {
+        known.insert(function.address);
+      }
+      std::vector<std::uint64_t> gaps =
+          gap_function_starts(image, result, graph.value(), known, unwind_ranges);
+      std::erase_if(gaps, [&](std::uint64_t address) {
+        return in_user_data(user_data, address) ||
+               std::find(options.removed_function_starts.begin(),
+                         options.removed_function_starts.end(),
+                         address) != options.removed_function_starts.end();
+      });
+      if (!gaps.empty()) {
+        for (const std::uint64_t address : gaps) {
+          Function seed;
+          seed.address = address;
+          seed.from_gap = true;
+          seed.name = synthetic_function_name(address);
+          result.functions.push_back(std::move(seed));
+        }
+        for (std::size_t i = 0; i < result.functions.size(); ++i) {
+          result.functions[i].id = FunctionId{i + 1};
+        }
+        graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
+      }
+    }
     // Propagation (owner decision 1): a function of the image whose every path ends in a call
     // that does not return is itself no-return. Each round rebuilds the graph with the new marks,
     // so code after a call to a newly marked function leaves its callers; at most 8 rounds.
