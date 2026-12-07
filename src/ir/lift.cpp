@@ -3355,7 +3355,21 @@ void check_sign_only_results_impl(IrFunction& function) {
   };
   // Runs one block from `state`. Returns true when a tainted bit is used.
   const auto simulate = [&](const IrBlock& block, Junk& state) {
+    // The flags come from an accepted zero test of the whole result. Zero, sign and the conditions
+    // built on them agree for the model's -1, 0 or 1 and the library's int; parity does not (it
+    // depends on the low byte), so a condition on it reads the value.
+    bool zero_flags = false;
     for (const IrStatement& statement : block.statements) {
+      if (zero_flags && (statement.op == IrOp::CondBranch || statement.op == IrOp::CondAssign) &&
+          (statement.condition == IrCondition::Parity ||
+           statement.condition == IrCondition::NoParity)) {
+        return true;
+      }
+      if (statement.op == IrOp::Call || statement.op == IrOp::Test ||
+          statement.op == IrOp::Compare || statement.op == IrOp::CondCompare ||
+          statement.op == IrOp::CondCompareAdd || statement.op == IrOp::FCompare) {
+        zero_flags = false;  // another writer of the flags; a zero test sets it again below
+      }
       if (statement.op == IrOp::Call) {
         const LibcModel* model =
             statement.call_model.empty() ? nullptr : find_libc_model(statement.call_model);
@@ -3397,6 +3411,7 @@ void check_sign_only_results_impl(IrFunction& function) {
         if (any && !zero_test) {
           return true;
         }
+        zero_flags = any && zero_test;
         continue;
       }
       if (statement.op == IrOp::Return || statement.op == IrOp::Switch) {
@@ -3481,10 +3496,16 @@ void check_sign_only_results_impl(IrFunction& function) {
   };
   std::vector<Junk> in(count);
   std::vector<bool> reached(count, false);
+  if (count > 0) {
+    reached[0] = true;  // the entry block starts with no tainted bits
+  }
   bool changed = true;
   while (changed) {
     changed = false;
     for (std::size_t b = 0; b < count; ++b) {
+      if (!reached[b]) {
+        continue;  // no path has reached this block yet; its empty state must not join in
+      }
       Junk state = in[b];
       simulate(function.blocks[b], state);
       for (const std::size_t successor : successors[b]) {

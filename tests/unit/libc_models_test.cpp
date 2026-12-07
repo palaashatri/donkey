@@ -312,7 +312,10 @@ TEST(LibcModels, TheComparisonModelsGiveTheSignOfTheFirstDifference) {
     EXPECT_TRUE(memory.add_region(kBase, a));
     EXPECT_TRUE(memory.add_region(kBase + 0x1000, b));
     const donkey::LibcModel* model = donkey::find_libc_model(name);
-    EXPECT_NE(model, nullptr);
+    if (model == nullptr) {
+      ADD_FAILURE() << name << " has no model";
+      return std::uint64_t{0};
+    }
     std::vector<std::uint64_t> arguments{kBase, kBase + 0x1000};
     if (model->arguments.size() == 3) {
       arguments.push_back(n);
