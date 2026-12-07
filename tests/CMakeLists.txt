@@ -607,6 +607,8 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
     donkey_ui_script(strings FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings/hello-x86_64)
   endif()
   donkey_ui_script(gallery_keyboard)
+  # The mouse sweeps the window on the demo program; Dear ImGui must report no conflicting IDs.
+  donkey_ui_script(id_conflicts FILE $<TARGET_FILE:donkey_demo>)
   donkey_ui_script(virtualization)
   donkey_ui_script(display_dpi_device)
   # Device loss on the default (SDL_GPU where available) renderer too.

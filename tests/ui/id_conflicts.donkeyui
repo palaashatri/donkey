@@ -1,0 +1,19 @@
+# Dear ImGui reports items that share an ID under the mouse pointer ("Programmer error: N visible
+# items with conflicting ID"). A published screenshot once showed it over the decompiler, where the
+# same note repeated on several lines. The mouse visits a grid over each visible panel, on three
+# functions with different pseudocode, and the run fails if any position had a conflict.
+wait_idle
+frames 10
+assert_no_error
+select_function main
+frames 10
+hover_sweep 200 8 Decompiler
+hover_sweep 200 8 Disassembly
+hover_sweep 200 8 Functions
+select_function category_name
+frames 10
+hover_sweep 200 8 Decompiler
+select_function stock_value
+frames 10
+hover_sweep 200 8 Decompiler
+assert_no_error

@@ -388,6 +388,9 @@ void decompiler(const Document& document, UiState& state) {
       }
       char num[32];
       std::snprintf(num, sizeof(num), "%3zu ", i + 1);
+      // Lines repeat (the same note on several lines, empty lines): the line number is the
+      // identity, or Dear ImGui reports conflicting IDs under the pointer.
+      ImGui::PushID(static_cast<int>(i));
       ImGui::TextDisabled("%s", num);
       ImGui::SameLine();
       if (ImGui::Selectable(line.text.c_str(), selected)) {
@@ -395,6 +398,7 @@ void decompiler(const Document& document, UiState& state) {
           state.navigate_to(line.source_address, &document);
         }
       }
+      ImGui::PopID();
       if (selected) {
         ImGui::PopStyleColor();
       }
