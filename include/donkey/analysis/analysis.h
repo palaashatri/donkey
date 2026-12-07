@@ -98,6 +98,9 @@ struct AnalysisOptions {
   /// Mark calls that do not return (G24-T3): calls to the no-return imports bound to a runtime
   /// library, then, propagated, to the image's functions whose every path ends in one.
   bool no_return_analysis = true;
+  /// Seed function starts found in gaps between the code the known functions reach (G24, x86
+  /// only): see Function::from_gap.
+  bool gap_function_starts = true;
   /// Where the libraries of an ELF image are found, to prove which library an import binds to
   /// (G24-T3). The default is a model of glibc's search rooted at this host's `/` (its
   /// /etc/ld.so.cache and default directories, read as files): it does not run the host's loader

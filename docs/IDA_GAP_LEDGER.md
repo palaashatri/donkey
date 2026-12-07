@@ -3407,6 +3407,18 @@ its symbols (precision 100.0%); against `.eh_frame` entries, 68.0% on the stripp
   addresses stored in data and relocations (function-pointer tables, vtables,
   `.init_array`), tail-call targets, and prologue patterns last. A function
   found by a heuristic carries that provenance.
+  *Gap starts (x86 and x86-64, ELF and PE; done 2026-12-07).* After the first graph is built, code that no function
+  reaches becomes a start (`Function::from_gap`, `AnalysisOptions::gap_function_starts`) when it is in
+  `.text`, follows a return, a trap or (16-aligned) an unconditional jump with only padding
+  between, opens with `endbr64`, `push` or `sub rsp`, is outside every unwind-table range, is not
+  the target of any jump, and runs to a terminator in 4,096 bytes of valid instructions.
+  Measured on R1 x86-64 with `.eh_frame` removed from the stripped binaries (recall of named
+  functions, before to after): lua -O2 70.2% to 90.5%, sqlite3 -O2 64.9% to 90.9%, lua -O0 83.3% to
+  99.9%, sqlite3 -O0 81.4% to 99.9%, libz -O2 96.2% to 99.5%. Wrong starts: 0 with `.eh_frame`
+  present on every x86-64 R1 binary; without it 0 to 3 per binary, except 63 in lua -O2 (glibc and
+  musl), whose bytecode interpreter takes its handler addresses from a label table (`&&label`) and
+  each handler opens with `endbr64`. Without an unwind range, a handler block is not told apart
+  from a function; that is the known limit, and why the start carries its provenance.
 - **T3.** No-return functions: known names first (`exit`, `abort`,
   `__stack_chk_fail` and the like), then propagation through the call graph.
 - **T4.** Thunks and import stubs are named for their targets; a jump is
