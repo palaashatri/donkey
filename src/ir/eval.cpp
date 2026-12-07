@@ -559,6 +559,9 @@ class Machine {
     if (!operand.index.empty()) {
       address += read_register(operand.index, 8) * static_cast<std::uint64_t>(operand.scale);
     }
+    if (error_code) {
+      return std::nullopt;  // a register read that has no value (the canary with none given)
+    }
     if (options_.architecture == Architecture::X86) {
       address &= 0xffffffffULL;
     }
@@ -1470,7 +1473,7 @@ Result<IrEvalResult> evaluate_ir(const IrFunction& function,
     machine.write_register(options.architecture == Architecture::X86 ? "esp" : "rsp", pointer, sp);
   }
   const auto value = machine.run();
-  if (!value) {
+  if (!value || machine.error_code) {
     return make_error<IrEvalResult>(
         Status::Unsupported, machine.error_code.value_or("ir.eval_failed"), machine.error_message);
   }

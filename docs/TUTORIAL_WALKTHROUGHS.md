@@ -126,7 +126,7 @@ define it, not a decision.
 
 ## What to do next
 
-1. The canary task (F7), then call prototypes for glibc imports (F1), measured on R1 and on these programs.
+1. Call prototypes for glibc imports (F1), measured on R1 and on these programs (the canary task, F7, is done).
 2. The small, high-value fixes: F6 (strings), F5 (relocated pointers), F2 (renames in pseudocode), F9 (`main`
    in stripped binaries), F3 (breakpoint on an import).
 3. Run the desktop-only steps under Xvfb: graph view, the Xrefs window, rename and comment from the keyboard,

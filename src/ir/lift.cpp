@@ -413,44 +413,111 @@ Instruction with_canary_register(const Instruction& instruction) {
 ///  - a store through a pointer that is not a frame slot: the result keeps the labelled assumption
 ///    that the canary is unmodified, as `signature_inferred` is labelled.
 void note_canary_assumptions(IrFunction& function) {
-  auto frame_base = [](const IrOperand& operand) {
-    return operand.index.empty() && (operand.reg == "rsp" || operand.reg == "rbp");
-  };
-  std::string canary_copy;  // the register that holds the canary after a read
-  bool slot_known = false;
-  std::string slot_base;
-  std::uint64_t slot_displacement = 0;
+  // Frame addresses are tracked as offsets from the entry rsp. rsp changes in the entry block
+  // (prologue) are followed; a change anywhere else but a returning block (the epilogue) makes
+  // rsp unknown, and then every frame address is unresolved. rbp is a frame base only after
+  // `rbp = rsp` in the entry block.
+  bool rsp_known = true;
+  std::int64_t rsp_delta = 0;
+  bool rbp_known = false;
+  std::int64_t rbp_delta = 0;
+  std::set<std::string> copies;           // register families that hold the canary
+  std::vector<std::int64_t> saved_slots;  // entry-relative addresses of saved canary copies
+  bool saved_unresolved = false;          // a copy was stored through an unresolved frame address
   bool wild_store = false;
   bool slot_address_taken = false;
-  for (const IrBlock& block : function.blocks) {
+  bool frame_lea_unresolved = false;
+
+  // The entry-relative address of a frame-based memory operand, when it is one and resolvable.
+  auto frame_address = [&](const IrOperand& operand) -> std::optional<std::int64_t> {
+    if (!operand.index.empty()) {
+      return std::nullopt;
+    }
+    const std::string family = internal::register_family(operand.reg);
+    const auto displacement = static_cast<std::int64_t>(operand.constant);
+    if (family == "rsp" && rsp_known) {
+      return rsp_delta + displacement;
+    }
+    if (family == "rbp" && rbp_known) {
+      return rbp_delta + displacement;
+    }
+    return std::nullopt;
+  };
+  auto is_frame_register = [](const IrOperand& operand) {
+    const std::string family = internal::register_family(operand.reg);
+    return operand.index.empty() && (family == "rsp" || family == "rbp");
+  };
+
+  for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
+    const IrBlock& block = function.blocks[block_index];
+    const bool entry = block_index == 0;
+    const bool returning = !block.statements.empty() && block.statements.back().op == IrOp::Return;
     for (const IrStatement& statement : block.statements) {
-      if (statement.op == IrOp::Assign && statement.dest.kind == IrOperandKind::Register) {
-        if (statement.a.kind == IrOperandKind::Register && statement.a.reg == kCanaryRegister) {
-          canary_copy = statement.dest.reg;
-        } else if (statement.dest.reg == canary_copy) {
-          canary_copy.clear();
-        }
-      }
+      // Reads first: stores and address-taking use the state before this statement's write.
       if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory) {
-        const bool saves_canary = statement.b.kind == IrOperandKind::Register &&
-                                  !canary_copy.empty() && statement.b.reg == canary_copy &&
-                                  frame_base(statement.a);
-        if (saves_canary) {
-          slot_known = true;
-          slot_base = statement.a.reg;
-          slot_displacement = statement.a.constant;
-        } else if (!frame_base(statement.a)) {
+        const bool stores_copy = statement.b.kind == IrOperandKind::Register &&
+                                 copies.count(internal::register_family(statement.b.reg)) != 0;
+        const std::optional<std::int64_t> address = frame_address(statement.a);
+        if (stores_copy && address.has_value()) {
+          saved_slots.push_back(*address);
+        } else if (stores_copy && is_frame_register(statement.a)) {
+          saved_unresolved = true;
+        } else if (!address.has_value()) {
           wild_store = true;
         }
       }
-      if (statement.op == IrOp::Lea && slot_known && statement.a.kind == IrOperandKind::Memory &&
-          statement.a.reg == slot_base && statement.a.index.empty() &&
-          statement.a.constant == slot_displacement) {
-        slot_address_taken = true;
+      if (statement.op == IrOp::Lea && statement.a.kind == IrOperandKind::Memory) {
+        const std::optional<std::int64_t> address = frame_address(statement.a);
+        if (address.has_value()) {
+          for (const std::int64_t slot : saved_slots) {
+            slot_address_taken = slot_address_taken || *address == slot;
+          }
+        } else if (is_frame_register(statement.a)) {
+          frame_lea_unresolved = true;
+        }
+      }
+      // Then the write: it invalidates whatever the destination register held.
+      if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
+        continue;
+      }
+      const std::string family = internal::register_family(statement.dest.reg);
+      const bool copy_source = statement.op == IrOp::Assign &&
+                               statement.a.kind == IrOperandKind::Register &&
+                               (statement.a.reg == kCanaryRegister ||
+                                copies.count(internal::register_family(statement.a.reg)) != 0) &&
+                               statement.dest.width == 8;
+      if (copy_source) {
+        copies.insert(family);
+      } else {
+        copies.erase(family);
+      }
+      if (family == "rsp") {
+        const bool step = (statement.op == IrOp::Sub || statement.op == IrOp::Add) &&
+                          statement.a.kind == IrOperandKind::Register &&
+                          internal::register_family(statement.a.reg) == "rsp" &&
+                          statement.b.kind == IrOperandKind::Constant;
+        if (entry && rsp_known && step) {
+          const auto amount = static_cast<std::int64_t>(statement.b.constant);
+          rsp_delta += statement.op == IrOp::Sub ? -amount : amount;
+        } else if (!entry && returning) {
+          // epilogue: the frame is gone after this point
+        } else {
+          rsp_known = false;
+        }
+      } else if (family == "rbp") {
+        if (entry && rsp_known && statement.op == IrOp::Assign &&
+            statement.a.kind == IrOperandKind::Register &&
+            internal::register_family(statement.a.reg) == "rsp") {
+          rbp_known = true;
+          rbp_delta = rsp_delta;
+        } else if (!(!entry && returning)) {
+          rbp_known = false;
+        }
       }
     }
   }
-  if (slot_address_taken) {
+  if (slot_address_taken ||
+      ((saved_unresolved || (frame_lea_unresolved && !saved_slots.empty())))) {
     function.notes.push_back("the address of the saved stack-protector canary is taken");
     function.partial = true;
   }
