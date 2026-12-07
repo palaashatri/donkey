@@ -2042,10 +2042,13 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       std::string unresolved = "[";
       for (std::size_t n = 0; n < lifted.value().unresolved_calls.size(); ++n) {
         const IrUnresolvedCall& call = lifted.value().unresolved_calls[n];
-        unresolved += (n == 0 ? "" : ", ") + std::string("{\"address\": ") +
-                      quote(hex(call.address)) +
-                      ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) +
-                      (call.name.empty() ? std::string() : ", \"name\": " + quote(call.name)) + "}";
+        const std::string target =
+            call.target == 0 ? std::string() : ", \"target\": " + quote(hex(call.target));
+        const std::string name =
+            call.name.empty() ? std::string() : ", \"name\": " + quote(call.name);
+        unresolved +=
+            (n == 0 ? "" : ", ") + std::string("{\"address\": ") + quote(hex(call.address)) +
+            ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) + target + name + "}";
       }
       unresolved += "]";
       out += "    {\"address\": " + quote(hex(function->address)) +

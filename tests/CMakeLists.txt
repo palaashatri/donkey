@@ -1522,18 +1522,18 @@ set_tests_properties(cli.decompile_json_reports_an_analysis_limit PROPERTIES
 add_test(NAME cli.decompile_json_lists_unresolved_calls
          COMMAND donkey-cli decompile ${DONKEY_MUSL_PROGRAM} --json --no-pseudocode --function 0x117e)
 set_tests_properties(cli.decompile_json_lists_unresolved_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1186\", \"kind\": \"import\", \"name\": \"puts\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1186\", \"kind\": \"import\", \"target\": \"0x1020\", \"name\": \"puts\"\\}\\]")
 add_test(NAME cli.decompile_json_lists_aarch64_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/unwind_info/unwind_arm64
                  --json --no-pseudocode --function 0x1000003b4)
 set_tests_properties(cli.decompile_json_lists_aarch64_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"aarch64\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"aarch64\", \"target\": \"0x100000454\"\\}\\]")
 # An unresolved tail call (b to an import stub) is a call site of the census too.
 add_test(NAME cli.decompile_json_lists_aarch64_tail_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stubs/stubs_aarch64
                  --json --no-pseudocode --function 0x674)
 set_tests_properties(cli.decompile_json_lists_aarch64_tail_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"aarch64\", \"name\": \"__gmon_start__\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"aarch64\", \"target\": \"0x610\", \"name\": \"__gmon_start__\"\\}\\]")
 add_test(NAME cli.decompile_no_pseudocode_needs_json
          COMMAND ${CMAKE_COMMAND}
                  "-DREFUSED_COMMAND=$<TARGET_FILE:donkey-cli>;decompile;${DONKEY_MUSL_PROGRAM};--no-pseudocode"

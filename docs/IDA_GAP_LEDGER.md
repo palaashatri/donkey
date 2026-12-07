@@ -2151,6 +2151,34 @@ Order this sets for G21:
 3. The x86-64 same-image cascade (491): each such callee's own first reason, which the census of the callee
    gives, decides it.
 
+#### G21 cascade attribution on R1 (2026-12-07)
+
+`decompile --json` now lists the `target` of each unresolved call, so a caller that is Partial because its callee is can
+be followed to the callee's own reason. Over the unstripped x86-64 R1 builds (AArch64 calls are not classified by target),
+there are 31,460 unresolved `same_image` calls. The callee's own first reason is:
+
+| Calls | The callee's first reason |
+|---|---|
+| 26,402 | its own outgoing call (the cascade) |
+| 3,412 | a jump that leaves the function, treated as a tail call |
+| 682 | the returned register is not determined by the definitions that reach the return |
+| 239 | floating-point results assume the MXCSR rounding mode |
+| 194 | the callee is Complete but its summary was rejected (stack argument, frame check, parameter order, depth) |
+
+Following each cascade to the calls it ends in (a callee with several roots is split evenly), the roots of the 31,460 are
+mostly: indirect calls (11,429), a cycle, that is recursion (6,111), calls of imports (5,473), then single causes of at most
+2,386 (an undetermined return register). Indirect calls and recursion cannot be resolved without more information, so imports
+are the lever this measurement finds. The imports at the end of the most cascades are `strcmp` (975), `memcmp` (456), `fileno`
+(436), `isatty` (436), `_setjmp` (424), `getenv` (341), `localeconv` (298), `fputs` (212), `__longjmp_chk` (207),
+`snprintf` (182) and `strncmp` (151).
+
+`strcmp`, `memcmp` and `strncmp` have no model on purpose: ISO C gives only the sign of their result, and C libraries return
+different values (the difference of two bytes, or -1 and 1). A model that returns one of them would let the oracle accept a
+caller that stores or returns the value. A sound task is a sign-only model, used only when the IR shows the result is
+consumed solely by a test against zero or a sign comparison, with the host C library as the check; any other use keeps the
+caller Partial. This is not built yet; the measured gain is an upper bound (callers whose only blocker is one of the three),
+to be counted before the task is written.
+
 #### G21-T0 task-level plan (written 2026-11-14, before any G21 code)
 
 Checked against: `src/ir/lift.cpp` (`lift_call`, the Call handling that marks the function Partial
