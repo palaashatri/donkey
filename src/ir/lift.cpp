@@ -308,7 +308,14 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
 
 using namespace donkey;
 
+/// Name of the pseudo-register that holds the stack-protector canary (G21-T8). It is read-only, 8
+/// bytes wide and has no ABI role; the oracle gives it the value the compiled code reads.
+constexpr const char* kCanaryRegister = "__stack_chk_guard";
+
 std::uint8_t register_width(const std::string& name) {
+  if (name == kCanaryRegister) {
+    return 8;
+  }
   static const std::unordered_map<std::string, std::uint8_t> kWidths = {
       {"rax", 8},  {"rbx", 8},  {"rcx", 8},  {"rdx", 8},  {"rsi", 8},  {"rdi", 8},  {"rbp", 8},
       {"rsp", 8},  {"r8", 8},   {"r9", 8},   {"r10", 8},  {"r11", 8},  {"r12", 8},  {"r13", 8},
@@ -362,6 +369,173 @@ bool has_segment_memory_operand(const Instruction& instruction) {
     }
   }
   return false;
+}
+
+/// The thread-block offset of the canary in the glibc and musl x86-64 TLS layout.
+constexpr std::int64_t kCanaryOffset = 0x28;
+
+/// True for the one stack-protector idiom G21-T8 models: an 8-byte read of exactly `fs:0x28` as
+/// the source of `mov`, `sub`, `xor` or `cmp` into or against a 64-bit register, on an ELF x86-64
+/// image. Every other fs- or gs-relative access, and any other format, is not this idiom.
+bool is_canary_read(const Instruction& instruction, const BinaryImage& image) {
+  if (image.architecture != Architecture::X86_64 || image.format != BinaryFormat::Elf) {
+    return false;
+  }
+  const std::string& m = instruction.mnemonic;
+  if (m != "mov" && m != "sub" && m != "xor" && m != "cmp") {
+    return false;
+  }
+  const auto& ops = instruction.structured_operands;
+  if (ops.size() != 2 || ops[0].kind != OperandKind::Register || operand_width(ops[0]) != 8 ||
+      ops[1].kind != OperandKind::Memory) {
+    return false;
+  }
+  const MemoryOperand& mem = ops[1].memory;
+  return mem.segment == "fs" && mem.base.empty() && mem.index.empty() &&
+         mem.displacement == kCanaryOffset && ops[1].size == 8;
+}
+
+/// The instruction with its canary operand replaced by the canary pseudo-register.
+Instruction with_canary_register(const Instruction& instruction) {
+  Instruction rewritten = instruction;
+  Operand& source = rewritten.structured_operands[1];
+  source.kind = OperandKind::Register;
+  source.reg = kCanaryRegister;
+  source.size = 8;
+  source.memory = MemoryOperand{};
+  return rewritten;
+}
+
+/// G21-T8. A function that reads the canary is compared by the oracle only on executions where the
+/// canary stays what it was, so two cases are handled here, on the lifter's own output:
+///  - the address of the saved copy is taken (`lea` of its slot): the function is Partial, because
+///    the slot could then be written through a pointer the frame model does not follow;
+///  - a store through a pointer that is not a frame slot: the result keeps the labelled assumption
+///    that the canary is unmodified, as `signature_inferred` is labelled.
+void note_canary_assumptions(IrFunction& function) {
+  // Frame addresses are tracked as offsets from the entry rsp. rsp changes in the entry block
+  // (prologue) are followed; a change anywhere else but a returning block (the epilogue) makes
+  // rsp unknown, and then every frame address is unresolved. rbp is a frame base only after
+  // `rbp = rsp` in the entry block.
+  bool rsp_known = true;
+  std::int64_t rsp_delta = 0;
+  bool rbp_known = false;
+  std::int64_t rbp_delta = 0;
+  std::set<std::string> copies;           // register families that hold the canary
+  std::vector<std::int64_t> saved_slots;  // entry-relative addresses of saved canary copies
+  bool saved_unresolved = false;          // a copy was stored through an unresolved frame address
+  bool wild_store = false;
+  std::vector<std::int64_t> lea_addresses;  // every resolved frame address taken by a lea
+  bool frame_lea_unresolved = false;
+
+  // The entry-relative address of a frame-based memory operand, when it is one and resolvable.
+  auto frame_address = [&](const IrOperand& operand) -> std::optional<std::int64_t> {
+    if (!operand.index.empty()) {
+      return std::nullopt;
+    }
+    const std::string family = internal::register_family(operand.reg);
+    const auto displacement = static_cast<std::int64_t>(operand.constant);
+    if (family == "rsp" && rsp_known) {
+      return rsp_delta + displacement;
+    }
+    if (family == "rbp" && rbp_known) {
+      return rbp_delta + displacement;
+    }
+    return std::nullopt;
+  };
+  auto is_frame_register = [](const IrOperand& operand) {
+    const std::string family = internal::register_family(operand.reg);
+    return operand.index.empty() && (family == "rsp" || family == "rbp");
+  };
+
+  for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
+    const IrBlock& block = function.blocks[block_index];
+    const bool entry = block_index == 0;
+    const bool returning = !block.statements.empty() && block.statements.back().op == IrOp::Return;
+    const bool rsp_known_before = rsp_known;
+    const bool rbp_known_before = rbp_known;
+    for (const IrStatement& statement : block.statements) {
+      // Reads first: stores and address-taking use the state before this statement's write.
+      if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory) {
+        const bool stores_copy = statement.b.kind == IrOperandKind::Register &&
+                                 copies.count(internal::register_family(statement.b.reg)) != 0;
+        const std::optional<std::int64_t> address = frame_address(statement.a);
+        if (stores_copy && address.has_value()) {
+          saved_slots.push_back(*address);
+        } else if (stores_copy && is_frame_register(statement.a)) {
+          saved_unresolved = true;
+        } else if (!address.has_value()) {
+          wild_store = true;
+        }
+      }
+      if (statement.op == IrOp::Lea && statement.a.kind == IrOperandKind::Memory) {
+        const std::optional<std::int64_t> address = frame_address(statement.a);
+        if (address.has_value()) {
+          lea_addresses.push_back(*address);
+        } else if (is_frame_register(statement.a)) {
+          frame_lea_unresolved = true;
+        }
+      }
+      // Then the write: it invalidates whatever the destination register held.
+      if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
+        continue;
+      }
+      const std::string family = internal::register_family(statement.dest.reg);
+      const bool copy_source = statement.op == IrOp::Assign &&
+                               statement.a.kind == IrOperandKind::Register &&
+                               (statement.a.reg == kCanaryRegister ||
+                                copies.count(internal::register_family(statement.a.reg)) != 0) &&
+                               statement.dest.width == 8;
+      if (copy_source) {
+        copies.insert(family);
+      } else {
+        copies.erase(family);
+      }
+      if (family == "rsp") {
+        const bool step = (statement.op == IrOp::Sub || statement.op == IrOp::Add) &&
+                          statement.a.kind == IrOperandKind::Register &&
+                          internal::register_family(statement.a.reg) == "rsp" &&
+                          statement.b.kind == IrOperandKind::Constant;
+        if (entry && rsp_known && step) {
+          const auto amount = static_cast<std::int64_t>(statement.b.constant);
+          rsp_delta += statement.op == IrOp::Sub ? -amount : amount;
+        } else if (!entry && returning) {
+          rsp_known = false;  // an epilogue: unresolved to the block's end, restored after it
+        } else {
+          rsp_known = false;
+        }
+      } else if (family == "rbp") {
+        if (entry && rsp_known && statement.op == IrOp::Assign &&
+            statement.a.kind == IrOperandKind::Register &&
+            internal::register_family(statement.a.reg) == "rsp") {
+          rbp_known = true;
+          rbp_delta = rsp_delta;
+        } else {
+          rbp_known = false;  // in a returning block this lasts to the block's end only
+        }
+      }
+    }
+    if (!entry && returning) {
+      rsp_known = rsp_known_before;
+      rbp_known = rbp_known_before;
+    }
+  }
+  // A lea may come before the store that saves the canary, so compare after the whole scan.
+  bool slot_address_taken = false;
+  for (const std::int64_t address : lea_addresses) {
+    for (const std::int64_t slot : saved_slots) {
+      slot_address_taken = slot_address_taken || address == slot;
+    }
+  }
+  if (slot_address_taken ||
+      ((saved_unresolved || (frame_lea_unresolved && !saved_slots.empty())))) {
+    function.notes.push_back("the address of the saved stack-protector canary is taken");
+    function.partial = true;
+  }
+  if (wild_store) {
+    function.notes.push_back(
+        "assumes the stack-protector canary is not modified by a store through a pointer");
+  }
 }
 
 IrOperand memory_operand(const Operand& operand, const Instruction& instruction) {
@@ -903,6 +1077,9 @@ struct Lifter {
       out.partial = true;
     }
   }
+
+  /// True when the function reads the stack-protector canary (G21-T8).
+  bool uses_canary = false;
 
   void mark_partial(std::string text) {
     out.notes.push_back(std::move(text));
@@ -3373,7 +3550,14 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         lifter.out.partial = true;
         break;
       }
-      const Instruction& instruction = analysis.instructions[index];
+      const Instruction* source_instruction = &analysis.instructions[index];
+      Instruction canary_form;
+      if (is_canary_read(*source_instruction, image)) {
+        canary_form = with_canary_register(*source_instruction);
+        source_instruction = &canary_form;
+        lifter.uses_canary = true;
+      }
+      const Instruction& instruction = *source_instruction;
       const std::string& mnemonic = instruction.mnemonic;
 
       // An fs- or gs-relative operand addresses the thread block, not the address its displacement
@@ -3795,6 +3979,9 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       !kept) {
     return make_error<IrFunction>(kept.diagnostic().status, kept.diagnostic().code,
                                   kept.diagnostic().message, function.address);
+  }
+  if (lifter.uses_canary) {
+    note_canary_assumptions(lifter.out);
   }
   resolve_return_registers(lifter.out, return_registers);
   internal::canonicalise_registers(lifter.out, image.architecture);

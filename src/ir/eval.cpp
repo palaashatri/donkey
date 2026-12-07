@@ -517,6 +517,15 @@ class Machine {
   }
 
   std::uint64_t read_register(const std::string& name, std::uint8_t width) {
+    if (name == "__stack_chk_guard") {
+      // The stack-protector canary (G21-T8): the value the compiled code reads from its thread
+      // block, given by the caller. With none, the read has no value; zero is never invented.
+      if (!options_.thread_canary) {
+        fail("ir.eval_unsupported", "the stack-protector canary has no value");
+        return 0;
+      }
+      return *options_.thread_canary & mask(width);
+    }
     const Slot s = slot(name);
     if (s.zero) {
       return 0;
@@ -550,6 +559,9 @@ class Machine {
     if (!operand.index.empty()) {
       address += read_register(operand.index, 8) * static_cast<std::uint64_t>(operand.scale);
     }
+    if (error_code) {
+      return std::nullopt;  // a register read that has no value (the canary with none given)
+    }
     if (options_.architecture == Architecture::X86) {
       address &= 0xffffffffULL;
     }
@@ -560,8 +572,14 @@ class Machine {
     switch (operand.kind) {
       case IrOperandKind::Constant:
         return operand.constant & mask(operand.width == 0 ? 8 : operand.width);
-      case IrOperandKind::Register:
-        return read_register(operand.reg, operand.width == 0 ? 8 : operand.width);
+      case IrOperandKind::Register: {
+        const std::uint64_t value =
+            read_register(operand.reg, operand.width == 0 ? 8 : operand.width);
+        if (error_code) {
+          return std::nullopt;  // a read that has no value (the canary with none given)
+        }
+        return value;
+      }
       case IrOperandKind::Memory: {
         const auto address = address_of(operand);
         std::uint64_t value = 0;
@@ -1455,7 +1473,7 @@ Result<IrEvalResult> evaluate_ir(const IrFunction& function,
     machine.write_register(options.architecture == Architecture::X86 ? "esp" : "rsp", pointer, sp);
   }
   const auto value = machine.run();
-  if (!value) {
+  if (!value || machine.error_code) {
     return make_error<IrEvalResult>(
         Status::Unsupported, machine.error_code.value_or("ir.eval_failed"), machine.error_message);
   }

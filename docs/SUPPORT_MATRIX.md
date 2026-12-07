@@ -248,7 +248,8 @@ and pull request. It fails when any of these gets worse than the base commit's b
 
 Unstripped builds, totals:
 
-- x86-64: 1,273 of 8,406 functions are Complete (15.1%). It was 1,269 before calls of no-return imports
+- x86-64: 1,323 of 8,406 functions are Complete (15.7%). It was 1,273 before the stack-protector canary
+  (`fs:0x28`, ELF) was modelled as one opaque value (G21-T8), and 1,269 before calls of no-return imports
   stopped keeping their callers Partial (G21-T5).
 - AArch64: 1,182 of 7,450 functions are Complete (15.9%). It was 839 (11.3%) before AArch64 calls to
   same-image callees resolved (G21-T1/T2 for AAPCS64, measured on `main` at `c655bdf` with that change),
@@ -279,20 +280,20 @@ Stripped builds, against the function symbols of their unstripped twins (`STT_FU
 | `libz-aarch64-glibc-O0.so.stripped` | 208 | 58 | 150 | 0 | 0 | 159 of 159 (0 missed; 49 stubs, 0 extra) |
 | `libz-aarch64-glibc-O2.so` | 186 | 31 | 155 | 0 | 0 |  |
 | `libz-aarch64-glibc-O2.so.stripped` | 186 | 31 | 155 | 0 | 0 | 137 of 137 (0 missed; 49 stubs, 0 extra) |
-| `lua-x86_64-glibc-O0` | 1178 | 174 | 1004 | 0 | 0 |  |
-| `lua-x86_64-glibc-O0.stripped` | 1177 | 174 | 1003 | 0 | 0 | 1086 of 1087 (1 missed; 91 stubs, 0 extra) |
-| `lua-x86_64-glibc-O2` | 794 | 77 | 717 | 0 | 0 |  |
-| `lua-x86_64-glibc-O2.stripped` | 793 | 77 | 716 | 0 | 0 | 703 of 704 (1 missed; 90 stubs, 0 extra) |
+| `lua-x86_64-glibc-O0` | 1178 | 181 | 997 | 0 | 0 |  |
+| `lua-x86_64-glibc-O0.stripped` | 1177 | 181 | 996 | 0 | 0 | 1086 of 1087 (1 missed; 91 stubs, 0 extra) |
+| `lua-x86_64-glibc-O2` | 794 | 80 | 714 | 0 | 0 |  |
+| `lua-x86_64-glibc-O2.stripped` | 793 | 80 | 713 | 0 | 0 | 703 of 704 (1 missed; 90 stubs, 0 extra) |
 | `lua-aarch64-glibc-O0` | 1180 | 191 | 989 | 0 | 0 |  |
 | `lua-aarch64-glibc-O0.stripped` | 1180 | 191 | 989 | 0 | 0 | 1088 of 1088 (0 missed; 92 stubs, 0 extra) |
 | `lua-aarch64-glibc-O2` | 790 | 60 | 730 | 0 | 0 |  |
 | `lua-aarch64-glibc-O2.stripped` | 790 | 60 | 730 | 0 | 0 | 699 of 699 (0 missed; 91 stubs, 0 extra) |
 | `lua-static-musl-x86_64-musl-O2` | 988 | 125 | 863 | 0 | 0 |  |
 | `lua-static-musl-x86_64-musl-O2.stripped` | 923 | 113 | 810 | 0 | 1 | 920 of 985 (65 missed; 0 stubs, 3 extra) |
-| `sqlite3-x86_64-glibc-O0` | 3067 | 587 | 2480 | 0 | 0 |  |
-| `sqlite3-x86_64-glibc-O0.stripped` | 3066 | 587 | 2479 | 0 | 0 | 2974 of 2975 (1 missed; 92 stubs, 0 extra) |
-| `sqlite3-x86_64-glibc-O2` | 1987 | 212 | 1775 | 0 | 0 |  |
-| `sqlite3-x86_64-glibc-O2.stripped` | 1986 | 212 | 1774 | 0 | 0 | 1893 of 1894 (1 missed; 93 stubs, 0 extra) |
+| `sqlite3-x86_64-glibc-O0` | 3067 | 615 | 2452 | 0 | 0 |  |
+| `sqlite3-x86_64-glibc-O0.stripped` | 3066 | 615 | 2451 | 0 | 0 | 2974 of 2975 (1 missed; 92 stubs, 0 extra) |
+| `sqlite3-x86_64-glibc-O2` | 1987 | 224 | 1763 | 0 | 0 |  |
+| `sqlite3-x86_64-glibc-O2.stripped` | 1986 | 224 | 1762 | 0 | 0 | 1893 of 1894 (1 missed; 93 stubs, 0 extra) |
 | `sqlite3-aarch64-glibc-O0` | 3097 | 649 | 2448 | 0 | 0 |  |
 | `sqlite3-aarch64-glibc-O0.stripped` | 3097 | 649 | 2448 | 0 | 0 | 2987 of 2987 (0 missed; 110 stubs, 0 extra) |
 | `sqlite3-aarch64-glibc-O2` | 1989 | 193 | 1796 | 0 | 0 |  |
@@ -304,26 +305,26 @@ not lifted.
 
 | Partial functions | First reason |
 |---|---|
-| 9382 | outgoing call arguments and return values follow no modelled ABI |
-| 1883 | jump leaves the function; treated as a tail call |
-| 1646 | fs- or gs-relative memory (thread-local storage) is not modelled |
-| 147 | the returned register is not determined by the definitions that reach the return; rax is assumed |
+| 10858 | outgoing call arguments and return values follow no modelled ABI |
+| 1937 | jump leaves the function; treated as a tail call |
+| 149 | the returned register is not determined by the definitions that reach the return; rax is assumed |
 | 103 | the returned register is not determined by the definitions that reach the return; x0 is assumed |
-| 62 | floating-point results assume the MXCSR rounding mode is round to nearest; a caller may set another mode, which is not modelled |
+| 87 | floating-point results assume the MXCSR rounding mode is round to nearest; a caller may set another mode, which is not modelled |
 | 33 | floating-point results assume the FPCR rounding mode is round to nearest; a caller may set another mode, which is not modelled |
-| 20 | conditional branch depends on flags this lifter does not model |
+| 31 | conditional branch depends on flags this lifter does not model |
+| 20 | unsupported instruction 'syscall' |
 | 19 | both x0 and v0 are written on a path to this return; which one carries the return value is not determined, so x0 is assumed |
 | 19 | conditional branch depends on flags not set by a modelled cmp/tst/subs/ands in the same block |
 | 15 | no path returns: every path ends in a call that does not return, so nothing is compared |
-| 15 | unsupported instruction 'syscall' |
-| 12 | both rax and xmm0 are written on a path to this return; which one carries the return value is not determined, so rax is assumed |
+| 14 | both rax and xmm0 are written on a path to this return; which one carries the return value is not determined, so rax is assumed |
+| 14 | fs- or gs-relative memory (thread-local storage) is not modelled |
 | 11 | unsupported instruction 'ldurb' |
 | 7 | conditional select depends on flags not set by a modelled cmp/tst/subs/ands in the same block |
 | 4 | a return does not see the entry x30, so it may not return to the caller |
+| 4 | unsupported instruction 'rep' |
 | 2 | bsf and bsr with a zero source leave the destination undefined; that case is not modelled |
 | 2 | integer and floating-point parameters are both present; their order in the source is not recoverable from the registers, so the signature is Partial |
 | 2 | unsupported instruction 'ldurh' |
-| 2 | unsupported instruction 'movdqa' |
 
 ### Call census (G21)
 

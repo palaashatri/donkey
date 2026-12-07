@@ -126,6 +126,7 @@ bool is_generic_note(std::string_view note) {
   return ends_with(note, "locals are not recovered") ||
          starts_with(note, "signature inferred from ") ||
          note == "parameter names come from the debug information" ||
+         starts_with(note, "assumes the stack-protector canary is not modified") ||
          starts_with(note, "a jump to a known function is lifted as a call") ||
          starts_with(note, "a conditional jump to a known function is lifted as a branch") ||
          starts_with(note, "a jump to a C library function is lifted as a call of its model") ||
