@@ -3407,7 +3407,7 @@ its symbols (precision 100.0%); against `.eh_frame` entries, 68.0% on the stripp
   addresses stored in data and relocations (function-pointer tables, vtables,
   `.init_array`), tail-call targets, and prologue patterns last. A function
   found by a heuristic carries that provenance.
-  *Gap starts (x86 only, done 2026-12-07).* After the first graph is built, code that no function
+  *Gap starts (x86 and x86-64, ELF and PE; done 2026-12-07).* After the first graph is built, code that no function
   reaches becomes a start (`Function::from_gap`, `AnalysisOptions::gap_function_starts`) when it is in
   `.text`, follows a return, a trap or (16-aligned) an unconditional jump with only padding
   between, opens with `endbr64`, `push` or `sub rsp`, is outside every unwind-table range, is not

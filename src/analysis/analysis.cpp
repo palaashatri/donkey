@@ -80,17 +80,23 @@ std::vector<std::uint64_t> gap_function_starts(
   // A candidate inside a range an unwind table gave is part of that function (a case block or a
   // cold part laid out after a return), not a start.
   std::sort(ranges.begin(), ranges.end());
+  // max_end[i] is the largest end among ranges[0..i]: ranges nest and overlap (cold parts), so
+  // the candidate is inside one when the largest end of every range that starts before it is
+  // beyond it, however many ranges lie between.
+  std::vector<std::uint64_t> max_end;
+  max_end.reserve(ranges.size());
+  for (const auto& range : ranges) {
+    max_end.push_back(max_end.empty() ? range.second : std::max(max_end.back(), range.second));
+  }
   const auto in_unwind_range = [&](std::uint64_t address) {
-    auto it = std::upper_bound(ranges.begin(), ranges.end(), address,
-                               [](std::uint64_t value, const auto& r) { return value < r.first; });
-    // Ranges may nest or overlap (cold parts), so look back over a bounded number of them.
-    for (int back = 0; back < 8 && it != ranges.begin(); ++back) {
-      --it;
-      if (address >= it->first && address < it->second && address != it->first) {
-        return true;
-      }
+    // Ranges that start below `address` (a range starting at it is that function's own start).
+    const auto it = std::lower_bound(
+        ranges.begin(), ranges.end(), address,
+        [](const auto& range, std::uint64_t value) { return range.first < value; });
+    if (it == ranges.begin()) {
+      return false;
     }
-    return false;
+    return address < max_end[static_cast<std::size_t>(it - ranges.begin()) - 1];
   };
   std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
   covered.reserve(cfg.blocks.size());
@@ -118,8 +124,15 @@ std::vector<std::uint64_t> gap_function_starts(
   }
   const auto is_padding = [](const Instruction& instruction) {
     const std::string& m = instruction.mnemonic;
-    return m.rfind("nop", 0) == 0 || m == "int3" || m == "data16" || m == "cs" || m == "xchg" ||
-           m == "fnop";
+    // `xchg ax, ax` is the two-byte nop; any other xchg writes a register or memory.
+    return m.rfind("nop", 0) == 0 || m == "int3" || m == "data16" || m == "cs" ||
+           (m == "xchg" && instruction.operands == "ax, ax") || m == "fnop";
+  };
+  // The instructions that end a path for good. Other Interrupt-class instructions (`int 0x80`,
+  // `syscall`-like) resume after the call, so code after them is the same function.
+  const auto is_trap = [](const Instruction& instruction) {
+    const std::string& m = instruction.mnemonic;
+    return m == "int3" || m == "ud2" || m == "hlt" || m == "ud1" || m == "ud0";
   };
   std::vector<std::uint64_t> found;
   const std::vector<Instruction>& all = result.instructions;
@@ -137,6 +150,10 @@ std::vector<std::uint64_t> gap_function_starts(
       before = 0;
       continue;
     }
+    if (is_trap(instruction)) {
+      before = 1;  // `int3` is both padding and the trap a function can end in
+      continue;
+    }
     if (is_padding(instruction)) {
       continue;
     }
@@ -145,8 +162,7 @@ std::vector<std::uint64_t> gap_function_starts(
     // not functions a layout rule can tell from their neighbours.
     const Section* section = image.section_for_va(instruction.address);
     const bool in_text =
-        section != nullptr && (section->name == ".text" || section->name == "__text" ||
-                               section->name.rfind(".text.", 0) == 0);
+        section != nullptr && (section->name == ".text" || section->name.rfind(".text.", 0) == 0);
     // The first instruction of a function opens a frame or lands an indirect branch; a case block
     // of a jump table (which the first graph may not have reached) rarely does.
     const bool opens_function =
@@ -171,7 +187,7 @@ std::vector<std::uint64_t> gap_function_starts(
           terminated = true;
           break;
         }
-        if (step.classification == InstructionClass::Interrupt) {
+        if (is_trap(step)) {
           break;
         }
       }
@@ -179,8 +195,7 @@ std::vector<std::uint64_t> gap_function_starts(
         found.push_back(instruction.address);
       }
     }
-    if (instruction.classification == InstructionClass::Return ||
-        instruction.classification == InstructionClass::Interrupt) {
+    if (instruction.classification == InstructionClass::Return) {
       before = 1;
     } else if (instruction.classification == InstructionClass::Jump) {
       before = 2;
@@ -1092,7 +1107,9 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
     auto graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
     // Gap starts (G24): code no known function reaches, laid out like a function start. The
     // graph is built again with them as seeds.
-    if (graph && options.gap_function_starts &&
+    // Not on Mach-O: its compact unwind marks ranges that are not function starts, and those
+    // marks are not given to the heuristic.
+    if (graph && options.gap_function_starts && image.format != BinaryFormat::MachO &&
         (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
       std::set<std::uint64_t> known;
       for (const Function& function : result.functions) {

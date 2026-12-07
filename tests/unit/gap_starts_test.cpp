@@ -106,3 +106,34 @@ TEST(GapStarts, NotOnAnotherInstructionSet) {
   ASSERT_TRUE(analysis.has_value());
   EXPECT_EQ(find(analysis.value(), 0x1010), nullptr);
 }
+
+// Only real no-ops are skipped between a return and a start: an `xchg [rdi], eax` writes memory,
+// and `int 0x80` resumes after the call, so the code after either is not a function start. A
+// `ud2` ends a path for good, so a start can follow it.
+TEST(GapStarts, OnlyNopsAndTrapsPrecedeAStart) {
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});  // entry
+  put(data, 0x08, {0x87, 0x07});        // xchg [rdi], eax
+  put(data, 0x0a, {0x55, 0x5d, 0xc3});  // push rbp; pop rbp; ret: not a start
+  put(data, 0x10, {0xcd, 0x80});        // int 0x80
+  put(data, 0x12, {0x55, 0x5d, 0xc3});  // not a start
+  put(data, 0x20, {0x0f, 0x0b});        // ud2, itself not a start (no terminator)
+  put(data, 0x30, {0x55, 0x5d, 0xc3});  // follows ud2 and padding: a start
+  auto analysis = donkey::analyze(text_image(data, ".text"), data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  EXPECT_EQ(find(analysis.value(), 0x100a), nullptr);
+  EXPECT_EQ(find(analysis.value(), 0x1012), nullptr);
+  EXPECT_EQ(find(analysis.value(), 0x1020), nullptr);
+  const auto* after_trap = find(analysis.value(), 0x1030);
+  ASSERT_NE(after_trap, nullptr);
+  EXPECT_TRUE(after_trap->from_gap);
+}
+
+TEST(GapStarts, NotOnMachO) {
+  auto data = layout();
+  auto image = text_image(data, ".text");
+  image.format = donkey::BinaryFormat::MachO;
+  auto analysis = donkey::analyze(image, data);
+  ASSERT_TRUE(analysis.has_value());
+  EXPECT_EQ(find(analysis.value(), 0x1010), nullptr);
+}
