@@ -456,7 +456,7 @@ conversions, single-precision arithmetic, loops over a local array, and branches
 result with the compiled code on 48 vectors. NaN equals NaN; otherwise the bits
 must match, so the sign of a zero is checked. Partial functions are not compared.
 Results at -O0 on x86-64, GCC 13.3: 6 of 26 Complete, none wrong. The other 20 are Partial. Every scalar SSE arithmetic operation and every integer-to-float conversion depends on the MXCSR rounding mode. The caller may set a mode other than round to nearest, and this lifter does not model MXCSR, so each function that rounds is Partial with that assumption written in its notes (review of #39). Before this rule the count was 18 of 26: three functions copied a register with `movapd`, and five wrote both `rax` and `xmm0` on a path to the return, which the return rule now keeps Partial. Every Partial function is still compared with the compiled code on all 48 vectors.
-Clang 18.1 at -O0 (the FreeBSD job builds the corpus with clang): 6 of 26 Complete, none wrong, checked by the same test on the clang-built corpus. The count reaches 6 because the lifter models both 64-bit lanes of an XMM register (`xmm0` and `xmm0_hi`) for `movaps`/`movapd`, the packed logical operations (`andps`/`andpd`/`andnps`/`andnpd`/`orps`/`orpd`/`xorps`/`xorpd`/`pxor`), the zeroing idioms and the memory loads; it lowers `cmpltsd` as a masked select with the flags it does not keep; and it carries `ucomisd`/`comisd` with a memory operand across a block boundary when nothing after the compare touches memory.
+Clang 18.1 at -O0 (measured by the former FreeBSD job, dropped 2026-12-07, which built the corpus with clang): 6 of 26 Complete, none wrong, checked by the same test on the clang-built corpus. The count reaches 6 because the lifter models both 64-bit lanes of an XMM register (`xmm0` and `xmm0_hi`) for `movaps`/`movapd`, the packed logical operations (`andps`/`andpd`/`andnps`/`andnpd`/`orps`/`orpd`/`xorps`/`xorpd`/`pxor`), the zeroing idioms and the memory loads; it lowers `cmpltsd` as a masked select with the flags it does not keep; and it carries `ucomisd`/`comisd` with a memory operand across a block boundary when nothing after the compare touches memory.
 
 On AArch64, GCC 13.3 at -O0 gives 20 of 26 Complete, none wrong, run under
 qemu-aarch64 against the native AArch64 code (48 vectors each). The six Partial functions
@@ -621,9 +621,9 @@ whose package job runs them: keyboard-only navigation, IME commit and
 composition, focus changes, display-scale changes, display removal (where
 the window manager allows an off-screen window), graphics device loss and
 recreation, layout persistence, and a 1,000,000-row virtualised table. On
-FreeBSD aarch64, whose CI VM is emulated, timing limits are not enforced and
-the two timing-only scripts (1,000,000-row table, input latency under load)
-are not run.
+the former FreeBSD aarch64 job (dropped 2026-12-07), whose CI VM was emulated,
+timing limits were not enforced and the two timing-only scripts (1,000,000-row
+table, input latency under load) were not run.
 Screen readers are not supported: Dear ImGui exposes no accessibility tree.
 
 Data ranges (G12-T2, partial): `A` defines a NUL-terminated byte string, `W` a NUL-terminated
