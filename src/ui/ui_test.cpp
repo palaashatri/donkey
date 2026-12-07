@@ -425,7 +425,10 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     hover_command_ = &c;
     hover_xstep_ = std::max(1, static_cast<int>(number(0, 200)));
     hover_ystep_ = std::max(1, static_cast<int>(number(1, 8)));
-    hover_window_ = c.rest.substr(c.rest.find(c.args[1]) + c.args[1].size());
+    // The window name is what follows the two numeric tokens; searching for the second token
+    // alone would match inside the first ("80 8").
+    const std::size_t first_end = c.rest.find(c.args[0]) + c.args[0].size();
+    hover_window_ = c.rest.substr(c.rest.find(c.args[1], first_end) + c.args[1].size());
     while (!hover_window_.empty() && hover_window_.front() == ' ') {
       hover_window_.erase(0, 1);
     }
@@ -433,7 +436,7 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     hover_y_ = 0;
     hover_stops_ = 0;
     hover_conflicts_ = 0;
-    hover_finishing_ = false;
+    hover_finishing_ = 0;
     return false;
   }
   if (c.name == "sweep") {
@@ -993,7 +996,7 @@ void UiScriptRunner::hover_step(UiTestHost& host) {
     hover_y_ += hover_ystep_;
   }
   if (static_cast<float>(hover_y_) >= height - 4.0f) {
-    hover_finishing_ = true;  // one more frame reports the last stop
+    hover_finishing_ = 3;  // Dear ImGui reports a conflict two frames after the hover
   }
 }
 
@@ -1002,18 +1005,19 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
     return;
   }
   if (hover_command_ != nullptr) {
-    if (hover_finishing_) {
-      hover_finishing_ = false;
-      if (hover_conflicts_ > 0) {
-        fail(*hover_command_,
-             std::to_string(hover_conflicts_) + " of " + std::to_string(hover_stops_) +
-                 " mouse positions had items with conflicting Dear ImGui IDs in " + hover_window_);
-      }
-      hover_command_ = nullptr;
-    } else {
+    if (hover_finishing_ == 0) {
       hover_step(host);
       return;
     }
+    if (--hover_finishing_ > 0) {
+      return;  // let the frames that report the last stops run, with no further motion
+    }
+    if (hover_conflicts_ > 0) {
+      fail(*hover_command_,
+           std::to_string(hover_conflicts_) + " of " + std::to_string(hover_stops_) +
+               " mouse positions had items with conflicting Dear ImGui IDs in " + hover_window_);
+    }
+    hover_command_ = nullptr;
   }
   if (measuring_frames_ > 0) {
     if (sweep_frames_ > 0) {
