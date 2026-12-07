@@ -1089,7 +1089,9 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
 void UiScriptRunner::after_frame(UiTestHost& host, double cpu_ms,
                                  std::chrono::steady_clock::time_point submitted) {
   ++frames_;
-  if (hover_command_ != nullptr && hover_stops_ > 0 && ImGui::GetCurrentContext() != nullptr &&
+  // Dear ImGui reports a conflict two frames after the hover, so a report in the first two frames
+  // after the first motion belongs to a position before the sweep.
+  if (hover_command_ != nullptr && hover_stops_ >= 3 && ImGui::GetCurrentContext() != nullptr &&
       ImGui::GetCurrentContext()->DebugDrawIdConflictsId != 0) {
     ++hover_conflicts_;
   }
