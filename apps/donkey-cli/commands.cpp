@@ -2045,6 +2045,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         unresolved += (n == 0 ? "" : ", ") + std::string("{\"address\": ") +
                       quote(hex(call.address)) +
                       ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) +
+                      (call.target == 0 ? std::string() : ", \"target\": " + quote(hex(call.target))) +
                       (call.name.empty() ? std::string() : ", \"name\": " + quote(call.name)) + "}";
       }
       unresolved += "]";
