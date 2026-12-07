@@ -48,7 +48,7 @@ A level changes only on evidence. The evidence is, in order of preference:
    `gdb`, `lldb`, `dsymutil`, `qemu-user`, and Ghidra (Apache-2.0) run as an external program.
    Running Ghidra in CI is an **[owner decision]** (download size and time); until then it is a
    local comparison recorded in the PR.
-4. **Public documentation** of IDA Pro and Ghidra, for what a capability is expected to do.
+4. **Public documentation** of IDA Pro and Ghidra, for what a capability is expected to do. The IDA side is inventoried in [`IDA_FEATURE_INVENTORY.md`](IDA_FEATURE_INVENTORY.md).
 
 Rules for reference tools:
 
