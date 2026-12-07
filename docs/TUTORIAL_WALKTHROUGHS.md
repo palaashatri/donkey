@@ -90,6 +90,9 @@ are Complete** (42%). The other 11 are Partial for two reasons only:
 | a call of an import with no modelled ABI | 6 |
 | `fs:0x28`, the stack-protector canary load | 5 |
 
+(Update, 2026-12-07: G21-T8 models the canary. It no longer blocks any of these functions, but each of the five also
+calls an import, so all 11 now stay Partial because of calls, and the count remains 8 of 19.)
+
 ## Findings
 
 Each finding has the evidence above, a size guess, and the gap that plans it. "Proposed" means the ledger has
@@ -103,7 +106,7 @@ no row yet.
 | F4 | `debug launch` shows registers only at the entry stop, not at a breakpoint | Tutorial 1 step 8 | medium | G14 |
 | F5 | Pointers filled by relocations are not followed, so strings and functions reached through a data pointer or a table show no xrefs | Tutorial 2 and 3 | medium, high value | G24, G15 |
 | F6 | Strings that end in a newline are missing from `strings` (other control characters were not tested) | Tutorial 3 | small, high value | proposed G41 |
-| F7 | Every function with a stack canary stays Partial | 5 of the 11 Partial functions | the canary task already proposed | decompiler coverage; the plan is not yet written in the ledger |
+| F7 | Every function with a stack canary stays Partial | 5 of the 11 Partial functions | done in G21-T8 (2026-12-07): the canary is modelled, and the count stays 8 of 19 because each of those functions also calls an import | G21 |
 | F8 | Byte-by-byte string construction is not folded into a string | Tutorial 4 | medium | G04 |
 | F9 | `main`, `_start` and the C runtime helpers are not named in stripped binaries | Tutorial 6 | small (from the `__libc_start_main` argument) and medium (C runtime signatures) | G24, G09 |
 | F10 | A function that calls `printf` or `puts` can never be Complete under today's rule, because the import is not executed. 6 of 11 here | Tutorials 1 to 3 | needs a design decision | proposed G42 |

@@ -7515,6 +7515,131 @@ TEST(Ir, StackCanaryCheckStaysPartial) {
   EXPECT_TRUE(f.partial);
 }
 
+// ---- G21-T8: the stack-protector canary is one opaque value, on x86-64 ELF only ----
+
+namespace {
+
+/// lift_raw_x86_64 with the image format chosen (the canary idiom is modelled for ELF only).
+bool lift_x86_64_as(const std::vector<std::uint8_t>& raw, donkey::BinaryFormat format,
+                    donkey::IrFunction& out) {
+  std::vector<std::byte> data;
+  for (const std::uint8_t b : raw) {
+    data.push_back(static_cast<std::byte>(b));
+  }
+  auto image = synthetic_image(data.size());
+  image.architecture = Architecture::X86_64;
+  image.format = format;
+  auto analyzed = donkey::analyze(image, data);
+  if (!analyzed.has_value() || analyzed.value().functions.empty()) {
+    return false;
+  }
+  auto lifted = donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+  if (!lifted.has_value()) {
+    return false;
+  }
+  out = lifted.value();
+  return true;
+}
+
+const char* const kSegmentNote = "fs- or gs-relative memory (thread-local storage) is not modelled";
+const char* const kCanaryAssumption =
+    "assumes the stack-protector canary is not modified by a store through a pointer";
+
+// mov rax, fs:[0x28]; mov [rsp-8], rax; mov rdx, [rsp-8]; sub rdx, fs:[0x28]; mov eax, edx; ret
+const std::vector<std::uint8_t> kCanaryFunction = {
+    0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44, 0x24, 0xf8, 0x48, 0x8b,
+    0x54, 0x24, 0xf8, 0x64, 0x48, 0x2b, 0x14, 0x25, 0x28, 0x00, 0x00, 0x00, 0x89, 0xd0, 0xc3};
+
+}  // namespace
+
+TEST(Ir, ACanaryReadIsOneOpaqueValueAndNotMemory0x28) {
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as(kCanaryFunction, donkey::BinaryFormat::Elf, f));
+  EXPECT_FALSE(has_note(f, kSegmentNote));
+  EXPECT_FALSE(has_note(f, kCanaryAssumption));
+  auto text = donkey::format_pseudocode(f);
+  ASSERT_TRUE(text.has_value());
+  EXPECT_NE(text.value().find("__stack_chk_guard"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("(0x28)"), std::string::npos) << text.value();
+  ASSERT_TRUE(donkey::verify_ir(f).has_value());
+}
+
+TEST(Ir, EvaluatingACanaryReadNeedsTheCanaryValue) {
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as(kCanaryFunction, donkey::BinaryFormat::Elf, f));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> no_arguments;
+  {
+    donkey::IrEvalMemory memory;
+    auto result = donkey::evaluate_ir(f, no_arguments, memory, options);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.diagnostic().code, "ir.eval_unsupported");
+  }
+  // The result is the same for two different canaries: the check passes whatever the value is.
+  for (const std::uint64_t canary : {0x1122334455667788ULL, 0xdeadbeefcafef00dULL}) {
+    donkey::IrEvalMemory memory;
+    options.thread_canary = canary;
+    auto result = donkey::evaluate_ir(f, no_arguments, memory, options);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    EXPECT_EQ(result.value().return_value & 0xffffffffULL, 0U);
+  }
+}
+
+TEST(Ir, OtherSegmentAccessesStayUnsupported) {
+  const std::vector<std::vector<std::uint8_t>> cases = {
+      {0x64, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00, 0xc3},  // mov rax, fs:[0x30]
+      {0x65, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xc3},  // mov rax, gs:[0x28]
+      {0x64, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xc3},        // mov eax, fs:[0x28]
+      {0x64, 0x48, 0x8b, 0x00, 0xc3},                                // mov rax, fs:[rax]
+      {0x64, 0x48, 0x89, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0xc3},  // mov fs:[0x28], rax
+      {0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xc3},  // mov rax, fs:[0] (TLS base)
+  };
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    donkey::IrFunction f;
+    ASSERT_TRUE(lift_x86_64_as(cases[i], donkey::BinaryFormat::Elf, f)) << "case " << i;
+    EXPECT_TRUE(f.partial) << "case " << i;
+    EXPECT_TRUE(has_note(f, kSegmentNote)) << "case " << i;
+  }
+}
+
+TEST(Ir, ACanaryReadOnANonElfImageStaysPartial) {
+  for (const donkey::BinaryFormat format :
+       {donkey::BinaryFormat::Pe, donkey::BinaryFormat::MachO, donkey::BinaryFormat::Raw}) {
+    donkey::IrFunction f;
+    ASSERT_TRUE(lift_x86_64_as(kCanaryFunction, format, f));
+    EXPECT_TRUE(f.partial);
+    EXPECT_TRUE(has_note(f, kSegmentNote));
+  }
+}
+
+TEST(Ir, ALeaOfTheSavedCanarySlotMakesTheFunctionPartial) {
+  // mov rax, fs:[0x28]; mov [rsp-8], rax; lea rcx, [rsp-8]; ret
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_x86_64_as({0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0x48,
+                              0x89, 0x44, 0x24, 0xf8, 0x48, 0x8d, 0x4c, 0x24, 0xf8, 0xc3},
+                             donkey::BinaryFormat::Elf, f));
+  EXPECT_TRUE(f.partial);
+  EXPECT_TRUE(has_note(f, "the address of the saved stack-protector canary is taken"));
+}
+
+TEST(Ir, AStoreThroughAPointerCarriesTheCanaryAssumptionAndAFrameOnlyFunctionDoesNot) {
+  // mov rax, fs:[0x28]; mov [rsp-8], rax; mov [rdi], rsi; mov rdx, [rsp-8]; sub rdx, fs:[0x28];
+  // mov eax, edx; ret
+  donkey::IrFunction with_store;
+  ASSERT_TRUE(
+      lift_x86_64_as({0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0x00, 0x00, 0x00, 0x48, 0x89, 0x44,
+                      0x24, 0xf8, 0x48, 0x89, 0x37, 0x48, 0x8b, 0x54, 0x24, 0xf8, 0x64, 0x48,
+                      0x2b, 0x14, 0x25, 0x28, 0x00, 0x00, 0x00, 0x89, 0xd0, 0xc3},
+                     donkey::BinaryFormat::Elf, with_store));
+  EXPECT_TRUE(has_note(with_store, kCanaryAssumption));
+  EXPECT_FALSE(has_note(with_store, kSegmentNote));
+  donkey::IrFunction frame_only;
+  ASSERT_TRUE(lift_x86_64_as(kCanaryFunction, donkey::BinaryFormat::Elf, frame_only));
+  EXPECT_FALSE(has_note(frame_only, kCanaryAssumption));
+}
+
 namespace {
 
 /// The iterative bit-set algorithm the dominator tree replaced, kept here as the reference.

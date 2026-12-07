@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -50,6 +51,9 @@ enum class IrCallingConvention : std::uint8_t {
 struct IrEvalOptions {
   Architecture architecture = Architecture::X86_64;
   IrCallingConvention convention = IrCallingConvention::SysV64;
+  /// The value a read of the stack-protector canary (`__stack_chk_guard`) gives; none makes the
+  /// read fail with ir.eval_unsupported (G21-T8).
+  std::optional<std::uint64_t> thread_canary;
   std::size_t max_steps = 1'000'000;
   std::uint64_t stack_top = 0x7fff'f000'0000ULL;
   std::size_t stack_size = 64 * 1024;

@@ -179,6 +179,10 @@ FrameAddress address_of(const FrameState& state, const IrOperand& operand) {
 }
 
 FrameValue operand_value(const FrameState& state, const IrOperand& operand) {
+  if (operand.kind == IrOperandKind::Register && operand.reg == "__stack_chk_guard") {
+    // The stack-protector canary (G21-T8) is the thread's own value, not a caller's register.
+    return FrameValue::unknown(false);
+  }
   if (operand.kind == IrOperandKind::Register && !operand.reg.empty()) {
     return value_of(state, register_family(operand.reg));
   }

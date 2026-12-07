@@ -20,6 +20,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <sstream>
@@ -155,7 +156,25 @@ const Library kLibraries[] = {
 #ifdef DONKEY_CORPUS_O3_V2_PATH
     {"O3-x86-64-v2", DONKEY_CORPUS_O3_V2_PATH},
 #endif
+// The same source with the stack protector in every function (G21-T8).
+#ifdef DONKEY_CORPUS_CANARY_O0_PATH
+    {"O0-canary", DONKEY_CORPUS_CANARY_O0_PATH},
+    {"O2-canary", DONKEY_CORPUS_CANARY_O2_PATH},
+    {"O3-canary", DONKEY_CORPUS_CANARY_O3_PATH},
+#endif
 };
+
+/// The stack-protector canary of this thread, as the compiled code reads it (`mov %fs:0x28`).
+/// The interpreter is given the same value, so a canary function runs on both sides with it.
+std::optional<std::uint64_t> host_thread_canary() {
+#if defined(__linux__) && defined(__x86_64__)
+  std::uint64_t value = 0;
+  __asm__ volatile("movq %%fs:0x28, %0" : "=r"(value));
+  return value;
+#else
+  return std::nullopt;
+#endif
+}
 
 constexpr std::uint64_t kP = 0x10000000ULL;
 constexpr std::uint64_t kQ = 0x10010000ULL;
@@ -577,6 +596,7 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     donkey::IrEvalOptions eval_options;
     eval_options.architecture = loaded.value().image.architecture;
     eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
     // The interpreter runs a callee's own IR; the native call runs the compiled code.
     CalleeResolver callees(loaded.value().image, analysis.value());
     eval_options.callees = callees.get();
@@ -780,7 +800,7 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
       EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
       EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
     }
-    EXPECT_EQ(checked, 44U);
+    EXPECT_EQ(checked, 11U * std::size(kLibraries));
   }
 #endif
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -820,7 +840,7 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
         EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
       }
-      EXPECT_EQ(checked, 33U);
+      EXPECT_EQ(checked, 11U * std::size(kLibraries));
     }
   }
 #endif
@@ -952,6 +972,7 @@ TEST(DecompilerCorpus, JumpTableFixtureAgreesWithTheCompiledCode) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
 
   for (const CorpusFunction& entry : kJumpTableFixture) {
     const donkey::Function* function = nullptr;
@@ -1134,6 +1155,7 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
     donkey::IrEvalOptions eval_options;
     eval_options.architecture = loaded.value().image.architecture;
     eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
     // Without callees a resolved call fails in every snapshot alike, and a pass that changed the
     // code after the call would go unseen.
     CalleeResolver callees(loaded.value().image, analysis.value());
@@ -1217,6 +1239,7 @@ TEST(DecompilerCorpus, EveryPassCheckRejectsAChangedMeaningAfterACall) {
     donkey::IrEvalOptions eval_options;
     eval_options.architecture = loaded.value().image.architecture;
     eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
     CalleeResolver callees(loaded.value().image, analysis.value());
     eval_options.callees = callees.get();
     for (const CorpusFunction& entry : kCorpus) {
@@ -1298,6 +1321,7 @@ TEST(DecompilerCorpus, EveryPassCheckRejectsAChangedMeaning) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
   const std::vector<PassSnapshot> versions{{"lift", raw.value()}, {"broken", broken}};
   const std::string difference =
       first_difference(versions, add3, loaded.value().image, loaded.value().data, eval_options);
@@ -1331,6 +1355,7 @@ TEST(DecompilerCorpus, EveryPassCheckRejectsAChangedPartialFlag) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
 
   const std::vector<PassSnapshot> setting{{"lift", raw.value()}, {"set partial", flagged}};
   const std::vector<PassSnapshot> clearing{{"lift", flagged}, {"clear partial", raw.value()}};
@@ -1441,6 +1466,7 @@ TEST(DecompilerCorpus, FloatResultsAgreeWithTheCompiledCode) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
 
   int complete = 0;
   int total = 0;
@@ -1741,6 +1767,7 @@ TEST(DecompilerCorpus, AppliedPrototypeNamesStructFields) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
   const auto evaluate = [&](const donkey::IrFunction& candidate) {
     donkey::IrEvalMemory memory;
     EXPECT_TRUE(memory.add_region(kPoint, point, false));
@@ -1796,6 +1823,7 @@ TEST(DecompilerCorpus, AppliedPrototypeReachesAnO0SpilledParameter) {
   donkey::IrEvalOptions eval_options;
   eval_options.architecture = loaded.value().image.architecture;
   eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
   const auto evaluate = [&](const donkey::IrFunction& candidate) {
     donkey::IrEvalMemory memory;
     EXPECT_TRUE(memory.add_region(kPoint, point, false));

@@ -248,7 +248,8 @@ and pull request. It fails when any of these gets worse than the base commit's b
 
 Unstripped builds, totals:
 
-- x86-64: 1,273 of 8,406 functions are Complete (15.1%). It was 1,269 before calls of no-return imports
+- x86-64: 1,323 of 8,406 functions are Complete (15.7%). It was 1,273 before the stack-protector canary
+  (`fs:0x28`, ELF) was modelled as one opaque value (G21-T8), and 1,269 before calls of no-return imports
   stopped keeping their callers Partial (G21-T5).
 - AArch64: 1,182 of 7,450 functions are Complete (15.9%). It was 839 (11.3%) before AArch64 calls to
   same-image callees resolved (G21-T1/T2 for AAPCS64, measured on `main` at `c655bdf` with that change),
