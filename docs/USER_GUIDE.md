@@ -18,7 +18,6 @@ no network connections.
 | Linux x86_64 / arm64 | `.deb`, `.rpm`, `.tar.gz` | `sudo apt install ./donkey_*.deb`, `sudo dnf install ./donkey-*.rpm`, or unpack the archive anywhere and run `bin/donkey` |
 | macOS arm64 (11+) | `.dmg`, `.zip` | Drag Donkey.app to Applications. `donkey-cli` is in `Donkey.app/Contents/MacOS`. The app is ad-hoc signed, not notarised: the first time, right-click → Open. |
 | Windows x86_64 / arm64 | setup `.exe`, `.zip` | Run the installer (it can add `donkey-cli` to PATH), or unzip the portable build |
-| FreeBSD amd64 / aarch64 | `.pkg`, `.tar.gz` | `pkg add donkey-*.pkg` |
 
 Each release asset has a `.sha256` file. Every package contains
 `LICENSE`, `THIRD_PARTY_NOTICES`, this guide and `donkey.spdx.json` (an SPDX
@@ -100,7 +99,7 @@ leaves no partial file. `donkey-cli patch apply` does the same from scripts.
 ## Debugging
 
 Native debugging works on Linux (x86-64, AArch64) and Windows (x64).
-macOS, FreeBSD and Windows on Arm cannot debug yet, and the Debugger panel
+macOS and Windows on Arm cannot debug yet, and the Debugger panel
 says so.
 
 **Launch…** asks for confirmation, because debugging runs the program with

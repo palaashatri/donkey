@@ -3,7 +3,6 @@
 #   Linux    DEB, RPM, TGZ        bin/donkey, bin/donkey-cli, desktop entry, icons
 #   macOS    DragNDrop (DMG), ZIP Donkey.app with donkey-cli in Contents/MacOS
 #   Windows  NSIS (setup .exe), ZIP  donkey.exe, donkey-cli.exe, licences
-#   FreeBSD  TGZ (+ .pkg via packaging/freebsd/make-pkg.sh), Linux layout
 #            under /usr/local
 #
 # Build with -DDONKEY_BUILD_UI=ON -DDONKEY_STATIC_RUNTIME=ON (the package-*
@@ -141,11 +140,6 @@ elseif(WIN32)
   set(CPACK_PACKAGE_EXECUTABLES "donkey;Donkey")
   set(CPACK_CREATE_DESKTOP_LINKS donkey)
   set(CPACK_NSIS_MANIFEST_DPI_AWARE ON)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
-  # The .pkg is built by packaging/freebsd/make-pkg.sh with pkg(8); CPack's
-  # FREEBSD generator needs a CMake built against libpkg.
-  set(CPACK_GENERATOR "TGZ")
-  set(CPACK_PACKAGING_INSTALL_PREFIX "/usr/local")
 else()
   set(CPACK_GENERATOR "DEB;RPM;TGZ")
   set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
