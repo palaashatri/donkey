@@ -414,6 +414,32 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     measuring_frames_ = std::max(1, static_cast<int>(number(1, 60)));
     return false;
   }
+  if (c.name == "hover_sweep") {
+    // hover_sweep XSTEP YSTEP WINDOW: move the mouse over the window WINDOW on a grid (XSTEP
+    // pixels across, YSTEP down) and fail if Dear ImGui reports items with conflicting IDs
+    // under it.
+    if (c.args.size() < 3) {
+      fail(c, "usage: hover_sweep XSTEP YSTEP WINDOW");
+      return true;
+    }
+    hover_command_ = &c;
+    hover_xstep_ = std::max(1, static_cast<int>(number(0, 200)));
+    hover_ystep_ = std::max(1, static_cast<int>(number(1, 8)));
+    // The window name is what follows the two numeric tokens; searching for the second token
+    // alone would match inside the first ("80 8").
+    const std::size_t first_end = c.rest.find(c.args[0]) + c.args[0].size();
+    hover_window_ = c.rest.substr(c.rest.find(c.args[1], first_end) + c.args[1].size());
+    while (!hover_window_.empty() && hover_window_.front() == ' ') {
+      hover_window_.erase(0, 1);
+    }
+    hover_x_ = 0;
+    hover_y_ = 0;
+    hover_stops_ = 0;
+    hover_conflicts_ = 0;
+    hover_finishing_ = 0;
+    hover_frames_ = 0;
+    return false;
+  }
   if (c.name == "sweep") {
     measuring_label_ = arg(0);
     sweep_frames_ = std::max(1, static_cast<int>(number(1, 120)));
@@ -945,9 +971,54 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
   return true;
 }
 
+void UiScriptRunner::hover_step(UiTestHost& host) {
+  ImGuiWindow* window = ImGui::FindWindowByName(hover_window_.c_str());
+  if (window == nullptr) {
+    fail(*hover_command_, "no window named " + hover_window_);
+    hover_command_ = nullptr;
+    return;
+  }
+  const float left = window->Pos.x;
+  const float top = window->Pos.y + window->TitleBarHeight;
+  const float width = window->Size.x;
+  const float height = window->Size.y - window->TitleBarHeight;
+  // One stop per frame: Dear ImGui counts the items sharing the hovered ID in that frame and
+  // reports them at the start of the next.
+  SDL_Event event{};
+  event.type = SDL_EVENT_MOUSE_MOTION;
+  event.motion.windowID = SDL_GetWindowID(host.window);
+  event.motion.x = left + 4.0f + static_cast<float>(hover_x_);
+  event.motion.y = top + 2.0f + static_cast<float>(hover_y_);
+  SDL_PushEvent(&event);
+  ++hover_stops_;
+  hover_x_ += hover_xstep_;
+  if (static_cast<float>(hover_x_) >= width - 8.0f) {
+    hover_x_ = 0;
+    hover_y_ += hover_ystep_;
+  }
+  if (static_cast<float>(hover_y_) >= height - 4.0f) {
+    hover_finishing_ = 3;  // Dear ImGui reports a conflict two frames after the hover
+  }
+}
+
 void UiScriptRunner::before_frame(UiTestHost& host) {
   if (done_) {
     return;
+  }
+  if (hover_command_ != nullptr) {
+    if (hover_finishing_ == 0) {
+      hover_step(host);
+      return;
+    }
+    if (--hover_finishing_ > 0) {
+      return;  // let the frames that report the last stops run, with no further motion
+    }
+    if (hover_conflicts_ > 0) {
+      fail(*hover_command_,
+           std::to_string(hover_conflicts_) + " of " + std::to_string(hover_stops_) +
+               " mouse positions had items with conflicting Dear ImGui IDs in " + hover_window_);
+    }
+    hover_command_ = nullptr;
   }
   if (measuring_frames_ > 0) {
     if (sweep_frames_ > 0) {
@@ -1019,6 +1090,17 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
 void UiScriptRunner::after_frame(UiTestHost& host, double cpu_ms,
                                  std::chrono::steady_clock::time_point submitted) {
   ++frames_;
+  if (hover_command_ != nullptr && hover_stops_ > 0) {
+    // Dear ImGui reports a conflict two frames after the hover, so a report in the first two
+    // frames after the first motion belongs to a position before the sweep. Frames are counted
+    // from the first motion, not stops: a sweep of one or two stops is still checked at its drain
+    // frames.
+    ++hover_frames_;
+    if (hover_frames_ >= 3 && ImGui::GetCurrentContext() != nullptr &&
+        ImGui::GetCurrentContext()->DebugDrawIdConflictsId != 0) {
+      ++hover_conflicts_;
+    }
+  }
   samples_["frame"].push_back(cpu_ms);
   const auto now = std::chrono::steady_clock::now();
   if (frames_ > 1) {

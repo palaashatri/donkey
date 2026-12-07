@@ -34,6 +34,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | Script | Requirement | What it proves |
 |---|---|---|
 | `keyboard_ime` | A23, M1, M10 | Keyboard-only flow: `G` go-to by name, Enter, Alt+Left/Right history, `N` rename, `;` comment, Escape cancel, Ctrl+Z / Ctrl+Shift+Z (Cmd on macOS). IME composition (`SDL_EVENT_TEXT_EDITING`) is not inserted; committed UTF-8 (`SDL_EVENT_TEXT_INPUT`) is; the IME candidate position lies in the focused field's window; the edit survives a focus loss/gain mid-entry; unknown names are reported, not navigated to. |
+| `id_conflicts` | A21 | The mouse sweeps the visible panels on the demo program (three functions' pseudocode, the disassembly, function and section lists); Dear ImGui must report no items with conflicting IDs. Regression: the decompiler listed the same note on several lines under one ID. |
 | `gallery_keyboard` | M0 | The shared button, badge, search and table components on a test screen (Help → Component Gallery), reached with Tab (status badges are not tab stops) and driven by typing. |
 | `virtualization` | M2 | A 1,000,000-row table, jumped across in 300 frames: at most 200 rows submitted per frame, Dear ImGui's persistent storage grows by at most 16 entries, p95 frame time ≤ 33 ms. |
 | `display_dpi_device` | M10, A22 | Display-scale changes rebuild style and font scale (2.0, 1.25, 1.0); a window left where no display is gets moved back when a display is removed; a lost graphics device is recreated (twice) with both Dear ImGui backends, and drawing continues. Runs on the software renderer and on the default renderer (SDL_GPU where available). |
@@ -103,6 +104,8 @@ frame as the next input), `select_function NAME`, `screenshot NAME`,
 
 Flow: `frames N`, `wait_idle [ms]`, `measure LABEL FRAMES`,
 `sweep LABEL FRAMES` (jumps the gallery table every frame),
+`hover_sweep XSTEP YSTEP WINDOW` (moves the mouse over the panel WINDOW on a grid, one stop a frame, and
+fails if Dear ImGui reports items with conflicting IDs under it),
 `background_load [THREADS]`, `stop_background_load`, `storage_baseline`,
 `require_window_off_display` … `end_require`, `require_native_debugger` …
 `end_require`, `dump_nav`, `quit`.

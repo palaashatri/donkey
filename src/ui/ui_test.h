@@ -96,6 +96,7 @@ class UiScriptRunner {
   void push_window_event(SDL_EventType type, UiTestHost& host);
   void note_input();
   void stop_background_load();
+  void hover_step(UiTestHost& host);
 
   std::vector<Command> commands_;
   std::size_t next_ = 0;
@@ -126,6 +127,19 @@ class UiScriptRunner {
   bool debug_continue_pending_ = false;
   std::chrono::steady_clock::time_point debug_deadline_{};
   const Command* screenshot_command_ = nullptr;
+
+  // `hover_sweep`: the mouse visits a grid over the window, two frames per stop, and Dear ImGui's
+  // report of items sharing an ID under the pointer is read after each frame.
+  const Command* hover_command_ = nullptr;
+  std::string hover_window_;
+  int hover_xstep_ = 0;
+  int hover_ystep_ = 0;
+  int hover_x_ = 0;
+  int hover_y_ = 0;
+  int hover_stops_ = 0;
+  int hover_conflicts_ = 0;
+  int hover_finishing_ = 0;
+  int hover_frames_ = 0;
 
   std::vector<std::thread> load_threads_;
   std::shared_ptr<std::atomic<bool>> load_stop_;
