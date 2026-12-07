@@ -9,10 +9,15 @@
 // A model is exact: for every input it gives the result ISO C defines, reads and writes exactly
 // the bytes the function's definition reads and writes, and fails (ir.eval_model) on an input
 // whose behaviour is undefined (an overlapping memcpy), or differs between C libraries (a search
-// for a character outside ASCII), rather than guess. Functions whose result
-// ISO C leaves partly to the implementation (memcmp, strcmp and strncmp give only a sign) have no
-// model. Every model is checked against the host's C library on random inputs
-// (LibcModels.AgreeWithTheHostCLibrary).
+// for a character outside ASCII), rather than guess. Every model is checked against the host's C
+// library on random inputs (LibcModels.AgreeWithTheHostCLibrary).
+//
+// A function whose result ISO C leaves partly to the implementation (memcmp, strcmp and strncmp
+// give only a sign: C libraries return -1 and 1, or the difference of two bytes) has a sign-only
+// model: it returns -1, 0 or 1, which is a valid result, but not the one every C library gives. A
+// caller is verified against the compiled code only if it uses the result in nothing but a test
+// against zero (check_sign_only_results in lift.cpp); any other use leaves it Partial. Sign-only
+// models are used on x86-64 only.
 
 #include <cstddef>
 #include <cstdint>
@@ -35,6 +40,8 @@ enum class LibcArgument : std::uint8_t {
 struct LibcModel {
   std::string_view name;
   std::span<const LibcArgument> arguments;
+  /// The int result is -1, 0 or 1, the sign of the comparison and nothing more (see above).
+  bool sign_only = false;
 };
 
 /// The model of the C function `name`, or null when it has none.

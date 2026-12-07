@@ -6497,6 +6497,60 @@ IrFunction call_then_write(const char* clobbered, IrStatement write, const char*
 
 }  // namespace
 
+namespace {
+// strcmp(...); test eax, eax; edx = (condition) ? 1 : 0; eax = 0; return. The result of strcmp is
+// only tested against zero, then the condition reads the flags.
+IrFunction strcmp_then_condition(IrCondition condition) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "tests_strcmp";
+  function.blocks.push_back(make_block(0x1000));
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::constant_value(0x2000, 8);
+  call.width = 8;
+  call.call_model = "strcmp";
+  IrStatement test;
+  test.op = IrOp::Test;
+  test.a = IrOperand::register_ref("eax", 4);
+  test.b = IrOperand::register_ref("eax", 4);
+  test.width = 4;
+  IrStatement cond;
+  cond.op = IrOp::CondAssign;
+  cond.condition = condition;
+  cond.dest = IrOperand::register_ref("edx", 4);
+  cond.a = IrOperand::constant_value(1, 4);
+  cond.width = 4;
+  IrStatement clear;
+  clear.op = IrOp::Assign;
+  clear.dest = IrOperand::register_ref("eax", 4);
+  clear.a = IrOperand::constant_value(0, 4);
+  clear.width = 4;
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  for (const IrStatement& statement : {call, test, cond, clear, ret}) {
+    function.blocks[0].statements.push_back(statement);
+  }
+  return function;
+}
+}  // namespace
+
+TEST(Ir, ASignOnlyResultTestedAgainstZeroAndReadByEqualityIsAccepted) {
+  IrFunction function = strcmp_then_condition(IrCondition::Equal);
+  donkey::internal::check_sign_only_results(function);
+  EXPECT_FALSE(function.partial);
+}
+
+TEST(Ir, ASignOnlyResultReadByAParityConditionIsNotAccepted) {
+  // PF is that of the low byte: the model's 1 is odd, glibc's 3 is even.
+  for (const IrCondition condition : {IrCondition::Parity, IrCondition::NoParity}) {
+    IrFunction function = strcmp_then_condition(condition);
+    donkey::internal::check_sign_only_results(function);
+    EXPECT_TRUE(function.partial);
+  }
+}
+
 TEST(Ir, AConditionalMoveDoesNotDefineAClobberedRegister) {
   // call (writes r10); r10 = 7 if equal; return r10. When the condition is false, r10 keeps the
   // callee's value, so the read is of a clobbered register and the function is not Complete.

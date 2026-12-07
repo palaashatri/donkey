@@ -18,14 +18,17 @@ constexpr std::array<LibcArgument, 3> kPPS{LibcArgument::Pointer, LibcArgument::
                                            LibcArgument::Size};
 
 // In name order (find_libc_model searches it in order).
-constexpr std::array<LibcModel, 10> kModels{{
+constexpr std::array<LibcModel, 13> kModels{{
     {"memchr", kPIS},
+    {"memcmp", kPPS, true},
     {"memcpy", kPPS},
     {"memmove", kPPS},
     {"memset", kPIS},
     {"strchr", kPI},
+    {"strcmp", kPP, true},
     {"strcspn", kPP},
     {"strlen", kP},
+    {"strncmp", kPPS, true},
     {"strnlen", kPS},
     {"strrchr", kPI},
     {"strspn", kPP},
@@ -206,6 +209,25 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
         return found;  // the terminator is part of the string: strchr(s, 0) finds it
       }
     }
+  }
+  if (name == "strcmp" || name == "strncmp" || name == "memcmp") {
+    // The sign of the first difference, as unsigned bytes: the int -1, 0 or 1 (a sign-only model).
+    const bool bounded = name != "strcmp";
+    const bool strings = name != "memcmp";
+    constexpr std::uint64_t kMinusOne = 0xffff'ffffU;  // the int -1, as its 32 bits
+    for (std::uint64_t i = 0; !bounded || i < n; ++i) {
+      std::uint8_t d = 0;
+      if (!bytes.read(a + i, c) || !bytes.read(b + i, d)) {
+        return bytes.error();
+      }
+      if (c != d) {
+        return c < d ? kMinusOne : std::uint64_t{1};
+      }
+      if (strings && c == 0) {
+        break;
+      }
+    }
+    return std::uint64_t{0};
   }
   if (name == "strspn" || name == "strcspn") {
     std::array<bool, 256> in{};

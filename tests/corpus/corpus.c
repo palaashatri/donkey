@@ -484,3 +484,53 @@ CORPUS int c_lib_memmove_shift(char *s, unsigned n) {
   memmove(s + 1, s, n);
   return s[0] + s[n];
 }
+
+/* ---- Comparison functions with a sign-only model (G21-T7) ----
+   strcmp, strncmp and memcmp give only the sign of their result: the C library returns any int
+   with that sign, the model -1, 0 or 1. A caller is verified only if it uses the result in a test
+   against zero. The c_sign_*_raw functions return or compute with the value, so they must stay
+   Partial. */
+CORPUS int c_sign_streq(const char *s, const char *set) {
+  return strcmp(s, set) == 0;
+}
+
+CORPUS int c_sign_order(const char *s, const char *set) {
+  int r = strcmp(s, set);
+  if (r < 0) {
+    return 10;
+  }
+  if (r == 0) {
+    return 20;
+  }
+  return 30;
+}
+
+CORPUS int c_sign_prefix(const char *s, const char *set) {
+  return strncmp(s, set, 3) == 0 ? 1 : 2;
+}
+
+CORPUS int c_sign_memcmp(const char *s, const char *set) {
+  return memcmp(s, set, 3) < 0 ? 5 : 7;
+}
+
+/* A loop that stops at the first difference. */
+CORPUS int c_sign_loop(const char *s, const char *set) {
+  int steps = 0;
+  while (steps < 3 && strncmp(s + steps, set, 1) == 0) {
+    ++steps;
+  }
+  return steps;
+}
+
+CORPUS int c_sign_raw(const char *s, const char *set) {
+  return strcmp(s, set);
+}
+
+/* The value is compared with -1, not tested against zero: the library's int need not be -1. */
+CORPUS int c_sign_biased(const char *s, const char *set) {
+  return strcmp(s, set) == -1 ? 1 : 2;
+}
+
+CORPUS int c_sign_raw_sum(const char *s, const char *set) {
+  return strcmp(s, set) + strncmp(s, set, 2);
+}

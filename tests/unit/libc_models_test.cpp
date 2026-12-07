@@ -95,6 +95,14 @@ bool agree(const std::string& name, const ModelInput& run, std::string& why) {
     expected = as_address(std::memmove(pointer(0), pointer(1), n));
   } else if (name == "memset") {
     expected = as_address(std::memset(pointer(0), c, n));
+  } else if (name == "strcmp" || name == "strncmp" || name == "memcmp") {
+    // A sign-only model: the host gives any int with the sign of the comparison, the model gives
+    // exactly -1, 0 or 1 (as the int's 32 bits).
+    const int result = name == "strcmp"    ? std::strcmp(pointer(0), pointer(1))
+                       : name == "strncmp" ? std::strncmp(pointer(0), pointer(1), n)
+                                           : std::memcmp(pointer(0), pointer(1), n);
+    expected = result < 0 ? 0xffff'ffffU : result > 0 ? 1U : 0U;
+    EXPECT_TRUE(model->sign_only) << name;
   } else {
     ADD_FAILURE() << "no host function for " << name;
   }
@@ -218,12 +226,21 @@ TEST(LibcModels, TheStepBudgetBoundsAModel) {
   EXPECT_EQ(steps, 100U);
 }
 
-// Functions whose result ISO C leaves partly to the implementation have no model.
+// Functions whose result depends on the locale or the environment, or that allocate or print, have
+// no model. memcmp, strcmp and strncmp have a sign-only model (their result is only a sign).
 TEST(LibcModels, OnlyFullyDefinedFunctionsHaveModels) {
-  for (const char* name : {"memcmp", "strcmp", "strncmp", "strcoll", "printf", "malloc"}) {
+  for (const char* name : {"strcoll", "printf", "malloc"}) {
     EXPECT_EQ(donkey::find_libc_model(name), nullptr) << name;
   }
-  EXPECT_EQ(donkey::libc_models().size(), 10U);
+  std::size_t sign_only = 0;
+  for (const donkey::LibcModel& model : donkey::libc_models()) {
+    sign_only += model.sign_only ? 1 : 0;
+    EXPECT_EQ(model.sign_only,
+              model.name == "memcmp" || model.name == "strcmp" || model.name == "strncmp")
+        << model.name;
+  }
+  EXPECT_EQ(sign_only, 3U);
+  EXPECT_EQ(donkey::libc_models().size(), 13U);
 }
 
 namespace {
@@ -278,9 +295,47 @@ TEST(LibcModels, TheVerifierRejectsAModelledCallWithoutItsModel) {
   const auto rsi = donkey::IrOperand::register_ref("rsi", 8);
   EXPECT_TRUE(donkey::verify_ir(modelled_call("strspn", {rdi, rsi})).has_value());
   for (const donkey::IrFunction& bad :
-       {modelled_call("strcmp", {rdi, rsi}), modelled_call("strlen", {rdi, rsi})}) {
+       {modelled_call("strcoll", {rdi, rsi}), modelled_call("strlen", {rdi, rsi})}) {
     const auto verified = donkey::verify_ir(bad);
     ASSERT_FALSE(verified.has_value());
     EXPECT_EQ(verified.diagnostic().code, "ir.call_signature");
   }
+}
+
+// The three sign-only models give the sign of the first difference, comparing bytes as unsigned
+// (0x80 and above are greater than ASCII), stop at a NUL for the string functions, and read
+// nothing past the count.
+TEST(LibcModels, TheComparisonModelsGiveTheSignOfTheFirstDifference) {
+  const auto run = [](const char* name, const std::vector<std::uint8_t>& a,
+                      const std::vector<std::uint8_t>& b, std::uint64_t n) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(kBase, a));
+    EXPECT_TRUE(memory.add_region(kBase + 0x1000, b));
+    const donkey::LibcModel* model = donkey::find_libc_model(name);
+    if (model == nullptr) {
+      ADD_FAILURE() << name << " has no model";
+      return std::uint64_t{0};
+    }
+    std::vector<std::uint64_t> arguments{kBase, kBase + 0x1000};
+    if (model->arguments.size() == 3) {
+      arguments.push_back(n);
+    }
+    std::size_t steps = 0;
+    const auto result = donkey::run_libc_model(*model, arguments, memory, steps, 1'000'000);
+    EXPECT_TRUE(result.has_value());
+    return result.value();
+  };
+  const std::vector<std::uint8_t> abc{'a', 'b', 'c', 0};
+  const std::vector<std::uint8_t> abd{'a', 'b', 'd', 0};
+  const std::vector<std::uint8_t> high{'a', 0x80, 'c', 0};
+  EXPECT_EQ(run("strcmp", abc, abc, 0), 0U);
+  EXPECT_EQ(run("strcmp", abc, abd, 0), 0xffff'ffffU);
+  EXPECT_EQ(run("strcmp", abd, abc, 0), 1U);
+  EXPECT_EQ(run("strcmp", abc, high, 0), 0xffff'ffffU) << "bytes compare as unsigned";
+  EXPECT_EQ(run("strncmp", abc, abd, 2), 0U) << "nothing past the count is compared";
+  EXPECT_EQ(run("strncmp", abc, abd, 3), 0xffff'ffffU);
+  EXPECT_EQ(run("memcmp", abc, abd, 3), 0xffff'ffffU);
+  // memcmp does not stop at a NUL; strcmp does.
+  EXPECT_EQ(run("strcmp", {'a', 0, 'x', 0}, {'a', 0, 'y', 0}, 0), 0U);
+  EXPECT_EQ(run("memcmp", {'a', 0, 'x', 0}, {'a', 0, 'y', 0}, 4), 0xffff'ffffU);
 }

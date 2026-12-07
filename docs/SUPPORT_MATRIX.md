@@ -146,7 +146,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   structure is checked edge by edge against the IR before it is shown (no candidate was refused on the
   sample). The gotos are the open part: most go to a block that is already printed (shared joins and
   short-circuit conditions; `docs/AUDIT.md`, W1 and W1b).
-- Not done: calls of imports beyond the ten C library models (Partial); calls to other images;
+- Not done: calls of imports beyond the ten C library models and the three sign-only comparison models (Partial); calls to other images;
   Windows x64 calls with arguments; .xdata and ARM64
   unwind; structured output without gotos for the 913 functions that G04-T5 prints with gotos.
 
@@ -247,7 +247,8 @@ and pull request. It fails when any of these gets worse than the base commit's b
 
 Unstripped builds, totals:
 
-- x86-64: 1,323 of 8,406 functions are Complete (15.7%). It was 1,273 before the stack-protector canary
+- x86-64: 1,349 of 8,406 functions are Complete (16.0%). It was 1,323 before sign-only models for strcmp,
+  strncmp and memcmp (G21-T7; a caller that only tests the result against zero), 1,273 before the stack-protector canary
   (`fs:0x28`, ELF) was modelled as one opaque value (G21-T8), and 1,269 before calls of no-return imports
   stopped keeping their callers Partial (G21-T5).
 - AArch64: 1,182 of 7,450 functions are Complete (15.9%). It was 839 (11.3%) before AArch64 calls to
