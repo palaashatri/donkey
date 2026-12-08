@@ -1192,6 +1192,15 @@ add_test(NAME cli.sig_make_refuses_an_executable
                  --out ${CMAKE_CURRENT_BINARY_DIR}/refused.sig.json)
 set_tests_properties(cli.sig_make_refuses_an_executable PROPERTIES WILL_FAIL TRUE)
 
+# COFF (G09-T2): the MinGW-built archive gives five functions (four global, one static),
+# with no skips and no partial reading.
+add_test(NAME cli.sig_make_writes_a_set_from_a_coff_archive
+         COMMAND donkey-cli sig make ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/gen_coff/libsigfuncs_coff.a
+                 --lib sigfuncs --version 1.0 --license MIT
+                 --out ${CMAKE_CURRENT_BINARY_DIR}/sigfuncs_coff.sig.json --json)
+set_tests_properties(cli.sig_make_writes_a_set_from_a_coff_archive PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"signatures\": 5,.*\"functions\": 5,.*\"skipped\": 0,.*\"partial\": false")
+
 
 # Several images (G15-T2): the consumer's import is bound to the library it needs, not to the
 # first input that exports the name (libother.so.1 is listed before libprovider.so.1).

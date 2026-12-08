@@ -1,8 +1,9 @@
 // libFuzzer entry point for the signature generator (G09-T2). The input is a file: an ELF
-// relocatable object or a static archive. The harness asserts that the generator never crashes,
-// that a rejection carries a code, and that an accepted result meets the format it writes: every
-// signature has a prefix of min(32, length) bytes, sorted in-range wildcards, and a canonical text
-// that reads back to the same set.
+// relocatable object or shared object, a PE COFF object, or a static archive of them. The
+// harness asserts that the generator never crashes, that a rejection carries a code, and that
+// an accepted result meets the format it writes: every signature has a prefix of
+// min(32, length) bytes, sorted in-range wildcards, and a canonical text that reads back to
+// the same set.
 //
 // Build: cmake --build build/fuzz-clang --target fuzz_sig_object
 // Run:   build/fuzz-clang/fuzz_sig_object tests/fuzz/corpus/sig_object -max_total_time=60
