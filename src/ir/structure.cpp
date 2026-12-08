@@ -928,10 +928,16 @@ struct Structurer {
     std::vector<bool> body;
     bool has_follow = false;
     BlockId follow = kNoBlock;
+    /// The statements of the body blocks (with their terminators): the cost of a copy.
+    std::size_t statements = 0;
   };
 
-  std::optional<std::string> run_fallback() {
+  /// Structures the function with the fallback emitter. `allow_loop_copy` lets a loop entered a
+  /// second time be printed again (bounded): the split of an irreducible function can leave a loop
+  /// header with two entries, and the fallback is the only emitter that can repair it.
+  std::optional<std::string> run_fallback(bool allow_loop_copy = false) {
     const std::size_t count = function_.blocks.size();
+    allow_loop_copy_ = allow_loop_copy;
     if (count == 0) {
       note("empty function");
       return std::nullopt;
@@ -955,6 +961,8 @@ struct Structurer {
     fb_emitted_.assign(count, false);
     fb_failed_ = false;
     fb_duplicated_ = 0;
+    fb_loop_copied_ = 0;
+    fb_copying_.clear();
     fb_region(0, count, 0);
     if (fb_failed_) {
       return std::nullopt;
@@ -978,6 +986,16 @@ struct Structurer {
   static constexpr std::size_t kReturnCopyMaxStatements = 8;
   static constexpr std::size_t kReturnCopyBudget = 64;
   std::size_t fb_duplicated_ = 0;
+  // A loop entered a second time (a loop header with two entries, which the split of an
+  // irreducible function can leave) is printed again when its body is small. Bounded like the
+  // return copies: at most this many statements per copied loop, and this many per function.
+  static constexpr std::size_t kLoopCopyMaxStatements = 16;
+  static constexpr std::size_t kLoopCopyBudget = 64;
+  std::size_t fb_loop_copied_ = 0;
+  /// The loops whose bodies are being printed again (a copy): their blocks may be emitted twice.
+  std::vector<const FbLoop*> fb_copying_;
+  /// Whether a loop entered a second time may be copied (only in the fallback on a split).
+  bool allow_loop_copy_ = false;
 
   [[nodiscard]] bool fb_is_return_block(BlockId block) const {
     return block < function_.blocks.size() && graph_.successors[block].empty() &&
@@ -1065,6 +1083,11 @@ struct Structurer {
         }
       }
       // The follow: the exit most of the body reaches (ties: the earlier one in reverse postorder).
+      for (BlockId block = 0; block < count; ++block) {
+        if (loop.body[block]) {
+          loop.statements += function_.blocks[block].statements.size();
+        }
+      }
       if (const BlockId follow = choose_loop_follow(graph_, loop.body, rank); follow != kNoBlock) {
         loop.has_follow = true;
         loop.follow = follow;
@@ -1089,6 +1112,33 @@ struct Structurer {
       }
     }
     return false;
+  }
+
+  /// Whether `block` belongs to a loop body that is being printed again (a copy).
+  [[nodiscard]] bool fb_in_copied_body(BlockId block) const {
+    for (const FbLoop* loop : fb_copying_) {
+      if (block < loop->body.size() && loop->body[block]) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Whether a second entry to `loop` may print a copy of it: small enough for the bounds, and it
+  /// leaves to a return block, so the follow printed after the copy is the code a break reaches.
+  [[nodiscard]] bool fb_can_copy_loop(const FbLoop& loop) const {
+    if (!allow_loop_copy_ || !loop.has_follow || !fb_is_return_block(loop.follow)) {
+      return false;
+    }
+    return loop.statements <= kLoopCopyMaxStatements &&
+           fb_loop_copied_ + loop.statements <= kLoopCopyBudget;
+  }
+
+  void fb_emit_loop_copy(FbLoop& loop) {
+    fb_loop_copied_ += loop.statements;
+    fb_copying_.push_back(&loop);
+    fb_emit_loop(loop);
+    fb_copying_.pop_back();
   }
 
   // Where control goes after a block. Prints continue or break when the target is the header or
@@ -1128,6 +1178,15 @@ struct Structurer {
       return FbEdge::Continue;
     }
     if (fb_emitted_[target] || !dominators_[target].test(root)) {
+      if (fb_emitted_[target] && dominators_[target].test(root)) {
+        if (fb_in_copied_body(target)) {
+          return FbEdge::Continue;  // part of the loop being copied: it is printed again
+        }
+        if (FbLoop* loop = fb_loop_headed_by(target);
+            loop != nullptr && !fb_active(target) && fb_can_copy_loop(*loop)) {
+          return FbEdge::Continue;  // a second entry to a small loop: it is printed again
+        }
+      }
       return FbEdge::Reject;
     }
     return FbEdge::Continue;
@@ -1164,7 +1223,26 @@ struct Structurer {
         fb_fail("a branch leaves the function");
         return;
       }
-      if (fb_emitted_[block]) {
+      if (fb_emitted_[block] && !fb_in_copied_body(block)) {
+        if (FbLoop* loop = fb_loop_headed_by(block);
+            loop != nullptr && !fb_active(block) && fb_can_copy_loop(*loop)) {
+          // A loop entered a second time (two entries to its header): print a copy of it, then
+          // continue at its follow, which the code after the copy prints (a return block copy).
+          fb_emit_loop_copy(*loop);
+          if (fb_failed_ || !loop->has_follow) {
+            return;
+          }
+          const FbEdge after = fb_edge(loop->follow, stop, root);
+          if (after == FbEdge::Reject) {
+            fb_fail("a loop leaves to a block that is not its follow");
+            return;
+          }
+          if (after == FbEdge::End) {
+            return;
+          }
+          block = loop->follow;
+          continue;
+        }
         // A return block reached again is printed as a copy, within the duplication bound.
         if (!fb_is_return_block(block)) {
           fb_fail("a block is reached twice");
@@ -2344,7 +2422,8 @@ StructureResult structure_function(const IrFunction& function,
       }
     }
     Structurer split_fallback(*split, string_literals);
-    if (split_fallback.run_fallback().has_value() && accept(*split, split_fallback)) {
+    if (split_fallback.run_fallback(/*allow_loop_copy=*/true).has_value() &&
+        accept(*split, split_fallback)) {
       result.outcome = StructureOutcome::Structured;
       result.described = std::make_shared<const IrFunction>(*split);
       return result;
