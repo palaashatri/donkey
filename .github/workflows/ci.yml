@@ -94,9 +94,10 @@ jobs:
           find include src apps tests -type f \( -name '*.h' -o -name '*.cpp' \) \
             -print0 | xargs -0 clang-format --dry-run --Werror
 
-  # The R1 measurement and its ratchet (G20-T2, T3; tools/r1/README.md): fetch and build the real
-  # programs, decompile and measure every binary, and fail when a ratcheted count gets worse than
-  # tools/r1/baseline.json as it is at the base commit.
+  # The R1 measurement, its ratchet and the pure-function oracle (G20-T2, T3, T4;
+  # tools/r1/README.md): fetch and build the real programs, execute the listed pure functions
+  # natively and as IR, decompile and measure every binary, and fail when a ratcheted count gets
+  # worse than tools/r1/baseline.json as it is at the base commit.
   r1:
     name: R1 measurement and ratchet
     runs-on: ubuntu-24.04
@@ -114,16 +115,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross musl-tools
-      - name: Build donkey-cli and donkey-r1 (Release)
+      - name: Build donkey-cli, donkey-r1 and the tests (Release)
         run: |
           cmake -S . -B build/r1 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DDONKEY_BUILD_TESTS=OFF -DDONKEY_BUILD_R1_TOOL=ON
-          cmake --build build/r1 --parallel --target donkey-cli donkey-r1
+            -DDONKEY_BUILD_TESTS=ON -DDONKEY_BUILD_R1_TOOL=ON
+          cmake --build build/r1 --parallel --target donkey-cli donkey-r1 donkey_unit_tests
       # A download that keeps failing ends here, as a fetch failure, never as a ratchet result.
       - name: Fetch R1
         run: cmake -DR1_WORK="$RUNNER_TEMP/r1" -DR1_STEP=fetch -P tools/r1/build.cmake
       - name: Build R1
         run: cmake -DR1_WORK="$RUNNER_TEMP/r1" -DR1_STEP=build -P tools/r1/build.cmake
+      # G20-T4: the listed pure functions run natively and as IR. A skip is not evidence, so
+      # DONKEY_R1_REQUIRED makes one fail here. The timeout bounds a call that never returns.
+      - name: Pure-function oracle
+        env:
+          DONKEY_R1_DIR: ${{ runner.temp }}/r1
+          DONKEY_R1_REQUIRED: "1"
+        run: ctest --test-dir build/r1 -R '^R1Oracle' --output-on-failure --timeout 300
       - name: Decompile R1
         run: |
           cmake -DR1_WORK="$RUNNER_TEMP/r1" -DDONKEY_CLI="$PWD/build/r1/apps/donkey-cli/donkey-cli" \
