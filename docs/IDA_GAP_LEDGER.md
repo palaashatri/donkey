@@ -4115,10 +4115,34 @@ frame access is named and none is left as `*(u32 *)(rsp - ...)`. The measurement
 frame slots recovered without a frame pointer on the 1,986-function sample) has not been run: the
 sample's Linux binaries are not on Windows. Needed by G21-T3.
 
-**T7 (outline, to be refined before it starts).** Bounded value propagation for indirect branch and call targets.
-Files: `src/analysis/cfg.cpp` (the indirect path, `indirect = true`), and a value-set module in `src/analysis/`.
-First test: a `call *table(,%rax,8)` with a constant-bounded index gets its targets. The measurement is the count of
-indirect call sites resolved on the sample (the sample has 1 call through a GOT slot in the form the script matches). Partial for every target that is not proven.
+**T7 (refined 2026-12-08).** Bounded value propagation for indirect branch and call targets.
+Today the CFG follows only direct targets and jump tables; an indirect `call` gets no edge at all
+(`src/analysis/cfg.cpp`, the `InstructionClass::Call` case) and an indirect `jmp` without a
+recognised table marks the function `indirect`. The value set is computed over the same
+straight-line `run` window the jump-table resolver already keeps (64 instructions, bounded), not
+over the whole function:
+- Each register family holds at most `kMaxValues` (8) values: a constant, the address of a
+  decoded instruction, or a memory slot whose contents are not known.
+- `mov r, imm`, `lea r, [rip + d]`, `mov r, [rip + d]` (a GOT slot) and `mov r, table(,r,8)` are
+  the producers it follows; any other write clears the register; a call clears the
+  caller-saved registers as the ABI does.
+- An index is bounded only by the jump-table form already recognised: `cmp r, N` followed by
+  `ja`/`jae` on the same path, with the dispatch on the in-range side. `N + 1` entries, capped
+  by `kMaxJumpTableEntries`.
+For each candidate target the resolver reads the pointer at the table entry (or the GOT slot)
+from the file, and keeps it only when it lands on a decoded instruction of an executable
+section. Every proven target gets a `CfgEdgeKind::Call` (or `Jump`) edge; an entry that is
+unreadable or outside code is dropped and the function stays `indirect`, so the result is
+Partial per target, never a guessed edge.
+Files: `src/analysis/cfg.cpp` (the indirect path, `indirect = true`, and `TableSlice`), tests in
+`tests/unit/cfg_test.cpp`.
+First test: a hand-written x86-64 function `cmp edi, 3; ja default; call *table(,%rdi,8)` with a
+four-entry table of pointers to decoded instructions, asserting four Call edges and no
+`indirect` mark; a second test with one table entry outside the code asserts that entry is
+dropped and the function is still marked `indirect`.
+The measurement is the count of indirect call sites resolved on the 1,986-function sample
+(the sample has 1 call through a GOT slot in the form the audit script matches), recorded with
+`tools/audit`. Owner: none.
 
 **Owner decisions.**
 1. Propagation of no-return marks (T3, second step): on by default, or only the fixed names. The fixed names are the
