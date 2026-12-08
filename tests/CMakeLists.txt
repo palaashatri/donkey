@@ -811,6 +811,34 @@ add_test(NAME cli.project_link_refusals
                  -DFIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_link_refusals.cmake)
 
+# PE images in one project (G15-T2): the consumer imports provided_fn from provider.dll, and
+# other.dll (saved before provider.dll) exports the same name. The PE import descriptor's DLL name
+# decides the provider, and the call through the IAT is bound to its export.
+set(DONKEY_CLI_LINK_PE_DB "${CMAKE_CURRENT_BINARY_DIR}/cli-project-link-pe.db")
+add_test(NAME cli.project_link_pe_reset
+         COMMAND ${CMAKE_COMMAND} -E rm -f ${DONKEY_CLI_LINK_PE_DB}
+                 ${DONKEY_CLI_LINK_PE_DB}-shm ${DONKEY_CLI_LINK_PE_DB}-wal)
+add_test(NAME cli.project_link_pe_save_executable
+         COMMAND donkey-cli project save ${DONKEY_CLI_LINK_PE_DB}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/consumer.exe --json)
+set_tests_properties(cli.project_link_pe_save_executable PROPERTIES DEPENDS cli.project_link_pe_reset)
+add_test(NAME cli.project_link_pe_save_other
+         COMMAND donkey-cli project save ${DONKEY_CLI_LINK_PE_DB}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/other.dll --json)
+set_tests_properties(cli.project_link_pe_save_other PROPERTIES
+  DEPENDS cli.project_link_pe_save_executable)
+add_test(NAME cli.project_link_pe_save_provider
+         COMMAND donkey-cli project save ${DONKEY_CLI_LINK_PE_DB}
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
+set_tests_properties(cli.project_link_pe_save_provider PROPERTIES
+  DEPENDS cli.project_link_pe_save_other)
+add_test(NAME cli.project_link_pe_reports_calls
+         COMMAND donkey-cli project link ${DONKEY_CLI_LINK_PE_DB} --json)
+set_tests_properties(cli.project_link_pe_reports_calls PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"partial\": false.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\""
+  DEPENDS cli.project_link_pe_save_provider)
+
+
 add_test(NAME cli.decompile_stack_argument_caller_passes_it
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/stack_argument-x86_64)
 set_tests_properties(cli.decompile_stack_argument_caller_passes_it PROPERTIES
@@ -1237,6 +1265,32 @@ set_tests_properties(cli.link_reports_calls_through_got_slots PROPERTIES
 add_test(NAME cli.link_needs_a_library
          COMMAND donkey-cli link ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/libconsumer.so)
 set_tests_properties(cli.link_needs_a_library PROPERTIES WILL_FAIL TRUE)
+
+# PE imports (G15-T2): the consumer's import descriptor names provider.dll, and other.dll (listed
+# first) exports the same name, so provider.dll is the provider.
+add_test(NAME cli.link_binds_pe_imports_by_dll
+         COMMAND donkey-cli link ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/consumer.exe
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/other.dll
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
+set_tests_properties(cli.link_binds_pe_imports_by_dll PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"library\": \"provider.dll\", \"address\": \"0x[0-9a-f]+\"")
+
+# A PE call through an IAT slot is bound to the export the DLL provides (the slot is the PE form
+# of a GOT slot).
+add_test(NAME cli.link_reports_calls_through_iat_slots
+         COMMAND donkey-cli link ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/consumer.exe
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/other.dll
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
+set_tests_properties(cli.link_reports_calls_through_iat_slots PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"partial\": false.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
+
+# A PE call to a MinGW import thunk is bound too: the call goes to the thunk, which jumps through
+# the IAT slot.
+add_test(NAME cli.link_reports_calls_through_import_thunks
+         COMMAND donkey-cli link ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/consumer.exe
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
+set_tests_properties(cli.link_reports_calls_through_import_thunks PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_thunk_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed

@@ -21,10 +21,18 @@ Result<std::vector<ImportCall>> resolve_import_calls(std::span<const LinkInput> 
     if (inputs[importer].image == nullptr) {
       continue;
     }
-    const std::map<std::uint64_t, std::string> stubs =
+    std::map<std::uint64_t, std::string> stubs =
         plt_stub_imports(*inputs[importer].image, inputs[importer].data);
-    const std::map<std::uint64_t, std::string> slots =
-        got_import_slots(*inputs[importer].image, inputs[importer].data);
+    // A PE import thunk (`jmp *slot(%rip)`) is a stub too: the analysis names it by its import.
+    // A PLT stub is already in the map, so emplacing never renames one.
+    for (const Function& function : analyses[importer].functions) {
+      if (!function.import_name.empty()) {
+        stubs.emplace(function.address, function.import_name);
+      }
+    }
+    // The slots an indirect call or jump can read: a GOT slot of an ELF image, or an IAT slot of a
+    // PE image. The analysis names both.
+    const std::map<std::uint64_t, std::string>& slots = analyses[importer].import_slots;
     if (stubs.empty() && slots.empty()) {
       continue;
     }
@@ -35,7 +43,7 @@ Result<std::vector<ImportCall>> resolve_import_calls(std::span<const LinkInput> 
         bound.emplace(binding.name, &binding);
       }
     }
-    // Each indirect call or jump of this importer, by address, with its kind. A GOT slot is
+    // Each indirect call or jump of this importer, by address, with its kind. A GOT or IAT slot is
     // reached by one of these: `call *slot(%rip)` is a call through the slot, and a plain load of
     // the slot (`mov slot(%rip), %rax`) is not a transfer of control, so it is not listed.
     std::map<std::uint64_t, XrefKind> indirect;

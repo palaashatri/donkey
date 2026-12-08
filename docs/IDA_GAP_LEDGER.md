@@ -173,7 +173,7 @@ P0 is the most important, P3 the least.
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler; no GUI rename gesture, no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
 | G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
-| G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; calls through a register loaded from a GOT slot, AArch64 GOT calls, and PE and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
+| G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
 | G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
 | G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`) | P3 | IN PROGRESS (T1 to T4 DONE; synchronised views and the theme editor TODO) |
 | G18 | Signed releases | Signed installers | Ad-hoc signed .app, unsigned .exe | P1 | BLOCKED [owner decision]: needs the owner's Apple Developer ID and Windows code-signing certificate. Excluded from this goal |
@@ -1707,12 +1707,25 @@ platform; do not write new, weaker ones.
       check fails the two negative `LinkCalls` tests; removing the imported-name filter from the
       GOT reader fails `GotSlots.ASymbolTheImageDefinesIsNotAnImportSlot`; removing it from the PLT
       reader fails the two own-function tests.
+    - Done (PE, x86-64): a PE import is an IAT slot, so a call that reads it (`call *slot(%rip)`)
+      is bound like a GOT call. `resolve_import_calls` takes the slots from
+      `AnalysisResult::import_slots`, which the analysis fills with the IAT slots of a PE image, and a
+      MinGW `jmp *slot(%rip)` import thunk is a stub (the analysis names it by its import), so a call
+      to the thunk binds too. The provider is the DLL the import descriptor names, matched against
+      the provider's file name. Evidence: `Link.APeImport*` (2), `LinkCalls.APe*` (4), CTest
+      `cli.link_binds_pe_imports_by_dll`, `cli.link_reports_calls_through_iat_slots`,
+      `cli.link_reports_calls_through_import_thunks` and `cli.project_link_pe_*`, on
+      `tests/fixtures/link/pe/` (MinGW-w64 GCC; see its PROVENANCE.md). Mutations checked: removing
+      the IAT slots fails `LinkCalls.APeCallThroughTheIat*`; removing the thunk stubs fails
+      `LinkCalls.APeCallThroughAnImportThunk*`; removing the DLL-name rule fails both
+      `Link.APeImport*` tests.
     - Not done: a call through a register that code loaded from a GOT slot first (the call does
       not read the slot itself, so it is not bound; `libconsumer_got.so`'s `_init` is the
-      fixture for this); imports used as data pointers (their xrefs are data, not calls); PE and
-      Mach-O cross-image calls (the PE import is an IAT slot, not a stub); AArch64 GOT calls
-      (`adrp`/`ldr`/`blr`); ordinal imports and forwarded exports. The project does not store the
-      cross-image results: `project link` recomputes them.
+      fixture for this); imports used as data pointers (their xrefs are data, not calls); Mach-O
+      cross-image calls (no `__stubs` reader, so there is nothing to bind yet); AArch64 GOT calls
+      (`adrp`/`ldr`/`blr`); ordinal imports, forwarded exports and PE delay-load imports; an import
+      name that two DLLs provide (a call's binding is looked up by name, so the first binding wins).
+      The project does not store the cross-image results: `project link` recomputes them.
 - **G15-T3 Dumps and firmware.** ELF core files (show threads and memory),
   Windows minidumps (MIT-licensed format docs), Intel HEX and S-records as raw
   images.

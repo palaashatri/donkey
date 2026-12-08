@@ -36,6 +36,17 @@ const donkey::ImportCall* call_named(const std::vector<donkey::ImportCall>& call
   return nullptr;
 }
 
+/// The IAT slot address of the PE import `name`, or 0.
+std::uint64_t slot_of(const donkey::BinaryImage& image, const std::string& name) {
+  std::uint64_t slot = 0;
+  for (const donkey::Symbol& symbol : image.symbols) {
+    if (symbol.imported && symbol.name == name) {
+      slot = symbol.address;
+    }
+  }
+  return slot;
+}
+
 }  // namespace
 
 TEST(PltStubs, NamesEachStubByTheImportItCalls) {
@@ -353,4 +364,138 @@ TEST(LinkCalls, ACallToAFunctionTheImageDefinesIsNotListed) {
   // The imports of the same image are still listed.
   EXPECT_NE(call_named(resolved.value(), "provided_fn"), nullptr);
   EXPECT_NE(call_named(resolved.value(), "missing_fn"), nullptr);
+}
+
+// PE (G15-T2): an IAT slot is the PE form of a GOT slot. The fixture calls provided_fn through
+// its IAT slot, calls provided_thunk_fn through a MinGW import thunk (`jmp *slot(%rip)`), and
+// reads provided_value's slot without calling it.
+
+TEST(LinkCalls, APeCallThroughTheIatIsBoundToTheExportItsImporterNeeds) {
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto other = donkey::load_binary(fixture("pe/other.dll"));
+  auto provider = donkey::load_binary(fixture("pe/provider.dll"));
+  ASSERT_TRUE(consumer.has_value() && other.has_value() && provider.has_value());
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&other.value().image, other.value().data},
+      {&provider.value().image, provider.value().data},
+  };
+  const donkey::LinkResult linked = donkey::resolve_imports(inputs);
+  auto consumer_analysis = donkey::analyze(consumer.value().image, consumer.value().data);
+  auto other_analysis = donkey::analyze(other.value().image, other.value().data);
+  auto provider_analysis = donkey::analyze(provider.value().image, provider.value().data);
+  ASSERT_TRUE(consumer_analysis.has_value() && other_analysis.has_value() &&
+              provider_analysis.has_value());
+  const std::vector<donkey::AnalysisResult> analyses{
+      consumer_analysis.value(), other_analysis.value(), provider_analysis.value()};
+
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  const std::vector<donkey::ImportCall>& calls = resolved.value();
+  const donkey::Symbol* exported = export_named(provider.value().image, "provided_fn");
+  ASSERT_NE(exported, nullptr);
+  const std::uint64_t slot = slot_of(consumer.value().image, "provided_fn");
+  ASSERT_NE(slot, 0U);
+  const donkey::ImportCall* direct = nullptr;
+  for (const donkey::ImportCall& call : calls) {
+    if (call.name == "provided_fn" && call.kind == donkey::XrefKind::Call && call.stub == slot) {
+      direct = &call;
+    }
+  }
+  ASSERT_NE(direct, nullptr);
+  EXPECT_EQ(direct->importer, 0U);
+  EXPECT_EQ(direct->provider, 2U);
+  EXPECT_EQ(direct->to, exported->address);
+  EXPECT_NE(direct->to, 0U);
+  // The call instruction reads the slot: a data xref from the call to it.
+  bool reads_slot = false;
+  for (const donkey::Xref& xref : consumer_analysis.value().xrefs) {
+    reads_slot = reads_slot || (xref.from == direct->from && xref.to == slot &&
+                                xref.kind == donkey::XrefKind::Data);
+  }
+  EXPECT_TRUE(reads_slot);
+}
+
+TEST(LinkCalls, APeCallThroughAnImportThunkIsBoundToTheExportItsImporterNeeds) {
+  // provided_thunk_fn is declared without dllimport, so MinGW emits a jmp thunk for it and the
+  // call goes to the thunk, not to the IAT slot. The call site is still bound to the import.
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto provider = donkey::load_binary(fixture("pe/provider.dll"));
+  ASSERT_TRUE(consumer.has_value() && provider.has_value());
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&provider.value().image, provider.value().data},
+  };
+  const donkey::LinkResult linked = donkey::resolve_imports(inputs);
+  auto consumer_analysis = donkey::analyze(consumer.value().image, consumer.value().data);
+  auto provider_analysis = donkey::analyze(provider.value().image, provider.value().data);
+  ASSERT_TRUE(consumer_analysis.has_value() && provider_analysis.has_value());
+  const std::vector<donkey::AnalysisResult> analyses{consumer_analysis.value(),
+                                                     provider_analysis.value()};
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  const std::uint64_t slot = slot_of(consumer.value().image, "provided_thunk_fn");
+  ASSERT_NE(slot, 0U);
+  const donkey::Symbol* exported = export_named(provider.value().image, "provided_thunk_fn");
+  ASSERT_NE(exported, nullptr);
+  const donkey::ImportCall* through_thunk = nullptr;
+  for (const donkey::ImportCall& call : resolved.value()) {
+    if (call.name == "provided_thunk_fn" && call.kind == donkey::XrefKind::Call &&
+        call.stub != slot) {
+      through_thunk = &call;
+    }
+  }
+  ASSERT_NE(through_thunk, nullptr);
+  EXPECT_EQ(through_thunk->provider, 1U);
+  EXPECT_EQ(through_thunk->to, exported->address);
+}
+
+TEST(LinkCalls, APeLoadOfAnIatSlotThatIsNotCalledIsNotListed) {
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto provider = donkey::load_binary(fixture("pe/provider.dll"));
+  ASSERT_TRUE(consumer.has_value() && provider.has_value());
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&provider.value().image, provider.value().data},
+  };
+  const donkey::LinkResult linked = donkey::resolve_imports(inputs);
+  auto consumer_analysis = donkey::analyze(consumer.value().image, consumer.value().data);
+  auto provider_analysis = donkey::analyze(provider.value().image, provider.value().data);
+  ASSERT_TRUE(consumer_analysis.has_value() && provider_analysis.has_value());
+  const std::uint64_t slot = slot_of(consumer.value().image, "provided_value");
+  ASSERT_NE(slot, 0U);
+  int data_reads = 0;
+  for (const donkey::Xref& xref : consumer_analysis.value().xrefs) {
+    data_reads += (xref.to == slot && xref.kind == donkey::XrefKind::Data) ? 1 : 0;
+  }
+  EXPECT_GE(data_reads, 1);
+  const std::vector<donkey::AnalysisResult> analyses{consumer_analysis.value(),
+                                                     provider_analysis.value()};
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(call_named(resolved.value(), "provided_value"), nullptr);
+}
+
+TEST(LinkCalls, APeCallToAnImportNoInputExportsIsListedUnbound) {
+  // abort is imported from a Windows runtime DLL that is not an input: the call is listed, with no
+  // provider, rather than dropped.
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto provider = donkey::load_binary(fixture("pe/provider.dll"));
+  ASSERT_TRUE(consumer.has_value() && provider.has_value());
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&provider.value().image, provider.value().data},
+  };
+  const donkey::LinkResult linked = donkey::resolve_imports(inputs);
+  auto consumer_analysis = donkey::analyze(consumer.value().image, consumer.value().data);
+  auto provider_analysis = donkey::analyze(provider.value().image, provider.value().data);
+  ASSERT_TRUE(consumer_analysis.has_value() && provider_analysis.has_value());
+  const std::vector<donkey::AnalysisResult> analyses{consumer_analysis.value(),
+                                                     provider_analysis.value()};
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  const donkey::ImportCall* abort_call = call_named(resolved.value(), "abort");
+  ASSERT_NE(abort_call, nullptr);
+  EXPECT_EQ(abort_call->provider, donkey::kUnboundImport);
+  EXPECT_EQ(abort_call->to, 0U);
 }
