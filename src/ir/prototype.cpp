@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "ir_internal.h"
+#include "registers.h"
 
 namespace donkey {
 namespace {
@@ -42,6 +47,222 @@ std::string hex(std::uint64_t value) {
   char buffer[24];
   std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
   return buffer;
+}
+
+/// How a member prints: its name, or the inferred `f_<offset>` when it has none.
+std::string member_text(const IrTypeField& member) {
+  return member.name.empty() ? "f_" + hex(member.offset) : member.name;
+}
+
+// ---- Type flow (G05-T3 step 3) ----
+//
+// After a prototype is applied, its types flow forward through copies and loads. At each
+// point a register either provably holds a typed pointer on every path (a must fact) or it
+// does not. A memory access through such a register at a member's offset and width is named
+// `p->member`; a load of a pointer member gives the loaded register the pointee's type. Only
+// operand names change: the facts never change an operation, a register or a width.
+
+/// What a register holds at a point: the structure it points to and how the pointer prints
+/// ("p", "p->next").
+struct TypeFact {
+  const IrTypeLayout* layout = nullptr;
+  std::string name;
+
+  bool operator==(const TypeFact& other) const {
+    return layout == other.layout && name == other.name;
+  }
+};
+
+/// The facts of one point, keyed by register family (register_family).
+using TypeFacts = std::map<std::string, TypeFact>;
+
+const TypeFact* fact_of(const TypeFacts& facts, const std::string& register_name) {
+  if (register_name.empty()) {
+    return nullptr;
+  }
+  const auto found = facts.find(internal::register_family(register_name));
+  return found == facts.end() ? nullptr : &found->second;
+}
+
+/// The member a memory operand accesses through `fact`, or null when the operand is no plain
+/// constant-offset access of a width the layout has at that offset.
+const IrTypeField* accessed_member(const IrOperand& operand, const TypeFact& fact) {
+  if (operand.kind != IrOperandKind::Memory || !operand.index.empty() || operand.width == 0) {
+    return nullptr;
+  }
+  const IrTypeField* member = member_at(*fact.layout, static_cast<std::int64_t>(operand.constant));
+  if (member == nullptr || member->width != operand.width) {
+    return nullptr;
+  }
+  return member;
+}
+
+/// Names the memory operands of `statement` that provably access a member of a typed value.
+void name_memory_operands(IrStatement& statement, const TypeFacts& facts) {
+  auto name = [&facts](IrOperand& operand) {
+    if (!operand.name.empty()) {
+      return;  // a debug or frame name is already how the operand prints
+    }
+    const TypeFact* fact = fact_of(facts, operand.reg);
+    if (fact == nullptr) {
+      return;
+    }
+    const IrTypeField* member = accessed_member(operand, *fact);
+    if (member == nullptr) {
+      return;
+    }
+    operand.name = fact->name + "->" + member_text(*member);
+  };
+  if (statement.op != IrOp::Lea) {
+    name(statement.a);  // a Lea computes an address; it does not access memory
+  }
+  name(statement.b);
+  name(statement.c);
+  name(statement.dest);
+  for (IrOperand& argument : statement.call_arguments) {
+    name(argument);
+  }
+}
+
+/// The facts after `statement`, given the facts before it.
+TypeFacts transfer(const IrStatement& statement, TypeFacts facts) {
+  // The value the statement produces, computed before its destination is overwritten.
+  std::optional<TypeFact> produced;
+  if ((statement.op == IrOp::Assign || statement.op == IrOp::Load) &&
+      statement.dest.kind == IrOperandKind::Register && statement.dest.width == 8 &&
+      statement.a.kind == IrOperandKind::Memory && statement.a.width == 8 &&
+      statement.a.index.empty() && statement.width == 8) {
+    if (const TypeFact* base = fact_of(facts, statement.a.reg)) {
+      if (const IrTypeField* member = accessed_member(statement.a, *base);
+          member != nullptr && member->pointee) {
+        produced = TypeFact{member->pointee.get(), base->name + "->" + member_text(*member)};
+      }
+    }
+  } else if (statement.op == IrOp::Assign && statement.dest.kind == IrOperandKind::Register &&
+             statement.dest.width == 8 && statement.a.kind == IrOperandKind::Register &&
+             statement.a.width == 8) {
+    if (const TypeFact* source = fact_of(facts, statement.a.reg)) {
+      produced = *source;
+    }
+  }
+  if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
+    facts.clear();  // the callee or the unknown statement may write any register
+    return facts;
+  }
+  if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty()) {
+    facts.erase(internal::register_family(statement.dest.reg));
+  }
+  if (produced) {
+    facts[internal::register_family(statement.dest.reg)] = *produced;
+  }
+  return facts;
+}
+
+/// The intersection of two facts at a join: a fact survives only when both sides agree.
+/// No value means every fact may hold (top), so it constrains nothing.
+std::optional<TypeFacts> meet(const std::optional<TypeFacts>& a,
+                              const std::optional<TypeFacts>& b) {
+  if (!a) {
+    return b;
+  }
+  if (!b) {
+    return a;
+  }
+  TypeFacts out;
+  for (const auto& [key, fact] : *a) {
+    const auto found = b->find(key);
+    if (found != b->end() && found->second == fact) {
+      out.emplace(key, fact);
+    }
+  }
+  return out;
+}
+
+/// The facts at the entry: each pointer parameter is that structure, under its final name.
+TypeFacts entry_facts(const IrFunction& function, const std::vector<std::string>& names,
+                      const IrPrototype& prototype) {
+  TypeFacts facts;
+  for (std::size_t i = 0; i < function.parameters.size(); ++i) {
+    const IrPrototypeParameter& declared = prototype.parameters[i];
+    if (!declared.pointee || function.parameters[i].abi_register.empty()) {
+      continue;
+    }
+    facts[internal::register_family(function.parameters[i].abi_register)] =
+        TypeFact{&*declared.pointee, names[i]};
+  }
+  return facts;
+}
+
+/// Runs the type flow over the blocks of `function` and names the member accesses. The fixed
+/// point is a must analysis (the meet is intersection), so a fact holds at a point only when
+/// every path to it agrees. It runs after the prototype has been applied; nothing here
+/// changes what a statement computes.
+void name_followed_members(IrFunction& function, const std::vector<std::string>& names,
+                           const IrPrototype& prototype) {
+  if (function.blocks.empty()) {
+    return;
+  }
+  const detail::Graph graph = detail::build_graph(function);
+  if (!graph.valid) {
+    return;
+  }
+  const std::size_t count = function.blocks.size();
+  std::vector<std::optional<TypeFacts>> in(count);   // no value: top
+  std::vector<std::optional<TypeFacts>> out(count);  // no value: top
+  in[0] = entry_facts(function, names, prototype);
+
+  std::vector<std::size_t> worklist = {0};
+  std::vector<bool> queued(count, false);
+  std::vector<bool> seen(count, false);
+  queued[0] = true;
+  while (!worklist.empty()) {
+    const std::size_t block = worklist.back();
+    worklist.pop_back();
+    queued[block] = false;
+
+    std::optional<TypeFacts> next;
+    if (block == 0) {
+      next = in[0];  // the entry's own facts always hold
+    }
+    for (const std::size_t previous : graph.predecessors[block]) {
+      next = meet(next, out[previous]);
+    }
+    const bool entered = seen[block];
+    seen[block] = true;
+    if (entered && next == in[block]) {
+      continue;
+    }
+    in[block] = next;
+    std::optional<TypeFacts> next_out;
+    if (next) {
+      TypeFacts facts = *next;
+      for (const IrStatement& statement : function.blocks[block].statements) {
+        facts = transfer(statement, std::move(facts));
+      }
+      next_out = std::move(facts);
+    }
+    if (entered && next_out == out[block]) {
+      continue;
+    }
+    out[block] = std::move(next_out);
+    for (const std::size_t successor : graph.successors[block]) {
+      if (!queued[successor]) {
+        queued[successor] = true;
+        worklist.push_back(successor);
+      }
+    }
+  }
+
+  for (std::size_t block = 0; block < count; ++block) {
+    if (!in[block]) {
+      continue;  // unreachable: no fact holds there
+    }
+    TypeFacts facts = *in[block];
+    for (IrStatement& statement : function.blocks[block].statements) {
+      name_memory_operands(statement, facts);
+      facts = transfer(statement, std::move(facts));
+    }
+  }
 }
 
 }  // namespace
@@ -151,6 +372,7 @@ Result<bool> apply_prototype(IrFunction& function, const IrPrototype& prototype)
       }
     }
   }
+  name_followed_members(function, names, prototype);
   if (!prototype.name.empty()) {
     function.notes.push_back("parameter and return types come from the applied prototype " +
                              prototype.name);
