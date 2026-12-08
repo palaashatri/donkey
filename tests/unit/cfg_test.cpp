@@ -555,8 +555,7 @@ TEST(Cfg, X86JumpTableInTextIsDataNotCode) {
   for (const donkey::Instruction& instruction : analysis.instructions) {
     EXPECT_TRUE(instruction.address >= kTextTableEnd ||
                 instruction.address + instruction.length <= kTextTableAddress)
-        << "instruction at 0x" << std::hex << instruction.address
-        << " overlaps the jump table";
+        << "instruction at 0x" << std::hex << instruction.address << " overlaps the jump table";
   }
 }
 
@@ -627,10 +626,8 @@ TEST(Cfg, AArch64JumpTableInTextIsDataNotCode) {
   EXPECT_EQ(table.table_address, 0x1080U);
   EXPECT_EQ(table.entry_size, 1U);
   for (const donkey::Instruction& instruction : analysis.instructions) {
-    EXPECT_TRUE(instruction.address >= 0x1084 ||
-                instruction.address + instruction.length <= 0x1080)
-        << "instruction at 0x" << std::hex << instruction.address
-        << " overlaps the jump table";
+    EXPECT_TRUE(instruction.address >= 0x1084 || instruction.address + instruction.length <= 0x1080)
+        << "instruction at 0x" << std::hex << instruction.address << " overlaps the jump table";
   }
 }
 
