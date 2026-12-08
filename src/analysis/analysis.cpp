@@ -454,6 +454,21 @@ ByteRanges merged_user_data(const std::vector<UserDataRange>& ranges) {
   return merged;
 }
 
+/// The union of two merged range lists, merged again (G24-T5).
+ByteRanges merged_ranges(ByteRanges first, const ByteRanges& second) {
+  first.insert(first.end(), second.begin(), second.end());
+  std::sort(first.begin(), first.end());
+  ByteRanges merged;
+  for (const auto& [start, end] : first) {
+    if (!merged.empty() && start <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, end);
+    } else {
+      merged.emplace_back(start, end);
+    }
+  }
+  return merged;
+}
+
 bool in_user_data(const ByteRanges& user_data, std::uint64_t address) {
   const auto after = std::upper_bound(
       user_data.begin(), user_data.end(), address,
@@ -726,8 +741,14 @@ Result<std::vector<StringLiteral>> extract_strings(const BinaryImage& image,
   return strings;
 }
 
-Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::byte> file,
-                               const AnalysisOptions& options) {
+namespace {
+
+/// One decoding pass (G24-T5): `proven_data` holds byte ranges that an earlier pass proved to
+/// be data (jump-table bytes), which this pass does not decode and starts no function in.
+/// `depth` bounds the passes: ranges only grow, so a few passes reach a fixed point.
+Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const std::byte> file,
+                                    const AnalysisOptions& options, const ByteRanges& proven_data,
+                                    int depth) {
   if (options.cancellation_token.is_cancelled()) {
     return make_error<AnalysisResult>(Status::Cancelled, "analysis.cancelled",
                                       "analysis was cancelled");
@@ -746,7 +767,8 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
                                       "analysis was cancelled");
   }
 
-  const ByteRanges user_data = merged_user_data(options.user_data_ranges);
+  const ByteRanges user_data =
+      merged_ranges(merged_user_data(options.user_data_ranges), proven_data);
   std::optional<Decoder> decoder;
   auto created = Decoder::create(image.architecture, image.endian);
   if (created) {
@@ -1209,7 +1231,57 @@ Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::by
     return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
   });
 
-  return result;
+  // Jump tables in executable code are data (G24-T5): their bytes are not decoded, and no
+  // function starts inside them. The graph that recovered a table gives its range; decode
+  // again without it. Ranges only grow, so the passes reach a fixed point.
+  ByteRanges next = proven_data;
+  bool added = false;
+  for (const JumpTable& table : result.cfg.jump_tables) {
+    if (table.entry_size == 0 || table.targets.empty()) {
+      continue;
+    }
+    const std::uint64_t length = table.entry_size * table.targets.size();
+    if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
+      continue;
+    }
+    const std::uint64_t end = table.table_address + length;
+    const bool decoded_as_code =
+        std::any_of(result.instructions.begin(), result.instructions.end(),
+                    [&](const Instruction& instruction) {
+                      return instruction.address < end &&
+                             table.table_address < instruction.address + instruction.length;
+                    });
+    if (!decoded_as_code) {
+      continue;  // a table outside the decoded code changes nothing
+    }
+    const bool covered = std::any_of(next.begin(), next.end(), [&](const auto& range) {
+      return range.first <= table.table_address && end <= range.second;
+    });
+    if (!covered) {
+      next.emplace_back(table.table_address, end);
+      added = true;
+    }
+  }
+  if (!added) {
+    return result;
+  }
+  if (depth >= 3) {
+    result.partial = true;
+    result.diagnostics.push_back(Diagnostic::make(
+        Status::Partial, "analysis.jump_table_data_limit",
+        "jump-table data was found after the last decoding pass; its bytes are still "
+        "disassembled as code",
+        std::nullopt));
+    return result;
+  }
+  return analyze_pass(image, file, options, merged_ranges(next, {}), depth + 1);
+}
+
+}  // namespace
+
+Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::byte> file,
+                               const AnalysisOptions& options) {
+  return analyze_pass(image, file, options, {}, 0);
 }
 
 CallGraph build_call_graph(const ControlFlowGraph& cfg, std::span<const Instruction> instructions) {

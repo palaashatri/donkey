@@ -60,6 +60,13 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
+- Jump tables are data (G24-T5): when a table is recovered, the entries its dispatch read must be
+  one contiguous block of equal-sized entries (`JumpTable::table_address`, `entry_size`), and that
+  range is excluded from decoding like declared data: no instruction is decoded from it and no
+  function starts inside it. A table in `.text` is therefore not read as code, and the gap-start
+  heuristic cannot seed a function at its bytes. Tested on x86-64 and AArch64 fixtures
+  (`Cfg.X86JumpTableInTextIsDataNotCode`, `Cfg.AArch64JumpTableInTextIsDataNotCode`). Not done:
+  literal pools in code.
 - Import stubs and thunks named (G24-T4): ELF stubs in `.plt` and `.plt.sec` (x86-64 and AArch64,
   BTI entries included) and in x86-64 `.plt.got` are functions named `<import>@plt`; the PLT0 header
   is not named. A `-fno-plt` call through a GLOB_DAT slot and a PE call through an IAT slot are
@@ -547,7 +554,9 @@ x86 it also lifts `popcnt`, `tzcnt`, `lzcnt`,
 with a register and a memory operand.
 
 Jump tables are recovered on x86-64 and AArch64 from the bounds check and the
-table bytes, and the decompiler shows a `switch`. On AArch64 the bounds check
+table bytes, and the decompiler shows a `switch`. A recovered table's bytes in
+executable code are data: they are not decoded and no function starts in them
+(G24-T5). On AArch64 the bounds check
 is a `cmp` directly before a `b.cond`, and the path must follow its in-range
 side. Two forms are recognised: GCC's (`b.ls` into the table, byte offsets read
 with `ldrb` and applied with `add ... sxtb #2`) and Clang's (`b.hi` falling

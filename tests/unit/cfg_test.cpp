@@ -477,6 +477,163 @@ TEST(Cfg, X86SegmentedReloadIsNotTheSpilledStackSlot) {
   EXPECT_TRUE(result.value().cfg.jump_tables.empty());
 }
 
+/// An x86-64 switch at 0x1000 whose two-entry jump table sits in `.text` after the function, at
+/// 0x1080 (G24-T5). Case 0 is at 0x1055, so the table's first bytes are `55 10 ...`, which decode
+/// as `push rbp`: the gap-start heuristic would seed a function at 0x1080, because the table
+/// follows the default block's `ret` and padding. A plain function follows the table at 0x1090,
+/// which gives that walk a terminator. Case 1 is at 0x10b0, so its entry starts with a valid
+/// opcode (`b0` is `mov al, imm8`) and the run through the table is contiguous.
+struct X86TextTable {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+constexpr std::uint64_t kTextTableAddress = 0x1080;
+constexpr std::uint64_t kTextTableEnd = 0x1090;
+
+X86TextTable x86_text_table() {
+  X86TextTable out;
+  out.data.assign(0x100, std::byte{0x90});
+  const auto put = [&](std::size_t at, std::initializer_list<std::uint8_t> bytes) {
+    for (const std::uint8_t byte : bytes) {
+      out.data[at++] = static_cast<std::byte>(byte);
+    }
+  };
+  put(0x00, {0x83, 0xff, 0x01});                          // 0x1000: cmp edi, 1
+  put(0x03, {0x77, 0x6b});                                // 0x1003: ja 0x1070
+  put(0x05, {0x48, 0x8d, 0x15, 0x74, 0x00, 0x00, 0x00});  // 0x1005: lea rdx, [rip+0x74]
+  put(0x0c, {0xff, 0x24, 0xfa});                          // 0x100c: jmp [rdx+rdi*8]
+  put(0x55, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1055: mov eax, 1; ret
+  put(0x70, {0x31, 0xc0, 0xc3});                          // 0x1070: xor eax, eax; ret
+  const std::uint64_t entries[] = {0x1055, 0x10b0};
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t b = 0; b < 8; ++b) {
+      out.data[kTextTableAddress - 0x1000 + i * 8 + b] =
+          static_cast<std::byte>((entries[i] >> (8 * b)) & 0xff);
+    }
+  }
+  put(0x90, {0x55, 0x48, 0x89, 0xe5, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3});
+  put(0xb0, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x10b0: mov eax, 2; ret
+  out.image = synthetic_image(out.data.size());
+  return out;
+}
+
+/// The measurement G24-T5 is about: how many functions have a block that includes any byte of
+/// [begin, end).
+std::size_t functions_covering(const donkey::AnalysisResult& result, std::uint64_t begin,
+                               std::uint64_t end) {
+  std::size_t count = 0;
+  for (const donkey::Function& function : result.functions) {
+    bool covers = false;
+    for (const BasicBlock& block : result.cfg.blocks) {
+      if (block.function == function.id && block.address < end && begin < block.end_address) {
+        covers = true;
+      }
+    }
+    if (covers) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+// A jump table placed in .text after its function is data (G24-T5). Its bytes are not decoded as
+// instructions, and no function's blocks include them: in particular the gap-start heuristic does
+// not seed a function at `push rbp` read from the first table entry.
+TEST(Cfg, X86JumpTableInTextIsDataNotCode) {
+  const X86TextTable fixture = x86_text_table();
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_EQ(analysis.cfg.jump_tables.size(), 1U);
+  const donkey::JumpTable& table = analysis.cfg.jump_tables.front();
+  EXPECT_EQ(table.targets, (std::vector<std::uint64_t>{0x1055, 0x10b0}));
+  EXPECT_EQ(table.table_address, kTextTableAddress);
+  EXPECT_EQ(table.entry_size, 8U);
+
+  EXPECT_EQ(functions_covering(analysis, kTextTableAddress, kTextTableEnd), 0U);
+  for (const donkey::Instruction& instruction : analysis.instructions) {
+    EXPECT_TRUE(instruction.address >= kTextTableEnd ||
+                instruction.address + instruction.length <= kTextTableAddress)
+        << "instruction at 0x" << std::hex << instruction.address
+        << " overlaps the jump table";
+  }
+}
+
+/// An AArch64 image whose GCC-shaped dispatch is `gcc_dispatch()`, but whose byte table is in
+/// `.text` at 0x1080 (G24-T5): the `adrp`/`add` that form the table address are adjusted from
+/// 0x2010 to 0x1000 + 0x80. On AArch64 the compiler embeds the table in the code section.
+struct AArch64TextTable {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+AArch64TextTable aarch64_text_table() {
+  AArch64TextTable out;
+  out.data.assign(0x100, std::byte{0});
+  std::vector<std::uint32_t> words = gcc_dispatch();
+  words[4] = 0x90000002U;  // adrp x2, 0x1000
+  words[5] = 0x91020042U;  // add x2, x2, #0x80
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    for (std::size_t b = 0; b < 4; ++b) {
+      out.data[i * 4 + b] = static_cast<std::byte>((words[i] >> (8 * b)) & 0xff);
+    }
+  }
+  const std::uint8_t table[] = {0x00, 0x02, 0x04, 0x06};
+  for (std::size_t i = 0; i < sizeof(table); ++i) {
+    out.data[0x80 + i] = static_cast<std::byte>(table[i]);
+  }
+  BinaryImage& image = out.image;
+  image.path = "<synthetic>";
+  image.architecture = Architecture::AArch64;
+  image.format = donkey::BinaryFormat::Raw;
+  image.bits = 64;
+  image.file_size = out.data.size();
+  image.entry_point = 0x1000;
+  Section text;
+  text.id = donkey::SectionId{1};
+  text.name = ".text";
+  text.type = "synthetic";
+  text.file_offset = 0;
+  text.file_size = out.data.size();
+  text.address = 0x1000;
+  text.virtual_size = out.data.size();
+  text.readable = true;
+  text.executable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  donkey::Segment segment;
+  segment.index = 0;
+  segment.name = ".text";
+  segment.file_offset = 0;
+  segment.file_size = out.data.size();
+  segment.virtual_address = 0x1000;
+  segment.virtual_size = out.data.size();
+  segment.readable = true;
+  segment.executable = true;
+  image.segments.push_back(segment);
+  return out;
+}
+
+// The AArch64 reader records the entries it loads, so a table in .text is excluded there too.
+TEST(Cfg, AArch64JumpTableInTextIsDataNotCode) {
+  const AArch64TextTable fixture = aarch64_text_table();
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_EQ(analysis.cfg.jump_tables.size(), 1U);
+  const donkey::JumpTable& table = analysis.cfg.jump_tables.front();
+  EXPECT_EQ(table.targets, (std::vector<std::uint64_t>{0x1028, 0x1030, 0x1038, 0x1040}));
+  EXPECT_EQ(table.table_address, 0x1080U);
+  EXPECT_EQ(table.entry_size, 1U);
+  for (const donkey::Instruction& instruction : analysis.instructions) {
+    EXPECT_TRUE(instruction.address >= 0x1084 ||
+                instruction.address + instruction.length <= 0x1080)
+        << "instruction at 0x" << std::hex << instruction.address
+        << " overlaps the jump table";
+  }
+}
+
 TEST(Cfg, RespectsInstructionLimit) {
   const auto data = branchy_function();
   const auto image = synthetic_image(data.size());

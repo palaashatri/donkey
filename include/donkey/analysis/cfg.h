@@ -106,6 +106,12 @@ struct JumpTable {
   /// nothing between the check and the jump writes it.
   Operand selector;
   std::vector<std::uint64_t> targets;  ///< targets[i] for selector == i
+  /// First byte of the table in the image and the size of one entry, when the entries the
+  /// dispatch read are one contiguous block of equal-sized entries (G24-T5). 0 when the bytes
+  /// the table covers could not be proven. The table covers `entry_size * targets.size()`
+  /// bytes from `table_address`.
+  std::uint64_t table_address = 0;
+  std::uint8_t entry_size = 0;
 };
 
 struct ControlFlowGraph {
