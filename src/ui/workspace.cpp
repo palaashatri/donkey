@@ -37,6 +37,26 @@ ImGuiWindowFlags panel_flags() {
   return ImGuiWindowFlags_NoCollapse;
 }
 
+/// The code view a UI script names ("disassembly", "hex", "decompiler", "graph").
+bool synchronised_view_from_name(const std::string& name, SynchronisedView& view) {
+  std::string lower_name;
+  for (const char c : name) {
+    lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+  }
+  if (lower_name == "disassembly" || lower_name == "disasm") {
+    view = SynchronisedView::Disassembly;
+  } else if (lower_name == "hex") {
+    view = SynchronisedView::Hex;
+  } else if (lower_name == "decompiler" || lower_name == "pseudocode") {
+    view = SynchronisedView::Decompiler;
+  } else if (lower_name == "graph" || lower_name == "cfg") {
+    view = SynchronisedView::Graph;
+  } else {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 Workspace::Workspace(Session& session) : session_(session) {}
@@ -44,6 +64,23 @@ Workspace::Workspace(Session& session) : session_(session) {}
 void Workspace::focus_address(std::uint64_t address, const std::string& section) {
   state_.selected_address = address;
   state_.selected_section = section;
+}
+
+bool Workspace::view_followed(const std::string& view, std::uint64_t& address) const {
+  SynchronisedView synchronised = SynchronisedView::None;
+  if (!synchronised_view_from_name(view, synchronised)) {
+    return false;
+  }
+  address = state_.followed(synchronised);
+  return true;
+}
+
+void Workspace::select_in_view(const std::string& view, std::uint64_t address) {
+  SynchronisedView synchronised = SynchronisedView::None;
+  if (address == 0 || !synchronised_view_from_name(view, synchronised)) {
+    return;
+  }
+  state_.navigate_to(address, session_.document().get(), synchronised);
 }
 
 void Workspace::draw(bool& quit) {
@@ -728,6 +765,12 @@ void Workspace::draw_menu_bar(bool& quit) {
     ImGui::MenuItem(kSearchWindow, nullptr, &show_search_);
     ImGui::MenuItem(kSymbolsWindow, nullptr, &show_symbols_);
     ImGui::MenuItem(kXrefGraphWindow, nullptr, &show_xref_graph_);
+    ImGui::Separator();
+    ImGui::MenuItem("Follow Selection", nullptr, &state_.follow_selection);
+    if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip(
+          "Scroll the disassembly, hex dump, decompiler and graph to the shared selection");
+    }
     ImGui::Separator();
     if (ImGui::MenuItem("Reset Layout")) {
       reset_layout();

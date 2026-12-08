@@ -218,6 +218,21 @@ void cfg_graph(const Document& document, UiState& state) {
         (canvas_size.y - content_size.y * state.graph_zoom) * 0.5f - min.y * state.graph_zoom);
     state.graph_canvas_size = canvas_size;
   }
+  // Follow the shared selection (G17-T5): centre the block that contains it.
+  if (state.follow_selection && state.selected_address != state.followed(SynchronisedView::Graph)) {
+    for (const GraphNode& node : nodes) {
+      const BasicBlock& block = cfg.blocks[node.block_index];
+      if (state.selected_address >= block.address && state.selected_address < block.end_address) {
+        state.followed(SynchronisedView::Graph) = state.selected_address;
+        state.graph_zoom = std::max(state.graph_zoom, 0.6f);
+        state.graph_pan =
+            ImVec2(canvas_size.x * 0.5f - (node.x + node.width * 0.5f) * state.graph_zoom,
+                   canvas_size.y * 0.5f - (node.y + node.height * 0.5f) * state.graph_zoom);
+        state.graph_user_adjusted = true;
+        break;
+      }
+    }
+  }
   if (search) {
     if (const auto found = find_node(document, cache, state.graph_search)) {
       const GraphNode& node = nodes[*found];
@@ -378,7 +393,8 @@ void cfg_graph(const Document& document, UiState& state) {
   }
 
   if (clicked_address != 0) {
-    state.navigate_to(clicked_address, &document);
+    state.navigate_to(clicked_address, &document, SynchronisedView::Graph);
+    state.followed(SynchronisedView::Graph) = clicked_address;
   }
 
   draw->PopClipRect();

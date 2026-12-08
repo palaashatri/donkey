@@ -410,6 +410,12 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     wait_frames_ = kSettleFrames;
     return false;
   }
+  if (c.name == "follow_selection") {
+    // follow_selection 0|1: the code views do or do not scroll to the shared selection (G17-T5).
+    workspace.set_follow_selection(number(0, 1) != 0.0);
+    wait_frames_ = 2;
+    return false;
+  }
   if (c.name == "measure") {
     measuring_label_ = arg(0);
     measuring_frames_ = std::max(1, static_cast<int>(number(1, 60)));
@@ -529,6 +535,27 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "select_in_view") {
+    // select_in_view VIEW ADDRESS-OR-NAME: select as a click in that view does (G17-T5). The
+    // shared selection reaches the other views on the next frames.
+    const std::size_t space = c.rest.find(' ');
+    const std::string view = c.rest.substr(0, space);
+    const std::string location =
+        space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    std::uint64_t ignored = 0;
+    if (!workspace.view_followed(view, ignored)) {
+      fail(c, "unknown view '" + view + "'");
+      return true;
+    }
+    const std::uint64_t address = workspace.resolve_location(location);
+    if (address == 0) {
+      fail(c, "no function, symbol or address named '" + location + "'");
+      return true;
+    }
+    workspace.select_in_view(view, address);
+    wait_frames_ = 3;
+    return false;
+  }
   if (c.name == "quit") {
     done_ = true;
     return false;
@@ -541,6 +568,24 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     if (want == 0 || got != want) {
       char buffer[96];
       std::snprintf(buffer, sizeof(buffer), "selected 0x%llx, wanted 0x%llx",
+                    static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
+      fail(c, buffer);
+    }
+    return true;
+  }
+  if (c.name == "assert_view_followed") {
+    // assert_view_followed VIEW ADDRESS-OR-NAME: the view last brought that address into view
+    // (G17-T5).
+    const std::string view = arg(0);
+    const std::uint64_t want = workspace.resolve_location(arg(1));
+    std::uint64_t got = 0;
+    if (want == 0) {
+      fail(c, "no function, symbol or address named '" + arg(1) + "'");
+    } else if (!workspace.view_followed(view, got)) {
+      fail(c, "unknown view '" + view + "'");
+    } else if (got != want) {
+      char buffer[160];
+      std::snprintf(buffer, sizeof(buffer), "%s followed 0x%llx, wanted 0x%llx", view.c_str(),
                     static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
       fail(c, buffer);
     }

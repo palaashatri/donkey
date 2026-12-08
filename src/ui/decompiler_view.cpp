@@ -505,6 +505,21 @@ void decompiler(const Document& document, UiState& state) {
     ImGui::TextDisabled("F2 renames the selected local; a name is display only.");
   }
   ImGui::Separator();
+  // The line the shared selection points at, if the pseudocode has one.
+  std::size_t selected_line = static_cast<std::size_t>(-1);
+  for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
+    const auto& line = state.pseudocode_lines[i];
+    if (line.source_address != 0 && line.source_address == state.selected_address) {
+      selected_line = i;
+      break;
+    }
+  }
+  if (state.follow_selection) {
+    // Followed: the selected line, or the function shown when the address is inside it but has
+    // no line of its own (G17-T5).
+    state.followed(SynchronisedView::Decompiler) =
+        selected_line != static_cast<std::size_t>(-1) ? state.selected_address : function->address;
+  }
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
   if (state.pseudocode_in_progress) {
@@ -524,6 +539,14 @@ void decompiler(const Document& document, UiState& state) {
           "return an explicit refusal instead of wrong pseudocode.");
     }
   } else {
+    if (state.follow_selection && selected_line != static_cast<std::size_t>(-1)) {
+      const float row_height = ImGui::GetTextLineHeightWithSpacing();
+      const float visible = ImGui::GetWindowHeight() - 2.0f * row_height;
+      const float row = static_cast<float>(selected_line) * row_height;
+      if (row < ImGui::GetScrollY() || row > ImGui::GetScrollY() + visible) {
+        ImGui::SetScrollY(std::max(0.0f, row - visible / 3.0f));
+      }
+    }
     for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
       const auto& line = state.pseudocode_lines[i];
       const bool has_addr = line.source_address != 0;
@@ -540,7 +563,7 @@ void decompiler(const Document& document, UiState& state) {
       ImGui::SameLine();
       if (ImGui::Selectable(line.text.c_str(), selected)) {
         if (has_addr) {
-          state.navigate_to(line.source_address, &document);
+          state.navigate_to(line.source_address, &document, SynchronisedView::Decompiler);
         }
       }
       ImGui::PopID();

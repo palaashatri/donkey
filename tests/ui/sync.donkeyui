@@ -1,0 +1,34 @@
+# G17-T5: the disassembly, hex dump, decompiler and CFG graph share one selection. A selection made
+# in one view reaches the others, and turning following off freezes them where they were. The
+# addresses are looked up by name, so the script does not depend on a platform's layout.
+wait_idle
+frames 5
+assert_no_error
+
+# A click in the Hex view selects main: every code view follows the shared selection.
+select_in_view hex main
+frames 3
+assert_view_followed disassembly main
+assert_view_followed hex main
+assert_view_followed decompiler main
+assert_view_followed graph main
+
+# With following off, a new selection does not move the views.
+follow_selection 0
+select_in_view hex donkey_debuggee_tick
+frames 3
+assert_view_followed disassembly main
+assert_view_followed hex main
+assert_view_followed decompiler main
+assert_view_followed graph main
+
+# Turning it back on brings every view to the current selection.
+follow_selection 1
+frames 3
+assert_view_followed disassembly donkey_debuggee_tick
+assert_view_followed hex donkey_debuggee_tick
+assert_view_followed decompiler donkey_debuggee_tick
+assert_view_followed graph donkey_debuggee_tick
+
+assert_no_error
+quit
