@@ -73,6 +73,41 @@ struct PdbEnumerator {
   std::int64_t value = 0;
 };
 
+/// One base class of a class: an LF_BCLASS of its field list, or an LF_VBCLASS (LF_IVBCLASS)
+/// for a virtual base. A non-virtual base has a fixed `offset`; a virtual base does not: its
+/// place comes from the virtual base table at run time, so only the pointer and table offsets
+/// are recorded.
+struct PdbBase {
+  std::uint32_t type = 0;    ///< the base class's type index
+  std::uint64_t offset = 0;  ///< the base subobject's byte offset; 0 for a virtual base
+  bool virtual_base = false;
+  std::uint32_t vbptr_type = 0;    ///< a virtual base: the vbptr's type index
+  std::uint64_t vbptr_offset = 0;  ///< a virtual base: the vbptr's offset in the class
+  std::uint64_t vbase_offset = 0;  ///< a virtual base: its offset in the virtual base table
+};
+
+/// A virtual function table pointer of a field list: LF_VFUNCTAB, or LF_VFUNCOFF when the record
+/// also states the pointer's offset.
+struct PdbVfTable {
+  std::uint32_t type = 0;    ///< the vfptr's pointer type index
+  std::uint32_t offset = 0;  ///< the vfptr's offset, when `offset_known`
+  bool offset_known = false;
+};
+
+/// One member function: an LF_ONEMETHOD, or one item of an LF_METHOD's overload list.
+struct PdbMethod {
+  std::string name;
+  std::uint32_t type = 0;          ///< the LF_MFUNCTION type index
+  std::uint16_t attributes = 0;    ///< access (bits 0-1), method property (bits 2-4)
+  std::int32_t vtable_offset = 0;  ///< an introducing virtual method's vftable slot
+};
+
+/// One virtual function table shape (LF_VTSHAPE): one CV_VTS_desc_e value per slot.
+struct PdbVtShape {
+  std::uint32_t index = 0;
+  std::vector<std::uint8_t> entries;
+};
+
 /// A struct, class, union or enum from the type stream. A forward reference has no size and
 /// names the complete type; the complete one is the entry with `forward == false`.
 struct PdbType {
@@ -86,21 +121,38 @@ struct PdbType {
   /// An enum's enumerators, in field-list order. Only meaningful when `enumerators_complete`.
   std::vector<PdbEnumerator> enumerators;
   bool enumerators_complete = false;
-  /// The instance fields, in field-list order. Only meaningful when `members_complete`: a base
-  /// class, a virtual table or any other entry that changes the layout makes the list incomplete,
-  /// and the fields read before it are then not the whole layout.
+  /// The instance fields, in field-list order. Only meaningful when `members_complete`: a
+  /// subrecord this reader does not decode (or one that runs past its record) makes the list
+  /// incomplete, and the fields read before it are then not the whole layout.
   std::vector<PdbMember> members;
   bool members_complete = false;
+  /// The base classes, in field-list order. Their subobjects are part of the layout, at
+  /// `offset` when they are not virtual.
+  std::vector<PdbBase> bases;
+  /// The vfptr entries of the field list, and the shape of the primary vftable the class names
+  /// (an LF_VTSHAPE index; `vftables`' pointer types point to it).
+  std::vector<PdbVfTable> vftables;
+  std::uint32_t vtshape = 0;
+  /// The member functions, in field-list order, including those of overload sets.
+  std::vector<PdbMethod> methods;
+  /// The class's own LF_DERIVED list: the index the record names, and the classes it lists.
+  std::uint32_t derived_list = 0;
+  std::vector<std::uint32_t> derived;
 };
 
 /// A type built from another one: a pointer or reference, an array, a const or volatile
-/// modifier, or a procedure. `referent` is the pointee, element, modified or return type.
+/// modifier, a procedure, or a member function. `referent` is the pointee, element, modified or
+/// return type.
 struct PdbDerived {
   std::uint32_t index = 0;
-  std::string kind;  ///< "pointer", "reference", "array", "const", "volatile" or "procedure"
+  std::string kind;  ///< "pointer", "reference", "array", "const", "volatile", "procedure" or
+                     ///< "member function"
   std::uint32_t referent = 0;
   std::uint64_t size = 0;  ///< a pointer's or an array's size in bytes, 0 when not stated
-  std::vector<std::uint32_t> arguments;  ///< a procedure's parameter types, in order
+  std::vector<std::uint32_t> arguments;  ///< a procedure's or method's parameter types, in order
+  std::uint32_t this_type = 0;           ///< a member function's implicit this pointer, 0 otherwise
+  std::uint32_t class_type = 0;          ///< a member function's class, 0 otherwise
+  std::int32_t this_adjust = 0;          ///< a member function's this pointer adjustment
 };
 
 struct PdbInfo {
@@ -111,7 +163,8 @@ struct PdbInfo {
   std::vector<PdbFunction> functions;
   std::vector<PdbVariable> variables;  ///< the data symbols of the global symbol records
   std::vector<PdbType> types;
-  std::vector<PdbDerived> derived;  ///< pointers, arrays, modifiers and procedures
+  std::vector<PdbDerived> derived;   ///< pointers, arrays, modifiers, procedures and methods
+  std::vector<PdbVtShape> vtshapes;  ///< the LF_VTSHAPE records the classes name
   std::vector<Diagnostic> diagnostics;
   bool partial = false;
   /// The GUID as Microsoft prints it: {DCD7BA01-17F5-EA32-4C4C-44205044422E}.

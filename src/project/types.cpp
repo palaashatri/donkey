@@ -905,6 +905,15 @@ class PdbMapper {
         }
       }
     }
+    for (const PdbVtShape& shape : info.vtshapes) {
+      vtshapes_.insert(shape.index);
+    }
+    // The name of a method's function type, for the table entry: "Shape::area".
+    for (const PdbType& type : info.types) {
+      for (const PdbMethod& method : type.methods) {
+        method_names_.emplace(method.type, type.name + "::" + method.name);
+      }
+    }
   }
 
   TypeTable run() {
@@ -941,6 +950,15 @@ class PdbMapper {
       break;
     }
     return index;
+  }
+
+  /// The name of a type reference, for a base-class field: the record's name, or "base".
+  std::string name_of(std::uint32_t reference) const {
+    const auto record = records_.find(resolve(reference));
+    if (record != records_.end() && !record->second->name.empty()) {
+      return record->second->name;
+    }
+    return "base";
   }
 
   void unmapped(std::uint32_t index, const std::string& reason) {
@@ -1113,8 +1131,16 @@ class PdbMapper {
       return TypeId(index);
     }
     if (!type.members_complete) {
-      unmapped(index, "its fields are not all read (a base class, a virtual table or a method)");
+      unmapped(index, "its fields are not all read");
       return std::nullopt;
+    }
+    if (type.vftables.size() > 1) {
+      for (const PdbVfTable& vftable : type.vftables) {
+        if (!vftable.offset_known) {
+          unmapped(index, "it has several vfptrs whose offsets the field list does not state");
+          return std::nullopt;
+        }
+      }
     }
     TypeDefinition definition;
     definition.id = TypeId(index);
@@ -1122,6 +1148,36 @@ class PdbMapper {
     definition.provenance = TypeProvenance::Pdb;
     definition.name = type.name;
     definition.size = type.size;
+    for (const PdbBase& base : type.bases) {
+      if (base.virtual_base) {
+        unmapped(index, "it has a virtual base class, whose offset is not fixed");
+        return std::nullopt;
+      }
+      const auto base_type = map(base.type, depth + 1);
+      if (!base_type) {
+        unmapped(index, "a base class is not mapped");
+        return std::nullopt;
+      }
+      TypeField field;
+      field.name = name_of(base.type);
+      field.offset = base.offset;
+      field.type = base_type.value();
+      definition.fields.push_back(std::move(field));
+    }
+    for (const PdbVfTable& vftable : type.vftables) {
+      const auto pointer = map(vftable.type, depth + 1);
+      if (!pointer) {
+        unmapped(index, "its virtual function table pointer is not mapped");
+        return std::nullopt;
+      }
+      TypeField field;
+      field.name = "__vftable";
+      // LF_VFUNCTAB does not state the vfptr's offset: the vfptr a class introduces is at its
+      // address point (offset 0). LF_VFUNCOFF states it.
+      field.offset = vftable.offset;
+      field.type = pointer.value();
+      definition.fields.push_back(std::move(field));
+    }
     for (const PdbMember& member : type.members) {
       const auto member_type = map(member.type, depth + 1);
       if (!member_type) {
@@ -1134,14 +1190,22 @@ class PdbMapper {
       field.type = member_type.value();
       definition.fields.push_back(std::move(field));
     }
+    // Bases, vfptrs and members come from different parts of the field list: lay them out in
+    // address order, as a reader of the layout expects.
+    std::stable_sort(
+        definition.fields.begin(), definition.fields.end(),
+        [](const TypeField& left, const TypeField& right) { return left.offset < right.offset; });
     table_.put(std::move(definition));
     return TypeId(index);
   }
 
   std::optional<TypeId> map_derived(const PdbDerived& derived, int depth) {
     if (derived.kind == "pointer" || derived.kind == "reference") {
-      // A C++ reference is laid out as a pointer, so it is kept as one.
-      const auto target = map(derived.referent, depth + 1);
+      // A C++ reference is laid out as a pointer, so it is kept as one. A vftable pointer is
+      // opaque: its slots are function pointers, so it maps as void *.
+      const std::optional<TypeId> target = vtshapes_.count(resolve(derived.referent)) != 0
+                                               ? std::optional<TypeId>(TypeId{})
+                                               : map(derived.referent, depth + 1);
       if (!target || derived.size == 0) {
         unmapped(derived.index, "its target is not mapped");
         return std::nullopt;
@@ -1201,6 +1265,39 @@ class PdbMapper {
       table_.put(std::move(definition));
       return TypeId(derived.index);
     }
+    if (derived.kind == "member function") {
+      const auto returns = map(derived.referent, depth + 1);
+      if (!returns) {
+        unmapped(derived.index, "its return type is not mapped");
+        return std::nullopt;
+      }
+      TypeDefinition definition;
+      definition.id = TypeId(derived.index);
+      definition.kind = TypeKind::Function;
+      definition.provenance = TypeProvenance::Pdb;
+      const auto name = method_names_.find(derived.index);
+      if (name != method_names_.end()) {
+        definition.name = name->second;
+      }
+      definition.target = returns.value();
+      std::vector<std::uint32_t> parameters;
+      if (derived.this_type != 0) {
+        parameters.push_back(derived.this_type);  // the implicit object argument
+      }
+      parameters.insert(parameters.end(), derived.arguments.begin(), derived.arguments.end());
+      for (const std::uint32_t parameter : parameters) {
+        const auto parameter_type = map(parameter, depth + 1);
+        if (!parameter_type) {
+          unmapped(derived.index, "a parameter type is not mapped");
+          return std::nullopt;
+        }
+        TypeField field;
+        field.type = parameter_type.value();
+        definition.fields.push_back(std::move(field));
+      }
+      table_.put(std::move(definition));
+      return TypeId(derived.index);
+    }
     unmapped(derived.index, "a pointer to a member is not mapped");
     return std::nullopt;
   }
@@ -1211,6 +1308,8 @@ class PdbMapper {
   std::map<std::uint32_t, const PdbType*> records_;
   std::map<std::uint32_t, const PdbDerived*> derived_;
   std::map<std::uint32_t, std::uint32_t> forward_to_complete_;
+  std::set<std::uint32_t> vtshapes_;
+  std::map<std::uint32_t, std::string> method_names_;
   std::map<std::uint32_t, std::optional<TypeId>> memo_;
   std::set<std::uint32_t> in_progress_;
 };

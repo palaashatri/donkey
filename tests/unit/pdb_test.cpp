@@ -36,6 +36,42 @@ const donkey::PdbFunction* function_named(const donkey::PdbInfo& info, const std
   return nullptr;
 }
 
+const donkey::PdbType* complete_type_named(const donkey::PdbInfo& info, const std::string& name) {
+  for (const donkey::PdbType& type : info.types) {
+    if (!type.forward && type.name == name) {
+      return &type;
+    }
+  }
+  return nullptr;
+}
+
+const donkey::PdbMethod* method_named(const donkey::PdbType& type, const std::string& name) {
+  for (const donkey::PdbMethod& method : type.methods) {
+    if (method.name == name) {
+      return &method;
+    }
+  }
+  return nullptr;
+}
+
+const donkey::PdbVtShape* vtshape_at(const donkey::PdbInfo& info, std::uint32_t index) {
+  for (const donkey::PdbVtShape& shape : info.vtshapes) {
+    if (shape.index == index) {
+      return &shape;
+    }
+  }
+  return nullptr;
+}
+
+const donkey::TypeField* field_named(const donkey::TypeDefinition& type, const std::string& name) {
+  for (const donkey::TypeField& field : type.fields) {
+    if (field.name == name) {
+      return &field;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 // The oracle is `llvm-pdbutil dump` on the same PDB (tests/fixtures/pdb/PROVENANCE.md): the
@@ -330,4 +366,187 @@ TEST(PdbTypes, MapsAnEnumWithItsEnumerators) {
   ASSERT_EQ(paint->fields.size(), 2U);
   EXPECT_EQ(paint->fields[0].type, donkey::TypeId(0x1005));
   EXPECT_EQ(paint->fields[1].offset, 4U);
+}
+
+// The C++ fixture (tests/fixtures/pdb/cxx): a class with a vftable, a struct deriving from it, a
+// second polymorphic struct, a struct deriving from both, a polymorphic class after a
+// non-polymorphic base, an abstract class and a class with virtual bases. The oracle is the
+// source and the MSVC x64 layout it compiles to (see the fixture's PROVENANCE.md): the sizes and
+// offsets below are its sizeof and offsetof values.
+TEST(PdbReader, ReadsCppClassesWithBasesVftablesAndMethods) {
+  const auto file = read_file(fixture("cxx/cxx.pdb"));
+  auto result = donkey::read_pdb(file);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  const donkey::PdbInfo& info = result.value();
+  EXPECT_FALSE(info.partial);
+
+  const donkey::PdbType* shape = complete_type_named(info, "Shape");
+  ASSERT_NE(shape, nullptr);
+  EXPECT_EQ(shape->kind, "class");
+  EXPECT_EQ(shape->size, 16U);
+  EXPECT_TRUE(shape->members_complete);
+  EXPECT_TRUE(shape->bases.empty());
+  ASSERT_EQ(shape->vftables.size(), 1U);
+  EXPECT_NE(shape->vtshape, 0U);
+  ASSERT_EQ(shape->members.size(), 1U);
+  EXPECT_EQ(shape->members[0].name, "sides");
+  EXPECT_EQ(shape->members[0].offset, 8U);
+  const donkey::PdbMethod* area = method_named(*shape, "area");
+  ASSERT_NE(area, nullptr);
+  EXPECT_EQ(area->vtable_offset, 0);
+  const donkey::PdbMethod* perimeter = method_named(*shape, "perimeter");
+  ASSERT_NE(perimeter, nullptr);
+  EXPECT_EQ(perimeter->vtable_offset, 8);
+  EXPECT_NE(method_named(*shape, "doubled"), nullptr);
+
+  const donkey::PdbType* square = complete_type_named(info, "Square");
+  ASSERT_NE(square, nullptr);
+  EXPECT_EQ(square->size, 24U);
+  ASSERT_EQ(square->bases.size(), 1U);
+  EXPECT_EQ(square->bases[0].offset, 0U);
+  EXPECT_FALSE(square->bases[0].virtual_base);
+  ASSERT_EQ(square->members.size(), 1U);
+  EXPECT_EQ(square->members[0].name, "edge");
+  EXPECT_EQ(square->members[0].offset, 16U);
+
+  const donkey::PdbType* colored_square = complete_type_named(info, "ColoredSquare");
+  ASSERT_NE(colored_square, nullptr);
+  EXPECT_EQ(colored_square->size, 48U);
+  ASSERT_EQ(colored_square->bases.size(), 2U);
+  EXPECT_EQ(colored_square->bases[0].offset, 0U);
+  EXPECT_EQ(colored_square->bases[1].offset, 24U);
+  ASSERT_EQ(colored_square->members.size(), 1U);
+  EXPECT_EQ(colored_square->members[0].name, "alpha");
+  EXPECT_EQ(colored_square->members[0].offset, 40U);
+
+  // The vfptr comes first, before a non-polymorphic base.
+  const donkey::PdbType* poly = complete_type_named(info, "PolyAfterPlain");
+  ASSERT_NE(poly, nullptr);
+  EXPECT_EQ(poly->size, 16U);
+  ASSERT_EQ(poly->bases.size(), 1U);
+  EXPECT_EQ(poly->bases[0].offset, 8U);
+  ASSERT_EQ(poly->vftables.size(), 1U);
+
+  const donkey::PdbType* abstract = complete_type_named(info, "Abstract");
+  ASSERT_NE(abstract, nullptr);
+  EXPECT_EQ(abstract->size, 8U);
+  const donkey::PdbMethod* pure = method_named(*abstract, "pure");
+  ASSERT_NE(pure, nullptr);
+  EXPECT_EQ((pure->attributes >> 2U) & 0x7U, 6U);  // pure introducing virtual
+  EXPECT_EQ(pure->vtable_offset, 0);
+
+  const donkey::PdbType* diamond = complete_type_named(info, "Diamond");
+  ASSERT_NE(diamond, nullptr);
+  EXPECT_EQ(diamond->size, 24U);
+  ASSERT_EQ(diamond->bases.size(), 2U);
+  EXPECT_TRUE(diamond->bases[0].virtual_base);
+  EXPECT_TRUE(diamond->bases[1].virtual_base);
+
+  const donkey::PdbVtShape* shape_shape = vtshape_at(info, shape->vtshape);
+  ASSERT_NE(shape_shape, nullptr);
+  EXPECT_EQ(shape_shape->entries, (std::vector<std::uint8_t>{5U, 5U}));  // two near32 slots
+  const donkey::PdbType* colored = complete_type_named(info, "Colored");
+  ASSERT_NE(colored, nullptr);
+  const donkey::PdbVtShape* colored_shape = vtshape_at(info, colored->vtshape);
+  ASSERT_NE(colored_shape, nullptr);
+  EXPECT_EQ(colored_shape->entries, (std::vector<std::uint8_t>{5U}));
+}
+
+// The C++ classes map with their base subobjects and vfptrs as fields, so each class's stored
+// size is the padded end of its layout and the table validates. The class with virtual bases is
+// reported and left out: its bases have no fixed offset to record.
+TEST(PdbTypes, MapsCppClassLayoutsWithTheirBases) {
+  const auto file = read_file(fixture("cxx/cxx.pdb"));
+  auto result = donkey::read_pdb(file);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  const donkey::PdbInfo& info = result.value();
+  std::vector<donkey::Diagnostic> unmapped;
+  const donkey::TypeTable table = donkey::types_from_pdb(info, &unmapped);
+  auto valid = table.validate();
+  EXPECT_TRUE(valid.has_value()) << valid.diagnostic().code << ": " << valid.diagnostic().message;
+
+  const donkey::PdbType* shape = complete_type_named(info, "Shape");
+  ASSERT_NE(shape, nullptr);
+  const donkey::TypeDefinition* shape_type = table.find(donkey::TypeId(shape->index));
+  ASSERT_NE(shape_type, nullptr);
+  EXPECT_EQ(shape_type->kind, donkey::TypeKind::Struct);
+  EXPECT_EQ(shape_type->provenance, donkey::TypeProvenance::Pdb);
+  EXPECT_EQ(shape_type->size, 16U);
+  const donkey::TypeField* vftable = field_named(*shape_type, "__vftable");
+  ASSERT_NE(vftable, nullptr);
+  EXPECT_EQ(vftable->offset, 0U);
+  const donkey::TypeDefinition* vftable_type = table.find(vftable->type);
+  ASSERT_NE(vftable_type, nullptr);
+  EXPECT_EQ(vftable_type->kind, donkey::TypeKind::Pointer);
+  EXPECT_EQ(vftable_type->target, donkey::TypeId{});
+  EXPECT_EQ(vftable_type->size, 8U);
+  const donkey::TypeField* sides = field_named(*shape_type, "sides");
+  ASSERT_NE(sides, nullptr);
+  EXPECT_EQ(sides->offset, 8U);
+
+  const donkey::PdbType* square = complete_type_named(info, "Square");
+  ASSERT_NE(square, nullptr);
+  const donkey::TypeDefinition* square_type = table.find(donkey::TypeId(square->index));
+  ASSERT_NE(square_type, nullptr);
+  EXPECT_EQ(square_type->size, 24U);
+  ASSERT_EQ(square_type->fields.size(), 2U);
+  EXPECT_EQ(square_type->fields[0].name, "Shape");
+  EXPECT_EQ(square_type->fields[0].offset, 0U);
+  EXPECT_EQ(square_type->fields[0].type, donkey::TypeId(shape->index));
+  EXPECT_EQ(square_type->fields[1].name, "edge");
+  EXPECT_EQ(square_type->fields[1].offset, 16U);
+
+  const donkey::PdbType* colored_square = complete_type_named(info, "ColoredSquare");
+  ASSERT_NE(colored_square, nullptr);
+  const donkey::TypeDefinition* colored_square_type =
+      table.find(donkey::TypeId(colored_square->index));
+  ASSERT_NE(colored_square_type, nullptr);
+  EXPECT_EQ(colored_square_type->size, 48U);
+  ASSERT_EQ(colored_square_type->fields.size(), 3U);
+  EXPECT_EQ(colored_square_type->fields[0].name, "Square");
+  EXPECT_EQ(colored_square_type->fields[0].offset, 0U);
+  EXPECT_EQ(colored_square_type->fields[1].name, "Colored");
+  EXPECT_EQ(colored_square_type->fields[1].offset, 24U);
+  EXPECT_EQ(colored_square_type->fields[2].name, "alpha");
+  EXPECT_EQ(colored_square_type->fields[2].offset, 40U);
+
+  const donkey::PdbType* poly = complete_type_named(info, "PolyAfterPlain");
+  ASSERT_NE(poly, nullptr);
+  const donkey::TypeDefinition* poly_type = table.find(donkey::TypeId(poly->index));
+  ASSERT_NE(poly_type, nullptr);
+  ASSERT_EQ(poly_type->fields.size(), 3U);
+  EXPECT_EQ(poly_type->fields[0].name, "__vftable");
+  EXPECT_EQ(poly_type->fields[0].offset, 0U);
+  EXPECT_EQ(poly_type->fields[1].name, "Plain");
+  EXPECT_EQ(poly_type->fields[1].offset, 8U);
+  EXPECT_EQ(poly_type->fields[2].name, "extra");
+  EXPECT_EQ(poly_type->fields[2].offset, 12U);
+
+  // A method maps as a function whose first field is the implicit this pointer.
+  donkey::TypeId area_id{};
+  for (const donkey::TypeDefinition& definition : table.list()) {
+    if (definition.name == "Shape::area") {
+      area_id = definition.id;
+    }
+  }
+  ASSERT_TRUE(area_id.valid());
+  const donkey::TypeDefinition* area = table.find(area_id);
+  ASSERT_NE(area, nullptr);
+  EXPECT_EQ(area->kind, donkey::TypeKind::Function);
+  EXPECT_EQ(area->provenance, donkey::TypeProvenance::Pdb);
+  ASSERT_EQ(area->fields.size(), 1U);
+  const donkey::TypeDefinition* returns = table.find(area->target);
+  ASSERT_NE(returns, nullptr);
+  EXPECT_EQ(returns->name, "int");
+
+  const donkey::PdbType* diamond = complete_type_named(info, "Diamond");
+  ASSERT_NE(diamond, nullptr);
+  EXPECT_EQ(table.find(donkey::TypeId(diamond->index)), nullptr);
+  bool virtual_base_reported = false;
+  for (const donkey::Diagnostic& diagnostic : unmapped) {
+    if (diagnostic.message.find("virtual base") != std::string::npos) {
+      virtual_base_reported = true;
+    }
+  }
+  EXPECT_TRUE(virtual_base_reported);
 }
