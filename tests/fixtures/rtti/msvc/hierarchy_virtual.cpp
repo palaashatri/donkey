@@ -30,8 +30,8 @@ extern "C" int main() {
   Left* left = &d;
   Right* right = &d;
   Base* base = &d;
-  return left->left() + right->right() + base->value() + l.left() + r.right() +
-         d.diamond_field - 10;
+  return left->left() + right->right() + base->value() + l.left() + r.right() + d.diamond_field -
+         10;
 }
 
 void* operator new(unsigned long long size) {
