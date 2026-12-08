@@ -1854,10 +1854,10 @@ void recover_stack_variables(IrFunction& function, Architecture architecture) {
     for (std::size_t index = 0; index < statements.size(); ++index) {
       const IrStatement& statement = statements[index];
       const StackDelta* delta = deltas.statement(static_cast<std::uint32_t>(block), index);
-      const std::optional<std::int64_t> frame_offset =
-          block < deltas.frame_pointer.size() && index < deltas.frame_pointer[block].size()
-              ? deltas.frame_pointer[block][index]
-              : std::nullopt;
+      std::optional<std::int64_t> frame_offset;
+      if (block < deltas.frame_pointer.size() && index < deltas.frame_pointer[block].size()) {
+        frame_offset = deltas.frame_pointer[block][index];
+      }
       for (const IrOperand* op : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
         if (op->kind != IrOperandKind::Memory || op->reg.empty() || !op->index.empty()) {
           continue;
