@@ -1291,3 +1291,39 @@ TEST(Analysis, ThunkChainsAndNamedThunks) {
   ASSERT_NE(longer, nullptr);
   EXPECT_FALSE(longer->thunk);
 }
+
+// G23-T4: the LSDA of use_hierarchy (hierarchy-aarch64-nopie) names a protected range
+// 0x400b30..0x400b50 whose two calls may unwind to 0x400b90. The CFG records a LandingPad edge
+// from each call, and the pad is a seeded function of its own so the handler is lifted.
+TEST(Cfg, LsdaCallSitesGiveLandingPadEdges) {
+  auto loaded =
+      donkey::load_binary(std::string(DONKEY_FIXTURE_DIR) + "/rtti/hierarchy-aarch64-nopie");
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto result = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  std::size_t from_call_1 = 0;
+  std::size_t from_call_2 = 0;
+  for (const donkey::CfgEdge& edge : result.value().cfg.edges) {
+    if (edge.kind != donkey::CfgEdgeKind::LandingPad) {
+      continue;
+    }
+    EXPECT_EQ(edge.to, 0x400b90U);
+    if (edge.from == 0x400b30) {
+      ++from_call_1;
+    }
+    if (edge.from == 0x400b4c) {
+      ++from_call_2;
+    }
+  }
+  EXPECT_EQ(from_call_1, 1U);
+  EXPECT_EQ(from_call_2, 1U);
+  EXPECT_STREQ(donkey::cfg_edge_kind_name(donkey::CfgEdgeKind::LandingPad), "landing_pad");
+
+  const donkey::Function* handler = function_named_at(result.value(), 0x400b90);
+  ASSERT_NE(handler, nullptr) << "the landing pad is seeded";
+  EXPECT_TRUE(handler->from_exception_handler);
+  const donkey::Function* owner = function_named_at(result.value(), 0x400a84);
+  ASSERT_NE(owner, nullptr) << "use_hierarchy";
+  ASSERT_EQ(owner->exception_ranges.size(), 1U);
+  EXPECT_EQ(owner->exception_ranges[0].landing_pad, 0x400b90U);
+}

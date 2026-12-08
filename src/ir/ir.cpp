@@ -418,6 +418,9 @@ class Renderer {
         if (!statement.virtual_call_name.empty()) {
           line += " /* vtable slot: " + statement.virtual_call_name + " */";
         }
+        if (statement.exception_handler != 0) {
+          line += " /* may throw: landing pad 0x" + hex(statement.exception_handler) + " */";
+        }
         return line;
       }
       case IrOp::Return:

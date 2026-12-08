@@ -4,6 +4,7 @@
 #include "donkey/binary/eh_frame.h"
 #include "donkey/binary/function_starts.h"
 #include "donkey/binary/init_fini.h"
+#include "donkey/binary/lsda.h"
 #include "donkey/binary/pdata.h"
 #include "donkey/binary/plt.h"
 #include "donkey/binary/unwind_info.h"
@@ -936,6 +937,13 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
   std::set<std::uint64_t> unwind_starts;
   // Address ranges the unwind tables give (G24): code inside one belongs to that function.
   std::vector<std::pair<std::uint64_t, std::uint64_t>> unwind_ranges;
+  // Itanium LSDA (G23-T4): the protected ranges of each function, keyed by its start, and the
+  // landing pads they name. The pads are seeded as functions of their own below, so handler
+  // code is disassembled and lifted; the function they belong to stays Partial.
+  std::map<std::uint64_t, std::vector<ExceptionRange>> exception_ranges;
+  std::set<std::uint64_t> landing_pads;
+  std::size_t unreadable_lsdas = 0;
+  std::string first_lsda_error;
   if (auto frames = read_eh_frame_of_image(image, file); frames) {
     for (const EhFrameFunction& frame : frames.value().functions) {
       if (executable_contains(image, frame.start)) {
@@ -943,6 +951,46 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
         unwind_starts.insert(frame.start);
       }
       unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
+      if (frame.lsda == 0) {
+        continue;
+      }
+      auto lsda = read_lsda_of_image(image, file, frame.lsda, frame.start);
+      if (!lsda) {
+        if (unreadable_lsdas == 0) {
+          first_lsda_error = lsda.diagnostic().code;
+        }
+        ++unreadable_lsdas;
+        continue;
+      }
+      std::vector<ExceptionRange>& ranges = exception_ranges[frame.start];
+      for (const LsdaCallSite& site : lsda.value().call_sites) {
+        if (site.landing_pad == 0 || !executable_contains(image, site.landing_pad)) {
+          continue;
+        }
+        const std::uint64_t end =
+            site.length > std::numeric_limits<std::uint64_t>::max() - site.start
+                ? std::numeric_limits<std::uint64_t>::max()
+                : site.start + site.length;
+        ranges.push_back(ExceptionRange{site.start, end, site.landing_pad, site.action});
+        landing_pads.insert(site.landing_pad);
+      }
+      std::sort(ranges.begin(), ranges.end(),
+                [](const ExceptionRange& a, const ExceptionRange& b) {
+                  return std::tie(a.start, a.end, a.landing_pad) <
+                         std::tie(b.start, b.end, b.landing_pad);
+                });
+      ranges.erase(std::unique(ranges.begin(), ranges.end(),
+                               [](const ExceptionRange& a, const ExceptionRange& b) {
+                                 return a.start == b.start && a.end == b.end &&
+                                        a.landing_pad == b.landing_pad;
+                               }),
+                   ranges.end());
+    }
+    if (frames.value().unreadable_lsdas > 0) {
+      unreadable_lsdas += frames.value().unreadable_lsdas;
+      if (first_lsda_error.empty()) {
+        first_lsda_error = "elf.eh_frame_lsda_encoding";
+      }
     }
     if (frames.value().malformed_records > 0 || frames.value().truncated) {
       collection.partial = true;
@@ -956,6 +1004,20 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
   } else {
     collection.partial = true;
     collection.diagnostics.push_back(frames.diagnostic());
+  }
+  if (unreadable_lsdas > 0) {
+    collection.partial = true;
+    collection.diagnostics.push_back(Diagnostic::make(
+        Status::Partial, "analysis.lsda_incomplete",
+        std::to_string(unreadable_lsdas) + " language-specific data area(s) could not be read (" +
+            first_lsda_error + "); landing pads they name may be missing",
+        std::nullopt));
+  }
+  // A landing pad is code that no ordinary branch reaches: seed it so the handler is lifted.
+  for (const std::uint64_t pad : landing_pads) {
+    if (executable_contains(image, pad)) {
+      seeds.insert(pad);
+    }
   }
   // Mach-O LC_FUNCTION_STARTS (G23-T3): the linker's list of function starts, which a stripped
   // image keeps. A table that cannot be read leaves starts out, so the result is Partial.
@@ -1081,8 +1143,12 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     seed.address = address;
     seed.from_symbol = named.count(address) != 0;
     seed.from_unwind = unwind_starts.count(address) != 0;
+    seed.from_exception_handler = landing_pads.count(address) != 0;
     seed.from_function_starts = table_starts.count(address) != 0;
     seed.from_init_fini = init_fini_starts.count(address) != 0;
+    if (const auto ranges = exception_ranges.find(address); ranges != exception_ranges.end()) {
+      seed.exception_ranges = ranges->second;
+    }
     if (const auto symbol = naming_symbol.find(address); symbol != naming_symbol.end()) {
       seed.name = symbol->second->name;
       seed.exported = symbol->second->exported;

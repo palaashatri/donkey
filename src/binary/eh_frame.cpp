@@ -165,12 +165,14 @@ class Cursor {
   bool ok_ = true;
 };
 
-/// The part of a CIE an FDE needs: how its pointers are encoded and whether it has an
-/// augmentation data block (the `z` form).
+/// The part of a CIE an FDE needs: how its pointers are encoded, whether it has an
+/// augmentation data block (the `z` form), and the LSDA encoding when it has one (`L`).
 struct Cie {
   bool valid = false;
   std::uint8_t fde_encoding = kPeAbsptr;
   bool has_augmentation_data = false;
+  bool has_lsda = false;
+  std::uint8_t lsda_encoding = kPeOmit;
 };
 
 /// Skips one encoded value (a personality pointer, say) without decoding it. Returns false for a
@@ -203,6 +205,34 @@ bool skip_encoded(Cursor& cursor, std::uint8_t encoding, unsigned pointer_size) 
       break;
   }
   return cursor.ok();
+}
+
+/// True when read_encoded can decode `encoding` with this pointer size: a known format, and an
+/// application of absolute or pc-relative. Others (indirect, datarel, textrel, funcrel, aligned)
+/// are refused, so a caller can skip them by length instead of failing its record.
+bool encoding_is_readable(std::uint8_t encoding, unsigned pointer_size) {
+  if (encoding == kPeOmit || (encoding & kPeIndirect) != 0) {
+    return false;
+  }
+  const std::uint8_t application = encoding & kPeApplication;
+  if (application != 0 && application != kPeAppPcrel) {
+    return false;
+  }
+  switch (encoding & kPeFormat) {
+    case kPeAbsptr:
+      return pointer_size == 4 || pointer_size == 8;
+    case kPeUleb128:
+    case kPeSleb128:
+    case kPeUdata2:
+    case kPeUdata4:
+    case kPeUdata8:
+    case kPeSdata2:
+    case kPeSdata4:
+    case kPeSdata8:
+      return true;
+    default:
+      return false;
+  }
 }
 
 /// One encoded pointer. `field_address` is the address of the field (section address plus its
@@ -330,7 +360,8 @@ Cie parse_cie_body(Cursor& cursor, unsigned pointer_size) {
   for (std::size_t i = 1; i < augmentation.size() && cursor.ok(); ++i) {
     switch (augmentation[i]) {
       case 'L':  // the LSDA pointer encoding of each FDE: one byte here
-        (void)cursor.u8();
+        cie.has_lsda = true;
+        cie.lsda_encoding = cursor.u8();
         break;
       case 'P': {  // the personality routine: its encoding, then the pointer
         const std::uint8_t encoding = cursor.u8();
@@ -501,6 +532,7 @@ Result<EhFrameReadResult> read_eh_frame(std::span<const std::byte> section,
       offset = end;
       continue;
     }
+    std::uint64_t lsda = 0;
     if (cie.has_augmentation_data) {
       const std::uint64_t data_length = cursor.uleb();
       if (!cursor.ok() || data_length > cursor.end() - cursor.pos()) {
@@ -508,9 +540,33 @@ Result<EhFrameReadResult> read_eh_frame(std::span<const std::byte> section,
         offset = end;
         continue;
       }
+      const std::uint64_t data_end = cursor.pos() + data_length;
+      // In an FDE's augmentation data only `L` has a field: the LSDA pointer. `P` and `R`
+      // contribute to the CIE only, and `S` and `B` carry nothing. An encoding this reader does
+      // not follow leaves the range without an LSDA (counted), rather than dropping the FDE.
+      if (cie.has_lsda && cie.lsda_encoding != kPeOmit) {
+        if (encoding_is_readable(cie.lsda_encoding, pointer_size)) {
+          const auto value =
+              read_encoded(cursor, cie.lsda_encoding, pointer_size, section_address);
+          if (!value) {
+            ++result.malformed_records;
+            offset = end;
+            continue;
+          }
+          lsda = *value;
+        } else {
+          ++result.unreadable_lsdas;
+        }
+      }
+      cursor.seek(data_end);
+      if (!cursor.ok()) {
+        ++result.malformed_records;
+        offset = end;
+        continue;
+      }
     }
     if (*pc_begin != 0 && *pc_range != 0) {
-      result.functions.push_back(EhFrameFunction{*pc_begin, *pc_range});
+      result.functions.push_back(EhFrameFunction{*pc_begin, *pc_range, lsda});
     }
     offset = end;
   }

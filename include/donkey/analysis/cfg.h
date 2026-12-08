@@ -10,6 +10,17 @@
 
 namespace donkey {
 
+/// One protected range of a function, from its Itanium LSDA (G23-T4): the calls in
+/// [start, end) may unwind to `landing_pad`, with the entry's action index. Exception handling
+/// is not modelled in the IR, so a function with one is always Partial; the range is what the
+/// CFG's LandingPad edges and the decompiler's note are made from.
+struct ExceptionRange {
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;
+  std::uint64_t landing_pad = 0;
+  std::uint64_t action = 0;
+};
+
 /// A seeded function. Extents are derived from reachable basic blocks, so they
 /// are estimates: unresolved indirect jumps, overlapping code and analysis
 /// limits make a function's true end unknowable without runtime information.
@@ -26,6 +37,9 @@ struct Function {
   bool from_symbol = false;
   /// The start is an FDE of the image's `.eh_frame` (G23-T1): the compiler's unwind table names it.
   bool from_unwind = false;
+  /// The start is a landing pad named by an Itanium LSDA call-site table (G23-T4): exception
+  /// handler code that no ordinary branch reaches.
+  bool from_exception_handler = false;
   /// The start is in the Mach-O LC_FUNCTION_STARTS table (G23-T3): the linker lists it.
   bool from_function_starts = false;
   /// The start is an ELF initialisation or termination function (G24): DT_INIT, DT_FINI, an entry
@@ -57,6 +71,11 @@ struct Function {
   /// `known-name:abort version:GLIBC_2.2.5 file:libc.so.6` or `propagated:every path calls abort`.
   bool no_return = false;
   std::string no_return_reason;
+  /// The Itanium LSDA call-site ranges of this function (G23-T4), from the LSDA its FDE names.
+  /// Each names a protected range and the landing pad its calls may unwind to. The handler code
+  /// is seeded as its own function (`from_exception_handler`); this function is Partial because
+  /// exception handling is not modelled.
+  std::vector<ExceptionRange> exception_ranges;
 };
 
 struct BasicBlock {
@@ -84,6 +103,10 @@ enum class CfgEdgeKind : std::uint8_t {
   /// A call inside a region an exception table protects may transfer to this handler funclet
   /// (G23-T5): a SEH filter or body, or a C++ catch. The target is another function.
   ExceptionHandler,
+  /// A call inside an Itanium LSDA protected range may unwind to this landing pad (G23-T4). The
+  /// edge is not ordinary control flow: the handler runs only when the call throws, and the IR
+  /// does not model exceptions, so the function stays Partial.
+  LandingPad,
 };
 
 const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept;

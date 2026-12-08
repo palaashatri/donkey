@@ -199,6 +199,7 @@ add_executable(donkey_unit_tests
   unit/binary_test.cpp
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
+  unit/lsda_test.cpp
   unit/pdata_test.cpp
   unit/xdata_test.cpp
   unit/function_starts_test.cpp
@@ -915,6 +916,17 @@ add_test(NAME cli.decompile_lea_stack_argument_caller_is_partial
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/lea_stack_argument-x86_64)
 set_tests_properties(cli.decompile_lea_stack_argument_caller_is_partial PROPERTIES
   PASS_REGULAR_EXPRESSION "// caller  \\[partial\\]\n// note: x86-64 subset[^\n]*\n// note: outgoing call arguments")
+
+# G23-T4: a function with an Itanium LSDA protected range is Partial, its note marks the range,
+# and each call in it prints the landing pad it may unwind to. The fixture is a C++ AArch64 ELF
+# build (GCC 13.3, -O0) with a destructor cleanup region in use_hierarchy.
+add_test(NAME cli.decompile_marks_the_landing_pad
+         COMMAND donkey-cli decompile
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/hierarchy-aarch64-nopie
+                 --function 0x400a84)
+set_tests_properties(cli.decompile_marks_the_landing_pad PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "// _Z13use_hierarchyi  \\[partial\\].*exception handling is not modelled: protected range 0x400b30\\.\\.0x400b50 may unwind to landing pad 0x400b90.*may throw: landing pad 0x400b90")
 
 add_test(NAME cli.project_info_rejects_non_database
          COMMAND donkey-cli project info

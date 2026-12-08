@@ -5051,6 +5051,52 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
           "no path returns: every path ends in a call that does not return, so nothing is "
           "compared");
     }
+    // Itanium LSDA (G23-T4): a call inside a protected range is marked with the landing pad it
+    // may unwind to. Exception handling is not modelled (the handler is not reached from the
+    // call in the IR), so a function with a protected range is never Complete: the owner
+    // decision on whether one can ever be is open, and this is its conservative default.
+    if (!function.exception_ranges.empty()) {
+      lifted.value().partial = true;
+      std::size_t named = 0;
+      for (const ExceptionRange& range : function.exception_ranges) {
+        if (named == 4) {
+          break;
+        }
+        char text[192];
+        std::snprintf(text, sizeof(text),
+                      "exception handling is not modelled: protected range "
+                      "0x%llx..0x%llx may unwind to landing pad 0x%llx",
+                      static_cast<unsigned long long>(range.start),
+                      static_cast<unsigned long long>(range.end),
+                      static_cast<unsigned long long>(range.landing_pad));
+        lifted.value().notes.push_back(text);
+        ++named;
+      }
+      if (function.exception_ranges.size() > named) {
+        lifted.value().notes.push_back(
+            std::to_string(function.exception_ranges.size() - named) +
+            " more protected range(s) not listed");
+      }
+      for (IrBlock& block : lifted.value().blocks) {
+        for (IrStatement& statement : block.statements) {
+          if (statement.op != IrOp::Call) {
+            continue;
+          }
+          for (const ExceptionRange& range : function.exception_ranges) {
+            if (statement.source_address >= range.start &&
+                statement.source_address < range.end) {
+              statement.exception_handler = range.landing_pad;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (function.from_exception_handler) {
+      lifted.value().partial = true;
+      lifted.value().notes.push_back(
+          "entered as an exception landing pad; exception handling is not modelled");
+    }
     name_call_targets(analysis, function, lifted.value());
     if (options.rtti && (image.architecture == Architecture::X86_64 ||
                          image.architecture == Architecture::AArch64)) {

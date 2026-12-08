@@ -312,3 +312,93 @@ TEST(EhFrame, FixtureFdesMatchReadelf) {
   }
   EXPECT_EQ(result.value().malformed_records, 0U);
 }
+
+namespace {
+
+/// A 32-bit CIE with augmentation "zLR", whose LSDA encoding is `lsda_encoding` and whose FDE
+/// encoding is pcrel sdata4 (0x1b); 19 bytes.
+std::vector<std::byte> cie_record_with_lsda(std::uint8_t lsda_encoding) {
+  std::vector<std::byte> out;
+  append_u32(out, 0);
+  for (const unsigned value : {0x00U, 0x00U, 0x00U, 0x00U,  // CIE id
+                               0x01U,                       // version
+                               0x7AU, 0x4CU, 0x52U, 0x00U,   // augmentation "zLR"
+                               0x01U,                       // code alignment (uleb)
+                               0x78U,                       // data alignment (sleb -8)
+                               0x10U,                       // return register
+                               0x02U,                       // augmentation data length
+                               static_cast<unsigned>(lsda_encoding), 0x1BU}) {
+    out.push_back(static_cast<std::byte>(value & 0xFFU));
+  }
+  const auto length = static_cast<std::uint32_t>(out.size() - 4);
+  for (std::size_t i = 0; i < 4; ++i) {
+    out[i] = static_cast<std::byte>((length >> (8 * i)) & 0xFFU);
+  }
+  return out;
+}
+
+/// An FDE after an FDE-less CIE of `cie_size` bytes: pc_begin and pc_range pcrel sdata4, then one
+/// 4-byte LSDA pointer, pcrel sdata4.
+std::vector<std::byte> fde_record_with_lsda(std::size_t cie_size, std::uint32_t pc_begin,
+                                            std::uint32_t pc_range, std::uint32_t lsda) {
+  std::vector<std::byte> out;
+  append_u32(out, 4 + 4 + 4 + 1 + 4);
+  append_u32(out, static_cast<std::uint32_t>(cie_size + 4));  // distance back to the CIE
+  const auto start_field = static_cast<std::uint32_t>(kBase + cie_size + 8);
+  append_u32(out, pc_begin - start_field);
+  append_u32(out, pc_range);  // the range uses the encoding's format only
+  out.push_back(std::byte{4});  // augmentation data length
+  const auto lsda_field =
+      static_cast<std::uint32_t>(kBase + cie_size + 4 + 4 + 4 + 4 + 1);
+  append_u32(out, lsda - lsda_field);
+  return out;
+}
+
+}  // namespace
+
+TEST(EhFrame, ReadsTheLsdaPointerOfAnFde) {
+  const auto cie = cie_record_with_lsda(0x1B);
+  const auto section = concat({cie, fde_record_with_lsda(cie.size(), 0x401000, 0x20, 0x401324)});
+  auto result = donkey::read_eh_frame(section, kBase, 8, Endian::Little);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  ASSERT_EQ(result.value().functions.size(), 1U);
+  EXPECT_EQ(result.value().functions[0].start, 0x401000U);
+  EXPECT_EQ(result.value().functions[0].size, 0x20U);
+  EXPECT_EQ(result.value().functions[0].lsda, 0x401324U);
+  EXPECT_EQ(result.value().malformed_records, 0U);
+}
+
+TEST(EhFrame, AnLsdaEncodingTheReaderCannotFollowKeepsTheRangeAndIsCounted) {
+  // L = datarel|sdata4 (0x3b): the LSDA pointer needs the data base, which this reader does not
+  // have. The FDE's range is still read (the augmentation length skips the pointer), and the
+  // skipped LSDA is counted.
+  const auto cie = cie_record_with_lsda(0x3B);
+  const auto section = concat({cie, fde_record_with_lsda(cie.size(), 0x401000, 0x20, 0x401324)});
+  auto result = donkey::read_eh_frame(section, kBase, 8, Endian::Little);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  ASSERT_EQ(result.value().functions.size(), 1U);
+  EXPECT_EQ(result.value().functions[0].start, 0x401000U);
+  EXPECT_EQ(result.value().functions[0].lsda, 0U);
+  EXPECT_EQ(result.value().unreadable_lsdas, 1U);
+  EXPECT_EQ(result.value().malformed_records, 0U);
+}
+
+TEST(EhFrame, FixtureFdeLsdaMatchesTheExceptTable) {
+  // hierarchy-aarch64-nopie: use_hierarchy at 0x400a84 is the one FDE with "zPLR" data, and its
+  // LSDA pointer is 0x401324, the start of .gcc_except_table (readelf --debug-dump=frames prints
+  // the raw pcrel sdata4 value 0x3b from the field at 0x4012e9).
+  const std::string path = std::string(DONKEY_FIXTURE_DIR) + "/rtti/hierarchy-aarch64-nopie";
+  auto loaded = donkey::load_binary(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto result = donkey::read_eh_frame_of_image(loaded.value().image, loaded.value().data.span());
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  int with_lsda = 0;
+  for (const donkey::EhFrameFunction& frame : result.value().functions) {
+    if (frame.lsda != 0) {
+      ++with_lsda;
+      EXPECT_EQ(frame.start, 0x400a84U);
+      EXPECT_EQ(frame.lsda, 0x401324U);
+    }
+  }
+  EXPECT_EQ(with_lsda, 1);
+}
