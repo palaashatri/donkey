@@ -1363,13 +1363,13 @@ TEST(ElfLoadScope, ReadsTheCacheFormatAndRefusesBrokenOnes) {
   const std::vector<std::byte> cut(bytes.begin(), bytes.begin() + 60);
   EXPECT_FALSE(donkey::read_loader_cache(cut).has_value());
   std::vector<std::byte> outside = bytes;
-  outside[48 + 4] = std::byte{0xFF};
-  outside[48 + 5] = std::byte{0xFF};
+  outside.at(48 + 4) = std::byte{0xFF};
+  outside.at(48 + 5) = std::byte{0xFF};
   EXPECT_FALSE(donkey::read_loader_cache(outside).has_value());
   // Another format, and a big-endian cache.
   EXPECT_FALSE(donkey::read_loader_cache(std::vector<std::byte>(64, std::byte{0})).has_value());
   std::vector<std::byte> big = bytes;
-  big[28] = std::byte{3};
+  big.at(28) = std::byte{3};
   EXPECT_FALSE(donkey::read_loader_cache(big).has_value());
 }
 

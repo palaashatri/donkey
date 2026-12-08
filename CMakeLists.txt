@@ -168,6 +168,7 @@ add_library(donkey_ir STATIC
   src/ir/structure.cpp
   src/ir/structure_check.cpp
   src/ir/structure_goto.cpp
+  src/ir/stack_delta.cpp
 )
 add_library(donkey::ir ALIAS donkey_ir)
 target_include_directories(donkey_ir

@@ -4,10 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "donkey/ir/stack_delta.h"
+#include "registers.h"
 
 namespace donkey {
 namespace {
@@ -71,7 +75,7 @@ bool names_a_call(const IrFunction& function, const std::string& name) {
 }  // namespace
 
 Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& debug,
-                                     const DebugInfo& info) {
+                                     const DebugInfo& info, Architecture architecture) {
   // The frame slots that can be named: one scalar slot per CFA offset, with an identifier
   // name. An offset held by two slots, or by a slot that is not a scalar, names nothing.
   struct Slot {
@@ -94,41 +98,46 @@ Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& 
     entry.width = width;
   }
 
-  // Pass 1: the stack pointer must move only by constants, and the frame must balance. Then
-  // the offset of an access from the CFA is -8 + delta + displacement, where delta is the
-  // stack pointer's movement from the entry value (the entry value is CFA - 8). Anything
-  // else leaves the offsets unknown, so the function is left unnamed.
-  std::int64_t delta = 0;
-  for (const IrBlock& block : function.blocks) {
-    for (const IrStatement& statement : block.statements) {
-      if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg != "rsp") {
+  // The stack pointer's and frame pointer's offsets at every statement (G24-T6). A slot's CFA
+  // offset is its distance from the CFA, which is the entry stack pointer plus the return
+  // address the call pushed (none on AArch64). Unlike a linear scan over the statements, the
+  // dataflow follows each path, so a branch that changes the stack pointer on one side only is
+  // unknown at the join instead of being added to everything after it.
+  const StackDeltas deltas = stack_deltas(function, architecture);
+  const auto cfa_base = -static_cast<std::int64_t>(deltas.return_address_size);
+  const std::string stack_family = architecture == Architecture::AArch64 ? "sp" : "rsp";
+  const std::string frame_family = architecture == Architecture::AArch64 ? "x29" : "rbp";
+
+  bool named = false;
+  for (std::size_t block = 0; block < function.blocks.size(); ++block) {
+    IrBlock& body = function.blocks[block];
+    for (std::size_t index = 0; index < body.statements.size(); ++index) {
+      IrStatement& statement = body.statements[index];
+      const StackDelta* delta =
+          deltas.statement(static_cast<std::uint32_t>(block), index);
+      if (delta == nullptr) {
         continue;
       }
-      if ((statement.op != IrOp::Add && statement.op != IrOp::Sub) ||
-          statement.a.kind != IrOperandKind::Register || statement.a.reg != "rsp" ||
-          statement.b.kind != IrOperandKind::Constant) {
-        return false;
-      }
-      const auto amount = static_cast<std::int64_t>(statement.b.constant);
-      delta += statement.op == IrOp::Add ? amount : -amount;
-    }
-  }
-  if (delta != 0) {
-    return false;
-  }
-
-  // Pass 2: name each rsp-based access whose CFA offset is a usable slot of its width.
-  bool named = false;
-  delta = 0;
-  for (IrBlock& block : function.blocks) {
-    for (IrStatement& statement : block.statements) {
       for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-        if (operand->kind != IrOperandKind::Memory || operand->reg != "rsp" ||
+        if (operand->kind != IrOperandKind::Memory || operand->reg.empty() ||
             !operand->index.empty()) {
           continue;
         }
+        const std::string family = internal::register_family(operand->reg);
+        std::optional<std::int64_t> base;
+        if (family == stack_family) {
+          base = delta->before;
+        } else if (family == frame_family && block < deltas.frame_pointer.size() &&
+                   index < deltas.frame_pointer[block].size()) {
+          base = deltas.frame_pointer[block][index];
+        } else {
+          continue;
+        }
+        if (!base.has_value()) {
+          continue;
+        }
         const auto displacement = static_cast<std::int64_t>(operand->constant);
-        const std::int64_t cfa_offset = -8 + delta + displacement;
+        const std::int64_t cfa_offset = cfa_base + *base + displacement;
         const auto found = slots.find(cfa_offset);
         if (found == slots.end() || !found->second.usable || occurrences[cfa_offset] != 1 ||
             found->second.width != operand->width) {
@@ -136,10 +145,6 @@ Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& 
         }
         operand->name = found->second.name;
         named = true;
-      }
-      if (statement.dest.kind == IrOperandKind::Register && statement.dest.reg == "rsp") {
-        const auto amount = static_cast<std::int64_t>(statement.b.constant);
-        delta += statement.op == IrOp::Add ? amount : -amount;
       }
     }
   }

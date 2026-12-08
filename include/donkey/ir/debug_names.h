@@ -23,11 +23,14 @@ namespace donkey {
                                                        const DebugInfo& info);
 
 /// Names the memory operands that are frame slots of `function` after the parameters and
-/// locals of `debug` (G04-T4). The stack pointer's movement is tracked from the entry: the
-/// slot of an access at `rsp + k` is the one whose CFA offset is `-8 + delta + k`. A
-/// function whose stack pointer moves in any other way, or whose frame does not balance, is
-/// left unnamed. Only the operands' display names change. Returns whether any name was set.
+/// locals of `debug` (G04-T4). A per-statement stack-pointer dataflow (G24-T6) gives the
+/// offset of each access from the entry stack pointer, for both `rsp`- and `rbp`-based
+/// accesses; the slot of an access is the one whose CFA offset is the negative return
+/// address size plus that offset plus the displacement (0 on AArch64, which pushes no
+/// return address). An access whose offset is unknown is left unnamed. Only the operands'
+/// display names change. Returns whether any name was set.
 [[nodiscard]] Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& debug,
-                                                   const DebugInfo& info);
+                                                   const DebugInfo& info,
+                                                   Architecture architecture);
 
 }  // namespace donkey

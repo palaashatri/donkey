@@ -344,8 +344,13 @@ struct IrFunction {
 /// is unchanged.
 void recover_pointer_structs(IrFunction& function);
 
-/// Recover local variables and stack arguments from stack frame memory accesses.
-void recover_stack_variables(IrFunction& function);
+/// Recover local variables and stack arguments from stack frame memory accesses. The stack
+/// pointer and frame pointer offsets at each statement (G24-T6, stack_delta.h) map an access
+/// through either register to its slot, so an access is named by where it is in the frame, not
+/// by the stack pointer's value at that point: `[rbp - 0x18]` and `[rsp + 8]` after a 0x20-byte
+/// frame are the same slot and get the same name. Accesses whose offset is unknown keep the
+/// stack pointer's literal displacement in their name.
+void recover_stack_variables(IrFunction& function, Architecture architecture);
 
 struct PassOptions {
   /// Chooses the ABI for signature inference.
