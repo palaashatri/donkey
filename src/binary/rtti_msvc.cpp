@@ -1,6 +1,9 @@
-// MSVC C++ RTTI for x64 PE images (G10-T3): the complete object locators, type descriptors and
-// class hierarchy descriptors that the MSVC ABI emits next to each vtable. The reader works on the
-// file bytes: nothing is run, and every pointer is checked against the image before it is followed.
+// MSVC C++ RTTI for x86 and x64 PE images (G10-T3): the complete object locators, type descriptors
+// and class hierarchy descriptors that the MSVC ABI emits next to each vtable. The reader works on
+// the file bytes: nothing is run, and every pointer is checked against the image before it is
+// followed. The layouts below are for x64; on x86 every pointer-sized field is 4 bytes (the
+// complete object locator's signature is 0 instead of 1, and a type descriptor's name follows
+// two 4-byte fields instead of two 8-byte ones).
 //
 // Layout (x64, all RVAs are 32-bit offsets from the image base):
 //   COL (complete object locator), 24 bytes: signature (1 on x64), offset of this vtable in the
@@ -18,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -28,11 +32,10 @@ namespace donkey {
 namespace {
 
 constexpr std::uint64_t kColSize = 24;
-constexpr std::uint64_t kTypeDescriptorName = 16;
 // A class hierarchy descriptor is 16 bytes and a base class descriptor 24. Neither size is needed
 // as a constant: every field is read through u32_at, which checks its own bounds.
-constexpr std::uint64_t kPointerSize = 8;
 constexpr std::uint32_t kColSignatureX64 = 1;
+constexpr std::uint32_t kColSignatureX86 = 0;
 constexpr std::size_t kMaxNameLength = 512;
 constexpr std::uint64_t kMaxBaseClasses = 256;
 
@@ -93,15 +96,24 @@ struct ColRecord {
 
 Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::byte> data,
                                 const RttiOptions& options) {
-  if (image.format != BinaryFormat::Pe || !image.is_64_bit() ||
-      image.architecture != Architecture::X86_64) {
+  const bool pe64 = image.is_64_bit() && image.architecture == Architecture::X86_64;
+  const bool pe32 = !image.is_64_bit() && image.architecture == Architecture::X86;
+  if (image.format != BinaryFormat::Pe || !(pe64 || pe32)) {
     return make_error<RttiInfo>(Status::Unsupported, "rtti.unsupported_image",
-                                "MSVC RTTI is read from x64 PE images");
+                                "MSVC RTTI is read from 32- and 64-bit x86 PE images");
   }
+  const std::uint8_t pointer_size = pe64 ? 8 : 4;
+  const std::uint32_t col_signature = pe64 ? kColSignatureX64 : kColSignatureX86;
+  const std::uint64_t type_descriptor_name = 2ULL * pointer_size;
   RttiInfo info;
+  info.pointer_size = pointer_size;
   const ByteReader reader(data);
   const std::uint64_t base = image.image_base;
   const auto rva_to_va = [base](std::uint32_t rva) { return base + rva; };
+  // A pointer field of the RTTI structures: an RVA on x64, an absolute address on x86.
+  const auto field_va = [&](std::uint32_t value) -> std::uint64_t {
+    return pe64 ? rva_to_va(value) : value;
+  };
 
   const auto u32_at = [&](std::uint64_t address) -> std::optional<std::uint32_t> {
     const auto offset = image.va_to_file_offset(address);
@@ -119,24 +131,38 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     const auto value = reader.u64(offset.value(), Endian::Little);
     return value ? std::optional<std::uint64_t>(value.value()) : std::nullopt;
   };
+  // A pointer-sized field: 8 bytes on x64, 4 on x86 (zero-extended).
+  const auto pointer_at = [&](std::uint64_t address) -> std::optional<std::uint64_t> {
+    if (pointer_size == 8) {
+      return u64_at(address);
+    }
+    const auto value = u32_at(address);
+    return value ? std::optional<std::uint64_t>(value.value()) : std::nullopt;
+  };
 
-  // 1. Every complete object locator in a read-only or data section. A candidate must carry the x64
-  //    signature and name itself by its own RVA (pSelf), which a random dword almost never does.
+  // 1. Every complete object locator in a read-only or data section. A candidate must carry the
+  //    image's signature (1 on x64, 0 on x86); on x64 it must also name itself by its own RVA
+  //    (pSelf), which a random dword almost never does. The x86 locator has no pSelf (it is 20
+  //    bytes), so both are checked against what they name: a decorated type descriptor and a
+  //    hierarchy whose first entry is that same descriptor.
+  const std::uint64_t col_size = pe64 ? kColSize : 20;
   std::vector<ColRecord> cols;
   for (const Section& section : image.sections) {
     if (!section.readable || section.executable || !section.has_file_data || section.compressed) {
       continue;
     }
-    const std::uint64_t end = section.file_size >= kColSize ? section.file_size - kColSize : 0;
+    const std::uint64_t end = section.file_size >= col_size ? section.file_size - col_size : 0;
     for (std::uint64_t at = 0; at <= end; at += 4) {
       const std::uint64_t address = section.address + at;
       const auto signature = u32_at(address);
-      if (!signature || signature.value() != kColSignatureX64) {
+      if (!signature || signature.value() != col_signature) {
         continue;
       }
-      const auto self = u32_at(address + 20);
-      if (!self || rva_to_va(self.value()) != address) {
-        continue;
+      if (pe64) {
+        const auto self = u32_at(address + 20);
+        if (!self || rva_to_va(self.value()) != address) {
+          continue;
+        }
       }
       const auto type_rva = u32_at(address + 12);
       const auto hierarchy_rva = u32_at(address + 16);
@@ -144,11 +170,35 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
       if (!type_rva || !hierarchy_rva || !offset) {
         continue;
       }
+      const auto name_offset =
+          image.va_to_file_offset(field_va(type_rva.value()) + type_descriptor_name);
+      std::optional<std::string_view> name_text;
+      if (name_offset) {
+        const auto text = reader.c_string(name_offset.value(), kMaxNameLength);
+        if (text) {
+          name_text = text.value();
+        }
+      }
+      if (!name_text || name_text->rfind(".?", 0) != 0) {
+        continue;
+      }
+      const std::uint64_t hierarchy = field_va(hierarchy_rva.value());
+      const auto count = u32_at(hierarchy + 8);
+      const auto array_rva = u32_at(hierarchy + 12);
+      if (!count || count.value() == 0 || count.value() > kMaxBaseClasses || !array_rva) {
+        continue;
+      }
+      const auto first_bcd_rva = u32_at(field_va(array_rva.value()));
+      const auto first_type_rva =
+          first_bcd_rva ? u32_at(field_va(first_bcd_rva.value())) : std::nullopt;
+      if (!first_type_rva || first_type_rva.value() != type_rva.value()) {
+        continue;
+      }
       ColRecord record;
       record.address = address;
       record.offset = offset.value();
-      record.type_descriptor = rva_to_va(type_rva.value());
-      record.hierarchy = rva_to_va(hierarchy_rva.value());
+      record.type_descriptor = field_va(type_rva.value());
+      record.hierarchy = hierarchy;
       cols.push_back(record);
       if (cols.size() > options.max_classes * 8) {
         note(info, Status::Partial, "rtti.class_limit",
@@ -158,9 +208,8 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     }
   }
 
-  // 2. The vtables: every 8-byte place whose value is a locator's address is the slot -1 of a
-  // vtable,
-  //    which starts one pointer later.
+  // 2. The vtables: every pointer-sized place whose value is a locator's address is the slot -1
+  //    of a vtable, which starts one pointer later.
   std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> vtables_of;  // COL -> vftable VAs
   {
     std::unordered_map<std::uint64_t, bool> is_col;
@@ -171,11 +220,11 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
       if (!section.readable || section.executable || !section.has_file_data || section.compressed) {
         continue;
       }
-      for (std::uint64_t at = 0; at + kPointerSize <= section.file_size; at += kPointerSize) {
+      for (std::uint64_t at = 0; at + pointer_size <= section.file_size; at += pointer_size) {
         const std::uint64_t place = section.address + at;
-        const auto value = u64_at(place);
+        const auto value = pointer_at(place);
         if (value && is_col.count(value.value()) != 0) {
-          vtables_of[value.value()].push_back(place + kPointerSize);
+          vtables_of[value.value()].push_back(place + pointer_size);
         }
       }
     }
@@ -196,7 +245,7 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
       break;
     }
     const auto name_text = [&]() -> std::optional<std::string> {
-      const auto offset = image.va_to_file_offset(type_descriptor + kTypeDescriptorName);
+      const auto offset = image.va_to_file_offset(type_descriptor + type_descriptor_name);
       if (!offset) {
         return std::nullopt;
       }
@@ -229,23 +278,28 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     struct Entry {
       std::uint64_t type = 0;
       std::uint32_t contained = 0;
+      /// A virtual base: its offset comes from the virtual base table (pdisp is not -1), so it
+      /// is shared by every path to it and is not a base at a fixed offset.
+      bool is_virtual = false;
     };
     std::vector<Entry> entries;
     bool readable = true;
     for (std::uint32_t i = 0; i < count.value() && readable; ++i) {
-      const auto bcd_rva = u32_at(rva_to_va(array_rva.value()) + 4ULL * i);
+      const auto bcd_rva = u32_at(field_va(array_rva.value()) + 4ULL * i);
       if (!bcd_rva) {
         readable = false;
         break;
       }
-      const std::uint64_t bcd = rva_to_va(bcd_rva.value());
+      const std::uint64_t bcd = field_va(bcd_rva.value());
       const auto type_rva = u32_at(bcd);
       const auto contained = u32_at(bcd + 4);
-      if (!type_rva || !contained) {
+      const auto pdisp = u32_at(bcd + 12);
+      if (!type_rva || !contained || !pdisp) {
         readable = false;
         break;
       }
-      entries.push_back(Entry{rva_to_va(type_rva.value()), contained.value()});
+      entries.push_back(
+          Entry{field_va(type_rva.value()), contained.value(), pdisp.value() != 0xffffffffU});
     }
     if (!readable || entries.empty() || entries.front().type != type_descriptor) {
       note(info, Status::Partial, "rtti.base_unresolved",
@@ -258,11 +312,23 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     cls.name = name.value();
     cls.typeinfo_address = type_descriptor;
     for (std::size_t j = 1; j < entries.size();) {
-      cls.bases.push_back(entries[j].type);
+      if (!entries[j].is_virtual) {
+        cls.bases.push_back(entries[j].type);
+      }
       j += 1 + entries[j].contained;
     }
-    cls.kind = cls.bases.empty() ? RttiKind::Class
-                                 : (cls.bases.size() == 1 ? RttiKind::Single : RttiKind::Multiple);
+    // A virtual base is listed inside each base that contains it, so it is collected from the
+    // whole array, once per type, in order.
+    for (const Entry& entry : entries) {
+      if (entry.is_virtual && std::find(cls.virtual_bases.begin(), cls.virtual_bases.end(),
+                                        entry.type) == cls.virtual_bases.end()) {
+        cls.virtual_bases.push_back(entry.type);
+      }
+    }
+    cls.kind = cls.bases.empty() && cls.virtual_bases.empty()
+                   ? RttiKind::Class
+                   : (cls.bases.size() == 1 && cls.virtual_bases.empty() ? RttiKind::Single
+                                                                         : RttiKind::Multiple);
 
     // Vtable groups: one per locator, the primary (offset 0) first, slots read while they point at
     // code.
@@ -281,9 +347,10 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
         cls.vtable_address = vftable;
       }
       RttiVtableGroup vtable_group;
+      vtable_group.address = vftable;
       vtable_group.offset_to_top = -static_cast<std::int64_t>(col->offset);
       for (std::uint64_t slot = 0; slot < options.max_slots; ++slot) {
-        const auto value = u64_at(vftable + slot * kPointerSize);
+        const auto value = pointer_at(vftable + slot * pointer_size);
         if (!value || value.value() == 0) {
           break;
         }
@@ -319,7 +386,7 @@ Result<RttiInfo> read_rtti(const BinaryImage& image, std::span<const std::byte> 
   }
   return make_error<RttiInfo>(
       Status::Unsupported, "rtti.unsupported_image",
-      "C++ RTTI is read from ELF images (Itanium) and x64 PE images (MSVC)");
+      "C++ RTTI is read from ELF images (Itanium) and x86/x64 PE images (MSVC)");
 }
 
 }  // namespace donkey

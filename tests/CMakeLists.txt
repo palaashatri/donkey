@@ -156,6 +156,7 @@ add_executable(donkey_unit_tests
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
   unit/rtti_msvc_test.cpp
+  unit/vtable_calls_test.cpp
   unit/link_test.cpp
   unit/link_calls_test.cpp
   unit/import_names_test.cpp
@@ -696,6 +697,15 @@ add_test(NAME cli.decompile_elf_i386
 set_tests_properties(cli.decompile_elf_i386 PROPERTIES
   PASS_REGULAR_EXPRESSION
     "\"name\": \"_start\".*\"status\": \"Partial\".*u32 _start\\(void\\).*esp = esp - 0x4")
+
+# G10-T3: a virtual call through a proven vtable slot is named, and stays indirect: the shape
+# pointer of use_hierarchy() is either a Square or a Cube, so both area() slots are possible.
+add_test(NAME cli.decompile_names_vtable_calls
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/hierarchy-aarch64-nopie
+                 --function 0x400a84)
+set_tests_properties(cli.decompile_names_vtable_calls PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\\(\\(void \\(\\*\\)\\(void\\)\\)x1\\(\\)\\); /\\* vtable slot: Cube::area\\(\\) const \\| Square::area\\(\\) const \\*/")
 
 # G-audit Goal 2: a whole-binary decompile states its cap. tiny-elf-x86_64 has two functions.
 add_test(NAME cli.decompile_truncation_json

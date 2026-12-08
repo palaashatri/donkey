@@ -112,6 +112,78 @@ TEST(RttiMsvc, TheVtableOfSquareIsWhereItsLocatorIsReferenced) {
   EXPECT_EQ(square->vtable_address, loaded.value().image.image_base + 0x2008);
 }
 
+TEST(RttiMsvc, ReadsTheClassesOfAnX86PeImage) {
+  auto loaded = donkey::load_binary(fixture("rtti/msvc/hierarchy_x86.exe"));
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().code;
+  auto info = donkey::read_msvc_rtti(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(info.has_value()) << info.diagnostic().code;
+  EXPECT_FALSE(info.value().partial);
+  EXPECT_EQ(info.value().pointer_size, 4U);
+  ASSERT_EQ(info.value().classes.size(), 5U);
+  for (const char* name : {"Shape", "Square", "Tagged", "Named", "Cube"}) {
+    EXPECT_NE(named_class(info.value(), name), nullptr) << name;
+  }
+  const donkey::RttiClass* shape = named_class(info.value(), "Shape");
+  const donkey::RttiClass* square = named_class(info.value(), "Square");
+  const donkey::RttiClass* tagged = named_class(info.value(), "Tagged");
+  ASSERT_NE(shape, nullptr);
+  ASSERT_NE(square, nullptr);
+  ASSERT_NE(tagged, nullptr);
+  ASSERT_EQ(square->bases.size(), 1U);
+  EXPECT_EQ(square->bases[0], shape->typeinfo_address);
+  EXPECT_EQ(tagged->groups.size(), 2U);  // the primary, then the Named subobject
+  // The slot lookup strides by the image's pointer size.
+  ASSERT_FALSE(square->groups.empty());
+  ASSERT_FALSE(square->groups[0].slots.empty());
+  const auto match =
+      donkey::find_rtti_slot(info.value(), square->groups[0].address + info.value().pointer_size);
+  ASSERT_TRUE(match.has_value());
+  EXPECT_EQ(match->cls, square);
+  EXPECT_EQ(match->slot, 1U);
+}
+
+TEST(RttiMsvc, VirtualBasesComeFromTheVirtualBaseTable) {
+  auto loaded = donkey::load_binary(fixture("rtti/msvc/hierarchy_virtual.exe"));
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().code;
+  auto info = donkey::read_msvc_rtti(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(info.has_value()) << info.diagnostic().code;
+  EXPECT_FALSE(info.value().partial);
+  ASSERT_EQ(info.value().classes.size(), 4U);  // Base, Left, Right, Diamond
+  const donkey::RttiClass* base = named_class(info.value(), "Base");
+  const donkey::RttiClass* left = named_class(info.value(), "Left");
+  const donkey::RttiClass* right = named_class(info.value(), "Right");
+  const donkey::RttiClass* diamond = named_class(info.value(), "Diamond");
+  ASSERT_NE(base, nullptr);
+  ASSERT_NE(left, nullptr);
+  ASSERT_NE(right, nullptr);
+  ASSERT_NE(diamond, nullptr);
+  EXPECT_TRUE(base->bases.empty());
+  EXPECT_TRUE(base->virtual_bases.empty());
+  EXPECT_EQ(base->kind, donkey::RttiKind::Class);
+  // A virtual base has no fixed offset, so it is not a plain base; it is still the only base.
+  EXPECT_TRUE(left->bases.empty());
+  ASSERT_EQ(left->virtual_bases.size(), 1U);
+  EXPECT_EQ(left->virtual_bases[0], base->typeinfo_address);
+  EXPECT_EQ(left->kind, donkey::RttiKind::Multiple);
+  // Diamond's non-virtual direct bases keep their declaration order; Base is shared, once.
+  ASSERT_EQ(diamond->bases.size(), 2U);
+  EXPECT_EQ(diamond->bases[0], left->typeinfo_address);
+  EXPECT_EQ(diamond->bases[1], right->typeinfo_address);
+  ASSERT_EQ(diamond->virtual_bases.size(), 1U);
+  EXPECT_EQ(diamond->virtual_bases[0], base->typeinfo_address);
+  EXPECT_EQ(diamond->kind, donkey::RttiKind::Multiple);
+}
+
+TEST(RttiMsvc, NoVirtualBaseWithoutVirtualInheritance) {
+  auto loaded = donkey::load_binary(fixture("rtti/msvc/hierarchy.exe"));
+  ASSERT_TRUE(loaded.has_value());
+  auto info = donkey::read_msvc_rtti(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(info.has_value());
+  for (const donkey::RttiClass& cls : info.value().classes) {
+    EXPECT_TRUE(cls.virtual_bases.empty()) << cls.name;
+  }
+}
+
 TEST(RttiMsvc, AnElfImageIsRefusedByThisReader) {
   auto loaded = donkey::load_binary(fixture("rtti/hierarchy-aarch64-nopie"));
   if (!loaded.has_value()) {

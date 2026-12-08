@@ -9,6 +9,7 @@
 
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
+#include "donkey/binary/rtti.h"
 #include "donkey/core/result.h"
 #include "donkey/ir/ir.h"
 
@@ -69,7 +70,23 @@ struct LiftOptions {
   /// them, on x86-64 System V, carries the prototype's arguments and result; it stays Partial.
   /// Shared, not copied, by the copies of these options the lift and its call summaries make.
   std::shared_ptr<const std::map<std::uint64_t, CallPrototype>> call_prototypes;
+  /// The C++ RTTI of the image (G10-T3). When set, an indirect call through a vtable slot the IR
+  /// proves is named (`name_vtable_calls`). Null: no virtual call is named.
+  std::shared_ptr<const RttiInfo> rtti;
 };
+
+/// Names the indirect calls whose vtable slot the IR proves (G10-T3): a register that holds a
+/// vtable pointer stored earlier in the function, plus a slot offset, or a value loaded from such
+/// a slot. The method name is display-only (`IrStatement::virtual_call_name`); the call stays
+/// indirect in the IR and nothing is rewritten.
+///
+/// The tracking follows registers and stack cells through moves, constant arithmetic, `lea`,
+/// loads and stores, joins the states of a block's predecessors, and gives up (no name) where a
+/// value is not the same on every path. At a call it forgets the caller-saved registers and the
+/// cells whose address is one of the call's arguments: a call is taken to write only memory
+/// reachable from the pointers it is given.
+void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture architecture,
+                       BinaryFormat format);
 
 /// Lift one function's basic blocks into IR. The lifters model a documented
 /// x86-64 and AArch64 subset; every other instruction or architecture becomes

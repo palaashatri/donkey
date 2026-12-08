@@ -22,6 +22,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
   AsyncDecompileState::Output out;
   LiftOptions options;
   options.file_bytes = document.loaded.data;
+  options.rtti = document.rtti;  // names vtable call sites when the image has RTTI (G10-T3)
   auto lifted = lift_function(document.loaded.image, document.analysis, target, options);
   if (!lifted) {
     out.status = "Unsupported";

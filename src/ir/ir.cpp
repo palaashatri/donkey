@@ -415,6 +415,9 @@ class Renderer {
           // A no-return call without arguments (`abort();`) is exactly what it prints.
           line += " /* prototype from " + statement.signature_source + " */";
         }
+        if (!statement.virtual_call_name.empty()) {
+          line += " /* vtable slot: " + statement.virtual_call_name + " */";
+        }
         return line;
       }
       case IrOp::Return:
