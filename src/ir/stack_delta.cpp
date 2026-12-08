@@ -19,9 +19,7 @@ struct State {
   std::optional<std::int64_t> stack;
   std::optional<std::int64_t> frame;
 
-  bool operator==(const State& other) const {
-    return stack == other.stack && frame == other.frame;
-  }
+  bool operator==(const State& other) const { return stack == other.stack && frame == other.frame; }
 };
 
 /// The family of a register operand, or an empty string for any other operand.
@@ -37,8 +35,7 @@ std::optional<std::int64_t> add(std::optional<std::int64_t> value, std::uint64_t
   return *value + static_cast<std::int64_t>(amount);
 }
 
-std::optional<std::int64_t> subtract(std::optional<std::int64_t> value,
-                                    std::uint64_t amount) {
+std::optional<std::int64_t> subtract(std::optional<std::int64_t> value, std::uint64_t amount) {
   if (!value.has_value()) {
     return std::nullopt;
   }
@@ -201,12 +198,10 @@ StackDeltas stack_deltas(const IrFunction& function, Architecture architecture) 
       State joined;
       if (reached[successor]) {
         const State& previous = entry[successor];
-        joined.stack = previous.stack.has_value() && previous.stack == state.stack
-                           ? previous.stack
-                           : std::nullopt;
-        joined.frame = previous.frame.has_value() && previous.frame == state.frame
-                           ? previous.frame
-                           : std::nullopt;
+        joined.stack = previous.stack.has_value() && previous.stack == state.stack ? previous.stack
+                                                                                   : std::nullopt;
+        joined.frame = previous.frame.has_value() && previous.frame == state.frame ? previous.frame
+                                                                                   : std::nullopt;
         if (joined == previous) {
           continue;
         }

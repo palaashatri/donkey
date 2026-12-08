@@ -1824,8 +1824,7 @@ void recover_stack_variables(IrFunction& function, Architecture architecture) {
     } else if (return_address != 0 && slot == -return_address) {
       name = "saved_fp";
     } else if (slot < 0) {
-      std::snprintf(buffer, sizeof(buffer), "local_%llx",
-                    static_cast<unsigned long long>(-slot));
+      std::snprintf(buffer, sizeof(buffer), "local_%llx", static_cast<unsigned long long>(-slot));
       name = buffer;
     } else {
       std::snprintf(buffer, sizeof(buffer), "saved_%llx", static_cast<unsigned long long>(slot));
@@ -1854,8 +1853,7 @@ void recover_stack_variables(IrFunction& function, Architecture architecture) {
     const auto& statements = function.blocks[block].statements;
     for (std::size_t index = 0; index < statements.size(); ++index) {
       const IrStatement& statement = statements[index];
-      const StackDelta* delta =
-          deltas.statement(static_cast<std::uint32_t>(block), index);
+      const StackDelta* delta = deltas.statement(static_cast<std::uint32_t>(block), index);
       const std::optional<std::int64_t> frame_offset =
           block < deltas.frame_pointer.size() && index < deltas.frame_pointer[block].size()
               ? deltas.frame_pointer[block][index]

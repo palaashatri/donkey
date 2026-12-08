@@ -171,17 +171,16 @@ TEST(StackDelta, DifferentDeltasAtAJoinAreUnknown) {
 TEST(StackDelta, AArch64SpHasNoReturnAddress) {
   IrFunction function;
   function.blocks.resize(1);
+  function.blocks[0].statements.push_back(make_statement(IrOp::Sub, stack_register("sp"),
+                                                         stack_register("sp"),
+                                                         IrOperand::constant_value(16, 8), 0x1000));
   function.blocks[0].statements.push_back(make_statement(
-      IrOp::Sub, stack_register("sp"), stack_register("sp"),
-      IrOperand::constant_value(16, 8), 0x1000));
-  function.blocks[0].statements.push_back(make_statement(
-      IrOp::Assign, IrOperand::register_ref("x29", 8), stack_register("sp"),
-      IrOperand{}, 0x1001));
+      IrOp::Assign, IrOperand::register_ref("x29", 8), stack_register("sp"), IrOperand{}, 0x1001));
   function.blocks[0].statements.push_back(make_statement(
       IrOp::Call, IrOperand{}, IrOperand::constant_value(0x2000, 8), IrOperand{}, 0x1004));
-  function.blocks[0].statements.push_back(make_statement(
-      IrOp::Add, stack_register("sp"), stack_register("sp"),
-      IrOperand::constant_value(16, 8), 0x1008));
+  function.blocks[0].statements.push_back(make_statement(IrOp::Add, stack_register("sp"),
+                                                         stack_register("sp"),
+                                                         IrOperand::constant_value(16, 8), 0x1008));
   function.blocks[0].statements.push_back(return_statement(0x100c));
 
   const StackDeltas deltas = donkey::stack_deltas(function, Architecture::AArch64);
@@ -212,8 +211,8 @@ TEST(StackDelta, LeaveRestoresTheStackFromTheFramePointer) {
   statements.push_back(make_statement(IrOp::Assign, stack_register(),
                                       IrOperand::register_ref("rbp", 8), IrOperand{}, 0x1007));
   statements.push_back(make_statement(IrOp::Load, IrOperand::register_ref("rbp", 8),
-                                      IrOperand::memory_reference("rsp", "", 1, 0, 8),
-                                      IrOperand{}, 0x1008));
+                                      IrOperand::memory_reference("rsp", "", 1, 0, 8), IrOperand{},
+                                      0x1008));
   statements.push_back(make_statement(IrOp::Add, stack_register(), stack_register(),
                                       IrOperand::constant_value(8, 8), 0x1009));
   statements.push_back(return_statement(0x100a));

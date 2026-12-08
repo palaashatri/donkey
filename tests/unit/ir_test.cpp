@@ -2691,7 +2691,8 @@ TEST(Ir, PointerRecoveryCountsAMemoryDivisor) {
   EXPECT_EQ(fields[1].width, 8);
 }
 
-TEST(Ir, StackRecoveryCountsAMemoryDivisor) {  // div dword [ebp - 8]: the only use of the local at -8 is the divisor, so it is recovered only if
+TEST(Ir, StackRecoveryCountsAMemoryDivisor) {  // div dword [ebp - 8]: the only use of the local at
+                                               // -8 is the divisor, so it is recovered only if
   // recovery inspects the divisor as well as the other operands.
   donkey::IrFunction function;
   function.name = "divide_by_local";

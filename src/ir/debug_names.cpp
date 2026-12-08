@@ -113,8 +113,7 @@ Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& 
     IrBlock& body = function.blocks[block];
     for (std::size_t index = 0; index < body.statements.size(); ++index) {
       IrStatement& statement = body.statements[index];
-      const StackDelta* delta =
-          deltas.statement(static_cast<std::uint32_t>(block), index);
+      const StackDelta* delta = deltas.statement(static_cast<std::uint32_t>(block), index);
       if (delta == nullptr) {
         continue;
       }
