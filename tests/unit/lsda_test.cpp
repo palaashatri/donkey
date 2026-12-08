@@ -73,9 +73,9 @@ TEST(Lsda, ReadsLPStartTTypeAndUlebCallSites) {
   const auto bytes = bytes_of({0x1b, 0xff, 0x0f, 0x00, 0x00,  // LPStart: 0x401000
                                0x1b, 0x11,                    // TType: encoding, offset
                                0x01, 0x0d,                    // call-site encoding, table length
-                               0x10, 0x20, 0x30, 0x01, 0x50, 0x08, 0x00, 0x00, 0x60, 0x04, 0x01,
-                               0x00, 0x00,  // terminator and padding
-                               0x01, 0x02,  // action table
+                               0x10, 0x20, 0x30, 0x01, 0x50, 0x08, 0x00,
+                               0x00, 0x60, 0x04, 0x01, 0x00, 0x00,  // terminator and padding
+                               0x01, 0x02,                          // action table
                                0x02, 0x80, 0x00});  // type table: length, two entries
   auto result = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
   ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
@@ -153,13 +153,13 @@ TEST(Lsda, RefusesTruncatedTables) {
 
 TEST(Lsda, RefusesEncodingsItCannotFollow) {
   // The call-site encoding is omitted.
-  auto omitted = donkey::read_lsda(bytes_of({0xff, 0xff, 0xff, 0x00}), kAddress, kFunctionStart,
-                                   8, donkey::Endian::Little);
+  auto omitted = donkey::read_lsda(bytes_of({0xff, 0xff, 0xff, 0x00}), kAddress, kFunctionStart, 8,
+                                   donkey::Endian::Little);
   ASSERT_FALSE(omitted.has_value());
   EXPECT_EQ(omitted.diagnostic().code, "lsda.bad_encoding");
   // An indirect call-site encoding.
-  auto indirect = donkey::read_lsda(bytes_of({0xff, 0xff, 0x81, 0x00}), kAddress, kFunctionStart,
-                                    8, donkey::Endian::Little);
+  auto indirect = donkey::read_lsda(bytes_of({0xff, 0xff, 0x81, 0x00}), kAddress, kFunctionStart, 8,
+                                    donkey::Endian::Little);
   ASSERT_FALSE(indirect.has_value());
   EXPECT_EQ(indirect.diagnostic().code, "lsda.bad_encoding");
   // LPStart with an application this reader does not have (datarel).

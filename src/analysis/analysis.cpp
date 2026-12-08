@@ -974,11 +974,9 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
         ranges.push_back(ExceptionRange{site.start, end, site.landing_pad, site.action});
         landing_pads.insert(site.landing_pad);
       }
-      std::sort(ranges.begin(), ranges.end(),
-                [](const ExceptionRange& a, const ExceptionRange& b) {
-                  return std::tie(a.start, a.end, a.landing_pad) <
-                         std::tie(b.start, b.end, b.landing_pad);
-                });
+      std::sort(ranges.begin(), ranges.end(), [](const ExceptionRange& a, const ExceptionRange& b) {
+        return std::tie(a.start, a.end, a.landing_pad) < std::tie(b.start, b.end, b.landing_pad);
+      });
       ranges.erase(std::unique(ranges.begin(), ranges.end(),
                                [](const ExceptionRange& a, const ExceptionRange& b) {
                                  return a.start == b.start && a.end == b.end &&

@@ -22,8 +22,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   // The first byte picks the pointer size, as in fuzz_eh_frame, so both forms are reached.
   const unsigned pointer_size = (data[0] & 1U) != 0 ? 8U : 4U;
   constexpr std::size_t kLimit = 4096;
-  const auto result = donkey::read_lsda(bytes, 0x400000, 0x401000, pointer_size,
-                                       donkey::Endian::Little, kLimit);
+  const auto result =
+      donkey::read_lsda(bytes, 0x400000, 0x401000, pointer_size, donkey::Endian::Little, kLimit);
   if (!result) {
     if (result.diagnostic().code.rfind("lsda.", 0) != 0) {
       std::abort();

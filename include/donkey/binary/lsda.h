@@ -67,18 +67,17 @@ struct Lsda {
 /// - `lsda.truncated`: the header or a call-site entry runs past the bytes;
 /// - `lsda.too_many`: more call sites than `max_call_sites`.
 [[nodiscard]] Result<Lsda> read_lsda(std::span<const std::byte> bytes, std::uint64_t address,
-                                    std::uint64_t function_start, unsigned pointer_size,
-                                    Endian endian,
-                                    std::size_t max_call_sites = kLsdaMaxCallSites);
+                                     std::uint64_t function_start, unsigned pointer_size,
+                                     Endian endian, std::size_t max_call_sites = kLsdaMaxCallSites);
 
 /// Reads the LSDA of a function from an image: `lsda_address` (from the FDE's augmentation
 /// data) is mapped through the image's file-backed sections. An address no file-backed section
 /// holds is `lsda.outside_file`; an image with no LSDA at all is `lsda.missing` (the caller
 /// never asks with 0, but the reader refuses it rather than reading address 0).
 [[nodiscard]] Result<Lsda> read_lsda_of_image(const BinaryImage& image,
-                                             std::span<const std::byte> file,
-                                             std::uint64_t lsda_address,
-                                             std::uint64_t function_start,
-                                             std::size_t max_call_sites = kLsdaMaxCallSites);
+                                              std::span<const std::byte> file,
+                                              std::uint64_t lsda_address,
+                                              std::uint64_t function_start,
+                                              std::size_t max_call_sites = kLsdaMaxCallSites);
 
 }  // namespace donkey

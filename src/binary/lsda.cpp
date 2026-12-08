@@ -234,8 +234,7 @@ Diagnostic cursor_error(const Cursor& cursor, std::uint8_t encoding) {
       ((encoding & kPeApplication) != 0 && (encoding & kPeApplication) != kPeAppPcrel);
   if (bad_encoding) {
     return lsda_error(Status::Unsupported, "lsda.bad_encoding",
-                      "the LSDA uses a pointer encoding this reader does not follow",
-                      cursor.pos());
+                      "the LSDA uses a pointer encoding this reader does not follow", cursor.pos());
   }
   return lsda_error(Status::InvalidInput, "lsda.truncated",
                     "an LSDA field runs past the bytes of its section", cursor.pos());
@@ -305,8 +304,7 @@ Result<Lsda> read_lsda(std::span<const std::byte> bytes, std::uint64_t address,
   }
   if (table_length > cursor.end() - cursor.pos()) {
     return lsda_error(Status::InvalidInput, "lsda.truncated",
-                      "the LSDA call-site table runs past the bytes of its section",
-                      cursor.pos());
+                      "the LSDA call-site table runs past the bytes of its section", cursor.pos());
   }
   const std::uint64_t table_end = cursor.pos() + table_length;
   const std::uint64_t base = out.header.has_lpstart ? out.header.lpstart : function_start;

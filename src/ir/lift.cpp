@@ -5073,9 +5073,8 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
         ++named;
       }
       if (function.exception_ranges.size() > named) {
-        lifted.value().notes.push_back(
-            std::to_string(function.exception_ranges.size() - named) +
-            " more protected range(s) not listed");
+        lifted.value().notes.push_back(std::to_string(function.exception_ranges.size() - named) +
+                                       " more protected range(s) not listed");
       }
       for (IrBlock& block : lifted.value().blocks) {
         for (IrStatement& statement : block.statements) {
@@ -5083,8 +5082,7 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
             continue;
           }
           for (const ExceptionRange& range : function.exception_ranges) {
-            if (statement.source_address >= range.start &&
-                statement.source_address < range.end) {
+            if (statement.source_address >= range.start && statement.source_address < range.end) {
               statement.exception_handler = range.landing_pad;
               break;
             }

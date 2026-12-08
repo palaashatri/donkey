@@ -1363,11 +1363,11 @@ Result<ControlFlowGraph> build_control_flow_graph(
             // disjoint (they come from one call-site table per FDE), so the lookup is a binary
             // search: a hostile LSDA cannot make the walk quadratic.
             const std::vector<ExceptionRange>& ranges = function.exception_ranges;
-            const auto after = std::upper_bound(
-                ranges.begin(), ranges.end(), address,
-                [](std::uint64_t value, const ExceptionRange& range) {
-                  return value < range.start;
-                });
+            const auto after =
+                std::upper_bound(ranges.begin(), ranges.end(), address,
+                                 [](std::uint64_t value, const ExceptionRange& range) {
+                                   return value < range.start;
+                                 });
             if (after != ranges.begin()) {
               const ExceptionRange& range = *(after - 1);
               if (address < range.end && range.landing_pad != 0) {

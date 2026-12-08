@@ -322,7 +322,7 @@ std::vector<std::byte> cie_record_with_lsda(std::uint8_t lsda_encoding) {
   append_u32(out, 0);
   for (const unsigned value : {0x00U, 0x00U, 0x00U, 0x00U,  // CIE id
                                0x01U,                       // version
-                               0x7AU, 0x4CU, 0x52U, 0x00U,   // augmentation "zLR"
+                               0x7AU, 0x4CU, 0x52U, 0x00U,  // augmentation "zLR"
                                0x01U,                       // code alignment (uleb)
                                0x78U,                       // data alignment (sleb -8)
                                0x10U,                       // return register
@@ -346,10 +346,9 @@ std::vector<std::byte> fde_record_with_lsda(std::size_t cie_size, std::uint32_t 
   append_u32(out, static_cast<std::uint32_t>(cie_size + 4));  // distance back to the CIE
   const auto start_field = static_cast<std::uint32_t>(kBase + cie_size + 8);
   append_u32(out, pc_begin - start_field);
-  append_u32(out, pc_range);  // the range uses the encoding's format only
+  append_u32(out, pc_range);    // the range uses the encoding's format only
   out.push_back(std::byte{4});  // augmentation data length
-  const auto lsda_field =
-      static_cast<std::uint32_t>(kBase + cie_size + 4 + 4 + 4 + 4 + 1);
+  const auto lsda_field = static_cast<std::uint32_t>(kBase + cie_size + 4 + 4 + 4 + 4 + 1);
   append_u32(out, lsda - lsda_field);
   return out;
 }

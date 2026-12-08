@@ -546,8 +546,7 @@ Result<EhFrameReadResult> read_eh_frame(std::span<const std::byte> section,
       // not follow leaves the range without an LSDA (counted), rather than dropping the FDE.
       if (cie.has_lsda && cie.lsda_encoding != kPeOmit) {
         if (encoding_is_readable(cie.lsda_encoding, pointer_size)) {
-          const auto value =
-              read_encoded(cursor, cie.lsda_encoding, pointer_size, section_address);
+          const auto value = read_encoded(cursor, cie.lsda_encoding, pointer_size, section_address);
           if (!value) {
             ++result.malformed_records;
             offset = end;
