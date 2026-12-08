@@ -1927,6 +1927,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
   // whichever function calls it first.
   LiftOptions lift_options;
   lift_options.call_summaries = std::make_shared<CallSummaryCache>();
+  lift_options.file_bytes = loaded.data;
   lift_options.call_prototypes =
       std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(
           std::move(call_prototypes));

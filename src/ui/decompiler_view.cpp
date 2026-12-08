@@ -20,7 +20,9 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
                                             const std::vector<UserLocalName>& locals,
                                             const std::map<std::uint64_t, std::string>& literals) {
   AsyncDecompileState::Output out;
-  auto lifted = lift_function(document.loaded.image, document.analysis, target);
+  LiftOptions options;
+  options.file_bytes = document.loaded.data;
+  auto lifted = lift_function(document.loaded.image, document.analysis, target, options);
   if (!lifted) {
     out.status = "Unsupported";
     out.code = lifted.diagnostic().code;

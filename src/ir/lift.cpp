@@ -12,10 +12,12 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 #include "donkey/analysis/cfg.h"
+#include "format_string.h"
 #include "lift_internal.h"
 #include "registers.h"
 
@@ -990,6 +992,102 @@ void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
   }
   statement.signature_inferred = true;
   statement.call_writes = callee.writes;
+}
+
+/// The C library functions whose variadic arguments are a printf-family format
+/// string, by import name (G21-T4). The format is their last fixed parameter.
+/// A variadic function not here (open, execl, ioctl...) has arguments with no
+/// format, so none is read.
+bool is_printf_family(std::string_view name) {
+  static constexpr std::array<std::string_view, 18> kNames = {
+      "printf",        "fprintf",        "sprintf",       "snprintf",      "dprintf",
+      "asprintf",      "syslog",         "err",           "errx",          "warn",
+      "warnx",         "__printf_chk",   "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
+      "__dprintf_chk", "__asprintf_chk", "__syslog_chk"};
+  return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
+}
+
+/// The import name of the function at `address` (a PLT stub or an import thunk),
+/// or empty: a function the image defines itself is no import, even through its
+/// stub.
+std::string import_name_at(const AnalysisResult& analysis, std::uint64_t address) {
+  for (const Function& function : analysis.functions) {
+    if (function.address == address) {
+      return function.import_name;
+    }
+  }
+  return {};
+}
+
+/// The constant value the register `family` holds at the end of `block`,
+/// following the last write of the family backwards through a move of another
+/// family, a lea of a constant address and adds or subtracts of a constant.
+/// Nothing when that write is anything else (a load, a call's result, a value
+/// from another block): a value is never guessed. A 4-byte write is exact (x86-64
+/// and AArch64 zero-extend it); a narrower one merges into the register and is
+/// not followed.
+std::optional<std::uint64_t> constant_register_value(const IrBlock& block, std::string family) {
+  std::uint64_t addend = 0;
+  std::set<std::string> followed;
+  for (std::size_t at = block.statements.size(); at-- > 0;) {
+    const IrStatement& statement = block.statements[at];
+    if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
+      return std::nullopt;  // may write any register: what came before it is stale
+    }
+    if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty() ||
+        internal::register_family(statement.dest.reg) != family) {
+      continue;
+    }
+    if (statement.op == IrOp::Assign && statement.a.kind == IrOperandKind::Constant &&
+        (statement.width == 4 || statement.width == 8)) {
+      return statement.a.constant + addend;
+    }
+    if (statement.op == IrOp::Lea && statement.width == 8 &&
+        statement.a.kind == IrOperandKind::Memory && statement.a.reg.empty() &&
+        statement.a.index.empty()) {
+      return statement.a.constant + addend;
+    }
+    if ((statement.op == IrOp::Add || statement.op == IrOp::Sub) && statement.width == 8 &&
+        statement.a.kind == IrOperandKind::Register &&
+        statement.b.kind == IrOperandKind::Constant &&
+        internal::register_family(statement.a.reg) == family) {
+      addend += statement.op == IrOp::Add ? statement.b.constant : 0 - statement.b.constant;
+      continue;  // the value before this statement is the same family
+    }
+    if (statement.op == IrOp::Assign && statement.width == 8 &&
+        statement.a.kind == IrOperandKind::Register && !statement.a.reg.empty() &&
+        statement.a.reg == internal::register_family(statement.a.reg)) {
+      const std::string next = internal::register_family(statement.a.reg);
+      if (!followed.insert(next).second) {
+        return std::nullopt;  // a cycle of moves
+      }
+      family = next;
+      continue;
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+/// The NUL-terminated bytes at `address` in the loaded file, at most `limit`
+/// bytes. Nothing when the address is not file-backed, or no NUL comes first.
+std::optional<std::string> c_string_at(const BinaryImage& image, std::span<const std::byte> file,
+                                       std::uint64_t address, std::size_t limit) {
+  const std::optional<FileLocation> location = file_location_of(image, address);
+  if (!location.has_value() || location->offset >= file.size()) {
+    return std::nullopt;
+  }
+  const std::uint64_t available =
+      std::min<std::uint64_t>(location->remaining, file.size() - location->offset);
+  std::string text;
+  for (std::uint64_t i = 0; i < available && text.size() < limit; ++i) {
+    const char c = static_cast<char>(file[static_cast<std::size_t>(location->offset + i)]);
+    if (c == '\0') {
+      return text;
+    }
+    text.push_back(c);
+  }
+  return std::nullopt;
 }
 
 struct Lifter {
@@ -2528,7 +2626,8 @@ struct Lifter {
       extra.insert(kSystemVArguments[index]);
     }
     if (prototype.variadic) {
-      return;  // a variadic callee may read any of them
+      add_variadic_arguments(block, statement, prototype);
+      return;  // a variadic callee may read any of the argument registers
     }
     std::set<std::string> read_later;
     std::set<std::string> written_later;
@@ -2562,6 +2661,68 @@ struct Lifter {
       add_read(earlier.a);
       add_read(earlier.b);
       add_read(earlier.c);
+    }
+  }
+
+  /// The arguments of a variadic call, counted from a constant format string (G21-T4). The
+  /// prototype gives the fixed parameters; the format, its last fixed parameter, says how many
+  /// arguments follow and what they are. Only integer-class arguments are passed: a double
+  /// goes in an SSE register (G01), and an argument past the sixth integer register is on the
+  /// stack (G21-T3). Whenever the list is not complete, the call keeps what it has and says why.
+  void add_variadic_arguments(const IrBlock& block, IrStatement& statement,
+                              const CallPrototype& prototype) {
+    constexpr std::size_t kMaxFormatBytes = 256;
+    const std::string import = import_name_at(analysis, statement.a.constant);
+    if (!is_printf_family(import)) {
+      mark_partial_once("a variadic call shows its fixed arguments only");
+      return;
+    }
+    if (prototype.parameter_widths.empty() || prototype.parameter_widths.back() != 8) {
+      mark_partial_once(
+          "a variadic call whose last fixed parameter is not a pointer shows its fixed "
+          "arguments only");
+      return;
+    }
+    const std::size_t format_index = prototype.parameter_widths.size() - 1;
+    const std::optional<std::uint64_t> address =
+        constant_register_value(block, internal::register_family(kSystemVArguments[format_index]));
+    if (!address.has_value()) {
+      mark_partial_once(
+          "a variadic call whose format string is not a constant shows its fixed arguments only");
+      return;
+    }
+    std::optional<std::string> format;
+    if (!options.file_bytes.empty()) {
+      format = c_string_at(image, options.file_bytes, *address, kMaxFormatBytes);
+    }
+    if (!format.has_value()) {
+      mark_partial_once(
+          "a variadic call whose format string is not readable in the image shows its fixed "
+          "arguments only");
+      return;
+    }
+    const internal::FormatAnalysis parsed = internal::analyze_printf_format(*format);
+    std::size_t next = prototype.parameter_widths.size();
+    for (const internal::FormatArgument& argument : parsed.arguments) {
+      if (argument.cls != internal::FormatArgumentClass::Integer) {
+        mark_partial_once(
+            "a variadic call with a floating-point argument shows its integer arguments only");
+        return;
+      }
+      if (next >= kSystemVArguments.size()) {
+        mark_partial_once(
+            "a variadic call with a stack argument shows its register arguments only");
+        return;
+      }
+      statement.call_arguments.push_back(
+          IrOperand::register_ref(kSystemVArguments[next], argument.width));
+      ++next;
+    }
+    if (!parsed.known) {
+      mark_partial_once(
+          "a variadic call shows the arguments of its format string up to the first not "
+          "modelled: " +
+          parsed.reason);
     }
   }
 
@@ -2602,9 +2763,6 @@ struct Lifter {
       // caller is not Complete (G22-T4). The arguments and the result are the prototype's.
       mark_partial_once(
           "a call to an imported function is not executed, so its caller is not verified");
-      if (prototype->variadic) {
-        mark_partial_once("a variadic call shows its fixed arguments only");
-      }
       return;
     }
     out.unresolved_calls.push_back(classify_unresolved_call(instruction, statement.a));

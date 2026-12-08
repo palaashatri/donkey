@@ -584,7 +584,9 @@ Reply decompile_method(const JsonValue& params, Session& session) {
     return failure(kUnknownFunction, "rpc.unknown_function",
                    "no function starts at " + hex(address));
   }
-  auto lifted = lift_function(session.loaded.image, *session.analysis, *function);
+  LiftOptions lift_options;
+  lift_options.file_bytes = session.loaded.data;
+  auto lifted = lift_function(session.loaded.image, *session.analysis, *function, lift_options);
   if (!lifted) {
     return failure(kAnalysisFailed, "rpc.lift_failed",
                    lifted.diagnostic().code + ": " + lifted.diagnostic().message);
