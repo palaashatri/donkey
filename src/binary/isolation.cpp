@@ -251,6 +251,13 @@ std::vector<std::byte> serialize_result(const Result<LoadedBinary>& result) {
     writer.write_u8(static_cast<std::uint8_t>(arch));
   }
 
+  // ARM Thumb ranges (G13)
+  writer.write_u32(static_cast<std::uint32_t>(img.thumb_ranges.size()));
+  for (const auto& range : img.thumb_ranges) {
+    writer.write_u64(range.address);
+    writer.write_u64(range.size);
+  }
+
   // Diagnostics
   writer.write_u32(static_cast<std::uint32_t>(img.diagnostics.size()));
   for (const auto& diag : img.diagnostics) {
@@ -370,6 +377,15 @@ Result<LoadedBinary> deserialize_result(std::span<const std::byte> bytes) {
   img.fat_architectures.reserve(fat_count);
   for (std::uint32_t i = 0; i < fat_count; ++i) {
     img.fat_architectures.push_back(static_cast<Architecture>(reader.read_u8()));
+  }
+
+  const std::uint32_t thumb_count = reader.read_u32();
+  img.thumb_ranges.reserve(thumb_count);
+  for (std::uint32_t i = 0; i < thumb_count; ++i) {
+    ThumbRange range;
+    range.address = reader.read_u64();
+    range.size = reader.read_u64();
+    img.thumb_ranges.push_back(range);
   }
 
   const std::uint32_t diag_count = reader.read_u32();

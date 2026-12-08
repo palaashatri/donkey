@@ -483,16 +483,18 @@ bool in_user_data(const ByteRanges& user_data, std::uint64_t address) {
 }
 
 /// One part of an executable section that the sweep decodes: `size` bytes at `address`, which
-/// are at `file_offset` in the file.
+/// are at `file_offset` in the file, in the ARM code state `arm_mode` (G13).
 struct CodePiece {
   std::uint64_t address = 0;
   std::uint64_t file_offset = 0;
   std::uint64_t size = 0;
+  ArmMode arm_mode = ArmMode::Arm;
 };
 
-/// The parts of `section` outside every user data range, in address order. An empty result
-/// means the whole section is user data.
-std::vector<CodePiece> code_pieces(const Section& section, const ByteRanges& user_data) {
+/// The parts of `section` outside every user data range, in address order, split where the ARM
+/// code state changes. An empty result means the whole section is user data.
+std::vector<CodePiece> code_pieces(const Section& section, const ByteRanges& user_data,
+                                   const BinaryImage& image) {
   const std::uint64_t section_start = section.address;
   const std::uint64_t section_end =
       section.file_size > std::numeric_limits<std::uint64_t>::max() - section_start
@@ -501,9 +503,32 @@ std::vector<CodePiece> code_pieces(const Section& section, const ByteRanges& use
   std::vector<CodePiece> pieces;
   std::uint64_t cursor = section_start;
   const auto emit = [&](std::uint64_t start, std::uint64_t end) {
-    if (start < end) {
+    if (start >= end) {
+      return;
+    }
+    if (image.architecture != Architecture::Arm || image.thumb_ranges.empty()) {
       pieces.push_back(
           CodePiece{start, section.file_offset + (start - section_start), end - start});
+      return;
+    }
+    // One piece per run of one code state: the next Thumb range boundary ends the run.
+    std::uint64_t piece_start = start;
+    while (piece_start < end) {
+      const bool thumb = image.is_thumb_address(piece_start);
+      std::uint64_t piece_end = end;
+      for (const ThumbRange& range : image.thumb_ranges) {
+        if (range.address > piece_start) {
+          piece_end = std::min(piece_end, range.address);
+          break;
+        }
+        if (piece_start < range.end()) {
+          piece_end = std::min(piece_end, range.end());
+          break;
+        }
+      }
+      pieces.push_back(CodePiece{piece_start, section.file_offset + (piece_start - section_start),
+                                 piece_end - piece_start, thumb ? ArmMode::Thumb : ArmMode::Arm});
+      piece_start = piece_end;
     }
   };
   for (const auto& [start, end] : user_data) {
@@ -877,9 +902,21 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
   const ByteRanges user_data =
       merged_ranges(merged_user_data(options.user_data_ranges), proven_data);
   std::optional<Decoder> decoder;
+  std::optional<Decoder> thumb_decoder;
   auto created = Decoder::create(image.architecture, image.endian);
   if (created) {
     decoder.emplace(std::move(created.value()));
+    if (image.architecture == Architecture::Arm && !image.thumb_ranges.empty()) {
+      // The image mixes A32 and Thumb code (ELF mapping symbols, the entry bit or Thumb
+      // function symbols), so Thumb ranges get their own decoder (G13).
+      auto thumb = Decoder::create(Architecture::Arm, image.endian, ArmMode::Thumb);
+      if (thumb) {
+        thumb_decoder.emplace(std::move(thumb.value()));
+      } else {
+        result.partial = true;
+        result.diagnostics.push_back(thumb.diagnostic());
+      }
+    }
   } else {
     result.partial = true;
     result.diagnostics.push_back(created.diagnostic());
@@ -906,16 +943,21 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
                              "executable section is not backed by the file", section.file_offset));
         continue;
       }
-      // The section is decoded in the parts the user did not declare as data (G12-T1). A part
-      // is decoded from its own address, so the instructions keep their true addresses.
-      for (const CodePiece& piece : code_pieces(section, user_data)) {
+      // The section is decoded in the parts the user did not declare as data (G12-T1) and in the
+      // ARM code state of each part (G13). A part is decoded from its own address, so the
+      // instructions keep their true addresses.
+      for (const CodePiece& piece : code_pieces(section, user_data, image)) {
         if (decoded >= options.max_instructions) {
           break;
         }
         auto bytes = file.subspan(static_cast<std::size_t>(piece.file_offset),
                                   static_cast<std::size_t>(piece.size));
         const std::size_t remaining = options.max_instructions - decoded;
-        auto stream = decoder->decode(bytes, piece.address, remaining);
+        Decoder* active = &decoder.value();
+        if (piece.arm_mode == ArmMode::Thumb && thumb_decoder.has_value()) {
+          active = &thumb_decoder.value();
+        }
+        auto stream = active->decode(bytes, piece.address, remaining);
         if (!stream) {
           result.partial = true;
           result.diagnostics.push_back(stream.diagnostic());

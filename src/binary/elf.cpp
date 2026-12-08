@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "donkey/core/checked.h"
@@ -421,6 +423,16 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
   std::set<Key> seen;
   std::size_t symbol_count = 0;
   const std::uint64_t symbol_entry_size = is_64 ? 24 : 16;
+  // ARM code-state hints (G13): mapping symbols ($t/$a/$x/$d), Thumb function symbols (low bit
+  // of st_value) and the entry point's low bit. Mapping symbols in a section win over the other
+  // two there, because they are the linker's own statement about every byte.
+  struct ArmMappingMarker {
+    std::uint16_t section = 0;
+    std::uint64_t address = 0;
+    bool thumb = false;
+  };
+  std::vector<ArmMappingMarker> arm_markers;
+  std::vector<std::pair<std::uint16_t, ThumbRange>> arm_function_hints;
   for (const RawSection& raw : raw_sections) {
     if (raw.type != 2 && raw.type != 11) {
       continue;
@@ -520,15 +532,27 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
         continue;
       }
       // ARM/AArch64/RISC-V mapping symbols ($x, $d, $a, $t, optionally
-      // ".suffix") mark code/data transitions; they are not names.
+      // ".suffix") mark code/data transitions; they are not names. On ARM the
+      // $t/$a ones are kept as code-state hints (G13).
       if (symbol_type == 0 && (info >> 4U) == 0 && terminator >= 2 && raw_name[0] == '$' &&
           (raw_name[1] == 'x' || raw_name[1] == 'd' || raw_name[1] == 'a' || raw_name[1] == 't') &&
           (terminator == 2 || raw_name[2] == '.')) {
+        if (image.architecture == Architecture::Arm && section_index < raw_sections.size()) {
+          arm_markers.push_back(
+              ArmMappingMarker{section_index, value & ~std::uint64_t{1}, raw_name[1] == 't'});
+        }
         continue;
       }
       Symbol symbol;
       symbol.name = sanitize_name(raw_name.substr(0, terminator));
-      symbol.address = value;
+      std::uint64_t symbol_address = value;
+      if (image.architecture == Architecture::Arm && (symbol_type == 2 || symbol_type == 10) &&
+          section_index != 0 && section_index < raw_sections.size() && (symbol_address & 1U) != 0) {
+        // On ARM bit 0 of a function's value is the Thumb state, not part of the address.
+        symbol_address &= ~std::uint64_t{1};
+        arm_function_hints.emplace_back(section_index, ThumbRange{symbol_address, size});
+      }
+      symbol.address = symbol_address;
       symbol.size = size;
       symbol.imported = section_index == 0;
       const std::uint8_t binding = static_cast<std::uint8_t>(info >> 4U);
@@ -552,6 +576,100 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
                                 .second;
       if (inserted) {
         image.symbols.push_back(std::move(symbol));
+      }
+    }
+  }
+
+  if (image.architecture == Architecture::Arm) {
+    const auto section_end = [&](std::uint16_t index) {
+      const RawSection& section = raw_sections[index];
+      return section.address > std::numeric_limits<std::uint64_t>::max() - section.size
+                 ? std::numeric_limits<std::uint64_t>::max()
+                 : section.address + section.size;
+    };
+    // The entry point's low bit names the state of the entry function (ARM ELF), not an address.
+    const bool entry_thumb = image.entry_point != 0 && (image.entry_point & 1U) != 0;
+    if (entry_thumb) {
+      image.entry_point &= ~std::uint64_t{1};
+    }
+    // Mapping symbols are authoritative over a whole section: between $t and the next marker
+    // the code is Thumb. The entry point and function symbols only fill a section that has no
+    // mapping symbols at all.
+    std::stable_sort(arm_markers.begin(), arm_markers.end(),
+                     [](const ArmMappingMarker& a, const ArmMappingMarker& b) {
+                       return a.section != b.section ? a.section < b.section
+                                                     : a.address < b.address;
+                     });
+    std::set<std::uint16_t> mapped_sections;
+    std::vector<ThumbRange> ranges;
+    std::size_t i = 0;
+    while (i < arm_markers.size()) {
+      std::size_t j = i;
+      while (j < arm_markers.size() && arm_markers[j].section == arm_markers[i].section) {
+        ++j;
+      }
+      mapped_sections.insert(arm_markers[i].section);
+      const RawSection& section = raw_sections[arm_markers[i].section];
+      const std::uint64_t end_of_section = section_end(arm_markers[i].section);
+      std::uint64_t run_start = 0;
+      bool run_thumb = false;
+      for (std::size_t k = i; k < j; ++k) {
+        const ArmMappingMarker& marker = arm_markers[k];
+        if (marker.thumb && !run_thumb) {
+          run_start = std::clamp(marker.address, section.address, end_of_section);
+          run_thumb = true;
+        } else if (!marker.thumb && run_thumb) {
+          const std::uint64_t end = std::clamp(marker.address, run_start, end_of_section);
+          if (end > run_start) {
+            ranges.push_back(ThumbRange{run_start, end - run_start});
+          }
+          run_thumb = false;
+        }
+      }
+      if (run_thumb && end_of_section > run_start) {
+        ranges.push_back(ThumbRange{run_start, end_of_section - run_start});
+      }
+      i = j;
+    }
+    if (entry_thumb) {
+      for (std::size_t index = 0; index < raw_sections.size(); ++index) {
+        const std::uint16_t section_index = static_cast<std::uint16_t>(index);
+        const RawSection& section = raw_sections[index];
+        if (image.entry_point >= section.address &&
+            image.entry_point - section.address < section.size &&
+            mapped_sections.count(section_index) == 0) {
+          ranges.push_back(
+              ThumbRange{image.entry_point, section_end(section_index) - image.entry_point});
+          break;
+        }
+      }
+    }
+    for (const auto& [section_index, hint] : arm_function_hints) {
+      if (section_index >= raw_sections.size() || mapped_sections.count(section_index) != 0) {
+        continue;
+      }
+      const std::uint64_t end_of_section = section_end(section_index);
+      const std::uint64_t start = std::min(hint.address, end_of_section);
+      const std::uint64_t hint_end =
+          hint.size == 0 || hint.address > std::numeric_limits<std::uint64_t>::max() - hint.size
+              ? end_of_section
+              : hint.address + hint.size;
+      const std::uint64_t end = std::min(hint_end, end_of_section);
+      if (end > start) {
+        ranges.push_back(ThumbRange{start, end - start});
+      }
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const ThumbRange& a, const ThumbRange& b) { return a.address < b.address; });
+    for (const ThumbRange& range : ranges) {
+      if (range.size == 0) {
+        continue;
+      }
+      if (!image.thumb_ranges.empty() && range.address <= image.thumb_ranges.back().end()) {
+        const std::uint64_t end = std::max(image.thumb_ranges.back().end(), range.end());
+        image.thumb_ranges.back().size = end - image.thumb_ranges.back().address;
+      } else {
+        image.thumb_ranges.push_back(range);
       }
     }
   }

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +30,25 @@ enum class Architecture : std::uint8_t {
   Ppc32,
   Mips64,
   Ppc64
+};
+
+/// The ARM instruction set state (G13). ARM code is A32 by default; Thumb code is
+/// 16- or 32-bit and is decoded with Capstone's Thumb mode.
+enum class ArmMode : std::uint8_t { Arm = 0, Thumb };
+
+/// A half-open address range of ARM code in the Thumb state, from an ELF mapping
+/// symbol (`$t`), a Thumb function symbol or the entry point's low bit. Every
+/// address outside these ranges is A32.
+struct ThumbRange {
+  std::uint64_t address = 0;
+  std::uint64_t size = 0;
+
+  /// The end of the range, clamped to the top of the address space.
+  [[nodiscard]] std::uint64_t end() const noexcept {
+    return address > std::numeric_limits<std::uint64_t>::max() - size
+               ? std::numeric_limits<std::uint64_t>::max()
+               : address + size;
+  }
 };
 
 enum class SymbolKind : std::uint8_t {
@@ -120,6 +140,12 @@ struct BinaryImage {
   std::vector<Section> sections;
   std::vector<Symbol> symbols;
   std::vector<Architecture> fat_architectures;
+  /// ARM Thumb code ranges (G13), sorted and disjoint. Empty for every other
+  /// architecture, and for an ARM image with only A32 code.
+  std::vector<ThumbRange> thumb_ranges;
+
+  /// True when `address` lies in a Thumb range.
+  [[nodiscard]] bool is_thumb_address(std::uint64_t address) const noexcept;
 
   /// True when the loader understood the structure but some metadata (for
   /// example a missing entry point) is unavailable. Never set for fatal errors.

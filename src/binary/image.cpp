@@ -327,6 +327,18 @@ const Symbol* BinaryImage::symbol_at(std::uint64_t va) const noexcept {
   return nullptr;
 }
 
+bool BinaryImage::is_thumb_address(std::uint64_t address) const noexcept {
+  // The ranges are sorted and disjoint: the first range that ends past the address decides.
+  const auto after = std::upper_bound(
+      thumb_ranges.begin(), thumb_ranges.end(), address,
+      [](std::uint64_t value, const ThumbRange& range) { return value < range.address; });
+  if (after == thumb_ranges.begin()) {
+    return false;
+  }
+  const ThumbRange& range = *std::prev(after);
+  return address >= range.address && address < range.end();
+}
+
 Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string path,
                                  const LoadOptions& options) {
   BinaryImage image;
