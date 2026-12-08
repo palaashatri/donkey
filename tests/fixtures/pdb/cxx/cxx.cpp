@@ -13,9 +13,15 @@ class Shape {
   int doubled() const;
 };
 
-int Shape::area() const { return sides; }
-int Shape::perimeter() const { return sides * 2; }
-int Shape::doubled() const { return area() * 2; }
+int Shape::area() const {
+  return sides;
+}
+int Shape::perimeter() const {
+  return sides * 2;
+}
+int Shape::doubled() const {
+  return area() * 2;
+}
 
 struct Square : Shape {
   int edge;
@@ -24,16 +30,24 @@ struct Square : Shape {
   int diagonal_squared() const;
 };
 
-int Square::area() const { return edge * edge; }
-int Square::perimeter() const { return edge * 4; }
-int Square::diagonal_squared() const { return 2 * edge * edge; }
+int Square::area() const {
+  return edge * edge;
+}
+int Square::perimeter() const {
+  return edge * 4;
+}
+int Square::diagonal_squared() const {
+  return 2 * edge * edge;
+}
 
 struct Colored {
   int rgb;
   virtual int brightness() const;
 };
 
-int Colored::brightness() const { return rgb & 0xff; }
+int Colored::brightness() const {
+  return rgb & 0xff;
+}
 
 struct ColoredSquare : Square, Colored {
   int alpha;
@@ -41,12 +55,16 @@ struct ColoredSquare : Square, Colored {
   int brightness() const override;
 };
 
-int ColoredSquare::area() const { return edge * edge + alpha; }
-int ColoredSquare::brightness() const { return rgb + alpha; }
+int ColoredSquare::area() const {
+  return edge * edge + alpha;
+}
+int ColoredSquare::brightness() const {
+  return rgb + alpha;
+}
 
 int cxx_entry(ColoredSquare* square) {
-  return square->area() + square->perimeter() + square->diagonal_squared() +
-         square->brightness() + square->doubled();
+  return square->area() + square->perimeter() + square->diagonal_squared() + square->brightness() +
+         square->doubled();
 }
 
 // A polymorphic class whose first base is not polymorphic: where does its vfptr go?
@@ -59,7 +77,9 @@ struct PolyAfterPlain : Plain {
   virtual int value() const;
 };
 
-int PolyAfterPlain::value() const { return plain + extra; }
+int PolyAfterPlain::value() const {
+  return plain + extra;
+}
 
 // An abstract class: a pure introducing virtual method.
 struct Abstract {
@@ -67,7 +87,9 @@ struct Abstract {
   virtual ~Abstract() = default;
 };
 
-int abstract_value(Abstract* object) { return object->pure(); }
+int abstract_value(Abstract* object) {
+  return object->pure();
+}
 
 // Virtual bases: their offsets are not fixed, so their layouts cannot be a plain field list.
 struct Left {
