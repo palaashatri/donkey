@@ -92,7 +92,11 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
       ++result.malformed;
       continue;
     }
-    if (((flags.value() >> 3U) & kUnwindChainInfo) != 0) {
+    const bool chained = ((flags.value() >> 3U) & kUnwindChainInfo) != 0;
+    result.directory.push_back(PdataEntry{image.image_base + begin.value(),
+                                          static_cast<std::uint64_t>(end.value() - begin.value()),
+                                          unwind.value(), chained});
+    if (chained) {
       ++result.chained;
       continue;
     }

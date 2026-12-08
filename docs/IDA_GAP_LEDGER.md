@@ -181,7 +181,7 @@ P0 is the most important, P3 the least.
 | G20 | Decompiler coverage on real programs | Decompiles nearly every function (Ghidra too) | Executed and compared on the differential corpus. One whole-program measurement: a fixed sample of 1,986 functions from seven system binaries (`docs/AUDIT.md`), counted, not executed. The R1 corpus of real programs that G20-T1 defines does not exist yet | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-21, with a spike over the proposed R1 at `3263c84`; T1 DONE: `tools/r1` fetches, checks and builds the 26 R1 binaries reproducibly; T2 DONE: `donkey-r1 measure` counts every R1 function (at `3530b46`: x86-64 1,269 of 8,406 Complete, AArch64 839 of 7,450; 0 Unsupported or InvalidIR; every Partial function of an unstripped build names a reason, one of the stripped static musl build does not) and the stripped starts (14,816 of 14,887); earlier, a fixed sample: whole-program measurement over a fixed sample of 1,986 system-binary functions in docs/AUDIT.md, with tools/audit/sample_list.py. T3: `tools/r1/baseline.json`, `donkey-r1 check` and `baseline`, and the `r1` CI job, which fails when a ratcheted count gets worse than the base commit's baseline and builds the base CLI to measure the same bytes when they changed (`R1Ratchet.*`); done when the job is green on `main`. Not done: the T4 execution of R1, and the T4 CTest step of the `r1` job) |
 | G21 | Call sites and calling conventions | `r = f(a, b)` with typed arguments | On x86-64 System V (ELF, Mach-O) and AArch64, a direct call to a same-image callee that lifts Complete (its own calls resolved the same way, up to 8 levels; recursion stays unresolved), returns an integer, reads no stack argument and passes the frame check (its own code restores the stack pointer, the callee-saved registers and, on AArch64, x30, and computes with no caller register but its arguments) prints as `r = f(a, b)`, and its caller can be Complete (the clobber check holds). A call of a C library import with an executable model (ten functions, G21-T7; x86-64 and AArch64) carries the function's prototype, and the interpreter runs the model. A direct call through an import stub that a library prototype applies to prints that prototype's integer and pointer arguments and result, labelled with its library, and its caller is Partial (G22-T4). On x86-64 and AArch64, a call of an import bound to its runtime library as no-return (G24-T3) whose C prototype is fixed (13 names, G21-T5) carries that prototype's arguments, ends its path and keeps no caller Partial, while a no-return import without a fixed prototype, a propagated no-return function of the image, and a function with no returning path stay Partial. Every other call prints as `sub_x();` with no arguments or result, and its caller is Partial | P0 | IN PROGRESS (T0 DONE; T1 PARTIAL: x86-64 SysV and AAPCS64 clobber models, with the callee write set for a resolved call (and x30, which `bl` writes); the frame check of each callee; a zeroing `xor r, r` or `sub r, r` reads no value of `r` (neither a clobbered one nor a parameter); the oracle runs the callee IR, not the real callee. T2 PARTIAL: integer arguments and result from the callee's inferred signature for same-image direct calls to Complete callees, whose own calls resolve bottom-up through a per-image call-summary cache, up to 8 levels, on x86-64 System V and AArch64 (AArch64 on R1: 839 to 1,086 of 7,450 Complete; every `c_call_*` corpus function verified at -O0, -O2 and -O3 under GCC 13.3 on AArch64); AArch64 calls of other imports stay Partial; signature_inferred is always labelled. T3 and T6 TODO. T4 PARTIAL: a printf-family variadic call through an import stub with a library prototype gets the integer arguments its constant format string names after the fixed ones (x86-64 System V, up to the six integer registers; no floating-point or stack arguments, no scanf family, format from the same block only), and every other variadic call keeps its fixed arguments with a note saying why (`Ir.Variadic*`, `FormatString.*`); the caller of an import stays Partial, so no Complete count moves. T5 DONE: a call of a no-return import with a fixed prototype (13 names) carries its arguments, ends its path and keeps no caller Partial (R1: 2,399 to 2,455 Complete). T7 DONE: calls of C library imports with executable models (strlen, strnlen, memchr, strchr, strrchr, strspn, strcspn, memcpy, memmove, memset), checked against the host C library; all 44 `c_lib_*` corpus results verified; on AArch64 too (T7 for AAPCS64: R1 AArch64 1,086 to 1,130 of 7,450 Complete; all 33 `c_lib_*` results verified under `qemu-aarch64`). Seven call-heavy corpus functions verified at -O0, -O2 and -O3, one of them a call chain two levels deep. T7 sign-only models for strcmp, strncmp and memcmp DONE (x86-64; R1 2,505 to 2,531 Complete, x86-64 1,323 to 1,349, against an upper bound of +151). T8 DONE: the x86-64 ELF stack-protector canary `fs:0x28` is one opaque value, so canary functions can be Complete (R1: 2,455 to 2,505 Complete, x86-64 1,273 to 1,323); the corpus rebuilt with `-fstack-protector-all` has 76, 76 and 70 functions Complete and verified at -O0, -O2 and -O3; six -O3 SIMD loops are not evaluated) |
 | G22 | Type libraries | Type libraries (Ghidra: data type archives) for the major platforms | One bundled library, musl 1.2.4 for x86-64 Linux (1,563 declarations), made by `donkey-cli typelib make` (G22-T2) in the library file format, with its bounded reader (G22-T1, `docs/TYPELIBS.md`). A library loads into a project, and `project type library apply` gives an import stub the library's prototype as a `library` application when the import is shown to bind to a file the library provides (musl's loader for the musl library) and the library fits the image's ABI, shown by the CLI and noted on the stub in `decompile --project` (G22-T3). A direct call through such a stub prints the prototype's integer and pointer arguments and result on x86-64 System V, labelled with the library, and its caller stays Partial, since the import is not executed (T4). The type store, the C declaration parser and the CLI's type applications are G05 | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 DONE: format, reader, fuzz target and install rule; T2 DONE: generator and the musl 1.2.4 library; T3 DONE for ELF x86-64 and PE import stubs whose imports bind to a file the library provides: 727 of 2,428 stubs of six Alpine 3.18 (musl 1.2.4) programs get a prototype, none of the glibc audit binaries'; T4 PARTIAL: x86-64 System V calls through those stubs, integer and pointer arguments; 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs print them) |
-| G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, LSDA, `.xdata`, compact unwind encodings and ARM64 unwind data are not interpreted | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); .xdata and ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4, T5 TODO) |
+| G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, LSDA, compact unwind encodings and ARM64 unwind data are not interpreted; x64 `.xdata` and its SEH and C++ handler data are (T5) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4 TODO; T5 PARTIAL: x64 UNWIND_INFO (codes, chains, handler flags), SEH scope tables and __CxxFrameHandler3 FuncInfo read, handler funclets linked as CFG edges; __CxxFrameHandler4 recognised but not decoded) |
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 TODO) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | TODO |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
@@ -3330,8 +3330,10 @@ every function in a stripped binary. Exception tables give the `try` and
 **Donkey today.** `src/binary/eh_frame.cpp` reads the FDE ranges of ELF `.eh_frame` (CIE
 versions 1, 3 and 4; the pointer encodings the FDEs use) and `src/binary/pdata.cpp` the PE x64
 RUNTIME_FUNCTION entries, skipping chained ones; both seed function starts, and a table that cannot
-be read in full makes the analysis Partial with a diagnostic (T1 done, T2 partial). CFI programs,
-LSDA, `.xdata` and ARM64 unwind data are not read (T3 to T5). Baseline
+be read in full makes the analysis Partial with a diagnostic (T1 done, T2 partial).
+`src/binary/xdata.cpp` reads the x64 UNWIND_INFO records, their chains, and the SEH and
+`__CxxFrameHandler3` handler data (T5). CFI programs, LSDA and ARM64 unwind data are not read (T4).
+Baseline
 ([`AUDIT.md`](AUDIT.md)): before T1, recall against the FDE starts was 33.0% (`python3.12`) to
 88.5% (`bash`); it is now 100%, which shows the seeds are read, not that discovery works without
 them.
@@ -3406,11 +3408,67 @@ C++ fixture with `try`/`catch` checked by hand against `llvm-dwarfdump --eh-fram
 `.gcc_except_table` bytes. Owner decision: whether a function with landing pads can ever be Complete
 (the plan's default is no).
 
-**T5 — Windows x64 exception data** (outline, refined before it starts). `.xdata` `UNWIND_INFO` (the
-unwind codes, chained entries and the handler flags), then the language-specific data of
-`__C_specific_handler` (SEH scope tables) and `__CxxFrameHandler3`/`4` (C++ `FuncInfo`, try blocks and
-catch handlers, which name RTTI types that G10 reads). Handlers become CFG edges as in T4; the
-function stays Partial. Oracle: `llvm-readobj --unwind` and a MinGW or clang-cl fixture.
+**T5 - Windows x64 exception data** (refined and done for x64, 2026-12-08). The reader is
+`read_xdata_of_image` (`src/binary/xdata.cpp`, `include/donkey/binary/xdata.h`), fed by
+`PdataReadResult::directory`, which now keeps every RUNTIME_FUNCTION entry (chained ones included)
+with its UNWIND_INFO RVA.
+
+1. *UNWIND_INFO.* Version 1 and 2, the flags, prolog size, frame register and offset, and every
+   unwind code with the extra slots of its operation (PUSH_NONVOL, ALLOC_SMALL/LARGE, SET_FPREG,
+   SAVE_NONVOL(_FAR), SAVE_XMM128(_FAR), PUSH_MACHFRAME; an unknown operation stops the code array
+   and makes the record malformed). A CHAININFO record names a RUNTIME_FUNCTION; the chain is
+   followed up to 32 links with loop detection, and the codes of every link are reported in chain
+   order. A handler flag gives the handler RVA; the language data follows it.
+2. *Language data.* The handler is named through a symbol or a short jump thunk to an import slot
+   (`jmp [rip+disp]`, `jmp rel32`). `__C_specific_handler`: the scope table is inline at the
+   handler data field - count, then {begin, end, handler, jump} RVAs - and a record is kept only
+   when begin < end, both lie inside the function, and both targets are in executable sections.
+   `__CxxFrameHandler3`: the field holds a pointer to a FuncInfo shared by the function and its
+   funclets (magic 0x19930520/21/22); the try block map, each block's handler array (adjectives,
+   TypeDescriptor RVA and its decorated name, catch object, handler funclet, frame), and the
+   IP-to-state map are read. `__CxxFrameHandler4` is recognised by its handler and counted as
+   undecoded: its XFG-encoded tables are not decoded. An unknown personality (GCC's LSDA on
+   MinGW, for example) is left as unknown data.
+3. *Analysis.* After the CFG walk, each call inside a protected region gets an `ExceptionHandler`
+   CFG edge to the handler funclets: the SEH filter and `__except` body, or every C++ catch whose
+   try state range holds the call's state. The analysis stays Partial with
+   `analysis.exception_handling_not_modelled`, and an unreadable table gives
+   `analysis.xdata_incomplete`: handler semantics (unwinding, catch matching) are not modelled.
+
+*Fixtures.* `tests/fixtures/windows_exceptions/{seh_fixture.c,cpp_fixture.cpp}` (own source),
+built with MSVC 19.44 into `tests/fixtures/binaries/windows-exceptions-{seh,cpp,cpp-fh4}-x64.exe`;
+the README has the command lines and the expected addresses.
+
+*Oracle and cross-check.* `llvm-readobj` is not installed on the build machine, so every
+UNWIND_INFO field was compared with `dumpbin /unwindinfo`; the language data (which dumpbin does
+not print) was decoded and checked against the disassembly (scope ranges inside the function,
+every handler target a .pdata start or an instruction) and the RTTI TypeDescriptor.
+
+*Tests.* `Xdata.ReadsTheUnwindInfoOfTheSehFixture`, `Xdata.ReadsAScopeTableWithSeveralRecords`,
+`Xdata.ReadsTheFuncInfoOfTheCppFixture`, `Xdata.CxxFrameHandler4IsRecognisedButNotDecoded`,
+`Xdata.NonPeImageYieldsNothing`, `Xdata.FollowsAChainedUnwindRecord`,
+`Xdata.RefusesAChainedUnwindLoop`, `Xdata.RefusesACodeArrayPastTheSection`,
+`Xdata.AnalysisLinksHandlerFuncletsAsEdges`, `Xdata.AnalysisLinksCatchHandlersAsEdges`.
+`fuzz_xdata` runs the reader over a parsed image (corpus: the three fixtures).
+
+*Measured.* The SEH fixture's `seh_protected` (0x140001018) has one scope record
+0x14000101c-0x140001027 with filter 0x140001c46 and body 0x140001027; the analysis adds both as
+`ExceptionHandler` edges from the call at 0x14000101c. The C++ fixture's `catcher`
+(0x140001000) has one try block (states 0-0) with a `MyError` catch at 0x140001ca6 and a
+catch-all at 0x140001cca; the call at 0x14000100d gets both as edges. Every UNWIND_INFO field
+agrees with `dumpbin /unwindinfo`. On Windows system DLLs (ntdll, kernel32, vcruntime140,
+msvcp140, ucrtbase) every entry is read: 0 malformed, and ntdll's 1,673 chained records are
+followed. Of ntdll's 1,208 handlers 207 are decoded and 1,001 are left undecoded, almost all
+`__CxxFrameHandler4` - the size of what T5 does not do.
+
+*Fuzzing.* `fuzz_xdata` is the libFuzzer target. libFuzzer is not installed on this Windows host
+(no clang), so the same harness body was driven locally by a mutation loop over four PE fixtures
+(the three new ones and `pdata-pe-x86_64.dll`): 200,004 runs, clean. The first run found a real
+bug (a .pdata entry with UNWIND_INFO RVA 0 was reported as a function with version 0), now fixed.
+
+*Not done:* `__CxxFrameHandler4`'s tables, ARM64 unwind data (T2), the version 2 epilog/spare
+unwind codes (the epilog code is read, not interpreted), and modelling the handlers (so the
+functions stay Partial).
 
 **Order and status.** T3 part 1 first (smallest, and the only start table a stripped Mach-O
 executable keeps besides compact unwind), then part 2, then T4, then T5. T1 is DONE and T2 PARTIAL

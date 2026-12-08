@@ -36,6 +36,7 @@ TEST(Pdata, ReadsTheExceptionDirectoryOfAnX64Dll) {
   ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
   EXPECT_EQ(read.value().entries, 40U);
   EXPECT_EQ(read.value().functions.size(), 40U);
+  EXPECT_EQ(read.value().directory.size(), 40U);
   EXPECT_EQ(read.value().chained, 0U);
   EXPECT_EQ(read.value().malformed, 0U);
   EXPECT_FALSE(read.value().truncated);
