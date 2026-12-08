@@ -23,4 +23,6 @@ __declspec(noinline) int catcher(int x) {
   }
 }
 
-int main() { return catcher(5); }
+int main() {
+  return catcher(5);
+}
