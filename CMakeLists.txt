@@ -202,6 +202,8 @@ add_library(donkey_debug STATIC
   src/debug/condition.cpp
   src/debug/controller.cpp
   src/debug/debug.cpp
+  src/debug/gdb_remote.cpp
+  src/debug/gdb_remote_protocol.cpp
   src/debug/mock_adapter.cpp
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp
@@ -215,7 +217,7 @@ target_include_directories(donkey_debug
 )
 target_link_libraries(donkey_debug PUBLIC donkey::foundation donkey::analysis)
 if(WIN32)
-  target_link_libraries(donkey_debug PRIVATE dbghelp psapi)
+  target_link_libraries(donkey_debug PRIVATE dbghelp psapi ws2_32)
 endif()
 target_compile_features(donkey_debug PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_debug)
@@ -357,6 +359,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_rpc PRIVATE cxx_std_20)
   target_compile_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_rsp fuzz/fuzz_rsp.cpp)
+  target_link_libraries(fuzz_rsp PRIVATE donkey::debug)
+  target_compile_features(fuzz_rsp PRIVATE cxx_std_20)
+  target_compile_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_json fuzz/fuzz_json.cpp)
   target_link_libraries(fuzz_json PRIVATE donkey::foundation)
   target_compile_features(fuzz_json PRIVATE cxx_std_20)

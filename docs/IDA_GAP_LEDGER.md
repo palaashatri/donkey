@@ -172,7 +172,7 @@ P0 is the most important, P3 the least.
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler; no GUI rename gesture, no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
-| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T5 PARTIAL; T1 to T4 TODO) |
+| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; calls through a register loaded from a GOT slot, AArch64 GOT calls, and PE and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
 | G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
 | G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`) | P3 | IN PROGRESS (T1 to T4 DONE; synchronised views and the theme editor TODO) |
@@ -1511,6 +1511,35 @@ platform; do not write new, weaker ones.
     the UI.
   - Tests: run `donkey_test_debuggee` under `gdbserver` on Linux CI and pass
     the NativeDebug test list through the new adapter.
+  - **Status:** PARTIAL. Done: `GdbRemoteAdapter` (`include/donkey/debug/gdb_remote.h`,
+    `src/debug/gdb_remote.cpp`) implements `DebugAdapter` over a TCP connection to a GDB
+    server: `connect(host, port, timeout)`, and `attach(port)` connecting to
+    `127.0.0.1:port` because a remote target has no process id. The packet layer
+    (`src/debug/gdb_remote_protocol.{h,cpp}`) frames `$...#xx` packets, verifies checksums,
+    sends and honours `+`/`-` acknowledgements with bounded retransmission, switches to
+    no-ack mode after `QStartNoAckMode`, decodes `}` escapes and run-length encoding, and
+    bounds every packet (the negotiated `PacketSize`, at most 64 KiB) and every read by a
+    timeout. Requests: `qSupported` (PacketSize, QStartNoAckMode, vContSupported,
+    qXfer:features/libraries), `?`, `g`, `P`, `m`, `M`, `Z0`/`z0`, `c`, `s`, `vCont;c`,
+    `vCont;s`, `qC`, `qfThreadInfo`/`qsThreadInfo`, `qThreadExtraInfo`, `qHostInfo`/
+    `qProcessInfo`, `qXfer:features:read` (target.xml and its includes),
+    `qXfer:libraries:read`, `D` and `k`. Replies: `S`/`T`/`W`/`X` stop replies are parsed,
+    `O`/`N` packets are skipped, and `E` replies become diagnostics. The adapter reads
+    registers by splitting `g` with the target description, writes one register with `P`,
+    chunks memory reads and writes to the packet size, inserts and removes breakpoints,
+    continues without blocking (the controller polls), steps, steps over a call with a
+    temporary breakpoint, interrupts with a raw 0x03, and lists threads and libraries.
+    Evidence: `GdbRemote.*` (23 framing, parser and integration tests and 30 adapter tests
+    against an in-process mock GDB server on loopback TCP, covering a malformed reply, a
+    truncated packet, a bad checksum, a timeout and an oversized packet) and `fuzz_rsp`.
+    `GdbRemote.RealGdbserverSession` runs `donkey_test_debuggee spin` under the host's
+    gdbserver (Mingw on Windows here) and reads its registers and memory; it skips when
+    gdbserver is not installed. Not done: `G` and `p`; `Z1`-`Z4` (T5); thread selection
+    (`Hc`/`Hg`): the session is all-stop; multiprocess; qemu -g and lldb-server were not
+    tried; registers beyond the target description (pseudo-registers); stack unwinding (the
+    call stack is the current frame only); a UI gesture with the network consent, since the
+    adapter is not selectable from the CLI or the desktop app yet; and the full NativeDebug
+    test list through the adapter.
 - **G14-T2 FreeBSD.** `ptrace(PT_*)` with `kinfo_proc` for modules. Run the
   same tests in the FreeBSD VM job.
 - **G14-T3 macOS.**

@@ -594,6 +594,7 @@ compare, because GCC's table code overwrites `x0`.
 | Hardware watchpoints in the CLI (`donkey-cli debug launch --watch`) | yes (`cli.debug_native_watch_json`) | not implemented | not implemented | Unsupported |
 | Conditional hardware watchpoints (`set_conditional_watchpoint`, `--watch-if`) | yes: a hit stops only where `<operand> <op> <value>` holds, evaluated after the access; a passed-over hit is not counted (`NativeDebug.ConditionalWatchpoint*`, `cli.debug_native_watch_if_json`). Not done: more than one comparison, a condition on a register of another thread | not implemented | not implemented | Unsupported |
 | Conditional software breakpoints (`set_conditional_breakpoint`, `--break-if`) | yes (`NativeDebug.Conditional*`) | yes (`NativeDebug.Conditional*` ran on `ubuntu-24.04-arm` in CI, run 42468469673) | not implemented | Unsupported |
+| GDB remote targets (`GdbRemoteAdapter`: gdbserver, qemu -g or lldb-server over TCP; library API only, not in the CLI or GUI) | not run | not run | yes: mock-server tests and `GdbRemote.RealGdbserverSession` against the Mingw gdbserver (`GdbRemote.*`); the socket code has POSIX and Windows paths | not run |
 | Hardware watchpoints in the GUI | not yet | not yet | not yet | not yet |
 
 ## Library function signatures (G09)

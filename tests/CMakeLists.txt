@@ -200,6 +200,7 @@ add_executable(donkey_unit_tests
   unit/local_names_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
+  unit/gdb_remote_test.cpp
   unit/patch_test.cpp
   unit/plugin_test.cpp
   unit/project_test.cpp

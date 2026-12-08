@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "donkey/debug/debug.h"
+
+namespace donkey::debug {
+
+/// Where a GDB remote target listens. gdbserver, `qemu -g` and
+/// `lldb-server gdbserver` all speak the protocol on a TCP port.
+struct GdbRemoteEndpoint {
+  std::string host = "127.0.0.1";
+  std::uint16_t port = 0;
+  /// How long one protocol request may wait for its reply, in milliseconds.
+  int timeout_ms = 5000;
+};
+
+/// A DebugAdapter for a GDB remote serial protocol target. It controls a
+/// target that another program (gdbserver, qemu, lldb-server) already started;
+/// it never launches or kills that program itself, beyond asking the server to
+/// kill its inferior on terminate().
+///
+/// Connecting is an explicit act by the caller (`connect`, or
+/// `attach(port)`, which connects to 127.0.0.1:port): nothing touches the
+/// network otherwise.
+class GdbRemoteAdapter : public DebugAdapter {
+ public:
+  explicit GdbRemoteAdapter(GdbRemoteEndpoint endpoint = {});
+  ~GdbRemoteAdapter() override;
+  GdbRemoteAdapter(const GdbRemoteAdapter&) = delete;
+  GdbRemoteAdapter& operator=(const GdbRemoteAdapter&) = delete;
+
+  [[nodiscard]] DebugCapabilities capabilities() const noexcept override;
+  /// Refused: a remote target's program was started by the server program.
+  /// Start gdbserver (or qemu -g) yourself and connect to it.
+  [[nodiscard]] Result<bool> launch(const LaunchConfig& config) override;
+  /// Connect to 127.0.0.1:pid. A GDB remote target has no process id; the
+  /// argument is the TCP port of a gdbserver on this host, so that the
+  /// existing attach path of the controller and CLI can reach one.
+  [[nodiscard]] Result<bool> attach(std::uint32_t pid) override;
+  /// Connect to `endpoint.host:endpoint.port`, negotiate with the server
+  /// (qSupported, no-ack mode) and read the target's initial stop.
+  [[nodiscard]] Result<bool> connect(const GdbRemoteEndpoint& endpoint);
+  [[nodiscard]] Result<bool> detach() override;
+  [[nodiscard]] Result<bool> terminate() override;
+  [[nodiscard]] Result<bool> resume() override;
+  [[nodiscard]] Result<bool> pause() override;
+  [[nodiscard]] Result<bool> step_into() override;
+  [[nodiscard]] Result<bool> step_over() override;
+  [[nodiscard]] Result<bool> step_out() override;
+  [[nodiscard]] Result<Breakpoint> set_breakpoint(std::uint64_t address) override;
+  [[nodiscard]] Result<bool> remove_breakpoint(std::uint64_t id_or_address) override;
+  [[nodiscard]] Result<std::vector<std::byte>> read_memory(std::uint64_t address,
+                                                           std::size_t size) override;
+  [[nodiscard]] Result<std::size_t> write_memory(std::uint64_t address,
+                                                 std::span<const std::byte> data) override;
+  [[nodiscard]] Result<std::vector<RegisterValue>> read_registers() override;
+  [[nodiscard]] Result<bool> write_register(const std::string& name, std::uint64_t value) override;
+  [[nodiscard]] Result<std::vector<StackFrame>> call_stack() override;
+  [[nodiscard]] Result<std::vector<DebugThread>> threads() override;
+  [[nodiscard]] Result<std::vector<DebugModule>> modules() override;
+  [[nodiscard]] Result<StopInfo> poll_events() override;
+  [[nodiscard]] Result<StopInfo> wait_for_event(int timeout_ms) override;
+  [[nodiscard]] SessionState state() const noexcept override;
+  [[nodiscard]] const AddressTranslator& address_translator() const noexcept override;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+/// Create a GDB remote adapter for `endpoint`; connect with `connect` or
+/// `attach(port)`.
+[[nodiscard]] std::unique_ptr<GdbRemoteAdapter> create_gdb_remote_adapter(
+    GdbRemoteEndpoint endpoint = {});
+
+}  // namespace donkey::debug
