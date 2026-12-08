@@ -488,6 +488,13 @@ struct X86TextTable {
   std::vector<std::byte> data;
 };
 
+/// An x86-64 indirect call at 0x100c through a four-entry table at 0x1080, indexed by the
+/// `cmp edi, 3; ja 0x1040` bounds check, with the base in rax from a `lea`.
+struct X86IndirectCall {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
 constexpr std::uint64_t kTextTableAddress = 0x1080;
 constexpr std::uint64_t kTextTableEnd = 0x1090;
 
@@ -514,6 +521,34 @@ X86TextTable x86_text_table() {
   }
   put(0x90, {0x55, 0x48, 0x89, 0xe5, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3});
   put(0xb0, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x10b0: mov eax, 2; ret
+  out.image = synthetic_image(out.data.size());
+  return out;
+}
+
+X86IndirectCall x86_indirect_call(std::initializer_list<std::uint64_t> entries) {
+  X86IndirectCall out;
+  out.data.assign(0x100, std::byte{0x90});
+  const auto put = [&out](std::size_t offset, std::initializer_list<std::uint8_t> bytes) {
+    std::size_t i = 0;
+    for (const std::uint8_t byte : bytes) {
+      out.data[offset + i++] = static_cast<std::byte>(byte);
+    }
+  };
+  put(0x000, {0x83, 0xff, 0x03});                          // cmp edi, 3
+  put(0x003, {0x77, 0x3b});                                // ja 0x1040
+  put(0x005, {0x48, 0x8d, 0x05, 0x74, 0x00, 0x00, 0x00});  // lea rax, [rip+0x74]
+  put(0x00c, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  put(0x00f, {0xc3});                                      // ret
+  put(0x020, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // mov eax, 1; ret
+  put(0x030, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // mov eax, 2; ret
+  put(0x040, {0x31, 0xc0, 0xc3});                          // xor eax, eax; ret
+  std::size_t index = 0;
+  for (const std::uint64_t entry : entries) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      out.data[0x80 + index * 8 + i] = static_cast<std::byte>((entry >> (8U * i)) & 0xffU);
+    }
+    ++index;
+  }
   out.image = synthetic_image(out.data.size());
   return out;
 }
@@ -629,6 +664,42 @@ TEST(Cfg, AArch64JumpTableInTextIsDataNotCode) {
     EXPECT_TRUE(instruction.address >= 0x1084 || instruction.address + instruction.length <= 0x1080)
         << "instruction at 0x" << std::hex << instruction.address << " overlaps the jump table";
   }
+}
+
+std::vector<std::uint64_t> indirect_call_targets(const X86IndirectCall& dispatch) {
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
+  std::vector<std::uint64_t> targets;
+  if (!result.has_value()) {
+    return targets;
+  }
+  for (const donkey::CfgEdge& edge : result.value().cfg.edges) {
+    if (edge.from == 0x100c && edge.kind == donkey::CfgEdgeKind::Call) {
+      targets.push_back(edge.to);
+    }
+  }
+  return targets;
+}
+
+TEST(Cfg, X86IndirectCallThroughABoundedTableGetsItsTargets) {
+  const X86IndirectCall dispatch = x86_indirect_call({0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_EQ(indirect_call_targets(dispatch), (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+}
+
+TEST(Cfg, X86IndirectCallWithOneBadEntryKeepsTheProvenOnes) {
+  // The second entry is outside the image: it is dropped, the others stay, and the function
+  // is marked estimated because the resolution is only partial.
+  const X86IndirectCall dispatch = x86_indirect_call({0x1020, 0x2000, 0x1040, 0x1040});
+  EXPECT_EQ(indirect_call_targets(dispatch), (std::vector<std::uint64_t>{0x1020, 0x1040}));
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  bool estimated = false;
+  for (const donkey::Function& function : result.value().cfg.functions) {
+    if (function.address == 0x1000) {
+      estimated = function.estimated;
+    }
+  }
+  EXPECT_TRUE(estimated);
 }
 
 TEST(Cfg, RespectsInstructionLimit) {
