@@ -4710,6 +4710,189 @@ TEST(Ir, PackedIntegerSaturatingAndWideningFormsStayUnsupported) {
   EXPECT_TRUE(has_unsupported_statement(widened));
 }
 
+// G08 follow-up (MSVC CI): MSVC splits a 128-bit intrinsics copy into 64-bit
+// movq loads and stores (`movq xmm0, qword ptr [rcx]`), unlike the movups
+// forms GCC/Clang emit. These hand-encoded sequences are the movq/movd (and
+// movlps/movhps) lane moves: a movq load zeroes the high lane, a movd load
+// zeroes everything above bit 31, and the stores write only their lane. The
+// MinGW host cannot reproduce MSVC codegen; these byte sequences are the
+// local proof, and the MSVC corpus run in CI is the other half.
+TEST(Ir, PackedMovqLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto first8 = [](const std::vector<std::uint8_t>& v) {
+    return std::vector<std::uint8_t>(v.begin(), v.begin() + 8);
+  };
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // The MSVC-shaped copy: movq xmm0, [rdi]; movq xmm1, [rdi+8];
+  // movq [rdx], xmm0; movq [rdx+8], xmm1; ret
+  const std::vector<std::byte> copy_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7e}, std::byte{0x4f}, std::byte{0x08}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xd6}, std::byte{0x02}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xd6}, std::byte{0x4a}, std::byte{0x08}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(copy_code)));
+  EXPECT_EQ(run_packed(copy_code, a, b), a) << "movq pair copy";
+
+  // movups xmm0, [rdi]; movq xmm0, [rsi]; movups [rdx], xmm0; ret: the movq
+  // load replaces the low lane and zeroes the high lane the movups set.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  EXPECT_EQ(run_packed(zeroing_code, a, b), joined(first8(b), zeros)) << "movq zeroes high lane";
+
+  // movups xmm0, [rdi]; movq [rdx], xmm0; ret: the store writes the low lane only.
+  const std::vector<std::byte> store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0xd6},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(store_code, a, b), joined(first8(a), zeros)) << "movq store low lane";
+
+  // movq xmm0, rdi; movups [rdx], xmm0; ret: rdi is run_packed's first buffer
+  // address, 0x10000, zero-extended into the low lane, high lane zeroed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                            std::byte{0x6e}, std::byte{0xc7}, std::byte{0x0f},
+                                            std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(
+      run_packed(gp_load_code, a, b),
+      joined(std::vector<std::uint8_t>{0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, zeros))
+      << "movq from GP register zeroes high lane";
+
+  // movups xmm0, [rdi]; movq rax, xmm0; mov [rdx], rax; ret
+  const std::vector<std::byte> gp_store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                             std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                             std::byte{0x7e}, std::byte{0xc0}, std::byte{0x48},
+                                             std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(gp_store_code, a, b), joined(first8(a), zeros)) << "movq to GP register";
+}
+
+TEST(Ir, PackedMovdLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const std::vector<std::uint8_t> zeros12(12, 0);
+
+  // movd xmm0, [rdi]; movd [rdx], xmm0; ret: the low 32 bits through memory.
+  const std::vector<std::byte> mem_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                        std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                        std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(mem_code)));
+  std::vector<std::uint8_t> want{a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(mem_code, a, b), want) << "movd memory load/store";
+
+  // movups xmm0, [rdi]; movd xmm0, [rsi]; movups [rdx], xmm0; ret: the movd
+  // load zeroes bits 127:32, the preset high bytes included.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  want = {b[0], b[1], b[2], b[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(zeroing_code, a, b), want) << "movd zeroes bits 127:32";
+
+  // movd xmm0, edi; movd [rdx], xmm0; ret: edi is 0x10000 in run_packed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0xc7}, std::byte{0x66}, std::byte{0x0f},
+                                            std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  want = {0x00, 0x00, 0x01, 0x00};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_load_code, a, b), want) << "movd from GP register";
+
+  // movups xmm0, [rdi]; movd eax, xmm0; mov [rdx], eax; ret
+  const std::vector<std::byte> gp_store_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x7e}, std::byte{0xc0}, std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  want = {a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_store_code, a, b), want) << "movd to GP register";
+}
+
+TEST(Ir, PackedMovlpsMovhpsKeepTheOtherLane) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> b_first8{b.begin(), b.begin() + 8};
+  const std::vector<std::uint8_t> a_first8{a.begin(), a.begin() + 8};
+  const std::vector<std::uint8_t> a_last8{a.begin() + 8, a.end()};
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // movups xmm0, [rdi]; movlps xmm0, [rsi]; movups [rdx], xmm0; ret: low lane
+  // from b, high lane kept from a.
+  const std::vector<std::byte> low_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x12},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(low_code)));
+  EXPECT_EQ(run_packed(low_code, a, b), joined(b_first8, a_last8)) << "movlps keeps high lane";
+
+  // movups xmm0, [rdi]; movhps xmm0, [rsi]; movups [rdx], xmm0; ret: high lane
+  // from b's first 8 bytes, low lane kept from a.
+  const std::vector<std::byte> high_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x16},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(high_code)));
+  EXPECT_EQ(run_packed(high_code, a, b), joined(a_first8, b_first8)) << "movhps keeps low lane";
+
+  // movups xmm0, [rdi]; movlps [rdx], xmm0; ret stores the low lane only;
+  // movhps [rdx], xmm0 stores the high lane only.
+  const std::vector<std::byte> low_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x13}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  EXPECT_EQ(run_packed(low_store, a, b), joined(a_first8, zeros)) << "movlps store";
+  const std::vector<std::byte> high_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x0f}, std::byte{0x17}, std::byte{0x02},
+                                          std::byte{0xc3}};
+  EXPECT_EQ(run_packed(high_store, a, b), joined(a_last8, zeros)) << "movhps store";
+
+  // movlpd/movhpd are the double forms of the same half moves.
+  const std::vector<std::byte> lowpd_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0x12},
+                                          std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lowpd_code)));
+  EXPECT_EQ(run_packed(lowpd_code, a, b), joined(b_first8, a_last8)) << "movlpd keeps high lane";
+  const std::vector<std::byte> highpd_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x17},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(highpd_store, a, b), joined(a_last8, zeros)) << "movhpd store";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movlhps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's high lane becomes xmm1's low lane.
+  const std::vector<std::uint8_t> b_last8{b.begin() + 8, b.end()};
+  const std::vector<std::byte> lh_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x16}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lh_code)));
+  EXPECT_EQ(run_packed(lh_code, a, b), joined(a_first8, b_first8)) << "movlhps";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movhlps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's low lane becomes xmm1's high lane.
+  const std::vector<std::byte> hl_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x12}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(hl_code)));
+  EXPECT_EQ(run_packed(hl_code, a, b), joined(b_last8, a_last8)) << "movhlps";
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());

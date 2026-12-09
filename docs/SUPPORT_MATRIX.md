@@ -616,12 +616,20 @@ compare, because GCC's table code overwrites `x0`.
   (`paddb`/`paddw`/`paddd`/`paddq`, `psubb`/`psubw`/`psubd`/`psubq`) are also lifted
   lane-wise on x86-64 (G08-T2) and are Complete: wrap-around is exact in the IR's
   integer ops (`Ir.PackedIntegerArithmeticMatchesNativeLanes`,
-  `Ir.PackedIntegerMovesCopyAllBytes`). Measured on the
+  `Ir.PackedIntegerMovesCopyAllBytes`). The `movq`/`movd` lane moves between an XMM
+  register and a 64/32-bit memory operand or GP register (a `movq` load zeroes the high
+  lane, a `movd` load zeroes bits 127:32), the `movlps`/`movhps`/`movlpd`/`movhpd` half
+  moves and `movlhps`/`movhlps` also lift lane-wise: MSVC emits the `movq` forms for the
+  packed corpus copies at /Od where GCC/Clang emit `movups`/`movdqu`, and they are
+  checked by hand-encoded unit tests (`Ir.PackedMovqLaneMovesMatchNativeBytes`,
+  `Ir.PackedMovdLaneMovesMatchNativeBytes`, `Ir.PackedMovlpsMovhpsKeepTheOtherLane`);
+  the MSVC corpus run in CI is the final proof for those functions (the MinGW host
+  cannot reproduce that codegen). Measured on the
   Windows x86-64 GCC host, the -O3 integer corpus build contains no packed FP arithmetic,
   42 packed moves (29 of them `movdqa`), 36 packed integer arithmetic instructions and
   28 shuffle/unpack/compare instructions; G08-T2 lifts 35 of the moves and 32 of the
   integer arithmetic instructions (`paddd`/`psubd`), so the vectorised loops there stay
-  Partial on `pmuludq`, shuffles, unpacks, horizontal operations and `movd` transfers
+  Partial on `pmuludq`, shuffles, unpacks and horizontal operations
   (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,

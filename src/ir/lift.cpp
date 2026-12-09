@@ -730,7 +730,8 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "andpd",    "andnps",   "andnpd",    "orps",      "orpd",     "cmpltsd",  "addps",
       "addpd",    "subps",    "subpd",     "mulps",     "mulpd",    "divps",    "divpd",
       "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
-      "paddq",    "psubb",    "psubw",     "psubd",     "psubq",
+      "paddq",    "psubb",    "psubw",     "psubd",     "psubq",    "movq",     "movd",
+      "movlps",   "movhps",   "movlpd",    "movhpd",    "movlhps",  "movhlps",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
 }
@@ -2661,6 +2662,100 @@ struct Lifter {
              statement_of(IrOp::Store, IrOperand::none(), high_address,
                           IrOperand::register_ref(high_lane(ops[1].reg), 8), 8, instruction));
         return true;
+      }
+      return false;
+    }
+
+    // Lane moves (the MSVC CI fix): movq and movd between an XMM register and a
+    // 64/32-bit memory operand or GP register, the movlps/movhps and
+    // movlpd/movhpd memory forms, and the movlhps/movhlps register forms.
+    // MSVC lowers a 128-bit intrinsics copy at /Od to movq loads and
+    // stores of each half, which GCC/Clang instead emit as movups/movdqu.
+    // Semantics per lane: a movq load (xmm <- m64/r64) sets the low lane and
+    // zeroes the high lane; a movd load (xmm <- m32/r32) sets the low 32 bits
+    // and zeroes bits 127:32; movlps/movlpd load the low 64 bits keeping the
+    // high lane, movhps/movhpd load into the high lane keeping the low.
+    // Stores write the named lane only (movq/movd the low 64/32 bits,
+    // movlps/movlpd the low lane, movhps/movhpd the high lane). A
+    // movhps/movhpd store reads the high lane, so the packed-store guard
+    // (note_high_lane_read) applies to it, as for the packed moves above;
+    // the low-lane stores read no high lane.
+    if (m == "movq" || m == "movd" || m == "movlps" || m == "movhps" || m == "movlpd" ||
+        m == "movhpd" || m == "movlhps" || m == "movhlps") {
+      const bool low_half = m == "movlps" || m == "movlpd";
+      const bool high_half = m == "movhps" || m == "movhpd";
+      if (m == "movlhps" || m == "movhlps") {
+        // Register-only half exchanges: movlhps moves the source's low lane
+        // into the destination's high lane, movhlps its high lane into the
+        // destination's low lane, the other lane kept.
+        if (!is_xmm(ops[0]) || !is_xmm(ops[1])) {
+          return false;
+        }
+        push(block,
+             statement_of(
+                 IrOp::Assign,
+                 IrOperand::register_ref(m == "movlhps" ? high_lane(ops[0].reg) : ops[0].reg, 8),
+                 IrOperand::register_ref(m == "movlhps" ? ops[1].reg : high_lane(ops[1].reg), 8),
+                 IrOperand::none(), 8, instruction));
+        return true;
+      }
+      const bool quad = m == "movq";
+      const std::uint8_t width = m == "movd" ? 4 : 8;
+      if (is_xmm(ops[0])) {
+        std::optional<IrOperand> source;
+        if (ops[1].kind == OperandKind::Memory) {
+          source = sse_source(block, instruction, ops[1], width);
+        } else if (ops[1].kind == OperandKind::Register && !is_xmm(ops[1]) &&
+                   (quad || m == "movd") && register_width(ops[1].reg) == width) {
+          source = IrOperand::register_ref(ops[1].reg, width);
+        }
+        if (!source) {
+          return false;
+        }
+        if (low_half) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+          return true;
+        }
+        if (high_half) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(high_lane(ops[0].reg), 8),
+                                   *source, IrOperand::none(), 8, instruction));
+          return true;
+        }
+        if (width == 8) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+        } else {
+          const std::uint32_t widened = temporary_id();
+          push(block, statement_of(IrOp::ZeroExtend, temp_operand(widened, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8),
+                                   temp_operand(widened, 8), IrOperand::none(), 8, instruction));
+        }
+        push(block,
+             statement_of(IrOp::Assign, IrOperand::register_ref(high_lane(ops[0].reg), 8),
+                          IrOperand::constant_value(0, 8), IrOperand::none(), 8, instruction));
+        return true;
+      }
+      if (is_xmm(ops[1])) {
+        IrOperand value = IrOperand::register_ref(ops[1].reg, width);
+        if (high_half) {
+          note_high_lane_read(block, ops[1].reg);
+          value = IrOperand::register_ref(high_lane(ops[1].reg), 8);
+        }
+        if (ops[0].kind == OperandKind::Memory) {
+          IrOperand address = memory_operand(ops[0], instruction);
+          address.width = width;
+          push(block,
+               statement_of(IrOp::Store, IrOperand::none(), address, value, width, instruction));
+          return true;
+        }
+        if (ops[0].kind == OperandKind::Register && !is_xmm(ops[0]) && (quad || m == "movd") &&
+            register_width(ops[0].reg) == width) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, width), value,
+                                   IrOperand::none(), width, instruction));
+          return true;
+        }
       }
       return false;
     }

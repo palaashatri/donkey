@@ -1348,18 +1348,30 @@ moves and wrap-around add/subtract done; the rest below stays open.
   cross into the next lane, and the self-source `paddd xmm0, xmm0`),
   `Ir.PackedIntegerMovesCopyAllBytes`, and the nine new `simd_*_i*`
   functions of `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`
-  (all Complete). Not done, still Unsupported by test
-  (`Ir.PackedIntegerSaturatingAndWideningFormsStayUnsupported` pins
+  (all Complete). Also done (the MSVC CI fix, stacked on the same branch):
+  the `movq`/`movd` lane moves between an XMM register and a 64/32-bit memory
+  operand or GP register — a `movq` load zeroes the high lane, a `movd` load
+  zeroes bits 127:32, stores write their lane only — plus `movlps`/`movhps`/
+  `movlpd`/`movhpd` (load one lane keeping the other; store one lane) and
+  `movlhps`/`movhlps`. Evidence: `Ir.PackedMovqLaneMovesMatchNativeBytes`,
+  `Ir.PackedMovdLaneMovesMatchNativeBytes` and
+  `Ir.PackedMovlpsMovhpsKeepTheOtherLane` (hand-encoded bytes, including the
+  MSVC-shaped `movq` copy pair and the high-lane zeroing cases); the MinGW
+  host cannot reproduce MSVC's /Od codegen for the corpus copies, so the
+  MSVC `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` run in CI
+  is the final proof for those functions. Not done, still Unsupported by
+  test (`Ir.PackedIntegerSaturatingAndWideningFormsStayUnsupported` pins
   `paddsb` and `pmuludq`): saturating forms, `pmuludq`/`pmullw` and the
   other multiplies, `pand`/`por`/`pxor` with a memory source (register
-  forms exist), `pcmpeqd` compares-to-mask, `pshufd` and shuffles/unpacks,
-  `movd`/`movq` GP<->XMM transfers. Measured effect on the -O3 integer
+  forms exist), `pcmpeqd` compares-to-mask, `pshufd` and other
+  shuffles/unpacks. Measured effect on the -O3 integer
   corpus (Windows GCC host): of its 42 packed moves, 35 (`movdqa` 29,
   `movdqu` 6) and of its 36 packed integer arithmetic instructions, 32
   (`paddd` 31, `psubd` 1) now lift; the vectorised loops stay Partial,
   their first unmodelled instruction now deeper in the loop (`psrldq` in
-  `c_sum_array`, `psrlq` in `c_dot`, `movd` in `c_count_eq`/`c_fill`,
-  `punpckhbw` in `c_bytes_sum`, per the corpus report), which is the
+  `c_sum_array`, `psrlq` in `c_dot`, `punpckhbw` in `c_bytes_sum`, per the
+  corpus report; the `movd` transfers that blocked `c_count_eq`/`c_fill`
+  at that measurement now lift too), which is the
   shopping list G08-T5 starts from. The remaining static counts in that
   build are `pmuludq` 4, `pshufd` 12, `punpck*` 14, `pcmpeqd` 2.
 
