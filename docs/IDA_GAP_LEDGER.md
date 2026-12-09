@@ -2461,6 +2461,14 @@ effect can only raise the Complete count: it resolves calls that stayed unresolv
 3. *The interpreter* (`src/ir/eval.cpp`). A nested call already places arguments past the register
    indices on the callee's stack argument area; a tail call now starts the callee on the caller's sp
    (it pushes no return address), so the callee reads the slot the caller read.
+4. *A push of stack-relative memory* (`src/ir/lift.cpp`, `lift_push`). A push lowers to a stack
+   pointer decrement and then a store, so a source addressed through the stack pointer was read
+   at the decremented value, one slot too low. GCC 13.3 passes the two stack arguments of
+   `c_call_stack` that way at -O2 and -O3 (`pushq 16(%rsp)` twice; `pushq 40(%rsp)` twice after
+   the canary frame), so the callee read the return address as its seventh argument: the IR
+   returned `0x616bb0001` against `0x1` at vector 0, where every argument of the caller is 0
+   (7 x the interpreter's return-address marker, plus 1). The source is now read into a
+   temporary before the decrement (`Ir.APushOfStackRelativeMemoryReadsItBeforeThePush`).
 
 **Not passed.** Floating-point arguments (they depend on G01) and structures by value (or through a
 hidden pointer): a callee with a floating-point parameter is refused by the parameter-order check,
@@ -2472,6 +2480,9 @@ and a stack argument wider than 8 bytes, or one whose address is taken, stays un
 `Ir.ACalleeWithAGapInItsStackArgumentsStaysUnresolved`,
 `Ir.ACalleeThatTruncatesAStackAddressStaysUnresolved`,
 `Ir.VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument`,
+`Ir.AnOptimisedSysVCallPassesItsStackArguments` (the -O2 System V shape read from a `sysv_abi`
+build: the caller stores at `[rsp]`/`[rsp+8]`, the callee reads `[entry+8]`/`[entry+16]`),
+`Ir.APushOfStackRelativeMemoryReadsItBeforeThePush`,
 `Ir.AnX86CallPassesItsStackArgumentToTheCallee`,
 `Ir.AnX86TailCallPassesItsStackArgumentToTheCallee`,
 `Ir.AnAArch64CallPassesItsStackArguments`;

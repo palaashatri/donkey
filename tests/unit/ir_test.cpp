@@ -8517,6 +8517,133 @@ TEST(IrEval, AnAArch64NestedCallRunsOnTheCallersStack) {
   EXPECT_EQ(run_with_callees(program, caller, {50, 8}), std::optional<std::uint64_t>(42));
 }
 
+TEST(Ir, AnOptimisedSysVCallPassesItsStackArguments) {
+  // The shape GCC -O2 emits for `k_many(a..h) + 1` under System V (read from a sysv_abi build of
+  // the corpus source, where Linux's long is 64-bit):
+  //   0x1000 caller: sub rsp, 0x10; mov rax, [rsp+0x20]; mov [rsp+8], rax;
+  //                  mov rax, [rsp+0x18]; mov [rsp], rax; call 0x1025;
+  //                  add rsp, 0x10; add rax, 1; ret
+  //   0x1025 callee: k_many's 64-bit arithmetic, reading [rsp+8] and [rsp+0x10].
+  std::vector<std::uint8_t> bytes = {
+      0x48, 0x83, 0xec, 0x10,        // 0x1000: sub rsp, 0x10
+      0x48, 0x8b, 0x44, 0x24, 0x20,  // 0x1004: mov rax, [rsp+0x20]  (h)
+      0x48, 0x89, 0x44, 0x24, 0x08,  // 0x1009: mov [rsp+8], rax
+      0x48, 0x8b, 0x44, 0x24, 0x18,  // 0x100e: mov rax, [rsp+0x18]  (g)
+      0x48, 0x89, 0x04, 0x24,        // 0x1013: mov [rsp], rax
+      0xe8, 0x09, 0x00, 0x00, 0x00,  // 0x1017: call 0x1025
+      0x48, 0x83, 0xc4, 0x10,        // 0x101c: add rsp, 0x10
+      0x48, 0x83, 0xc0, 0x01,        // 0x1020: add rax, 1
+      0xc3,                          // 0x1023: ret
+      0x48, 0x8b, 0x4c, 0x24, 0x08,  // 0x1025: mov rcx, [rsp+8]
+      0x48, 0x8b, 0x54, 0x24, 0x10,  // 0x102a: mov rdx, [rsp+0x10]
+      0x48, 0x01, 0xd1,              // 0x102f: add rcx, rdx
+      0x48, 0x89, 0xc8,              // 0x1032: mov rax, rcx
+      0xc3,                          // 0x1034: ret
+  };
+  std::vector<std::byte> data(bytes.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    data[i] = static_cast<std::byte>(bytes[i]);
+  }
+  const auto image = synthetic_image(data.size());
+  auto analyzed = donkey::analyze(image, data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* caller = nullptr;
+  const donkey::Function* callee = nullptr;
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address == 0x1000) {
+      caller = &function;
+    } else if (function.address == 0x1025) {
+      callee = &function;
+    }
+  }
+  ASSERT_NE(caller, nullptr);
+  ASSERT_NE(callee, nullptr);
+  auto lifted_caller = donkey::lift_function(image, analyzed.value(), *caller);
+  ASSERT_TRUE(lifted_caller.has_value()) << lifted_caller.diagnostic().message;
+  donkey::LiftOptions callee_options;
+  callee_options.resolve_calls = false;
+  auto lifted_callee = donkey::lift_function(image, analyzed.value(), *callee, callee_options);
+  ASSERT_TRUE(lifted_callee.has_value()) << lifted_callee.diagnostic().message;
+  const std::function<const donkey::IrFunction*(std::uint64_t)> resolve =
+      [&](std::uint64_t address) -> const donkey::IrFunction* {
+    return address == 0x1025 ? &lifted_callee.value() : nullptr;
+  };
+  donkey::IrEvalMemory memory;
+  donkey::IrEvalOptions options;
+  options.callees = &resolve;
+  const std::vector<std::uint64_t> arguments{1, 2, 3, 4, 5, 6, 7, 8};
+  auto result = donkey::evaluate_ir(lifted_caller.value(), arguments, memory, options);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 16U);  // g + h + 1 = 7 + 8 + 1
+}
+
+TEST(Ir, APushOfStackRelativeMemoryReadsItBeforeThePush) {
+  // GCC 13.3 at -O2/-O3 passes two stack arguments with a push of stack-relative memory:
+  //   0x1000 caller: pushq 16(%rsp); pushq 16(%rsp); call 0x1020;
+  //                  popq %rdx; popq %rcx; addq $1, %rax; ret
+  //   0x1020 callee: mov rax, [rsp+8]; add rax, [rsp+0x10]; ret
+  // Each push reads its source with the stack pointer of before the push (h, then g); the callee
+  // reads both arguments back. Read after the decrement instead, the first push stored g and the
+  // second stored the return address, and the callee returned the return address as its seventh
+  // argument (the corpus's c_call_stack at -O2/-O3).
+  std::vector<std::uint8_t> bytes(0x30, 0xcc);
+  const std::uint8_t caller_bytes[] = {
+      0xff, 0x74, 0x24, 0x10,        // 0x1000: push qword [rsp+0x10]
+      0xff, 0x74, 0x24, 0x10,        // 0x1004: push qword [rsp+0x10]
+      0xe8, 0x13, 0x00, 0x00, 0x00,  // 0x1008: call 0x1020
+      0x5a,                          // 0x100d: pop rdx
+      0x59,                          // 0x100e: pop rcx
+      0x48, 0x83, 0xc0, 0x01,        // 0x100f: add rax, 1
+      0xc3,                          // 0x1013: ret
+  };
+  const std::uint8_t callee_bytes[] = {
+      0x48, 0x8b, 0x44, 0x24, 0x08,  // 0x1020: mov rax, [rsp+8]
+      0x48, 0x03, 0x44, 0x24, 0x10,  // 0x1025: add rax, [rsp+0x10]
+      0xc3,                          // 0x102a: ret
+  };
+  for (std::size_t i = 0; i < sizeof(caller_bytes); ++i) {
+    bytes[i] = caller_bytes[i];
+  }
+  for (std::size_t i = 0; i < sizeof(callee_bytes); ++i) {
+    bytes[0x20 + i] = callee_bytes[i];
+  }
+  std::vector<std::byte> data(bytes.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    data[i] = static_cast<std::byte>(bytes[i]);
+  }
+  const auto image = synthetic_image(data.size());
+  auto analyzed = donkey::analyze(image, data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* caller = nullptr;
+  const donkey::Function* callee = nullptr;
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address == 0x1000) {
+      caller = &function;
+    } else if (function.address == 0x1020) {
+      callee = &function;
+    }
+  }
+  ASSERT_NE(caller, nullptr);
+  ASSERT_NE(callee, nullptr);
+  auto lifted_caller = donkey::lift_function(image, analyzed.value(), *caller);
+  ASSERT_TRUE(lifted_caller.has_value()) << lifted_caller.diagnostic().message;
+  donkey::LiftOptions callee_options;
+  callee_options.resolve_calls = false;
+  auto lifted_callee = donkey::lift_function(image, analyzed.value(), *callee, callee_options);
+  ASSERT_TRUE(lifted_callee.has_value()) << lifted_callee.diagnostic().message;
+  const std::function<const donkey::IrFunction*(std::uint64_t)> resolve =
+      [&](std::uint64_t address) -> const donkey::IrFunction* {
+    return address == 0x1020 ? &lifted_callee.value() : nullptr;
+  };
+  donkey::IrEvalMemory memory;
+  donkey::IrEvalOptions options;
+  options.callees = &resolve;
+  const std::vector<std::uint64_t> arguments{1, 2, 3, 4, 5, 6, 7, 8};  // g = 7, h = 8 on the stack
+  auto result = donkey::evaluate_ir(lifted_caller.value(), arguments, memory, options);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 16U);  // g + h + 1
+}
+
 TEST(Ir, AnX86CallPassesItsStackArgumentToTheCallee) {
   //   0x1000: push 7; call 0x1010; add rsp, 8; ret
   //   0x1010: mov rax, [rsp+8]; ret

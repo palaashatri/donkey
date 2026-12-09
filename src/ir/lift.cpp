@@ -2551,6 +2551,24 @@ struct Lifter {
       unsupported(block, instruction);
       return;
     }
+    // The source is read before the push changes the stack pointer. A memory source addressed
+    // through it would be read at the decremented value if it were stored after the decrement:
+    // read it into a temporary first, in the state the instruction reads it in.
+    IrOperand stored = source;
+    const std::string stack_family = internal::register_family(stack_pointer);
+    if (source.kind == IrOperandKind::Memory &&
+        ((!source.reg.empty() && internal::register_family(source.reg) == stack_family) ||
+         (!source.index.empty() && internal::register_family(source.index) == stack_family))) {
+      const std::uint32_t id = temporary_id();
+      IrStatement read;
+      read.op = IrOp::Assign;
+      read.dest = temp_operand(id, pointer_width);
+      read.a = source;
+      read.width = pointer_width;
+      read.source_address = instruction.address;
+      push(block, std::move(read));
+      stored = temp_operand(id, pointer_width);
+    }
     IrStatement decrement;
     decrement.op = IrOp::Sub;
     decrement.dest = IrOperand::register_ref(stack_pointer, pointer_width);
@@ -2567,7 +2585,7 @@ struct Lifter {
     IrStatement store;
     store.op = IrOp::Store;
     store.a = slot;
-    store.b = source;
+    store.b = stored;
     store.width = pointer_width;
     store.source_address = instruction.address;
     push(block, std::move(store));
