@@ -1,0 +1,1312 @@
+// GDB remote serial protocol target adapter.
+//
+// The adapter owns a TCP connection to a program that speaks RSP (gdbserver,
+// qemu -g, lldb-server gdbserver) and maps the DebugAdapter operations onto
+// protocol packets. Everything the server sends is untrusted: the framing
+// decoder and every reply parser are bounded and checked
+// (gdb_remote_protocol.h).
+
+#include "donkey/debug/gdb_remote.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "donkey/decode/decode.h"
+#include "gdb_remote_protocol.h"
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace donkey::debug {
+
+namespace {
+
+#if defined(_WIN32)
+using SocketHandle = SOCKET;
+constexpr SocketHandle kInvalidSocket = INVALID_SOCKET;
+int last_socket_error() {
+  return WSAGetLastError();
+}
+void close_socket(SocketHandle socket) {
+  ::closesocket(socket);
+}
+bool socket_in_progress(int error) {
+  return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
+}
+bool socket_interrupted(int error) {
+  return error == WSAEINTR;
+}
+#else
+using SocketHandle = int;
+constexpr SocketHandle kInvalidSocket = -1;
+int last_socket_error() {
+  return errno;
+}
+void close_socket(SocketHandle socket) {
+  ::close(socket);
+}
+bool socket_in_progress(int error) {
+  return error == EINPROGRESS || error == EAGAIN || error == EWOULDBLOCK;
+}
+bool socket_interrupted(int error) {
+  return error == EINTR;
+}
+#endif
+
+std::string socket_error_text(int error) {
+  std::error_code code(error, std::system_category());
+  std::string text = code.message();
+  if (text.empty()) {
+    text = "socket error " + std::to_string(error);
+  }
+  return text;
+}
+
+/// One-time socket library setup. On Windows WSAStartup is never undone: the
+/// library may outlive any adapter, and cleanup at process exit would race
+/// with sockets other components still hold.
+bool ensure_sockets() {
+#if defined(_WIN32)
+  static const bool ready = [] {
+    WSADATA data{};
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  return ready;
+#else
+  return true;
+#endif
+}
+
+bool set_blocking(SocketHandle socket, bool blocking) {
+#if defined(_WIN32)
+  u_long mode = blocking ? 0 : 1;
+  return ::ioctlsocket(socket, FIONBIO, &mode) == 0;
+#else
+  const int flags = ::fcntl(socket, F_GETFL, 0);
+  if (flags < 0) {
+    return false;
+  }
+  return ::fcntl(socket, F_SETFL, blocking ? (flags & ~O_NONBLOCK) : (flags | O_NONBLOCK)) == 0;
+#endif
+}
+
+/// A blocking-with-timeout TCP byte stream. Timeouts are implemented with
+/// select() so the same code runs on Windows and POSIX.
+class TcpTransport final : public remote::Transport {
+ public:
+  explicit TcpTransport(SocketHandle socket) : socket_(socket) {}
+  ~TcpTransport() override { close(); }
+  TcpTransport(const TcpTransport&) = delete;
+  TcpTransport& operator=(const TcpTransport&) = delete;
+
+  Result<std::size_t> read(std::span<std::byte> buffer, int timeout_ms) override {
+    if (socket_ == kInvalidSocket) {
+      return disconnected<std::size_t>();
+    }
+    while (true) {
+      fd_set read_set;
+      FD_ZERO(&read_set);
+      FD_SET(socket_, &read_set);
+      timeval timeout{};
+      timeval* timeout_ptr = nullptr;
+      if (timeout_ms >= 0) {
+        timeout.tv_sec = timeout_ms / 1000;
+        timeout.tv_usec = (timeout_ms % 1000) * 1000;
+        timeout_ptr = &timeout;
+      }
+#if defined(_WIN32)
+      const int ready = ::select(0, &read_set, nullptr, nullptr, timeout_ptr);
+#else
+      const int ready =
+          ::select(static_cast<int>(socket_) + 1, &read_set, nullptr, nullptr, timeout_ptr);
+#endif
+      if (ready == 0) {
+        return make_error<std::size_t>(Status::InternalError, "debug.rsp_timeout",
+                                       "the GDB server did not answer in time");
+      }
+      if (ready < 0) {
+        const int error = last_socket_error();
+        if (socket_interrupted(error)) {
+          continue;
+        }
+        return make_error<std::size_t>(
+            Status::InternalError, "debug.rsp_socket",
+            "waiting for the GDB server failed: " + socket_error_text(error));
+      }
+      const int received = ::recv(socket_, reinterpret_cast<char*>(buffer.data()),
+                                  static_cast<int>(buffer.size()), 0);
+      if (received == 0) {
+        return std::size_t{0};
+      }
+      if (received < 0) {
+        const int error = last_socket_error();
+        if (socket_interrupted(error)) {
+          continue;
+        }
+        return make_error<std::size_t>(
+            Status::InternalError, "debug.rsp_socket",
+            "reading from the GDB server failed: " + socket_error_text(error));
+      }
+      return static_cast<std::size_t>(received);
+    }
+  }
+
+  Result<bool> write(std::span<const std::byte> data) override {
+    if (socket_ == kInvalidSocket) {
+      return disconnected<bool>();
+    }
+    std::size_t sent = 0;
+    while (sent < data.size()) {
+      const int written = ::send(socket_, reinterpret_cast<const char*>(data.data() + sent),
+                                 static_cast<int>(data.size() - sent), 0);
+      if (written < 0) {
+        const int error = last_socket_error();
+        if (socket_interrupted(error)) {
+          continue;
+        }
+        return make_error<bool>(Status::InternalError, "debug.rsp_socket",
+                                "writing to the GDB server failed: " + socket_error_text(error));
+      }
+      if (written == 0) {
+        return make_error<bool>(Status::InternalError, "debug.rsp_socket",
+                                "the GDB server closed the connection");
+      }
+      sent += static_cast<std::size_t>(written);
+    }
+    return true;
+  }
+
+  void close() noexcept override {
+    if (socket_ != kInvalidSocket) {
+      close_socket(socket_);
+      socket_ = kInvalidSocket;
+    }
+  }
+
+ private:
+  template <typename T>
+  static Result<T> disconnected() {
+    return make_error<T>(Status::InvalidInput, "debug.rsp_disconnected",
+                         "the GDB server connection is closed");
+  }
+
+  SocketHandle socket_;
+};
+
+bool connect_socket(SocketHandle socket, const addrinfo* address, int timeout_ms,
+                    std::string& error) {
+  if (!set_blocking(socket, false)) {
+    error = "the socket cannot be made non-blocking";
+    return false;
+  }
+  if (::connect(socket, address->ai_addr, static_cast<int>(address->ai_addrlen)) != 0) {
+    const int connect_error = last_socket_error();
+    if (!socket_in_progress(connect_error)) {
+      error = socket_error_text(connect_error);
+      return false;
+    }
+    fd_set write_set;
+    FD_ZERO(&write_set);
+    FD_SET(socket, &write_set);
+    timeval timeout{};
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+    const int ready = ::select(static_cast<int>(socket) + 1, nullptr, &write_set, nullptr,
+                               timeout_ms >= 0 ? &timeout : nullptr);
+    if (ready == 0) {
+      error = "the connection timed out";
+      return false;
+    }
+    if (ready < 0) {
+      const int select_error = last_socket_error();
+      if (!socket_interrupted(select_error)) {
+        error = socket_error_text(select_error);
+        return false;
+      }
+    }
+    int pending = 0;
+    socklen_t length = sizeof(pending);
+    if (::getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&pending), &length) !=
+        0) {
+      error = socket_error_text(last_socket_error());
+      return false;
+    }
+    if (pending != 0) {
+      error = socket_error_text(pending);
+      return false;
+    }
+  }
+  set_blocking(socket, true);  // best effort; reads use select() anyway
+  return true;
+}
+
+Result<std::unique_ptr<remote::Transport>> connect_transport(const std::string& host,
+                                                             std::uint16_t port, int timeout_ms) {
+  using TransportResult = Result<std::unique_ptr<remote::Transport>>;
+  if (!ensure_sockets()) {
+    return make_error<std::unique_ptr<remote::Transport>>(
+        Status::InternalError, "debug.rsp_socket_init", "the socket library could not start");
+  }
+  addrinfo hints{};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  addrinfo* resolved = nullptr;
+  const std::string service = std::to_string(port);
+  const int status = ::getaddrinfo(host.c_str(), service.c_str(), &hints, &resolved);
+  if (status != 0 || resolved == nullptr) {
+    return make_error<std::unique_ptr<remote::Transport>>(
+        Status::InvalidInput, "debug.rsp_resolve_failed", "cannot resolve " + host + ":" + service);
+  }
+  std::string last_error;
+  std::unique_ptr<remote::Transport> transport;
+  for (addrinfo* address = resolved; address != nullptr && !transport; address = address->ai_next) {
+    const SocketHandle socket =
+        ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+    if (socket == kInvalidSocket) {
+      last_error = socket_error_text(last_socket_error());
+      continue;
+    }
+    std::string error;
+    if (!connect_socket(socket, address, timeout_ms, error)) {
+      last_error = error;
+      close_socket(socket);
+      continue;
+    }
+    int one = 1;
+    ::setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one),
+                 sizeof(one));
+    transport = std::make_unique<TcpTransport>(socket);
+  }
+  ::freeaddrinfo(resolved);
+  if (!transport) {
+    return make_error<std::unique_ptr<remote::Transport>>(
+        Status::InternalError, "debug.rsp_connect_failed",
+        "cannot connect to " + host + ":" + service +
+            (last_error.empty() ? std::string() : ": " + last_error));
+  }
+  return TransportResult(std::move(transport));
+}
+
+}  // namespace
+
+struct GdbRemoteAdapter::Impl {
+  static constexpr std::size_t kMaxMemoryRead = 16 * 1024 * 1024;
+  static constexpr std::size_t kMaxXml = 256 * 1024;
+  static constexpr std::size_t kMaxXfer = 1024 * 1024;
+  static constexpr std::size_t kMaxXferFiles = 32;
+  static constexpr int kMaxXferDepth = 8;
+
+  GdbRemoteEndpoint endpoint;
+  SessionState state = SessionState::Disconnected;
+  AddressTranslator translator;
+  std::unique_ptr<remote::Client> client;
+  remote::ServerFeatures features;
+  std::optional<remote::TargetDescription> description;
+  bool registers_loaded = false;
+  bool little_endian = true;
+  std::size_t pointer_size = 8;
+  std::string architecture;
+  bool vcont = false;
+  StopInfo stop;
+  std::uint64_t current_thread = 0;
+  std::uint64_t next_breakpoint_id = 1;
+  std::map<std::uint64_t, std::uint64_t> breakpoint_ids;        // id -> address
+  std::map<std::uint64_t, std::uint64_t> breakpoint_addresses;  // address -> id
+  bool pending_step = false;
+
+  [[nodiscard]] bool connected() const noexcept { return client != nullptr; }
+
+  Result<bool> require_connected(const char* action) const {
+    if (!connected()) {
+      return make_error<bool>(Status::InvalidInput, "debug.rsp_not_connected",
+                              std::string(action) + " needs a connected GDB remote target");
+    }
+    return true;
+  }
+
+  Result<bool> require_stopped(const char* action) const {
+    if (!connected()) {
+      return make_error<bool>(Status::InvalidInput, "debug.rsp_not_connected",
+                              std::string(action) + " needs a connected GDB remote target");
+    }
+    if (state != SessionState::Stopped) {
+      return make_error<bool>(Status::InvalidInput, "debug.not_stopped",
+                              std::string(action) + " needs a stopped target");
+    }
+    return true;
+  }
+
+  static Result<bool> unexpected_reply(const char* what, const std::string& reply) {
+    if (!reply.empty() && reply[0] == 'E') {
+      return make_error<bool>(
+          Status::InternalError, "debug.rsp_remote_error",
+          std::string(what) + " was refused by the GDB server (error " + reply.substr(1) + ")");
+    }
+    return make_error<bool>(Status::InternalError, "debug.rsp_unexpected_reply",
+                            std::string(what) + " got an unexpected reply: " + reply.substr(0, 32));
+  }
+
+  Result<std::string> read_xfer(const std::string& object, const std::string& annex,
+                                std::size_t max_total) {
+    std::string out;
+    constexpr std::size_t kChunk = 0x400;
+    while (true) {
+      if (out.size() >= max_total) {
+        return make_error<std::string>(Status::ResourceLimit, "debug.rsp_xfer_limit",
+                                       "the transferred object is larger than the limit");
+      }
+      const std::size_t length = std::min(kChunk, max_total - out.size());
+      const std::string packet = "qXfer:" + object + ":read:" + annex + ":" +
+                                 remote::hex_encode(out.size()) + "," + remote::hex_encode(length);
+      auto reply = client->request(packet);
+      if (!reply) {
+        return reply;
+      }
+      const std::string& payload = reply.value();
+      if (payload.empty()) {
+        return out;  // the object is not supported; the caller decides what that means
+      }
+      if (payload[0] == 'E') {
+        return make_error<std::string>(
+            Status::Unsupported, "debug.rsp_xfer_refused",
+            "the GDB server refused qXfer:" + object + " (error " + payload.substr(1) + ")");
+      }
+      if (payload[0] != 'm' && payload[0] != 'l') {
+        return make_error<std::string>(Status::InvalidInput, "debug.rsp_malformed",
+                                       "a qXfer reply must start with m or l");
+      }
+      out.append(payload, 1, std::string::npos);
+      if (payload[0] == 'l') {
+        break;
+      }
+      if (payload.size() == 1) {
+        return make_error<std::string>(Status::InvalidInput, "debug.rsp_malformed",
+                                       "a qXfer chunk is empty but promises more");
+      }
+    }
+    return out;
+  }
+
+  Result<bool> load_registers() {
+    if (registers_loaded) {
+      return true;
+    }
+    if (!features.xfer_features) {
+      return make_error<bool>(
+          Status::Unsupported, "debug.rsp_no_register_description",
+          "the target does not describe its registers (no qXfer:features:read)");
+    }
+    auto main = read_xfer("features", "target.xml", kMaxXml);
+    if (!main) {
+      return Result<bool>(main.diagnostic());
+    }
+    if (main.value().empty()) {
+      return make_error<bool>(Status::Unsupported, "debug.rsp_no_register_description",
+                              "the target sent no register description");
+    }
+    auto parsed = remote::parse_target_xml(main.value());
+    if (!parsed) {
+      return Result<bool>(parsed.diagnostic());
+    }
+    remote::TargetDescription merged = std::move(parsed.value());
+    std::vector<std::pair<std::string, int>> queue;
+    for (std::string& include : merged.includes) {
+      queue.emplace_back(std::move(include), 1);
+    }
+    merged.includes.clear();
+    std::set<std::string> seen;
+    std::size_t files = 0;
+    while (!queue.empty() && files < kMaxXferFiles) {
+      std::pair<std::string, int> next = std::move(queue.front());
+      queue.erase(queue.begin());
+      if (next.second > kMaxXferDepth || !seen.insert(next.first).second) {
+        continue;
+      }
+      ++files;
+      auto included = read_xfer("features", next.first, kMaxXml);
+      if (!included) {
+        return Result<bool>(included.diagnostic());
+      }
+      if (included.value().empty()) {
+        continue;
+      }
+      auto more = remote::parse_target_xml(included.value());
+      if (!more) {
+        return Result<bool>(more.diagnostic());
+      }
+      if (merged.architecture.empty()) {
+        merged.architecture = more.value().architecture;
+      }
+      for (remote::TargetRegister& reg : more.value().registers) {
+        const bool exists = std::any_of(
+            merged.registers.begin(), merged.registers.end(),
+            [&reg](const remote::TargetRegister& other) { return other.number == reg.number; });
+        if (!exists) {
+          merged.registers.push_back(std::move(reg));
+        }
+      }
+      for (std::string& include : more.value().includes) {
+        queue.emplace_back(std::move(include), next.second + 1);
+      }
+    }
+    if (merged.registers.empty()) {
+      return make_error<bool>(Status::Unsupported, "debug.rsp_no_register_description",
+                              "the target description names no registers");
+    }
+    std::sort(merged.registers.begin(), merged.registers.end(),
+              [](const remote::TargetRegister& a, const remote::TargetRegister& b) {
+                return a.number < b.number;
+              });
+    if (!merged.architecture.empty()) {
+      architecture = merged.architecture;
+    }
+    description = std::move(merged);
+    registers_loaded = true;
+    return true;
+  }
+
+  [[nodiscard]] Architecture target_architecture() const {
+    if (architecture == "i386:x86-64" || architecture == "x86-64" || architecture == "x86_64" ||
+        architecture == "i386:x86_64") {
+      return Architecture::X86_64;
+    }
+    if (architecture == "i386" || architecture == "x86") {
+      return Architecture::X86;
+    }
+    if (architecture == "aarch64" || architecture == "arm64") {
+      return Architecture::AArch64;
+    }
+    if (architecture == "arm") {
+      return Architecture::Arm;
+    }
+    if (architecture == "riscv:rv64") {
+      return Architecture::RiscV64;
+    }
+    return Architecture::Unknown;
+  }
+
+  void apply_stop(const remote::StopReply& reply) {
+    StopInfo info;
+    info.thread_id = reply.thread_id != 0 ? reply.thread_id : current_thread;
+    switch (reply.kind) {
+      case remote::StopReply::Kind::Exited:
+        info.reason = StopReason::Exited;
+        info.exit_code = reply.exit_code;
+        info.description = "the target exited with code " + std::to_string(reply.exit_code);
+        state = SessionState::Exited;
+        break;
+      case remote::StopReply::Kind::ExitedWithSignal:
+        info.reason = StopReason::Exited;
+        info.exit_code = -1;
+        info.description = "the target was terminated by signal " + std::to_string(reply.signal);
+        state = SessionState::Exited;
+        break;
+      case remote::StopReply::Kind::Signal: {
+        info.address = reply.address;
+        const bool trap = reply.signal == 5;
+        const bool watch = !reply.field("watch").empty() || !reply.field("rwatch").empty() ||
+                           !reply.field("awatch").empty();
+        if (watch) {
+          info.reason = StopReason::Watchpoint;
+          info.description = "watchpoint hit at 0x" + remote::hex_encode(info.address);
+        } else if (trap && pending_step) {
+          info.reason = StopReason::SingleStep;
+        } else if (trap) {
+          info.reason = StopReason::Breakpoint;
+          info.description = reply.address != 0
+                                 ? "breakpoint at 0x" + remote::hex_encode(reply.address)
+                                 : "breakpoint";
+        } else if (reply.signal == 2) {
+          info.reason = StopReason::UserPause;
+          info.description = "interrupted";
+        } else {
+          info.reason = StopReason::Signal;
+          info.description = "stopped by signal " + std::to_string(reply.signal);
+        }
+        state = SessionState::Stopped;
+        pending_step = false;
+        break;
+      }
+    }
+    stop = info;
+    if (info.thread_id != 0) {
+      current_thread = info.thread_id;
+    }
+  }
+
+  /// Read packets until a stop reply arrives or the timeout expires. A
+  /// timeout with nothing readable is StopInfo{None}, not an error.
+  Result<StopInfo> receive_stop(int timeout_ms) {
+    while (true) {
+      auto packet = client->poll_packet(timeout_ms);
+      if (!packet) {
+        state = SessionState::Error;
+        return Result<StopInfo>(packet.diagnostic());
+      }
+      if (!packet.value()) {
+        return StopInfo{};
+      }
+      const std::string& payload = *packet.value();
+      if (!payload.empty() && (payload[0] == 'O' || payload[0] == 'N')) {
+        continue;  // console output or a notification, not a stop
+      }
+      auto reply = remote::parse_stop_reply(payload);
+      if (!reply) {
+        state = SessionState::Error;
+        return Result<StopInfo>(reply.diagnostic());
+      }
+      apply_stop(reply.value());
+      return stop;
+    }
+  }
+};
+
+GdbRemoteAdapter::GdbRemoteAdapter(GdbRemoteEndpoint endpoint) : impl_(std::make_unique<Impl>()) {
+  impl_->endpoint = std::move(endpoint);
+}
+
+GdbRemoteAdapter::~GdbRemoteAdapter() {
+  if (impl_ && impl_->client) {
+    impl_->client->close();
+  }
+}
+
+DebugCapabilities GdbRemoteAdapter::capabilities() const noexcept {
+  DebugCapabilities caps;
+  caps.can_launch = false;
+  caps.can_attach = true;
+  caps.can_step = true;
+  caps.can_read_memory = true;
+  caps.can_write_memory = true;
+  caps.can_software_breakpoints = true;
+  caps.can_hardware_breakpoints = false;
+  caps.can_hardware_watchpoints = false;
+  return caps;
+}
+
+Result<bool> GdbRemoteAdapter::launch(const LaunchConfig& /*config*/) {
+  return make_error<bool>(Status::Unsupported, "debug.remote_launch_unsupported",
+                          "a GDB remote target is started by its server program; start "
+                          "gdbserver or qemu -g and connect to its port");
+}
+
+Result<bool> GdbRemoteAdapter::connect(const GdbRemoteEndpoint& endpoint) {
+  Impl& d = *impl_;
+  if (d.client) {
+    d.client->close();
+    d.client.reset();
+  }
+  d.description.reset();
+  d.registers_loaded = false;
+  d.features = remote::ServerFeatures{};
+  d.breakpoint_ids.clear();
+  d.breakpoint_addresses.clear();
+  d.stop = StopInfo{};
+  d.current_thread = 0;
+  d.little_endian = true;
+  d.pointer_size = 8;
+  d.architecture.clear();
+  d.vcont = false;
+  d.pending_step = false;
+  if (endpoint.port == 0) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_endpoint",
+                            "a GDB remote endpoint needs a TCP port");
+  }
+  d.state = SessionState::Attaching;
+  auto transport = connect_transport(endpoint.host, endpoint.port, endpoint.timeout_ms);
+  if (!transport) {
+    d.state = SessionState::Error;
+    return Result<bool>(transport.diagnostic());
+  }
+  remote::RspOptions options;
+  options.timeout_ms = endpoint.timeout_ms;
+  d.client = std::make_unique<remote::Client>(std::move(transport.value()), options);
+  d.endpoint = endpoint;
+
+  auto supported = d.client->request(
+      "qSupported:multiprocess+;swbreak+;hwbreak+;vContSupported+;xmlRegisters=i386;"
+      "QStartNoAckMode+");
+  if (!supported) {
+    d.client->close();
+    d.client.reset();
+    d.state = SessionState::Error;
+    return Result<bool>(supported.diagnostic());
+  }
+  d.features = remote::parse_qsupported(supported.value());
+  if (d.features.packet_size > 0) {
+    d.client->set_max_packet_size(std::min(d.features.packet_size, remote::kDefaultMaxPacket));
+  }
+  if (d.features.no_ack_mode) {
+    auto enabled = d.client->request("QStartNoAckMode");
+    if (enabled && enabled.value() == "OK") {
+      d.client->set_no_ack_mode(true);
+    }
+  }
+  d.vcont = d.features.vcont;
+
+  auto initial = d.client->request("?");
+  if (!initial) {
+    d.client->close();
+    d.client.reset();
+    d.state = SessionState::Error;
+    return Result<bool>(initial.diagnostic());
+  }
+  auto reply = remote::parse_stop_reply(initial.value());
+  if (!reply) {
+    d.client->close();
+    d.client.reset();
+    d.state = SessionState::Error;
+    return Result<bool>(reply.diagnostic());
+  }
+  d.apply_stop(reply.value());
+
+  // Host and process facts. They are optional: a target that does not
+  // describe itself still debugs, with registers named by the target
+  // description alone.
+  for (const char* query : {"qHostInfo", "qProcessInfo"}) {
+    auto info = d.client->request(query);
+    if (!info || info.value().empty() || info.value()[0] == 'E') {
+      continue;
+    }
+    std::size_t start = 0;
+    const std::string& text = info.value();
+    while (start < text.size()) {
+      std::size_t end = text.find(';', start);
+      if (end == std::string::npos) {
+        end = text.size();
+      }
+      const std::string item = text.substr(start, end - start);
+      start = end + 1;
+      const std::size_t colon = item.find(':');
+      if (colon == std::string::npos) {
+        continue;
+      }
+      const std::string key = item.substr(0, colon);
+      const std::string value = item.substr(colon + 1);
+      if (key == "arch" && d.architecture.empty()) {
+        d.architecture = value;
+      } else if (key == "endian") {
+        d.little_endian = value != "big";
+      } else if (key == "ptrsize") {
+        auto parsed = remote::parse_hex_u64(value);
+        if (parsed && parsed.value() > 0 && parsed.value() <= 8) {
+          d.pointer_size = static_cast<std::size_t>(parsed.value());
+        }
+      }
+    }
+  }
+  auto current = d.client->request("qC");
+  if (current && current.value().size() > 2 && current.value().compare(0, 2, "QC") == 0) {
+    auto thread = remote::parse_hex_u64(std::string_view(current.value()).substr(2));
+    if (thread) {
+      d.current_thread = thread.value();
+    }
+  }
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::attach(std::uint32_t pid) {
+  if (pid == 0 || pid > 0xffff) {
+    impl_->state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_pid",
+                            "a GDB remote target is reached by TCP port; the value must be a "
+                            "port between 1 and 65535");
+  }
+  return connect(
+      GdbRemoteEndpoint{"127.0.0.1", static_cast<std::uint16_t>(pid), impl_->endpoint.timeout_ms});
+}
+
+Result<bool> GdbRemoteAdapter::detach() {
+  Impl& d = *impl_;
+  Result<bool> outcome = true;
+  if (d.client) {
+    auto reply = d.client->request("D");
+    if (!reply) {
+      outcome = Result<bool>(reply.diagnostic());
+    } else if (reply.value() != "OK") {
+      outcome = Impl::unexpected_reply("detach", reply.value());
+    }
+    d.client->close();
+    d.client.reset();
+  }
+  d.state = SessionState::Detached;
+  d.stop = StopInfo{};
+  return outcome;
+}
+
+Result<bool> GdbRemoteAdapter::terminate() {
+  Impl& d = *impl_;
+  if (d.client) {
+    (void)d.client->send("k");  // the kill packet has no reply
+    d.client->close();
+    d.client.reset();
+  }
+  d.state = SessionState::Exited;
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::resume() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("continue"); !ok) {
+    return ok;
+  }
+  auto sent = d.client->send(d.vcont ? "vCont;c" : "c");
+  if (!sent) {
+    return sent;
+  }
+  d.state = SessionState::Running;
+  d.stop = StopInfo{};
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::pause() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_connected("pause"); !ok) {
+    return ok;
+  }
+  if (d.state != SessionState::Running) {
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_state",
+                            "cannot pause unless the target is running");
+  }
+  auto interrupted = d.client->interrupt();
+  if (!interrupted) {
+    return interrupted;
+  }
+  auto event = d.receive_stop(d.endpoint.timeout_ms);
+  if (!event) {
+    return Result<bool>(event.diagnostic());
+  }
+  if (event.value().reason == StopReason::None) {
+    return make_error<bool>(Status::InternalError, "debug.rsp_timeout",
+                            "the target did not stop after an interrupt");
+  }
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::step_into() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("step"); !ok) {
+    return ok;
+  }
+  d.pending_step = true;
+  std::string packet;
+  if (d.vcont && d.current_thread != 0) {
+    packet = "vCont;s:" + remote::hex_encode(d.current_thread);
+  } else if (d.vcont) {
+    packet = "vCont;s";
+  } else {
+    packet = "s";
+  }
+  auto reply = d.client->request_stop(packet, d.endpoint.timeout_ms);
+  if (!reply) {
+    d.state = SessionState::Running;  // the step was sent; its stop may still arrive
+    return Result<bool>(reply.diagnostic());
+  }
+  auto parsed = remote::parse_stop_reply(reply.value());
+  if (!parsed) {
+    d.state = SessionState::Error;
+    return Result<bool>(parsed.diagnostic());
+  }
+  d.apply_stop(parsed.value());
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::step_over() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("step over"); !ok) {
+    return ok;
+  }
+  auto registers = read_registers();
+  std::uint64_t pc = 0;
+  if (registers) {
+    for (const RegisterValue& reg : registers.value()) {
+      if (reg.name == "rip" || reg.name == "eip" || reg.name == "pc") {
+        pc = reg.value;
+        break;
+      }
+    }
+  }
+  if (pc == 0) {
+    return step_into();
+  }
+  auto bytes = read_memory(pc, 16);
+  if (!bytes) {
+    return step_into();
+  }
+  auto decoder =
+      Decoder::create(d.target_architecture(), d.little_endian ? Endian::Little : Endian::Big);
+  if (!decoder) {
+    return step_into();
+  }
+  auto instruction = decoder.value().decode_one(bytes.value(), pc);
+  if (!instruction || instruction.value().classification != InstructionClass::Call ||
+      instruction.value().length == 0) {
+    return step_into();
+  }
+  const std::uint64_t return_address = pc + instruction.value().length;
+  auto armed = d.client->request("Z0," + remote::hex_encode(return_address) + ",1");
+  if (!armed || armed.value() != "OK") {
+    return step_into();
+  }
+  auto reply = d.client->request_stop(d.vcont ? "vCont;c" : "c", d.endpoint.timeout_ms);
+  (void)d.client->request("z0," + remote::hex_encode(return_address) + ",1");
+  if (!reply) {
+    d.state = SessionState::Running;
+    return Result<bool>(reply.diagnostic());
+  }
+  auto parsed = remote::parse_stop_reply(reply.value());
+  if (!parsed) {
+    d.state = SessionState::Error;
+    return Result<bool>(parsed.diagnostic());
+  }
+  d.apply_stop(parsed.value());
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::step_out() {
+  return make_error<bool>(Status::Unsupported, "debug.remote_step_out",
+                          "step out is not implemented for GDB remote targets");
+}
+
+Result<Breakpoint> GdbRemoteAdapter::set_breakpoint(std::uint64_t address) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("set a breakpoint"); !ok) {
+    return Result<Breakpoint>(ok.diagnostic());
+  }
+  const auto existing = d.breakpoint_addresses.find(address);
+  if (existing != d.breakpoint_addresses.end()) {
+    Breakpoint breakpoint;
+    breakpoint.id = existing->second;
+    breakpoint.address = address;
+    return breakpoint;
+  }
+  auto reply = d.client->request("Z0," + remote::hex_encode(address) + ",1");
+  if (!reply) {
+    return Result<Breakpoint>(reply.diagnostic());
+  }
+  if (reply.value() != "OK") {
+    auto refusal = Impl::unexpected_reply("insert breakpoint", reply.value());
+    return Result<Breakpoint>(refusal.diagnostic());
+  }
+  Breakpoint breakpoint;
+  breakpoint.id = d.next_breakpoint_id++;
+  breakpoint.address = address;
+  d.breakpoint_ids[breakpoint.id] = address;
+  d.breakpoint_addresses[address] = breakpoint.id;
+  return breakpoint;
+}
+
+Result<bool> GdbRemoteAdapter::remove_breakpoint(std::uint64_t id_or_address) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("remove a breakpoint"); !ok) {
+    return ok;
+  }
+  std::uint64_t address = 0;
+  const auto by_id = d.breakpoint_ids.find(id_or_address);
+  if (by_id != d.breakpoint_ids.end()) {
+    address = by_id->second;
+  } else {
+    const auto by_address = d.breakpoint_addresses.find(id_or_address);
+    if (by_address == d.breakpoint_addresses.end()) {
+      return make_error<bool>(Status::InvalidInput, "debug.no_breakpoint",
+                              "no breakpoint has that id or address");
+    }
+    address = id_or_address;
+  }
+  auto reply = d.client->request("z0," + remote::hex_encode(address) + ",1");
+  if (!reply) {
+    return Result<bool>(reply.diagnostic());
+  }
+  if (reply.value() != "OK") {
+    return Impl::unexpected_reply("remove breakpoint", reply.value());
+  }
+  const auto id = d.breakpoint_addresses.find(address);
+  if (id != d.breakpoint_addresses.end()) {
+    d.breakpoint_ids.erase(id->second);
+    d.breakpoint_addresses.erase(id);
+  }
+  return true;
+}
+
+Result<std::vector<std::byte>> GdbRemoteAdapter::read_memory(std::uint64_t address,
+                                                             std::size_t size) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("read memory"); !ok) {
+    return Result<std::vector<std::byte>>(ok.diagnostic());
+  }
+  if (size > Impl::kMaxMemoryRead) {
+    return make_error<std::vector<std::byte>>(Status::ResourceLimit, "debug.read_too_large",
+                                              "a memory read is limited to 16 MiB");
+  }
+  if (size > 0 && address > UINT64_MAX - (size - 1)) {
+    return make_error<std::vector<std::byte>>(Status::InvalidInput, "debug.bad_address",
+                                              "the read range overflows the address space");
+  }
+  const std::size_t packet_size = d.client->max_packet_size();
+  const std::size_t max_chunk =
+      packet_size > 32 ? std::max<std::size_t>(1, (packet_size - 32) / 2) : 1;
+  std::vector<std::byte> out;
+  out.reserve(size);
+  while (out.size() < size) {
+    const std::size_t length = std::min(max_chunk, size - out.size());
+    const std::uint64_t at = address + out.size();
+    auto reply = d.client->request("m" + remote::hex_encode(at) + "," + remote::hex_encode(length));
+    if (!reply) {
+      return Result<std::vector<std::byte>>(reply.diagnostic());
+    }
+    const std::string& payload = reply.value();
+    if (!payload.empty() && payload[0] == 'E') {
+      return make_error<std::vector<std::byte>>(Status::InternalError, "debug.rsp_remote_error",
+                                                "reading 0x" + remote::hex_encode(at) +
+                                                    " was refused by the GDB server (error " +
+                                                    payload.substr(1) + ")");
+    }
+    auto bytes = remote::hex_decode(payload);
+    if (!bytes) {
+      return Result<std::vector<std::byte>>(bytes.diagnostic());
+    }
+    if (bytes.value().empty()) {
+      return make_error<std::vector<std::byte>>(Status::InternalError, "debug.rsp_malformed",
+                                                "the GDB server returned no bytes for a memory "
+                                                "read");
+    }
+    if (bytes.value().size() > length) {
+      return make_error<std::vector<std::byte>>(
+          Status::InternalError, "debug.rsp_malformed",
+          "the GDB server returned more bytes than were requested");
+    }
+    out.insert(out.end(), bytes.value().begin(), bytes.value().end());
+  }
+  return out;
+}
+
+Result<std::size_t> GdbRemoteAdapter::write_memory(std::uint64_t address,
+                                                   std::span<const std::byte> data) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("write memory"); !ok) {
+    return Result<std::size_t>(ok.diagnostic());
+  }
+  if (data.size() > Impl::kMaxMemoryRead) {
+    return make_error<std::size_t>(Status::ResourceLimit, "debug.write_too_large",
+                                   "a memory write is limited to 16 MiB");
+  }
+  if (data.size() > 0 && address > UINT64_MAX - (data.size() - 1)) {
+    return make_error<std::size_t>(Status::InvalidInput, "debug.bad_address",
+                                   "the write range overflows the address space");
+  }
+  const std::size_t packet_size = d.client->max_packet_size();
+  const std::size_t max_chunk =
+      packet_size > 40 ? std::max<std::size_t>(1, (packet_size - 40) / 2) : 1;
+  std::size_t written = 0;
+  while (written < data.size()) {
+    const std::size_t length = std::min(max_chunk, data.size() - written);
+    const std::string packet = "M" + remote::hex_encode(address + written) + "," +
+                               remote::hex_encode(length) + ":" +
+                               remote::hex_encode(data.subspan(written, length));
+    auto reply = d.client->request(packet);
+    if (!reply) {
+      return Result<std::size_t>(reply.diagnostic());
+    }
+    if (reply.value() != "OK") {
+      auto refusal = Impl::unexpected_reply("write memory", reply.value());
+      return Result<std::size_t>(refusal.diagnostic());
+    }
+    written += length;
+  }
+  return written;
+}
+
+Result<std::vector<RegisterValue>> GdbRemoteAdapter::read_registers() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("read registers"); !ok) {
+    return Result<std::vector<RegisterValue>>(ok.diagnostic());
+  }
+  auto loaded = d.load_registers();
+  if (!loaded) {
+    return Result<std::vector<RegisterValue>>(loaded.diagnostic());
+  }
+  auto reply = d.client->request("g");
+  if (!reply) {
+    return Result<std::vector<RegisterValue>>(reply.diagnostic());
+  }
+  const std::string& payload = reply.value();
+  if (!payload.empty() && payload[0] == 'E') {
+    return make_error<std::vector<RegisterValue>>(
+        Status::InternalError, "debug.rsp_remote_error",
+        "reading registers was refused by the GDB server (error " + payload.substr(1) + ")");
+  }
+  std::vector<RegisterValue> out;
+  std::size_t pos = 0;
+  for (const remote::TargetRegister& reg : d.description->registers) {
+    const std::size_t bytes = reg.size_bytes();
+    if (bytes == 0) {
+      continue;
+    }
+    if (pos + bytes * 2 > payload.size()) {
+      break;  // the server returned only the registers it has
+    }
+    const std::string text = payload.substr(pos, bytes * 2);
+    pos += bytes * 2;
+    const bool unavailable =
+        std::any_of(text.begin(), text.end(), [](char c) { return c == 'x' || c == 'X'; });
+    if (unavailable) {
+      continue;
+    }
+    auto decoded = remote::hex_decode(text);
+    if (!decoded) {
+      return Result<std::vector<RegisterValue>>(decoded.diagnostic());
+    }
+    if (bytes > 8 || reg.name.empty()) {
+      continue;  // RegisterValue carries at most 64 bits
+    }
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < decoded.value().size(); ++i) {
+      const std::size_t index = d.little_endian ? i : decoded.value().size() - 1 - i;
+      value |= std::to_integer<std::uint64_t>(decoded.value()[i]) << (8 * index);
+    }
+    out.push_back(RegisterValue{reg.name, value, static_cast<std::uint8_t>(bytes)});
+  }
+  if (pos < payload.size()) {
+    return make_error<std::vector<RegisterValue>>(
+        Status::InternalError, "debug.rsp_register_mismatch",
+        "the g reply is longer than the register description");
+  }
+  return out;
+}
+
+Result<bool> GdbRemoteAdapter::write_register(const std::string& name, std::uint64_t value) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("write a register"); !ok) {
+    return ok;
+  }
+  auto loaded = d.load_registers();
+  if (!loaded) {
+    return loaded;
+  }
+  const remote::TargetRegister* found = nullptr;
+  for (const remote::TargetRegister& reg : d.description->registers) {
+    if (reg.name == name) {
+      found = &reg;
+      break;
+    }
+  }
+  if (found == nullptr) {
+    return make_error<bool>(Status::InvalidInput, "debug.no_register",
+                            "the target has no register named `" + name + "`");
+  }
+  const std::size_t bytes = found->size_bytes();
+  if (bytes == 0 || bytes > 8) {
+    return make_error<bool>(Status::Unsupported, "debug.register_too_wide",
+                            "register `" + name + "` is wider than 64 bits");
+  }
+  const std::string text = remote::hex_encode(value, bytes, d.little_endian);
+  auto reply = d.client->request("P" + remote::hex_encode(found->number) + "=" + text);
+  if (!reply) {
+    return Result<bool>(reply.diagnostic());
+  }
+  if (reply.value() != "OK") {
+    return Impl::unexpected_reply("write register", reply.value());
+  }
+  return true;
+}
+
+Result<std::vector<StackFrame>> GdbRemoteAdapter::call_stack() {
+  Impl& d = *impl_;
+  auto registers = read_registers();
+  if (!registers) {
+    return Result<std::vector<StackFrame>>(registers.diagnostic());
+  }
+  std::uint64_t pc = 0;
+  std::uint64_t sp = 0;
+  std::uint64_t fp = 0;
+  for (const RegisterValue& reg : registers.value()) {
+    if (reg.name == "rip" || reg.name == "eip" || reg.name == "pc") {
+      pc = reg.value;
+    } else if (reg.name == "rsp" || reg.name == "esp" || reg.name == "sp") {
+      sp = reg.value;
+    } else if (reg.name == "rbp" || reg.name == "ebp" || reg.name == "x29" || reg.name == "fp") {
+      fp = reg.value;
+    }
+  }
+  StackFrame frame;
+  frame.index = 0;
+  frame.instruction_pointer = pc;
+  frame.stack_pointer = sp;
+  frame.frame_pointer = fp;
+  frame.static_address = d.translator.runtime_to_static(pc);
+  return std::vector<StackFrame>{frame};
+}
+
+Result<std::vector<DebugThread>> GdbRemoteAdapter::threads() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_connected("list threads"); !ok) {
+    return Result<std::vector<DebugThread>>(ok.diagnostic());
+  }
+  std::vector<std::uint64_t> ids;
+  bool done = false;
+  auto reply = d.client->request("qfThreadInfo");
+  while (!done) {
+    if (!reply) {
+      return Result<std::vector<DebugThread>>(reply.diagnostic());
+    }
+    if (!reply.value().empty() && reply.value()[0] == 'E') {
+      auto refusal = Impl::unexpected_reply("list threads", reply.value());
+      return Result<std::vector<DebugThread>>(refusal.diagnostic());
+    }
+    auto parsed = remote::parse_thread_list(reply.value(), ids);
+    if (!parsed) {
+      return Result<std::vector<DebugThread>>(parsed.diagnostic());
+    }
+    done = parsed.value();
+    if (!done) {
+      reply = d.client->request("qsThreadInfo");
+    }
+  }
+  std::uint64_t current = d.current_thread;
+  auto current_reply = d.client->request("qC");
+  if (current_reply && current_reply.value().size() > 2 &&
+      current_reply.value().compare(0, 2, "QC") == 0) {
+    auto id = remote::parse_hex_u64(std::string_view(current_reply.value()).substr(2));
+    if (id) {
+      current = id.value();
+      d.current_thread = current;
+    }
+  }
+  std::vector<DebugThread> out;
+  out.reserve(ids.size());
+  std::size_t named = 0;
+  for (std::uint64_t id : ids) {
+    DebugThread thread;
+    thread.id = id;
+    thread.is_current = id == current;
+    if (id == d.stop.thread_id) {
+      thread.stop_reason = d.stop.reason;
+    }
+    // Names cost one round trip each; a target with thousands of threads must
+    // not stall the session, so only the first few are asked.
+    if (named < 64) {
+      ++named;
+      auto extra = d.client->request("qThreadExtraInfo," + remote::hex_encode(id));
+      if (extra && !extra.value().empty() && extra.value()[0] != 'E') {
+        auto text = remote::hex_decode(extra.value());
+        if (text) {
+          for (std::byte byte : text.value()) {
+            if (thread.name.size() >= 128) {
+              break;
+            }
+            const char c = static_cast<char>(byte);
+            thread.name.push_back((c >= 0x20 && c < 0x7f) ? c : '?');
+          }
+        }
+      }
+    }
+    out.push_back(std::move(thread));
+  }
+  return out;
+}
+
+Result<std::vector<DebugModule>> GdbRemoteAdapter::modules() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_connected("list modules"); !ok) {
+    return Result<std::vector<DebugModule>>(ok.diagnostic());
+  }
+  if (!d.features.xfer_libraries) {
+    return std::vector<DebugModule>{};
+  }
+  auto xml = d.read_xfer("libraries", "", Impl::kMaxXfer);
+  if (!xml) {
+    return Result<std::vector<DebugModule>>(xml.diagnostic());
+  }
+  if (xml.value().empty()) {
+    return std::vector<DebugModule>{};
+  }
+  auto libraries = remote::parse_libraries_xml(xml.value());
+  if (!libraries) {
+    return Result<std::vector<DebugModule>>(libraries.diagnostic());
+  }
+  std::vector<DebugModule> out;
+  out.reserve(libraries.value().size());
+  for (const remote::RemoteLibrary& library : libraries.value()) {
+    DebugModule module;
+    module.name = std::filesystem::path(library.name).filename().string();
+    module.path = library.name;
+    module.base_address = library.load_address;
+    out.push_back(std::move(module));
+  }
+  return out;
+}
+
+Result<StopInfo> GdbRemoteAdapter::poll_events() {
+  Impl& d = *impl_;
+  if (!d.client || d.state != SessionState::Running) {
+    return d.stop;
+  }
+  return d.receive_stop(0);
+}
+
+Result<StopInfo> GdbRemoteAdapter::wait_for_event(int timeout_ms) {
+  Impl& d = *impl_;
+  if (!d.client || d.state != SessionState::Running) {
+    return d.stop;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (true) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) {
+      return StopInfo{};
+    }
+    auto event = d.receive_stop(static_cast<int>(left));
+    if (!event) {
+      return event;
+    }
+    if (event.value().reason != StopReason::None) {
+      return event;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return StopInfo{};
+    }
+  }
+}
+
+SessionState GdbRemoteAdapter::state() const noexcept {
+  return impl_->state;
+}
+
+const AddressTranslator& GdbRemoteAdapter::address_translator() const noexcept {
+  return impl_->translator;
+}
+
+std::unique_ptr<GdbRemoteAdapter> create_gdb_remote_adapter(GdbRemoteEndpoint endpoint) {
+  return std::make_unique<GdbRemoteAdapter>(std::move(endpoint));
+}
+
+}  // namespace donkey::debug
