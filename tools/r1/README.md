@@ -137,6 +137,29 @@ must have `--no-pseudocode` (G20-T2). Every commit with a baseline has it.
   path depends on the work directory, and `-ffile-prefix-map` removes it from the binary);
 - the binary's SHA-256.
 
+## The pure-function oracle (G20-T4)
+
+`pure.json` lists functions of the R1 binaries that can be called in isolation: integer
+arguments, or pointers to buffers the caller provides, no global state, and every call they make
+can be modelled by the interpreter. Each entry names a binary (a file of `binaries.json`), an
+exported symbol, its arguments and its result width. An argument has a `width` (8, 16, 32 or 64),
+an optional `max` (the largest value an integer takes) and an optional `buffer` (a pointer to that
+many writable bytes, which the run fills, maps for the IR and compares after the call).
+
+`R1Oracle.PureFunctionsAgree` (`tests/unit/r1_oracle_test.cpp`) loads each binary, calls the
+compiled function and the lifted IR on the same 24 input vectors (small edges first, then
+deterministic pseudo-random ones), and fails on a Complete function whose results differ, printing
+both values. It reports verified Complete and unverified Complete (Complete, but the interpreter
+could not run it) separately. The test runs when `DONKEY_R1_DIR` is an R1 work directory; it is
+skipped, with a printed reason, when R1 has not been built. The `r1` CI job sets `DONKEY_R1_DIR`
+and `DONKEY_R1_REQUIRED=1`, so a skip fails there; the step runs under `ctest --timeout 300`, so
+a native call that never returns fails instead of hanging.
+
+The manifest lists the x86-64 `libz.so` builds only: the AArch64 builds cannot be called on the
+x86-64 runner. A listed name must be exported, and the test fails on one that is not. The
+`R1Oracle.HarnessAgreesOnAFixture` test checks the harness itself without R1, on the small library
+built from `tests/fixtures/r1/pure_fixture.c`.
+
 ## What the script refuses
 
 `cmake/checks/r1_build_refusals.cmake` tests each of these refusals (CTest: `r1.build_script_refusals`):

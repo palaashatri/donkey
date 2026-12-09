@@ -144,6 +144,14 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm
   list(APPEND DONKEY_CORPUS_LIBRARIES donkey_corpus_fp_O0)
 endif()
 
+# G20-T4: the self-contained case of the pure-function oracle: trivial pure functions, called
+# natively and through the IR interpreter. The test skips on hosts that do not build it.
+if(NOT MSVC)
+  add_library(donkey_r1_pure_fixture SHARED fixtures/r1/pure_fixture.c)
+  target_compile_options(donkey_r1_pure_fixture PRIVATE -O0 -fno-stack-protector)
+  set_target_properties(donkey_r1_pure_fixture PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
+
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
@@ -176,6 +184,7 @@ add_executable(donkey_unit_tests
   unit/relocate_common_test.cpp
   unit/records_test.cpp
   unit/decompiler_corpus_test.cpp
+  unit/r1_oracle_test.cpp
   unit/binary_test.cpp
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
@@ -242,6 +251,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_HIERARCHY_NOPIE_PATH="$<TARGET_FILE:donkey_test_hierarchy_nopie>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_LOCALS_PATH="$<TARGET_FILE:donkey_test_locals>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_RANGES_FIXTURE_PATH="$<TARGET_FILE:donkey_ranges_fixture>">
+  $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_R1_PURE_FIXTURE_PATH="$<TARGET_FILE:donkey_r1_pure_fixture>">
   DONKEY_CORPUS_O0_PATH="$<TARGET_FILE:donkey_corpus_O0>"
   DONKEY_CORPUS_O2_PATH="$<TARGET_FILE:donkey_corpus_O2>"
   DONKEY_CORPUS_O3_PATH="$<TARGET_FILE:donkey_corpus_O3>"
@@ -253,13 +263,14 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<TARGET_EXISTS:donkey_corpus_fp_O0>:DONKEY_CORPUS_FP_O0_PATH="$<TARGET_FILE:donkey_corpus_fp_O0>">
   DONKEY_CORPUS_REPORT="${CMAKE_CURRENT_BINARY_DIR}/decompiler-corpus-report.json"
   DONKEY_CORPUS_COMPILER="${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}"
+  DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"
 )
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_ranges_fixture)
 endif()
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)
-  add_dependencies(donkey_unit_tests donkey_test_locals)
+  add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
 add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
 donkey_apply_warnings(donkey_unit_tests)
