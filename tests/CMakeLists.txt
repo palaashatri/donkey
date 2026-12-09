@@ -152,6 +152,16 @@ if(NOT MSVC)
   set_target_properties(donkey_r1_pure_fixture PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 
+# Packed floating-point code (G08-T1) on x86-64: SSE intrinsics over lane
+# buffers, so the compiled code is straight-line packed arithmetic and moves.
+# Kept separate from corpus_fp.c so the scalar counts there do not change.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  add_library(donkey_corpus_simd_O2 SHARED corpus/corpus_simd.c)
+  target_compile_options(donkey_corpus_simd_O2 PRIVATE -O2 -msse2 -fno-stack-protector
+                         -fno-math-errno -ffp-contract=off)
+  list(APPEND DONKEY_CORPUS_LIBRARIES donkey_corpus_simd_O2)
+endif()
+
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
@@ -262,6 +272,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<TARGET_EXISTS:donkey_corpus_O3_v2>:DONKEY_CORPUS_O3_V2_PATH="$<TARGET_FILE:donkey_corpus_O3_v2>">
   DONKEY_JUMP_TABLE_O2_PATH="$<TARGET_FILE:donkey_jump_table_O2>"
   $<$<TARGET_EXISTS:donkey_corpus_fp_O0>:DONKEY_CORPUS_FP_O0_PATH="$<TARGET_FILE:donkey_corpus_fp_O0>">
+  $<$<TARGET_EXISTS:donkey_corpus_simd_O2>:DONKEY_CORPUS_SIMD_O2_PATH="$<TARGET_FILE:donkey_corpus_simd_O2>">
   DONKEY_CORPUS_REPORT="${CMAKE_CURRENT_BINARY_DIR}/decompiler-corpus-report.json"
   DONKEY_CORPUS_COMPILER="${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}"
   DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"

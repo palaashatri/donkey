@@ -1592,6 +1592,207 @@ TEST(DecompilerCorpus, FloatResultsAgreeWithTheCompiledCode) {
 }
 #endif
 
+// G08-T1: packed single/double SSE functions from corpus_simd.c. Each takes
+// pointers to 16 bytes of lanes and writes 16 bytes, so the arguments are
+// general registers on System V and Win64 alike and every lane is observed in
+// memory. Arithmetic functions are Partial for the MXCSR rounding reason (as
+// scalar FP is), so they are not claimed Complete; they are still evaluated
+// here, under the host's default round-to-nearest, because a Partial result
+// that disagrees with the compiled code would become a wrong Complete one if
+// the note were ever dropped. Lanes compare bit for bit, NaN payloads
+// included: no result is excused for being NaN. Compared with the scalar
+// float test, same_double_result there excuses a NaN payload because a
+// scalar result travels back in one register there; here the native ground
+// truth is in memory and the payload is part of the claim.
+#if defined(__x86_64__) || defined(_M_X64)
+struct PackedFunction {
+  const char* name;
+  bool single;
+  bool arithmetic;
+};
+
+constexpr PackedFunction kPackedFunctions[] = {
+    {"simd_copy_ps", true, false}, {"simd_add_ps", true, true},  {"simd_sub_ps", true, true},
+    {"simd_mul_ps", true, true},   {"simd_div_ps", true, true},  {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},  {"simd_sub_pd", false, true}, {"simd_mul_pd", false, true},
+    {"simd_div_pd", false, true},
+};
+
+using NativePackedPs = void (*)(const float*, const float*, float*);
+using NativePackedPd = void (*)(const double*, const double*, double*);
+
+void put_u32_le(std::vector<std::uint8_t>& bytes, std::size_t lane, std::uint32_t value) {
+  for (unsigned part = 0; part < 4; ++part) {
+    bytes[lane * 4 + part] = static_cast<std::uint8_t>((value >> (8 * part)) & 0xffU);
+  }
+}
+
+void put_u64_le(std::vector<std::uint8_t>& bytes, std::size_t lane, std::uint64_t value) {
+  for (unsigned part = 0; part < 8; ++part) {
+    bytes[lane * 8 + part] = static_cast<std::uint8_t>((value >> (8 * part)) & 0xffU);
+  }
+}
+
+std::uint32_t packed_ps_bits(Rng& rng, int vector, std::size_t lane) {
+  static const std::uint32_t kSpecial[] = {
+      0x00000000U, 0x80000000U, 0x3f800000U, 0xbf800000U, 0x3fc00000U, 0x40100000U,
+      0x7f800000U, 0xff800000U, 0x7fc00000U, 0xffc00000U, 0x7fc00001U, 0x7f800001U,
+      0x00000001U, 0x80000001U, 0x7f7fffffU, 0x4b000001U,
+  };
+  if (vector < static_cast<int>(std::size(kSpecial))) {
+    return kSpecial[(static_cast<std::size_t>(vector) + lane) % std::size(kSpecial)];
+  }
+  return static_cast<std::uint32_t>(rng.next());
+}
+
+std::uint64_t packed_pd_bits(Rng& rng, int vector, std::size_t lane) {
+  static const std::uint64_t kSpecial[] = {
+      0x0000000000000000ULL, 0x8000000000000000ULL, 0x3ff0000000000000ULL, 0xbff0000000000000ULL,
+      0x3ff8000000000000ULL, 0xc004000000000000ULL, 0x7ff0000000000000ULL, 0xfff0000000000000ULL,
+      0x7ff8000000000000ULL, 0xfff8000000000000ULL, 0x7ff8000000000123ULL, 0x7ff0000000000001ULL,
+      0x0000000000000001ULL, 0x8000000000000001ULL, 0x7fefffffffffffffULL, 0x43e0000000000000ULL,
+  };
+  if (vector < static_cast<int>(std::size(kSpecial))) {
+    return kSpecial[(static_cast<std::size_t>(vector) + lane) % std::size(kSpecial)];
+  }
+  return rng.next();
+}
+
+TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
+#if !defined(DONKEY_CORPUS_SIMD_O2_PATH)
+  GTEST_SKIP() << "the packed corpus was not built";
+#else
+  auto loaded = donkey::load_binary(DONKEY_CORPUS_SIMD_O2_PATH);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analysis =
+      donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  void* handle = open_library(DONKEY_CORPUS_SIMD_O2_PATH);
+  ASSERT_NE(handle, nullptr) << "cannot load " << DONKEY_CORPUS_SIMD_O2_PATH;
+
+  donkey::IrEvalOptions eval_options;
+  eval_options.architecture = loaded.value().image.architecture;
+  eval_options.convention = host_convention();
+  eval_options.thread_canary = host_thread_canary();
+
+  constexpr std::uint64_t kInA = 0x10000000ULL;
+  constexpr std::uint64_t kInB = 0x10010000ULL;
+  constexpr std::uint64_t kOut = 0x10020000ULL;
+
+  int total = 0;
+  std::uint64_t seed = 0x9ACCULL;
+  for (const PackedFunction& entry : kPackedFunctions) {
+    ++total;
+    ++seed;
+    const donkey::Function* function = nullptr;
+    for (const auto& f : analysis.value().functions) {
+      if (f.name == entry.name || f.name == std::string("_") + entry.name) {
+        function = &f;
+      }
+    }
+    void* symbol = find_symbol(handle, entry.name);
+    ASSERT_NE(function, nullptr) << entry.name << " not found by analysis";
+    ASSERT_NE(symbol, nullptr) << entry.name << " not exported";
+    auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+    ASSERT_TRUE(lifted.has_value()) << entry.name << ": " << lifted.diagnostic().code;
+    const auto& ir_function = lifted.value();
+    auto verified = donkey::verify_ir(ir_function);
+    ASSERT_TRUE(verified.has_value()) << entry.name << ": " << verified.diagnostic().message;
+    for (const auto& block : ir_function.blocks) {
+      for (const auto& statement : block.statements) {
+        ASSERT_NE(statement.op, donkey::IrOp::Unsupported)
+            << entry.name << " leaves a packed instruction unsupported: " << statement.text;
+      }
+    }
+    if (entry.arithmetic) {
+      // Packed arithmetic rounds under MXCSR, which is not modelled: the
+      // function is Partial with that reason, exactly as scalar FP is. The
+      // evaluation below still compares it, under round-to-nearest.
+      EXPECT_TRUE(ir_function.partial) << entry.name;
+      bool saw_mxcsr_note = false;
+      for (const std::string& note : ir_function.notes) {
+        saw_mxcsr_note = saw_mxcsr_note || note.find("MXCSR") != std::string::npos;
+      }
+      EXPECT_TRUE(saw_mxcsr_note) << entry.name << " must record the MXCSR assumption";
+    }
+    std::printf("packed corpus: %s is %s\n", entry.name,
+                ir_function.partial ? "Partial" : "Complete");
+
+    Rng rng(seed);
+    for (int vector = 0; vector < kVectorCount; ++vector) {
+      std::vector<std::uint8_t> a_bytes(16, 0);
+      std::vector<std::uint8_t> b_bytes(16, 0);
+      float native_a_ps[4] = {};
+      float native_b_ps[4] = {};
+      float native_out_ps[4] = {};
+      double native_a_pd[2] = {};
+      double native_b_pd[2] = {};
+      double native_out_pd[2] = {};
+      if (entry.single) {
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          const std::uint32_t bits_a = packed_ps_bits(rng, vector, lane);
+          const std::uint32_t bits_b = packed_ps_bits(rng, vector, 2 * lane + 1);
+          put_u32_le(a_bytes, lane, bits_a);
+          put_u32_le(b_bytes, lane, bits_b);
+          std::memcpy(&native_a_ps[lane], &bits_a, sizeof bits_a);
+          std::memcpy(&native_b_ps[lane], &bits_b, sizeof bits_b);
+        }
+      } else {
+        for (std::size_t lane = 0; lane < 2; ++lane) {
+          const std::uint64_t bits_a = packed_pd_bits(rng, vector, lane);
+          const std::uint64_t bits_b = packed_pd_bits(rng, vector, 2 * lane + 1);
+          put_u64_le(a_bytes, lane, bits_a);
+          put_u64_le(b_bytes, lane, bits_b);
+          std::memcpy(&native_a_pd[lane], &bits_a, sizeof bits_a);
+          std::memcpy(&native_b_pd[lane], &bits_b, sizeof bits_b);
+        }
+      }
+
+      donkey::IrEvalMemory memory;
+      ASSERT_TRUE(memory.add_region(kInA, a_bytes));
+      ASSERT_TRUE(memory.add_region(kInB, b_bytes));
+      ASSERT_TRUE(memory.add_region(kOut, std::vector<std::uint8_t>(16, 0)));
+      auto ir = donkey::evaluate_ir(ir_function, std::vector<std::uint64_t>{kInA, kInB, kOut},
+                                    memory, eval_options);
+      ASSERT_TRUE(ir.has_value()) << entry.name << " vector " << vector << ": "
+                                  << ir.diagnostic().code << " " << ir.diagnostic().message;
+      if (entry.single) {
+        reinterpret_cast<NativePackedPs>(symbol)(native_a_ps, native_b_ps, native_out_ps);
+        const std::vector<std::uint8_t>* out = memory.region(kOut);
+        ASSERT_NE(out, nullptr);
+        ASSERT_EQ(out->size(), 16U);
+        std::vector<std::uint8_t> want(16, 0);
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          std::uint32_t bits = 0;
+          std::memcpy(&bits, &native_out_ps[lane], sizeof bits);
+          put_u32_le(want, lane, bits);
+        }
+        EXPECT_EQ(*out, want) << entry.name << " vector " << vector;
+      } else {
+        reinterpret_cast<NativePackedPd>(symbol)(native_a_pd, native_b_pd, native_out_pd);
+        const std::vector<std::uint8_t>* out = memory.region(kOut);
+        ASSERT_NE(out, nullptr);
+        ASSERT_EQ(out->size(), 16U);
+        std::vector<std::uint8_t> want(16, 0);
+        for (std::size_t lane = 0; lane < 2; ++lane) {
+          std::uint64_t bits = 0;
+          std::memcpy(&bits, &native_out_pd[lane], sizeof bits);
+          put_u64_le(want, lane, bits);
+        }
+        EXPECT_EQ(*out, want) << entry.name << " vector " << vector;
+      }
+    }
+  }
+  std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
+  EXPECT_EQ(total, 10);
+#endif
+}
+#else
+TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
+  GTEST_SKIP() << "the packed corpus runs on x86-64 hosts";
+}
+#endif
+
 // G04-T4: the parameters of a function in a -g binary take their names from the debug
 // information. The module fixture's donkey_module_answer(int value) is built at -O0 -g.
 TEST(DecompilerCorpus, ParameterNamesComeFromTheDebugInformation) {

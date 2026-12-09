@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
@@ -4366,6 +4367,239 @@ TEST(Ir, FloatingPointEvaluationRoundsToNearestWhateverTheCallerSet) {
   EXPECT_EQ(std::fegetround(), FE_UPWARD) << "the caller's rounding mode must be restored";
   std::fesetround(saved);
   EXPECT_EQ(result, 0x3ff0000000000000ULL);
+}
+
+/// The little-endian bytes of four 32-bit lanes, and of two 64-bit lanes.
+std::vector<std::uint8_t> pack32_lanes(const std::array<std::uint32_t, 4>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint32_t lane : lanes) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::vector<std::uint8_t> pack64_lanes(const std::array<std::uint64_t, 2>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint64_t lane : lanes) {
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::array<std::uint32_t, 4> unpack32_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint32_t, 4> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 4; ++part) {
+      lanes[lane] |= static_cast<std::uint32_t>(bytes[lane * 4 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+std::array<std::uint64_t, 2> unpack64_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint64_t, 2> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 8; ++part) {
+      lanes[lane] |= static_cast<std::uint64_t>(bytes[lane * 8 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+/// Runs a packed SSE byte sequence on SysV pointer arguments (rdi, rsi, rdx):
+/// the 16 bytes at `a` and `b` and a 16-byte output buffer. Returns the output
+/// bytes. The expected lane bits in the tests below come from running the same
+/// operations natively (x86-64 SSE intrinsics), not from host arithmetic here.
+std::vector<std::uint8_t> run_packed(const std::vector<std::byte>& code,
+                                     const std::vector<std::uint8_t>& a,
+                                     const std::vector<std::uint8_t>& b) {
+  using donkey::IrCallingConvention;
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  const auto verified = donkey::verify_ir(function);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  donkey::IrEvalMemory memory;
+  EXPECT_TRUE(memory.add_region(0x10000, a));
+  EXPECT_TRUE(memory.add_region(0x20000, b));
+  EXPECT_TRUE(memory.add_region(0x30000, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x10000, 0x20000, 0x30000}, memory, options);
+  EXPECT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x30000);
+  if (out == nullptr) {
+    return {};
+  }
+  return *out;
+}
+
+bool has_unsupported_statement(const donkey::IrFunction& function) {
+  for (const auto& block : function.blocks) {
+    for (const auto& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Unsupported) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// G08-T1: packed single arithmetic on a memory source, lane by lane. The first
+// block of lanes is 1.5, a signalling NaN, +inf and the smallest denormal
+// against 2.25, 1.0, -inf and the smallest denormal; the second is 0, -1, a
+// quiet NaN with a payload and -0 against +inf, 2, 1 and +0. Every lane checks
+// one rule: rounding, NaN quieting with its payload kept, the default NaN of
+// an invalid operation, or the exact sign of a zero.
+TEST(Ir, PackedSingleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> a2{0x00000000U, 0xbf800000U, 0x7fc00002U, 0x80000000U};
+  const std::array<std::uint32_t, 4> b2{0x7f800000U, 0x40000000U, 0x3f800000U, 0x00000000U};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint32_t, 4> lhs;
+    std::array<std::uint32_t, 4> rhs;
+    std::array<std::uint32_t, 4> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}, "addps"},
+      {0x5c, a, b, {0xbf400000U, 0x7fc00001U, 0x7f800000U, 0x00000000U}, "subps"},
+      {0x59, a, b, {0x40580000U, 0x7fc00001U, 0xff800000U, 0x00000000U}, "mulps"},
+      {0x5e, a, b, {0x3f2aaaabU, 0x7fc00001U, 0xffc00000U, 0x3f800000U}, "divps"},
+      {0x58, a2, b2, {0x7f800000U, 0x3f800000U, 0x7fc00002U, 0x00000000U}, "addps (second)"},
+      {0x5c, a2, b2, {0xff800000U, 0xc0400000U, 0x7fc00002U, 0x80000000U}, "subps (second)"},
+      {0x59, a2, b2, {0xffc00000U, 0xc0000000U, 0x7fc00002U, 0x80000000U}, "mulps (second)"},
+      {0x5e, a2, b2, {0x00000000U, 0xbf000000U, 0x7fc00002U, 0xffc00000U}, "divps (second)"},
+  };
+  for (const Case& c : cases) {
+    // movups xmm0, [rdi]; <op>ps xmm0, [rsi]; movups [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{c.opcode},
+        std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+    const auto out = run_packed(code, pack32_lanes(c.lhs), pack32_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack32_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: packed double arithmetic on a memory source. Lane 0 of the first pair
+// is 1.5 against -2.5; lane 1 is a signalling NaN payload against 1.0. The
+// second pair is +inf against -inf and 0 against 0.
+TEST(Ir, PackedDoubleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint64_t, 2> a{0x3ff8000000000000ULL, 0x7ff0000000000001ULL};
+  const std::array<std::uint64_t, 2> b{0xc004000000000000ULL, 0x3ff0000000000000ULL};
+  const std::array<std::uint64_t, 2> a2{0x7ff0000000000000ULL, 0x0000000000000000ULL};
+  const std::array<std::uint64_t, 2> b2{0xfff0000000000000ULL, 0x0000000000000000ULL};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint64_t, 2> lhs;
+    std::array<std::uint64_t, 2> rhs;
+    std::array<std::uint64_t, 2> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0xbff0000000000000ULL, 0x7ff8000000000001ULL}, "addpd"},
+      {0x59, a, b, {0xc00e000000000000ULL, 0x7ff8000000000001ULL}, "mulpd"},
+      {0x5c, a2, b2, {0x7ff0000000000000ULL, 0x0000000000000000ULL}, "subpd"},
+      {0x5e, a2, b2, {0xfff8000000000000ULL, 0xfff8000000000000ULL}, "divpd"},
+  };
+  for (const Case& c : cases) {
+    // movupd xmm0, [rdi]; <op>pd xmm0, [rsi]; movupd [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x66}, std::byte{0x0f},     std::byte{0x10}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0x66}, std::byte{0x0f},
+        std::byte{0x11}, std::byte{0x02},     std::byte{0xc3}};
+    const auto out = run_packed(code, pack64_lanes(c.lhs), pack64_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack64_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: the register-register packed form, the packed moves through memory,
+// and the honesty boundary: a packed arithmetic function is Partial for the
+// MXCSR reason (as scalar FP is), prints its float lanes, and contains no
+// Unsupported statement; a packed form outside the modelled set (haddps)
+// stays Unsupported.
+TEST(Ir, PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; addps xmm0, xmm1; movups [rdx], xmm0; ret
+  const std::vector<std::byte> add_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x58}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction added = lift_x86_64_code(add_code);
+  EXPECT_TRUE(added.partial) << "packed arithmetic is MXCSR rounding-dependent";
+  bool saw_mxcsr_note = false;
+  for (const std::string& note : added.notes) {
+    saw_mxcsr_note = saw_mxcsr_note || note.find("MXCSR") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_mxcsr_note) << "the Partial reason must name the MXCSR assumption";
+  EXPECT_FALSE(has_unsupported_statement(added));
+  EXPECT_TRUE(donkey::verify_ir(added).has_value());
+  const auto added_text = donkey::format_pseudocode(added);
+  ASSERT_TRUE(added_text.has_value()) << added_text.diagnostic().message;
+  EXPECT_NE(added_text.value().find("/* float */"), std::string::npos) << added_text.value();
+  const auto added_out = run_packed(add_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(added_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(added_out),
+            (std::array<std::uint32_t, 4>{0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}));
+
+  // movups xmm0, [rdi]; movups [rdx], xmm0; ret: a packed copy through memory.
+  const std::vector<std::byte> copy_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x11}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  const donkey::IrFunction copied = lift_x86_64_code(copy_code);
+  EXPECT_FALSE(has_unsupported_statement(copied));
+  const auto copied_out = run_packed(copy_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(copied_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(copied_out), a);
+
+  // movups xmm0, [rdi]; addps xmm0, xmm0; movups [rdx], xmm0; ret: the source is
+  // the destination register, so each lane must be read before it is overwritten
+  // (a lane-ordering mistake doubles the wrong lane or re-reads a result).
+  const std::vector<std::byte> self_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x58},
+      std::byte{0xc0}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const auto self_out = run_packed(self_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(self_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(self_out),
+            (std::array<std::uint32_t, 4>{0x40400000U, 0x7fc00001U, 0x7f800000U, 0x00000002U}));
+
+  // haddps xmm0, xmm1; ret is not modelled: it stays Unsupported and Partial.
+  const donkey::IrFunction hadd = lift_x86_64_code(
+      {std::byte{0xf2}, std::byte{0x0f}, std::byte{0x7c}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(hadd.partial);
+  EXPECT_TRUE(has_unsupported_statement(hadd));
+
+  // movups [rdi], xmm0; ret stores the high lane of a register nothing wrote:
+  // a vector argument's high lane is not seeded by the evaluator (it seeds one
+  // 64-bit value per parameter), so storing it is Partial with that reason
+  // recorded, instead of claiming the stored bytes.
+  const donkey::IrFunction stored =
+      lift_x86_64_code({std::byte{0x0f}, std::byte{0x11}, std::byte{0x07}, std::byte{0xc3}});
+  EXPECT_TRUE(stored.partial);
+  bool saw_high_lane_note = false;
+  for (const std::string& note : stored.notes) {
+    saw_high_lane_note = saw_high_lane_note || note.find("high 64-bit lane") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_high_lane_note) << "the vector-argument limit must be recorded";
 }
 
 /// The lifted AArch64 function for the code (the first function found).
