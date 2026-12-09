@@ -81,6 +81,9 @@ enum class CfgEdgeKind : std::uint8_t {
   /// An unconditional direct jump to another function's start or to an import stub (G24-T4): the
   /// target is not followed, because its code belongs to that function.
   TailCall,
+  /// A call inside a region an exception table protects may transfer to this handler funclet
+  /// (G23-T5): a SEH filter or body, or a C++ catch. The target is another function.
+  ExceptionHandler,
 };
 
 const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept;

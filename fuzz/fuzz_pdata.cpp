@@ -36,7 +36,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
   }
   const donkey::PdataReadResult& result = read.value();
   if (result.entries > kLimit || result.chained + result.malformed > result.entries ||
-      result.functions.size() + result.chained + result.malformed > result.entries) {
+      result.functions.size() + result.chained + result.malformed > result.entries ||
+      result.directory.size() + result.malformed > result.entries) {
     std::abort();
   }
   for (const donkey::PdataFunction& function : result.functions) {

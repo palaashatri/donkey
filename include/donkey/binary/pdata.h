@@ -16,10 +16,23 @@ struct PdataFunction {
   std::uint64_t size = 0;
 };
 
+/// One RUNTIME_FUNCTION entry as the directory holds it (G23-T5 reads .xdata through it).
+struct PdataEntry {
+  std::uint64_t start = 0;
+  std::uint64_t size = 0;
+  /// RVA of the entry's UNWIND_INFO.
+  std::uint32_t unwind_rva = 0;
+  /// UNW_FLAG_CHAININFO is set: this record continues another function's unwind data.
+  bool chained = false;
+};
+
 struct PdataReadResult {
   /// Every entry that is a function's first unwind record (not a chained continuation) and has a
   /// non-empty range, in directory order.
   std::vector<PdataFunction> functions;
+  /// Every readable entry, chained ones included, in directory order. `functions` is its
+  /// non-chained entries.
+  std::vector<PdataEntry> directory;
   /// RUNTIME_FUNCTION entries in the exception directory.
   std::size_t entries = 0;
   /// Entries that are chained (UNWIND_CHAININFO): they continue another function's unwind data,

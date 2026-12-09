@@ -13,7 +13,20 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 - Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 13 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
-  `tests/fuzz/corpus/pdata`). Chained `.pdata` entries are skipped and not covered by a fixture.
+  `tests/fuzz/corpus/pdata`). Chained `.pdata` entries are still not function starts; the
+  `.xdata` reader follows their chains (below).
+- PE x64 exception data (G23-T5): `read_xdata_of_image` reads each RUNTIME_FUNCTION's
+  `UNWIND_INFO` (every unwind code with its extra slots, frame register, chained records followed
+  up to 32 links with loop detection, handler flags), the SEH scope tables of
+  `__C_specific_handler` and the `FuncInfo` of `__CxxFrameHandler3` (try blocks, catches with the
+  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 10 tests).
+  `__CxxFrameHandler4` is recognised by its handler and counted as undecoded, not shown as try
+  blocks. The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
+  funclets, and stays Partial (`analysis.exception_handling_not_modelled`; an unreadable table is
+  `analysis.xdata_incomplete`). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC
+  19.44 and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
+  installed). Fuzzed (`fuzz_xdata`: the harness body ran 200,004 mutated inputs clean; libFuzzer
+  itself is not installed on the Windows host).
 - Mach-O `LC_FUNCTION_STARTS` (G23-T3): the linker's table of function starts seeds functions in a
   stripped image, marked `from_function_starts` (`FunctionStarts.*`, 5 tests, both stripped fixtures
   match `llvm-objdump --macho --function-starts`; `Analysis.MachOFunctionStartsSeedAStrippedBinary`,

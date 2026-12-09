@@ -995,6 +995,8 @@ const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept {
       return "jump_table";
     case CfgEdgeKind::TailCall:
       return "tail_call";
+    case CfgEdgeKind::ExceptionHandler:
+      return "exception_handler";
   }
   return "unknown";
 }

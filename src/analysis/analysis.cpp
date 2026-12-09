@@ -7,6 +7,7 @@
 #include "donkey/binary/pdata.h"
 #include "donkey/binary/plt.h"
 #include "donkey/binary/unwind_info.h"
+#include "donkey/binary/xdata.h"
 
 #include <algorithm>
 #include <iterator>
@@ -607,6 +608,112 @@ void fold_aarch64_data_references(std::vector<Instruction>& instructions) {
       invalidate_reg(instruction.structured_operands[0].reg);
     }
   }
+}
+
+/// Exception handler edges (G23-T5): a call inside a region an exception table protects may
+/// transfer to the handler's funclets (a SEH filter or body, a C++ catch). The tables are read,
+/// never executed, and the handler semantics are not modelled, so an analysis with any stays
+/// Partial. The targets are other functions (x64 funclets have their own .pdata entries).
+void add_exception_edges(const BinaryImage& image, std::span<const std::byte> file,
+                         AnalysisResult& result) {
+  auto xdata = read_xdata_of_image(image, file);
+  if (!xdata) {
+    result.partial = true;
+    result.diagnostics.push_back(xdata.diagnostic());
+    return;
+  }
+  const XdataReadResult& read = xdata.value();
+  if (read.malformed > 0 || read.truncated) {
+    result.partial = true;
+    result.diagnostics.push_back(Diagnostic::make(
+        Status::Partial, "analysis.xdata_incomplete",
+        "the exception data was not read in full (" + std::to_string(read.malformed) +
+            " unreadable entries" + (read.truncated ? ", entry limit reached" : "") +
+            "); handler edges it names may be missing",
+        std::nullopt));
+  }
+  if (read.handlers == 0) {
+    return;
+  }
+  std::unordered_set<std::uint64_t> instruction_addresses;
+  instruction_addresses.reserve(result.instructions.size());
+  std::vector<std::uint64_t> calls;
+  for (const Instruction& instruction : result.instructions) {
+    instruction_addresses.insert(instruction.address);
+    if (instruction.classification == InstructionClass::Call) {
+      calls.push_back(instruction.address);
+    }
+  }
+  std::sort(calls.begin(), calls.end());
+  std::set<std::pair<std::uint64_t, std::uint64_t>> added;
+  const auto add = [&](std::uint64_t from, std::uint64_t to) {
+    if (to == 0 || !instruction_addresses.contains(from) || !instruction_addresses.contains(to)) {
+      return;
+    }
+    if (!added.emplace(from, to).second) {
+      return;
+    }
+    result.cfg.edges.push_back(CfgEdge{from, to, CfgEdgeKind::ExceptionHandler});
+  };
+  std::size_t functions_with_regions = 0;
+  for (const XdataFunction& function : read.functions) {
+    if (function.handler_rva == 0) {
+      continue;
+    }
+    const std::uint64_t function_end =
+        function.start > std::numeric_limits<std::uint64_t>::max() - function.size
+            ? std::numeric_limits<std::uint64_t>::max()
+            : function.start + function.size;
+    bool has_region = false;
+    if (function.exception.kind == ExceptionData::Kind::SehScopeTable) {
+      for (const SehScope& scope : function.exception.seh_scopes) {
+        has_region = true;
+        for (auto call = std::lower_bound(calls.begin(), calls.end(), scope.begin);
+             call != calls.end() && *call < scope.end; ++call) {
+          add(*call, scope.handler);
+          add(*call, scope.jump_target);
+        }
+      }
+    } else if (function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) {
+      const std::vector<CxxIpState>& states = function.exception.ip_states;
+      for (const CxxTryBlock& block : function.exception.try_blocks) {
+        for (const std::uint64_t call : calls) {
+          if (call < function.start || call >= function_end) {
+            continue;
+          }
+          // The state at a call is the last IP map entry at or before it.
+          const auto after = std::upper_bound(
+              states.begin(), states.end(), call,
+              [](std::uint64_t value, const CxxIpState& entry) { return value < entry.ip; });
+          if (after == states.begin()) {
+            continue;
+          }
+          const std::int32_t state = std::prev(after)->state;
+          if (state < static_cast<std::int32_t>(block.try_low) ||
+              state > static_cast<std::int32_t>(block.try_high)) {
+            continue;
+          }
+          has_region = true;
+          for (const CxxCatch& clause : block.catches) {
+            add(call, clause.handler);
+          }
+        }
+      }
+    }
+    if (has_region) {
+      ++functions_with_regions;
+    }
+  }
+  result.partial = true;
+  result.diagnostics.push_back(Diagnostic::make(
+      Status::Partial, "analysis.exception_handling_not_modelled",
+      "exception handling is not modelled: " + std::to_string(functions_with_regions) +
+          " functions have protected regions whose handler funclets are linked as edges" +
+          (read.undecoded_handlers > 0
+               ? "; " + std::to_string(read.undecoded_handlers) +
+                     " handlers were not decoded (__CxxFrameHandler4 or an unknown personality)"
+               : ""),
+      std::nullopt));
 }
 
 }  // namespace
@@ -1219,6 +1326,12 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
         result.diagnostics.push_back(diagnostic);
       }
     }
+  }
+  // PE exception data (G23-T5): handler funclets become edges from the calls they protect. The
+  // tables are read, never executed; the handler semantics are not modelled, so this stays
+  // Partial (see add_exception_edges).
+  if (options.build_control_flow && !result.cfg.blocks.empty()) {
+    add_exception_edges(image, file, result);
   }
 
   std::sort(result.xrefs.begin(), result.xrefs.end(), [](const Xref& a, const Xref& b) {

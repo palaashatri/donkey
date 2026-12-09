@@ -180,6 +180,7 @@ add_executable(donkey_unit_tests
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
   unit/pdata_test.cpp
+  unit/xdata_test.cpp
   unit/function_starts_test.cpp
   unit/unwind_info_test.cpp
   unit/init_fini_test.cpp
