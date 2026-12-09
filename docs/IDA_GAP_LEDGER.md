@@ -189,7 +189,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -4671,6 +4671,28 @@ dispatch) — may land its extraction first as its own step.
   the single-file form (`cli.batch_script` as today) is unchanged, and headless CI is green.
 
 **Status:** T0 DONE by this plan (2026-12-09). T1-T4 TODO, in ledger order, T2 after T1's extraction.
+
+**G31-T1 status (2026-12-09): PARTIAL, the CLI half done.** `docs/RPC.md` carries the finalized
+coverage table (11 Covered, 4 Partial, 2 Missing-live-only of 17 rows; see its Coverage section).
+`apps/donkey-cli/serve.cpp` registers 18 new methods beside the original 13 (31 in `hello`):
+`make_code`, `make_data`, `define_string`, `define_string16`, `undefine`, `function_edit`,
+`local_rename`, `bookmark`, `bytes`, `patch.stage`, `patch.list`, `patch.export`, `search.bytes`,
+`search.immediate`, `search.text`, `types.list`, `type.applications`, `analyze`. Writes go through
+`Project::set_annotation`/`set_local_name`/`set_type_application` behind the same
+`write_refused` gate; boundary writes drop the cached analysis and the next read re-analyses with
+options derived from the project's annotations (the `analysis_options_for` construction), and
+project renames overlay `functions`/`decompile` while local names apply in `decompile`. A new
+error code, `-32011 rpc.patch_failed`, covers patch stage/export refusals. Tests:
+`cli.serve_project` (make-code then `functions` shows the new start, undefine-as-data then
+`disasm` refuses, the same cycle restored, string/bookmark/function-edit rounds, searches, type
+read-back and `type_id` 0 clearing, patch mismatch refused and export writing only the new file,
+`local_rename` keyword/bad-key refusals and visibility in `decompile` on `add_three`,
+`define_string16` on the utf16 fixture, `ui.*`/`debug.*` as `rpc.method_not_found`) and
+`python.rpc_client` (`test_typed_wrappers_and_writes` against a `--project --allow-write` server;
+the client gained `project`/`allow_write` and a wrapper per method). Remaining for T1 to close:
+rows 13 and 16 are Missing in CLI `serve` by design (live-only, T2), row 1 has no runtime project
+attach (batch projects are T4), row 4's IR/line map is T3, row 15 has no RPC type-add, and row 17's
+cancel half is live-only. T2 (in-app runner, shared dispatch extraction) untouched, as planned.
 
 ### G32 Collaboration (P3) [owner decision]
 
