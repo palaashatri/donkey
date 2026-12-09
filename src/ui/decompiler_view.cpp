@@ -37,9 +37,9 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
       out.code = applied.diagnostic().code;
     }
   }
-  PseudocodeOptions options;
-  options.string_literals = literals;
-  auto text = format_pseudocode_lines(lifted.value(), options);
+  PseudocodeOptions pseudo_options;
+  pseudo_options.string_literals = literals;
+  auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
   if (!text) {
     out.status = "InvalidIR";
     out.code = text.diagnostic().code;
