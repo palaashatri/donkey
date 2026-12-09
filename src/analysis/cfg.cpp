@@ -823,6 +823,157 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
   return table;
 }
 
+/// The targets of the indirect call `run.back()` (G24-T7): a call through a table whose index
+/// the nearest preceding `cmp`/`ja` pair bounds (the same shape the jump-table resolver
+/// recognises), and whose base register the same straight-line run sets to a constant address: a
+/// `lea` of a rip-relative table, an immediate, or a load from a rip-relative GOT slot. Each
+/// entry is read from the file and kept only when it lands on a decoded instruction.
+struct IndirectCallTargets {
+  std::vector<std::uint64_t> targets;
+  /// An entry was unreadable or was not code: the call is resolved only in part.
+  bool partial = false;
+};
+
+std::optional<IndirectCallTargets> resolve_indirect_call_targets(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
+  if (file.empty() || run.size() < 3) {
+    return std::nullopt;
+  }
+  if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::X86) {
+    return std::nullopt;
+  }
+  const bool x86_64 = image.architecture == Architecture::X86_64;
+  const Instruction& call = instructions[run.back()];
+  if (call.classification != InstructionClass::Call || call.direct_target.has_value() ||
+      call.structured_operands.size() != 1) {
+    return std::nullopt;
+  }
+  const MemoryOperand& table = call.structured_operands[0].memory;
+  if (call.structured_operands[0].kind != OperandKind::Memory || !table.segment.empty() ||
+      table.base.empty() || table.index.empty() ||
+      (table.scale != 1 && table.scale != 2 && table.scale != 4 && table.scale != 8)) {
+    return std::nullopt;
+  }
+  // The bounds check: the nearest conditional branch before the call, and its compare.
+  std::size_t check = run.size();
+  for (std::size_t i = run.size() - 1; i-- > 0;) {
+    const Instruction& candidate = instructions[run[i]];
+    if (candidate.classification == InstructionClass::ConditionalJump) {
+      if (candidate.mnemonic == "ja" || candidate.mnemonic == "jae") {
+        check = i;
+      }
+      break;
+    }
+    if (candidate.classification != InstructionClass::Other) {
+      return std::nullopt;
+    }
+  }
+  if (check == run.size() || check == 0) {
+    return std::nullopt;
+  }
+  const Instruction& branch = instructions[run[check]];
+  // The in-range side is the fall-through of `ja`/`jae`, and the path must be on it.
+  if (!branch.direct_target.has_value() || check + 1 >= run.size() ||
+      instructions[run[check + 1]].address != branch.address + branch.length) {
+    return std::nullopt;
+  }
+  std::size_t compare = check;
+  for (std::size_t i = check; i-- > 0;) {
+    const Instruction& candidate = instructions[run[i]];
+    if (candidate.mnemonic == "cmp") {
+      compare = i;
+      break;
+    }
+    if (flags_writer(candidate.mnemonic) || candidate.classification != InstructionClass::Other) {
+      return std::nullopt;
+    }
+  }
+  if (compare == check) {
+    return std::nullopt;
+  }
+  const Instruction& cmp = instructions[run[compare]];
+  if (cmp.structured_operands.size() != 2 ||
+      cmp.structured_operands[0].kind != OperandKind::Register ||
+      cmp.structured_operands[1].kind != OperandKind::Immediate ||
+      x86_family(cmp.structured_operands[0].reg) != x86_family(table.index)) {
+    return std::nullopt;
+  }
+  const Operand& selector = cmp.structured_operands[0];
+  const std::uint64_t bound = static_cast<std::uint64_t>(cmp.structured_operands[1].immediate) &
+                              width_mask(selector.size == 0 ? 4 : selector.size);
+  const std::uint64_t count = branch.mnemonic == "ja" ? bound + 1 : bound;
+  if (count == 0 || count > kMaxJumpTableEntries) {
+    return std::nullopt;
+  }
+  // Nothing between the compare and the call may write the index: the bound is its value.
+  for (std::size_t i = compare + 1; i + 1 < run.size(); ++i) {
+    const Instruction& step = instructions[run[i]];
+    if (!step.structured_operands.empty() &&
+        step.structured_operands[0].kind == OperandKind::Register &&
+        x86_family(step.structured_operands[0].reg) == x86_family(table.index)) {
+      return std::nullopt;
+    }
+  }
+  // The nearest write of the table's base register decides its value.
+  std::optional<std::uint64_t> base;
+  for (std::size_t i = run.size() - 1; i-- > 0;) {
+    const Instruction& candidate = instructions[run[i]];
+    const auto& operands = candidate.structured_operands;
+    if (operands.empty() || operands[0].kind != OperandKind::Register ||
+        x86_family(operands[0].reg) != x86_family(table.base)) {
+      continue;
+    }
+    if (candidate.mnemonic == "lea" && operands.size() == 2 &&
+        operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
+        operands[1].memory.index.empty()) {
+      base = candidate.address + candidate.length +
+             static_cast<std::uint64_t>(operands[1].memory.displacement);
+    } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
+               operands[1].kind == OperandKind::Immediate) {
+      base = static_cast<std::uint64_t>(operands[1].immediate);
+    } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
+               operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
+               operands[1].memory.index.empty()) {
+      // A GOT slot: the pointer the loader writes there is in the file when it is not relocated.
+      const std::uint64_t slot = candidate.address + candidate.length +
+                                 static_cast<std::uint64_t>(operands[1].memory.displacement);
+      base = read_table_entry(image, file, slot, x86_64 ? 8 : 4);
+    }
+    break;  // the nearest write decides, whatever it is
+  }
+  if (!base.has_value()) {
+    return std::nullopt;
+  }
+  IndirectCallTargets out;
+  const unsigned pointer_size = x86_64 ? 8 : 4;
+  for (std::uint64_t value = 0; value < count; ++value) {
+    const std::uint64_t step = value * static_cast<std::uint64_t>(table.scale);
+    if (*base > std::numeric_limits<std::uint64_t>::max() - step) {
+      out.partial = true;
+      break;
+    }
+    const auto entry = read_table_entry(image, file, *base + step, pointer_size);
+    if (!entry.has_value()) {
+      out.partial = true;
+      continue;
+    }
+    const std::uint64_t target = *entry & (x86_64 ? ~0ULL : 0xffffffffULL);
+    if (!index_by_address.contains(target)) {
+      out.partial = true;
+      continue;
+    }
+    if (std::find(out.targets.begin(), out.targets.end(), target) == out.targets.end()) {
+      out.targets.push_back(target);
+    }
+  }
+  if (out.targets.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
 /// Recover the jump table behind the indirect jump `run.back()`, where `run`
 /// is the straight-line path the traversal followed to reach it.
 std::optional<JumpTable> resolve_jump_table(
@@ -1186,6 +1337,15 @@ Result<ControlFlowGraph> build_control_flow_graph(const BinaryImage& image,
             if (instruction.direct_target.has_value()) {
               graph.edges.push_back(
                   CfgEdge{address, instruction.direct_target.value(), CfgEdgeKind::Call});
+            } else if (auto resolved = resolve_indirect_call_targets(image, file, instructions, run,
+                                                                     index_by_address)) {
+              // A call through a bounded table (G24-T7): one edge per proven target.
+              for (const std::uint64_t target : resolved->targets) {
+                graph.edges.push_back(CfgEdge{address, target, CfgEdgeKind::Call});
+              }
+              if (resolved->partial) {
+                indirect = true;  // some entries were not proven
+              }
             }
             // Falling through into another function's start ends this function (G24). A call to the
             // next instruction (the call-next idiom, which reads the program counter) is not a
