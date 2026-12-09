@@ -78,13 +78,14 @@ struct LiftOptions {
 /// Names the indirect calls whose vtable slot the IR proves (G10-T3): a register that holds a
 /// vtable pointer stored earlier in the function, plus a slot offset, or a value loaded from such
 /// a slot. The method name is display-only (`IrStatement::virtual_call_name`); the call stays
-/// indirect in the IR and nothing is rewritten.
+/// indirect in the IR and nothing is rewritten. Only x86-64 and AArch64 are modelled (x86-32
+/// passes arguments on the stack and is not named).
 ///
 /// The tracking follows registers and stack cells through moves, constant arithmetic, `lea`,
 /// loads and stores, joins the states of a block's predecessors, and gives up (no name) where a
 /// value is not the same on every path. At a call it forgets the caller-saved registers and the
-/// cells whose address is one of the call's arguments: a call is taken to write only memory
-/// reachable from the pointers it is given.
+/// cells at or after each argument's address in the same frame root: a call is taken to write
+/// only memory reachable from the pointers it is given.
 void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture architecture,
                        BinaryFormat format);
 

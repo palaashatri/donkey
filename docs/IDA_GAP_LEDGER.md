@@ -168,7 +168,7 @@ P0 is the most important, P3 the least.
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
 | G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Unsupported: vectorised loops are Partial | P1 | TODO |
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
-| G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images only), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
+| G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler; no GUI rename gesture, no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
@@ -1353,22 +1353,32 @@ own code.
     Call-site resolution: `find_rtti_slot` and `rtti_slot_name` (`donkey/binary/rtti.h`) find a class and
     slot by the address a vptr plus a slot index names (a symbol-less MSVC slot is `Class::vtable[N]`),
     and `name_vtable_calls` (`donkey/ir/lift.h`, `src/ir/vtable_calls.cpp`) names an indirect call
-    through a vtable slot the IR proves. It runs when `LiftOptions::rtti` is set (`donkey-cli decompile`,
-    `serve`'s `decompile`, the desktop decompiler view). The call stays indirect; the name is a
-    comment (`/* vtable slot: Square::area() const */`), and a branch that leaves one of several
-    dynamic types in a pointer names every possible slot. The tracking follows registers and stack
-    cells through moves, constant arithmetic, `lea`, loads and stores and joins block states; at a
-    call it forgets the caller-saved registers and the cells whose address is an argument (a call is
-    taken to write only memory reachable from its pointers). Evidence:
-    `VtableCall.NamesTheVirtualCallsOfTheAArch64HierarchyFixture` (the committed AArch64 build of this
-    source names `Cube::area() const | Square::area() const` and `Named::rank() const`),
-    `RttiSlot.FindsASlotByItsAddress`, `RttiSlot.FindsAnMsvcSlotThatHasNoSymbol`, the model tests
-    `VtableCall.ACallThatMayWriteTheCellForgetsIt`, `VtableCall.ACallThatCannotReachTheCellKeepsIt`
-    and `VtableCall.DoesNotNameASlotWhenTheVptrCellIsOverwritten`, and the CLI test
-    `cli.decompile_names_vtable_calls`. Not done: the Itanium virtual-base flag, the virtual base
-    table's offsets (a virtual base is marked, its runtime offset is not computed), and the method
-    names of MSVC slots without PDB symbols (they print as `Class::vtable[N]`).
-    The GUI class hierarchy panel is G10-T4.
+    through a vtable slot the IR proves. It runs on x86-64 and AArch64 when `LiftOptions::rtti` is set
+    (`donkey-cli decompile`, `serve`'s `decompile`, the desktop decompiler view); x86-32 RTTI is read
+    but no call is named, because its arguments and caller-saved set are not modelled here. The call
+    stays indirect; the name is a comment (`/* vtable slot: Square::area() const */`), and a joined
+    value names slots only when every alternative is a named slot. The tracking follows registers and
+    stack cells through moves, constant arithmetic, `lea`, loads and stores and joins block states; at
+    a call it forgets the caller-saved registers and the cells at or after each argument's address in
+    the same frame root (the reach of an object of unknown extent; a store to one of several possible
+    addresses keeps none of them, and a tracked cell beats a static slot name). Evidence:
+    `VtableCall.NamesAnMsvcVirtualCallWhoseVptrIsWrittenInTheFunction` (the MSVC fixture
+    `tests/fixtures/rtti/msvc/virtual_call.exe` names `Derived::vtable[1]`; the constructor is inlined
+    and a volatile pointer keeps the call virtual), `RttiSlot.FindsASlotByItsAddress`,
+    `RttiSlot.FindsAnMsvcSlotThatHasNoSymbol`, the model tests
+    `VtableCall.DoesNotNameAJoinOfASlotAndAnotherValue`,
+    `VtableCall.DoesNotNameAMemoryCallWhoseAddressIsOneOfSeveralValues`,
+    `VtableCall.AStoreThroughAJoinedPointerWritesNoCell`,
+    `VtableCall.ACallForgetsLaterCellsOfTheSameFrame`,
+    `VtableCall.ACallKeepsCellsBeforeItsArgument`, `VtableCall.ACellFactBeatsTheStaticSlotName`,
+    `VtableCall.DoesNotNameCallsOnX86`, and the CLI tests `cli.decompile_names_vtable_call` and
+    `cli.decompile_no_vtable_names_on_x86`. On the AArch64 hierarchy fixture the intervening
+    `Lone::ping()` call may write the vptr cells, so it names nothing
+    (`VtableCall.AnInterveningCallStopsTheNamingOnTheAArch64HierarchyFixture`; exact-cell forgetting
+    would be unsound). Not done: the Itanium virtual-base flag, the virtual base table's offsets (a
+    virtual base is marked, its runtime offset is not computed), a vptr written by a constructor
+    that is not inlined, and the method names of MSVC slots without PDB symbols (they print as
+    `Class::vtable[N]`). The GUI class hierarchy panel is G10-T4.
   - Parse Itanium `typeinfo` objects and vtables (offset-to-top, typeinfo
     pointer, function pointers), and MSVC RTTI Complete Object Locators.
   - Build a class hierarchy.

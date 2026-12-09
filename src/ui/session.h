@@ -32,8 +32,9 @@ struct Document {
   /// have no symbol name, and never replace a user rename.
   std::shared_ptr<const DebugInfo> debug_info;
   std::string debug_info_note;
-  /// Itanium classes and vtables (G10-T3), read on the worker. Null when the image has none
-  /// or it could not be read; `rtti_note` says which. Names are display-only.
+  /// C++ classes and vtables (G10-T3), read on the worker: Itanium for ELF, MSVC for x86/x64 PE.
+  /// Null when the image has none or it could not be read; `rtti_note` says which. Names are
+  /// display-only.
   std::shared_ptr<const RttiInfo> rtti;
   std::string rtti_note;
 };

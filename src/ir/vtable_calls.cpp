@@ -11,9 +11,10 @@
 // address that is not known on every path gives no name.
 //
 // The one model assumption is at calls: a call is taken to write only memory reachable from the
-// pointers it is given. Its caller-saved registers are forgotten, and so are the cells whose
-// address is an argument. Unknown argument registers are not arguments of the model (a register
-// the tracker lost could hold any address, but nothing proves it does).
+// pointers it is given. Its caller-saved registers are forgotten, and so are the cells at or
+// after an argument's address in the same frame root (the reach of an object of unknown extent).
+// Unknown argument registers are not arguments of the model (a register the tracker lost could
+// hold any address, but nothing proves it does).
 
 #include "donkey/ir/lift.h"
 
@@ -256,6 +257,11 @@ Value address_value(const IrOperand& operand, const State& state) {
 
 void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture architecture,
                        BinaryFormat format) {
+  if (architecture != Architecture::X86_64 && architecture != Architecture::AArch64) {
+    // The argument registers and the caller-saved set are modelled for these two only; naming a
+    // call on x86-32, where arguments are on the stack, would be a guess.
+    return;
+  }
   const std::size_t count = function.blocks.size();
   if (count == 0) {
     return;
@@ -300,6 +306,9 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
       state.cells.clear();
       return;
     }
+    // Only a single known address writes a known value: with several candidates the store went
+    // to one of them, and which is not known, so none keeps the value.
+    const bool singleton = where.size() == 1;
     for (const Atom& a : where) {
       std::optional<Cell> cell;
       if (a.kind == Atom::Kind::CellAddress) {
@@ -311,7 +320,7 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
         continue;
       }
       state.cells.erase(*cell);
-      if (full_width && !value.empty()) {
+      if (singleton && full_width && !value.empty()) {
         state.cells.emplace(*cell, value);
       }
     }
@@ -325,15 +334,18 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
     Value out;
     for (const Atom& a : where) {
       if (a.kind == Atom::Kind::Constant) {
+        // A tracked cell is a fact about this address and wins over the static vtable name: a
+        // store may have overwritten the slot (with another pointer, or junk).
+        const auto cell = state.cells.find(Cell{"", static_cast<std::int64_t>(a.number)});
+        if (cell != state.cells.end()) {
+          out.insert(out.end(), cell->second.begin(), cell->second.end());
+          continue;
+        }
         if (name_of_slot(a.number) != nullptr) {
           out.push_back(Atom{Atom::Kind::Slot, a.number, {}});
           continue;
         }
-        const auto cell = state.cells.find(Cell{"", static_cast<std::int64_t>(a.number)});
-        if (cell == state.cells.end()) {
-          return Value{};
-        }
-        out.insert(out.end(), cell->second.begin(), cell->second.end());
+        return Value{};
       } else if (a.kind == Atom::Kind::CellAddress) {
         const auto cell = state.cells.find(a.cell);
         if (cell == state.cells.end()) {
@@ -366,24 +378,32 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
 
   auto method_names = [&](const IrOperand& target, const State& state) {
     std::vector<std::string> names;
+    // A name is proven only when every alternative is a named slot: a value that is a slot on
+    // one path and something else on another names nothing.
+    const auto collect = [&](const Value& alternatives, bool addresses) {
+      if (alternatives.empty()) {
+        return false;
+      }
+      for (const Atom& a : alternatives) {
+        if (addresses ? a.kind != Atom::Kind::Constant : a.kind != Atom::Kind::Slot) {
+          return false;
+        }
+        const std::string* name = name_of_slot(a.number);
+        if (name == nullptr) {
+          return false;
+        }
+        names.push_back(*name);
+      }
+      return true;
+    };
+    bool proven = false;
     if (target.kind == IrOperandKind::Register) {
-      for (const Atom& a : operand_value(target, state)) {
-        if (a.kind != Atom::Kind::Slot) {
-          continue;
-        }
-        if (const std::string* name = name_of_slot(a.number)) {
-          names.push_back(*name);
-        }
-      }
+      proven = collect(operand_value(target, state), false);
     } else if (target.kind == IrOperandKind::Memory) {
-      for (const Atom& a : address_value(target, state)) {
-        if (a.kind != Atom::Kind::Constant) {
-          continue;
-        }
-        if (const std::string* name = name_of_slot(a.number)) {
-          names.push_back(*name);
-        }
-      }
+      proven = collect(address_value(target, state), true);
+    }
+    if (!proven) {
+      return std::string();
     }
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
@@ -406,14 +426,25 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
         if (annotate) {
           statement.virtual_call_name = method_names(statement.a, state);
         }
-        // The cells whose address is an argument may be written by the callee.
+        // The cells reachable from an argument may be written by the callee: the argument's own
+        // cell and every later cell of the same frame root (an object of unknown extent).
         auto forget_argument = [&](const Value& value) {
           for (const Atom& a : value) {
+            std::string base;
+            std::int64_t offset = 0;
             if (a.kind == Atom::Kind::CellAddress) {
-              state.cells.erase(a.cell);
+              base = a.cell.base;
+              offset = a.cell.offset;
             } else if (a.kind == Atom::Kind::Constant) {
               // An absolute address: a cell stored through a constant operand has this key.
-              state.cells.erase(Cell{"", static_cast<std::int64_t>(a.number)});
+              base.clear();
+              offset = static_cast<std::int64_t>(a.number);
+            } else {
+              continue;
+            }
+            for (auto it = state.cells.begin(); it != state.cells.end();) {
+              it = it->first.base == base && it->first.offset >= offset ? state.cells.erase(it)
+                                                                        : std::next(it);
             }
           }
         };
@@ -443,7 +474,12 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
         if (statement.dest.kind != IrOperandKind::Register) {
           return;
         }
-        set_register(state, statement.dest.reg, operand_value(statement.a, state));
+        // A register move can read memory (`rax = *(u64 *)(rcx)` is an Assign with a memory
+        // operand, not only a Load).
+        const Value source = statement.a.kind == IrOperandKind::Memory
+                                 ? load(state, statement.a, full_width(statement.a))
+                                 : operand_value(statement.a, state);
+        set_register(state, statement.dest.reg, source);
         return;
       }
       case IrOp::Lea: {

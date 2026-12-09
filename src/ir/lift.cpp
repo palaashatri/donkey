@@ -4656,7 +4656,8 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
           "compared");
     }
     name_call_targets(analysis, function, lifted.value());
-    if (options.rtti) {
+    if (options.rtti && (image.architecture == Architecture::X86_64 ||
+                         image.architecture == Architecture::AArch64)) {
       name_vtable_calls(lifted.value(), *options.rtti, image.architecture, image.format);
     }
     // An import stub prints under its import's own name (`abort`, not `abort@plt`), so the

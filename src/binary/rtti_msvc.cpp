@@ -278,8 +278,8 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     struct Entry {
       std::uint64_t type = 0;
       std::uint32_t contained = 0;
-      /// A virtual base: its offset comes from the virtual base table (pdisp is not -1), so it
-      /// is shared by every path to it and is not a base at a fixed offset.
+      /// A virtual base: its offset comes from the virtual base table (the descriptor's pdisp
+      /// is not -1), so it is shared by every path to it and is not a base at a fixed offset.
       bool is_virtual = false;
     };
     std::vector<Entry> entries;
@@ -293,13 +293,15 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
       const std::uint64_t bcd = field_va(bcd_rva.value());
       const auto type_rva = u32_at(bcd);
       const auto contained = u32_at(bcd + 4);
-      const auto pdisp = u32_at(bcd + 12);
-      if (!type_rva || !contained || !pdisp) {
+      // The base descriptor's pdisp (the vbtable displacement; vdisp is the index in it): -1
+      // when the base is not virtual.
+      const auto vbtable_disp = u32_at(bcd + 12);
+      if (!type_rva || !contained || !vbtable_disp) {
         readable = false;
         break;
       }
-      entries.push_back(
-          Entry{field_va(type_rva.value()), contained.value(), pdisp.value() != 0xffffffffU});
+      entries.push_back(Entry{field_va(type_rva.value()), contained.value(),
+                              vbtable_disp.value() != 0xffffffffU});
     }
     if (!readable || entries.empty() || entries.front().type != type_descriptor) {
       note(info, Status::Partial, "rtti.base_unresolved",

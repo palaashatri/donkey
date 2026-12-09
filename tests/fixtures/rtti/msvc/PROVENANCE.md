@@ -61,3 +61,22 @@ Built on Windows x86 with the MSVC 19.44 compiler of Visual Studio 2022 Build To
 delete` unresolved (the fixture is only read, never run).
 
 - `hierarchy_x86.exe`: SHA-256 `84FEC1F10B83495B9AAD6FE65E0996575FC198A1D65E51CBCE4825A1ECC88D9D`.
+
+## Virtual call-site fixture
+
+`virtual_call.cpp` was written for this repository (MIT). `use()` constructs a `Derived` and calls
+`value()` through a `Base* volatile` pointer: `/O2` inlines the constructor, so the vptr store is in
+the same function, and the volatile pointer keeps the compiler from devirtualising the call. The IR
+therefore proves the vtable slot of the call, which the decompiler names (`Derived::vtable[N]`; the
+image has no PDB, so the slot has no method name).
+
+Built on Windows x64 with the MSVC 19.44 compiler of Visual Studio 2022 Build Tools
+(`vcvars64.bat`):
+
+    cl /nologo /c /O2 /GS- /GR /EHsc virtual_call.cpp
+    link /nologo /nodefaultlib /entry:main /subsystem:console /force:unresolved /out:virtual_call.exe virtual_call.obj
+
+`/force:unresolved` leaves `type_info`'s vftable and `operator delete` unresolved (the fixture is
+only read, never run).
+
+- `virtual_call.exe`: SHA-256 `55C25F9CBBEC742E5F6CA50F90694B230B2B2F91C1E83D5AD4DD78ED1F5DEDBD`.

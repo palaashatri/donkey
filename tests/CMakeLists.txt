@@ -698,14 +698,19 @@ set_tests_properties(cli.decompile_elf_i386 PROPERTIES
   PASS_REGULAR_EXPRESSION
     "\"name\": \"_start\".*\"status\": \"Partial\".*u32 _start\\(void\\).*esp = esp - 0x4")
 
-# G10-T3: a virtual call through a proven vtable slot is named, and stays indirect: the shape
-# pointer of use_hierarchy() is either a Square or a Cube, so both area() slots are possible.
-add_test(NAME cli.decompile_names_vtable_calls
-         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/hierarchy-aarch64-nopie
-                 --function 0x400a84)
-set_tests_properties(cli.decompile_names_vtable_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION
-    "\\(\\(void \\(\\*\\)\\(void\\)\\)x1\\(\\)\\); /\\* vtable slot: Cube::area\\(\\) const \\| Square::area\\(\\) const \\*/")
+# G10-T3: a virtual call through a proven vtable slot is named, and stays indirect. In the MSVC
+# fixture (tests/fixtures/rtti/msvc/virtual_call.cpp) the constructor is inlined, so the vptr
+# store and the call are in one function.
+add_test(NAME cli.decompile_names_vtable_call
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/virtual_call.exe)
+set_tests_properties(cli.decompile_names_vtable_call PROPERTIES
+  PASS_REGULAR_EXPRESSION "vtable slot: Derived::vtable\\[1\\]")
+
+# The naming pass is modelled for x86-64 and AArch64 only: x86-32 RTTI is read, but no call is named.
+add_test(NAME cli.decompile_no_vtable_names_on_x86
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/hierarchy_x86.exe)
+set_tests_properties(cli.decompile_no_vtable_names_on_x86 PROPERTIES
+  FAIL_REGULAR_EXPRESSION "vtable slot")
 
 # G-audit Goal 2: a whole-binary decompile states its cap. tiny-elf-x86_64 has two functions.
 add_test(NAME cli.decompile_truncation_json
