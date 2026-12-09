@@ -645,12 +645,13 @@ TEST(Ir, StructuresDoWhileLoop) {
   EXPECT_EQ(code.find("goto "), std::string::npos) << code;
 }
 
-TEST(Ir, IrreducibleControlFlowPrintsGotoNotLabelledBlocks) {
+TEST(Ir, IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop) {
   // Blocks 1 and 2 form a cycle that block 0 enters at both ends (0 -> 1 and 0 -> 2), so the
   // retreating edge 2 -> 1 does not have a dominating target: irreducible. Node splitting makes it
-  // reducible, but the loop header then has two entries from outside, which the structurer does
-  // not model. The goto structurer prints the function with one goto for the edge into the
-  // cycle, and no whole-function labelled form (G04-T5, goal 4 of AUDIT goal 8).
+  // reducible, leaving a loop header with two entries from outside; the split fallback then copies
+  // the small loop for the second entry (its follow is a return block, copied after it), and the
+  // control-flow check accepts the result. No goto and no whole-function labelled form are left
+  // (G04-T5, goal 4 of AUDIT goal 8).
   IrFunction function = branch_function();
   function.blocks[0].statements.push_back(compare_zero_statement());
   function.blocks[0].statements.push_back(conditional_branch_statement(2));
@@ -663,11 +664,15 @@ TEST(Ir, IrreducibleControlFlowPrintsGotoNotLabelledBlocks) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("// note: 1 goto(s) where control flow has no structured form"),
-            std::string::npos)
-      << code;
-  EXPECT_NE(code.find("goto loc_1008;"), std::string::npos) << code;
+  EXPECT_EQ(code.find("goto"), std::string::npos) << code;
   EXPECT_EQ(code.find("labeled blocks"), std::string::npos) << code;
+  // The loop is printed once per entry.
+  std::size_t loops = 0;
+  for (std::size_t at = code.find("while (1) {"); at != std::string::npos;
+       at = code.find("while (1) {", at + 1)) {
+    ++loops;
+  }
+  EXPECT_EQ(loops, 2u) << code;
 }
 
 TEST(Ir, InfersX86_64IntegerArgumentsAndReturn) {
@@ -5525,10 +5530,10 @@ TEST(Ir, SplittingATargetWithASelfLoopGivesEachCopyItsOwnLoop) {
 }
 
 TEST(Ir, SplitsAnIrreducibleFunctionIntoAReducibleOne) {
-  // The shape of IrreducibleControlFlowPrintsGotoNotLabelledBlocks. The function is irreducible,
-  // and the split makes it reducible, but the structurer still rejects the split (a loop header
-  // with two entries from outside), so the printed form is the goto structurer's: one goto, no
-  // labelled form.
+  // The shape of Ir.IrreducibleControlFlowStructuresByCopyingTheSecondEntryLoop. The function is
+  // irreducible; the split makes it reducible, and the fallback structurer then prints it
+  // structured by copying the small loop for its second entry (before the copy rule it stayed a
+  // goto-structured function).
   IrFunction function = branch_function();
   function.blocks[0].statements.push_back(compare_zero_statement());
   function.blocks[0].statements.push_back(conditional_branch_statement(2));
@@ -5537,10 +5542,10 @@ TEST(Ir, SplitsAnIrreducibleFunctionIntoAReducibleOne) {
   function.blocks[2].statements.push_back(conditional_branch_statement(1));
   function.blocks[3].statements.push_back(return_statement());
   const auto verdict = donkey::classify_structure(function);
-  EXPECT_EQ(verdict.cls, donkey::StructureClass::GotoStructured);
+  EXPECT_EQ(verdict.cls, donkey::StructureClass::Structured) << verdict.reason;
   EXPECT_TRUE(verdict.irreducible);
-  EXPECT_EQ(verdict.gotos, 1u);
-  EXPECT_FALSE(verdict.reason.empty());
+  EXPECT_EQ(verdict.gotos, 0u);
+  EXPECT_TRUE(verdict.reason.empty()) << verdict.reason;
 }
 
 TEST(Ir, NodeSplittingKeepsItsPerNodeBound) {
@@ -5561,6 +5566,33 @@ TEST(Ir, NodeSplittingKeepsItsPerNodeBound) {
   EXPECT_EQ(verdict.cls, donkey::StructureClass::GotoStructured);
   EXPECT_TRUE(verdict.irreducible);
   EXPECT_NE(verdict.reason.find("node-splitting bound"), std::string::npos) << verdict.reason;
+}
+
+TEST(Ir, ASecondEntryLoopCopiesUpToTheCopyBound) {
+  // The shape of Ir.SplitsAnIrreducibleFunctionIntoAReducibleOne, with `assigns` statements in
+  // block 1 (a block of the loop after the split). A copy of the loop costs block 1 (assigns + 1
+  // statements) plus the copied latch (2): at most 16 statements is copied, more stays a goto.
+  const auto build = [](unsigned assigns) {
+    IrFunction function = branch_function();
+    function.blocks[0].statements.push_back(compare_zero_statement());
+    function.blocks[0].statements.push_back(conditional_branch_statement(2));
+    for (unsigned i = 0; i < assigns; ++i) {
+      function.blocks[1].statements.push_back(
+          assign_register_statement("rcx", static_cast<std::uint64_t>(i)));
+    }
+    function.blocks[1].statements.push_back(branch_statement(2));
+    function.blocks[2].statements.push_back(compare_zero_statement());
+    function.blocks[2].statements.push_back(conditional_branch_statement(1));
+    function.blocks[3].statements.push_back(return_statement());
+    return function;
+  };
+  // 13 assigns: 13 + 1 + 2 = 16 statements, at the bound, so the second entry is copied.
+  EXPECT_EQ(donkey::classify_structure(build(13)).cls, donkey::StructureClass::Structured);
+  // 14 assigns: 17 statements, over the bound, so the second entry keeps its goto.
+  const auto over = donkey::classify_structure(build(14));
+  EXPECT_EQ(over.cls, donkey::StructureClass::GotoStructured) << over.reason;
+  EXPECT_TRUE(over.irreducible);
+  EXPECT_GE(over.gotos, 1u);
 }
 
 // ---- The goto structurer and the control-flow check (G04-T5) ------------------------------------
@@ -6295,7 +6327,7 @@ TEST(Ir, SwitchInALoopWhoseArmLeavesTheLoopIsAGotoNotABreak) {
 namespace {
 
 /// The shape of the stress driver: `checks` checks `if (rax == 0) return i;` in a row, then the
-/// four-block irreducible tail of IrreducibleControlFlowPrintsGotoNotLabelledBlocks.
+/// four-block irreducible tail of Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop.
 IrFunction check_chain(unsigned checks) {
   std::vector<std::vector<IrStatement>> blocks;
   for (unsigned i = 0; i < checks; ++i) {
@@ -6304,6 +6336,20 @@ IrFunction check_chain(unsigned checks) {
   blocks.push_back({fb_compare(), fb_branch(checks + 2)});
   blocks.push_back({fb_jump(checks + 2)});
   blocks.push_back({fb_compare(), fb_branch(checks + 1)});
+  blocks.push_back({fb_return()});
+  for (unsigned i = 0; i < checks; ++i) {
+    blocks.push_back({fb_set("rax", i), fb_return()});
+  }
+  return fb_function(blocks);
+}
+
+/// A chain of `checks` checks `if (rax == 0) return i;` in a row, ending in a return: reducible, so
+/// its ifs are the only structure.
+IrFunction flat_check_chain(unsigned checks) {
+  std::vector<std::vector<IrStatement>> blocks;
+  for (unsigned i = 0; i < checks; ++i) {
+    blocks.push_back({fb_compare(), fb_branch(checks + 1 + i)});
+  }
   blocks.push_back({fb_return()});
   for (unsigned i = 0; i < checks; ++i) {
     blocks.push_back({fb_set("rax", i), fb_return()});
@@ -6376,7 +6422,9 @@ TEST(Ir, LongCheckChainFormatsOnASmallStackWithBoundedNesting) {
   ASSERT_TRUE(job.ok) << job.error;
   EXPECT_LE(widest_indent(job.text), 2 * donkey::detail::kMaxStructureNesting + 16)
       << job.text.substr(0, 400);
-  EXPECT_NE(job.text.find("goto loc_"), std::string::npos);
+  // The irreducible tail is structured by the loop copy of the split fallback: its loop is
+  // printed, not a goto.
+  EXPECT_NE(job.text.find("while (1) {"), std::string::npos);
 }
 
 #else
@@ -6390,7 +6438,7 @@ TEST(Ir, LongCheckChainFormatsOnASmallStackWithBoundedNesting) {
 
 TEST(Ir, ThreeCheckChainPrintsFlatWithoutElse) {
   // Each check is an `if` that returns, so the rest of the chain follows at the same level.
-  const IrFunction f = check_chain(3);
+  const IrFunction f = flat_check_chain(3);
   auto text = donkey::format_pseudocode(f);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   EXPECT_EQ(text.value().find("} else {"), std::string::npos) << text.value();
@@ -6892,7 +6940,7 @@ TEST(Ir, CallerOfAFunctionThatStoresAStackAddressAndReadsItBackIsPartial) {
 namespace {
 
 // N tests in a row, each returning when rax == 0 (the return block is the taken arm), then the
-// irreducible tail of Ir.IrreducibleControlFlowPrintsGotoNotLabelledBlocks. 2N+4 blocks.
+// irreducible tail of Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop. 2N+4 blocks.
 IrFunction early_return_chain(std::size_t checks) {
   IrFunction f;
   f.address = 0x1000;

@@ -142,7 +142,8 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 - Structuring (goal 8): a statement-printing bug in the conditional emitter is fixed (defect 5 in
   `docs/AUDIT.md`; the printed-statement guard is `DecompilerCorpus.EveryKeptStatementIsPrinted`).
   Post-dominators, a dominator-tree fallback structurer, bounded copies of return blocks and node
-  splitting of irreducible functions (`Ir.*Fallback*`, `Ir.*PostDominator*`, `Ir.*Split*`).
+  splitting of irreducible functions, and a loop a split leaves with two entries copied when its
+  body is small (`Ir.*Fallback*`, `Ir.*PostDominator*`, `Ir.*Split*`, `Ir.*SecondEntry*`).
 - Measured on a fixed list of 1,986 system-binary functions (`tools/audit/`, `docs/AUDIT.md`): 0
   InvalidIR and 0 Unsupported, 177 Complete (8.9%; 184 before the fs/gs fix, 7 of them wrong); before G04-T5, 985 labelled (49.6%, under the 52% bar).
 - Structuring (G04-T5): on the same 1,986 functions no function is printed as labelled

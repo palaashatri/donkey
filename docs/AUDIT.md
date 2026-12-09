@@ -137,7 +137,7 @@ has only 94. Total: **1,893 sampled functions**, drawn from 12,531 `.text` funct
    are those of step 2 of goal 8 (990 structured, 996 labelled).
 
 Stress table (`stress N stack_KiB` through `rss.py`, which caps the address space at 1.5 GiB; N
-checks followed by the irreducible tail of `Ir.IrreducibleControlFlowPrintsGotoNotLabelledBlocks`,
+checks followed by the irreducible tail of `Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`,
 2N+4 blocks). Peak RSS and wall time:
 
 | N | main `1a92abf` | branch before (`cedb9db`) | branch after (`6af21ee`), 512 KiB stack |
@@ -719,7 +719,7 @@ stays reachable. The other six binaries are unchanged.
 ### W1: stack and nesting (blocker fixes, branch head `14b94a4`)
 
 A stress driver (`w1audit/stress`, not committed) builds N checks `if (rax == 0) return i;` followed by the
-irreducible tail of `Ir.IrreducibleControlFlowPrintsGotoNotLabelledBlocks`, and formats the function on a
+irreducible tail of `Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`, and formats the function on a
 thread with a given stack size. The memory of each run is the peak RSS (`rss.py`, address space capped at 1.5 GiB),
 one run at a time. `main` is `1a92abf` (the reference binary has no goto structurer).
 
