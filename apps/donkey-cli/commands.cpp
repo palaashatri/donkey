@@ -3065,8 +3065,8 @@ int command_archive(const std::vector<std::string_view>& arguments) {
 namespace {
 
 /// The link report of `loaded` images in link order, each labelled by `labels`. Imports are bound
-/// by name and library. Each image is analysed, so a call through a PLT stub is bound to the export
-/// the link chose for that import (G15-T2).
+/// by name and library. Each image is analysed, so a call through an import stub or slot is bound
+/// to the export the link chose for that import (G15-T2).
 int report_link(const std::vector<std::string>& labels,
                 const std::vector<donkey::LoadedBinary>& loaded, bool json) {
   std::vector<donkey::LinkInput> inputs;
@@ -3160,7 +3160,7 @@ int report_link(const std::vector<std::string>& labels,
                     binding.library.c_str(), hex(binding.address).c_str());
       }
     }
-    std::printf("%zu calls through PLT stubs or GOT slots, %zu to imports no input exports\n",
+    std::printf("%zu calls through import stubs or slots, %zu to imports no input exports\n",
                 calls.size(), unbound_calls);
     for (const donkey::ImportCall& call : calls) {
       const std::string& importer = labels[call.importer];

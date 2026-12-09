@@ -113,6 +113,48 @@ TEST(Link, ReadsTheSonameAndTheNeededLibrariesOfAnElfImage) {
   EXPECT_TRUE(names.needed.empty() || names.needed.front() != "libconsumer.so");
 }
 
+TEST(Link, APeImportIsBoundToTheDllThatNamesItNotTheFirstExporter) {
+  // other.dll is listed before provider.dll and exports provided_fn too, but the consumer's import
+  // descriptor names provider.dll, so that is the provider.
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto other = donkey::load_binary(fixture("pe/other.dll"));
+  auto provider = donkey::load_binary(fixture("pe/provider.dll"));
+  ASSERT_TRUE(consumer.has_value() && other.has_value() && provider.has_value());
+  ASSERT_EQ(consumer.value().image.format, donkey::BinaryFormat::Pe);
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&other.value().image, other.value().data},
+      {&provider.value().image, provider.value().data},
+  };
+  const donkey::LinkResult result = donkey::resolve_imports(inputs);
+  const donkey::ImportBinding* bound = binding_named(result, "provided_fn", 0);
+  ASSERT_NE(bound, nullptr);
+  EXPECT_EQ(bound->provider, 2U);
+  EXPECT_EQ(bound->library, "provider.dll");
+  const donkey::Symbol* exported = export_named(provider.value().image, "provided_fn");
+  ASSERT_NE(exported, nullptr);
+  EXPECT_NE(bound->address, 0U);
+  EXPECT_EQ(bound->address, exported->address);
+}
+
+TEST(Link, APeImportIsNotBoundToADllTheImporterDoesNotImport) {
+  // The only exporter of provided_fn in this set is other.dll, which the consumer does not import
+  // from: the import stays unbound.
+  auto consumer = donkey::load_binary(fixture("pe/consumer.exe"));
+  auto other = donkey::load_binary(fixture("pe/other.dll"));
+  ASSERT_TRUE(consumer.has_value() && other.has_value());
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.value().image, consumer.value().data},
+      {&other.value().image, other.value().data},
+  };
+  const donkey::LinkResult result = donkey::resolve_imports(inputs);
+  const donkey::ImportBinding* bound = binding_named(result, "provided_fn", 0);
+  ASSERT_NE(bound, nullptr);
+  EXPECT_EQ(bound->provider, donkey::kUnboundImport);
+  EXPECT_EQ(bound->address, 0U);
+  EXPECT_EQ(bound->library, "");
+}
+
 TEST(Link, NullInputsAreSkipped) {
   const std::vector<donkey::LinkInput> inputs{{nullptr, {}}};
   const donkey::LinkResult result = donkey::resolve_imports(inputs);
