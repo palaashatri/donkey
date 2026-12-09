@@ -13,6 +13,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "session.h"
+#include "theme.h"
 #include "workspace.h"
 
 namespace donkey::ui {
@@ -413,6 +414,25 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     workspace.gallery().open = false;
     wait_frames_ = kSettleFrames;
     return false;
+  }
+  if (c.name == "theme_open") {
+    workspace.open_theme_editor();
+    wait_frames_ = kSettleFrames;
+    return false;
+  }
+  if (c.name == "theme_close") {
+    workspace.close_theme_editor();
+    wait_frames_ = kSettleFrames;
+    return false;
+  }
+  if (c.name == "theme_set_font_scale") {
+    // The same apply-and-save path as the Theme window's font scale slider (G17).
+    workspace.set_theme_font_scale_for_testing(static_cast<float>(number(0, 1.0)));
+    return true;
+  }
+  if (c.name == "theme_reset") {
+    workspace.reset_theme();
+    return true;
   }
   if (c.name == "focus_window") {
     ImGui::SetWindowFocus(c.rest.c_str());
@@ -975,6 +995,50 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
       std::snprintf(buffer, sizeof(buffer), "FontScaleDpi %.2f ScrollbarSize %.1f",
                     static_cast<double>(style.FontScaleDpi),
                     static_cast<double>(style.ScrollbarSize));
+      fail(c, buffer);
+    }
+    return true;
+  }
+  if (c.name == "assert_theme_open") {
+    // assert_theme_open 0|1: the Theme window is closed (0) or open (1) (G17).
+    const bool want = number(0, 1) != 0.0;
+    if (workspace.theme_editor_open() != want) {
+      fail(c, std::string("the Theme window is ") + (want ? "closed" : "open"));
+    }
+    return true;
+  }
+  if (c.name == "assert_theme_font_scale") {
+    // assert_theme_font_scale F: the applied font scale token is F, and the
+    // live style's FontScaleDpi is the display scale times F (G17).
+    const float want = static_cast<float>(number(0, 1.0));
+    const float got = workspace.theme().font_scale;
+    const float live = ImGui::GetStyle().FontScaleDpi;
+    const float expected_live = theme::current_scale() * want;
+    if (std::fabs(got - want) > 0.01f || std::fabs(live - expected_live) > 0.02f) {
+      char buffer[128];
+      std::snprintf(buffer, sizeof(buffer), "font scale token %.3f FontScaleDpi %.3f wanted %.3f",
+                    static_cast<double>(got), static_cast<double>(live), static_cast<double>(want));
+      fail(c, buffer);
+    }
+    return true;
+  }
+  if (c.name == "assert_theme_accent") {
+    // assert_theme_accent R G B A: the accent token, as applied to the live
+    // style's check mark colour, is that colour (G17).
+    const ImVec4 want(static_cast<float>(number(0, 0.0)), static_cast<float>(number(1, 0.0)),
+                      static_cast<float>(number(2, 0.0)), static_cast<float>(number(3, 1.0)));
+    const ImVec4 got = workspace.theme().accent;
+    const ImVec4 live = ImGui::GetStyle().Colors[ImGuiCol_CheckMark];
+    const auto close = [](float a, float b) { return std::fabs(a - b) <= 0.01f; };
+    if (!close(got.x, want.x) || !close(got.y, want.y) || !close(got.z, want.z) ||
+        !close(got.w, want.w) || !close(live.x, want.x) || !close(live.y, want.y) ||
+        !close(live.z, want.z) || !close(live.w, want.w)) {
+      char buffer[192];
+      std::snprintf(
+          buffer, sizeof(buffer), "accent token %.2f %.2f %.2f %.2f live %.2f %.2f %.2f %.2f",
+          static_cast<double>(got.x), static_cast<double>(got.y), static_cast<double>(got.z),
+          static_cast<double>(got.w), static_cast<double>(live.x), static_cast<double>(live.y),
+          static_cast<double>(live.z), static_cast<double>(live.w));
       fail(c, buffer);
     }
     return true;

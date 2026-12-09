@@ -670,6 +670,17 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   set_tests_properties(ui.script_layout_save PROPERTIES
     FIXTURES_REQUIRED ui_layout_clean FIXTURES_SETUP ui_layout_saved)
   set_tests_properties(ui.script_layout_restore PROPERTIES FIXTURES_REQUIRED ui_layout_saved)
+
+  # Theme persistence (G17): clean directory, save a changed font scale from
+  # the Theme window's path, reopen and reset it.
+  add_test(NAME ui.theme_clean
+           COMMAND ${CMAKE_COMMAND} -E rm -rf ${DONKEY_UI_CONFIG_DIR}/theme)
+  donkey_ui_script(theme_save CONFIG theme)
+  donkey_ui_script(theme_restore CONFIG theme)
+  set_tests_properties(ui.theme_clean PROPERTIES FIXTURES_SETUP ui_theme_clean)
+  set_tests_properties(ui.script_theme_save PROPERTIES
+    FIXTURES_REQUIRED ui_theme_clean FIXTURES_SETUP ui_theme_saved)
+  set_tests_properties(ui.script_theme_restore PROPERTIES FIXTURES_REQUIRED ui_theme_saved)
 endif()
 
 add_test(NAME cli.cfg_elf_json

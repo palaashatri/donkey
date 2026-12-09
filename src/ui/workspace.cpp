@@ -424,6 +424,9 @@ void Workspace::draw(bool& quit) {
   }
 
   draw_component_gallery(gallery_);
+  draw_theme_editor(theme_editor_, [this](const theme::Theme& candidate, bool persist) {
+    commit_theme(candidate, persist);
+  });
 
   draw_command_palette();
   // A window a palette command showed is focused now, after draw_panels has shown it (the command
@@ -499,6 +502,48 @@ bool Workspace::command_palette_open() const {
   return palette_open_;
 }
 
+void Workspace::set_theme(theme::Theme initial,
+                          std::function<bool(const theme::Theme& theme)> persist) {
+  theme::clamp(initial);
+  theme_editor_.theme = initial;
+  theme_editor_.status.clear();
+  theme_persist_ = std::move(persist);
+}
+
+void Workspace::commit_theme(const theme::Theme& candidate, bool persist) {
+  theme::Theme tokens = candidate;
+  theme::clamp(tokens);
+  theme_editor_.theme = tokens;
+  theme::apply(theme::current_scale(), tokens);
+  if (!persist) {
+    theme_editor_.unsaved = true;
+    return;
+  }
+  if (theme_persist_ && theme_persist_(tokens)) {
+    theme_editor_.status = "Saved to theme.ini in the configuration directory.";
+    theme_editor_.unsaved = false;
+  } else {
+    theme_editor_.status = "Could not save the theme (no writable configuration directory).";
+    theme_editor_.unsaved = true;
+  }
+}
+
+void Workspace::save_theme_if_pending() {
+  if (theme_editor_.unsaved) {
+    commit_theme(theme_editor_.theme, true);
+  }
+}
+
+void Workspace::reset_theme() {
+  commit_theme(theme::defaults(), true);
+}
+
+void Workspace::set_theme_font_scale_for_testing(float scale) {
+  theme::Theme tokens = theme_editor_.theme;
+  tokens.font_scale = scale;
+  commit_theme(tokens, true);
+}
+
 std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
   // The commands the menus run, with the same enabling rules, so a command the menus disable is
   // not runnable from the palette either. The views are shown and focused rather than toggled.
@@ -541,6 +586,7 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                  [this] { session_.open(session_.path()); }});
   entries.push_back(PaletteEntry{"Reset Layout", "", true, [this] { reset_layout(); }});
   entries.push_back(PaletteEntry{"Component Gallery", "", true, [this] { gallery_.open = true; }});
+  entries.push_back(PaletteEntry{"Theme…", "", true, [this] { theme_editor_.open = true; }});
   entries.push_back(PaletteEntry{"About Donkey", "", true, [this] { show_about_ = true; }});
 
   const auto show = [&entries, this](const char* title, bool* flag) {
@@ -772,6 +818,7 @@ void Workspace::draw_menu_bar(bool& quit) {
           "Scroll the disassembly, hex dump, decompiler and graph to the shared selection");
     }
     ImGui::Separator();
+    ImGui::MenuItem("Theme…", nullptr, &theme_editor_.open);
     if (ImGui::MenuItem("Reset Layout")) {
       reset_layout();
     }

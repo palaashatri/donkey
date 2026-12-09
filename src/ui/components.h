@@ -33,4 +33,11 @@ void heading(const char* title, const char* detail = nullptr);
 /// Selectable table row helper. Returns true when clicked.
 bool selectable_row(const char* label, bool selected, ImGuiSelectableFlags flags = 0);
 
+/// Colour field with a picker (no numeric inputs). Returns true when changed.
+bool color_field(const char* label, ImVec4& color);
+
+/// Labelled slider field. Returns true when changed.
+bool float_field(const char* label, float& value, float min_value, float max_value,
+                 const char* format = "%.2f");
+
 }  // namespace donkey::ui::components

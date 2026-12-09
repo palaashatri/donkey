@@ -307,6 +307,7 @@ if(DONKEY_BUILD_UI)
     src/ui/symbols_view.cpp
     src/ui/xref_graph_view.cpp
     src/ui/theme.cpp
+    src/ui/theme_view.cpp
     src/ui/ui_test.cpp
     src/ui/workspace.cpp
   )

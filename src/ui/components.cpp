@@ -116,4 +116,20 @@ bool selectable_row(const char* label, bool selected, ImGuiSelectableFlags flags
   return ImGui::Selectable(label, selected, flags);
 }
 
+bool color_field(const char* label, ImVec4& color) {
+  ImGui::SetNextItemWidth(240.0f);
+  float values[4] = {color.x, color.y, color.z, color.w};
+  const bool changed = ImGui::ColorEdit4(label, values, ImGuiColorEditFlags_NoInputs);
+  if (changed) {
+    color = ImVec4(values[0], values[1], values[2], values[3]);
+  }
+  return changed;
+}
+
+bool float_field(const char* label, float& value, float min_value, float max_value,
+                 const char* format) {
+  ImGui::SetNextItemWidth(240.0f);
+  return ImGui::SliderFloat(label, &value, min_value, max_value, format);
+}
+
 }  // namespace donkey::ui::components

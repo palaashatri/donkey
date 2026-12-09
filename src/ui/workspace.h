@@ -22,6 +22,7 @@
 #include "donkey/patch/patch.h"
 #include "imgui.h"
 #include "session.h"
+#include "theme.h"
 
 namespace donkey::ui {
 
@@ -106,6 +107,23 @@ struct GalleryState {
 };
 
 void draw_component_gallery(GalleryState& gallery);
+
+/// The Theme window's state (G17, theme_view.cpp): the tokens being edited
+/// and the outcome of the last save.
+struct ThemeEditorState {
+  bool open = false;
+  theme::Theme theme = theme::defaults();
+  std::string status;
+  /// Live edits not yet saved (saved when the edit ends or the application
+  /// shuts down).
+  bool unsaved = false;
+};
+
+/// Draw the Theme window. `on_change(tokens, persist)` applies `tokens` live
+/// and, when `persist` is true, also saves them through the caller's path.
+void draw_theme_editor(
+    ThemeEditorState& state,
+    const std::function<void(const theme::Theme& theme, bool persist)>& on_change);
 
 /// What the Search window looks for (G17): bytes, an immediate number, or a regular expression over
 /// the instruction text.
@@ -398,6 +416,24 @@ class Workspace {
   /// selection then reaches the other views on the next frames.
   void select_in_view(const std::string& view, std::uint64_t address);
 
+  /// The Theme window (G17): the tokens loaded at startup and the callback
+  /// that saves them (the configuration directory's theme.ini). Applying a
+  /// change goes through commit_theme, the same path the editor's fields use.
+  void set_theme(theme::Theme initial, std::function<bool(const theme::Theme& theme)> persist);
+  [[nodiscard]] const theme::Theme& theme() const noexcept { return theme_editor_.theme; }
+  [[nodiscard]] bool theme_editor_open() const noexcept { return theme_editor_.open; }
+  void open_theme_editor() { theme_editor_.open = true; }
+  void close_theme_editor() { theme_editor_.open = false; }
+  /// Restore the built-in tokens, apply them and save them (the Theme
+  /// window's Reset button; UI scripts use it).
+  void reset_theme();
+  /// Set the font scale through the same apply-and-save path as the Theme
+  /// window's slider (UI scripts only).
+  void set_theme_font_scale_for_testing(float scale);
+  /// Save live Theme edits that no finished edit saved yet (application
+  /// shutdown).
+  void save_theme_if_pending();
+
   /// Skip the built-in dock layout because a saved one was loaded.
   void set_layout_restored(bool restored) { layout_initialized_ = restored; }
   /// Rebuild the default dock layout on the next frame.
@@ -457,6 +493,9 @@ class Workspace {
 
   void draw_menu_bar(bool& quit);
   void draw_command_palette();
+  /// Apply `candidate` live at the current display scale and, when `persist`,
+  /// save it; the Theme window's last-save status is updated either way.
+  void commit_theme(const theme::Theme& candidate, bool persist);
   [[nodiscard]] std::vector<PaletteEntry> palette_entries();
   void draw_dockspace();
   void draw_panels();
@@ -505,6 +544,8 @@ class Workspace {
   char goto_buffer_[256] = {};
   std::string goto_error_;
   GalleryState gallery_;
+  ThemeEditorState theme_editor_;
+  std::function<bool(const theme::Theme& theme)> theme_persist_;
   char path_buffer_[1024] = {};
   char project_path_buffer_[1024] = {};
   char backup_path_buffer_[1024] = {};
