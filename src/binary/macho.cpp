@@ -334,10 +334,12 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
   }
 
   // Preferred image base is the lowest file-backed segment address. Skip
-  // __PAGEZERO, which has no file data and address 0.
+  // __PAGEZERO, which has no file data and address 0. A dylib's __TEXT segment
+  // also has address 0, but it is file-backed: it is the base, and the address
+  // space of its sections and symbols starts there.
   bool have_base = false;
   for (const Segment& segment : image.segments) {
-    if (segment.file_size == 0 || segment.virtual_address == 0) {
+    if (segment.file_size == 0) {
       continue;
     }
     if (!have_base || segment.virtual_address < image.image_base) {

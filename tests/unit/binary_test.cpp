@@ -423,6 +423,96 @@ TEST(Binary, LoadsMachO32Metadata) {
   EXPECT_EQ(offset.value(), 0xF00U);
 }
 
+TEST(Binary, LoadsMachODylibWithZeroTextBase) {
+  // A dylib's __TEXT segment has vmaddr 0 (its file offset is also 0), and the next segment starts
+  // at a nonzero vmaddr. The image base is __TEXT's vmaddr, 0 - the address space analysis gives
+  // sections and symbols - not the next segment's.
+  std::vector<std::byte> file(0x5000, std::byte{0});
+  auto put32 = [&file](std::size_t at, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      file[at + i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+    }
+  };
+  auto put64 = [&file](std::size_t at, std::uint64_t value) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      file[at + i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+    }
+  };
+  auto put_name = [&file](std::size_t at, const char* name) {
+    for (std::size_t i = 0; name[i] != '\0'; ++i) {
+      file[at + i] = static_cast<std::byte>(name[i]);
+    }
+  };
+  put32(0, 0xFEEDFACFU);     // MH_MAGIC_64
+  put32(4, 0x0100000CU);     // CPU_TYPE_ARM64
+  put32(12, 6);              // MH_DYLIB
+  put32(16, 3);              // ncmds: __TEXT, __LINKEDIT, LC_SYMTAB
+  put32(20, 152 + 72 + 24);  // sizeofcmds
+  // __TEXT at vmaddr 0, fileoff 0, one __text section at 0xF00.
+  put32(32, 0x19);  // LC_SEGMENT_64
+  put32(36, 152);
+  put_name(40, "__TEXT");
+  put64(32 + 24, 0);
+  put64(32 + 32, 0x4000);
+  put64(32 + 48, 0x4000);
+  put32(32 + 56, 7);
+  put32(32 + 60, 5);
+  put32(32 + 64, 1);
+  put_name(32 + 72, "__text");
+  put_name(32 + 72 + 16, "__TEXT");
+  put64(32 + 72 + 32, 0xF00);
+  put64(32 + 72 + 40, 0x10);
+  put32(32 + 72 + 48, 0xF00);
+  put32(32 + 72 + 52, 4);
+  put32(32 + 72 + 64, 0x80000400U);
+  // __LINKEDIT at vmaddr 0x4000, fileoff 0x4000.
+  put32(184, 0x19);
+  put32(188, 72);
+  put_name(192, "__LINKEDIT");
+  put64(184 + 24, 0x4000);
+  put64(184 + 32, 0x1000);
+  put64(184 + 40, 0x4000);
+  put64(184 + 48, 0x1000);
+  put32(184 + 56, 7);
+  put32(184 + 60, 1);
+  // LC_SYMTAB: one exported section symbol at 0xF00.
+  put32(256, 2);  // LC_SYMTAB
+  put32(260, 24);
+  put32(264, 0x4000);
+  put32(268, 1);
+  put32(272, 0x4020);
+  put32(276, 16);
+  put32(0x4000, 1);
+  file[0x4004] = std::byte{0x0F};  // N_SECT | N_EXT
+  file[0x4005] = std::byte{1};
+  put64(0x4008, 0xF00);
+  put_name(0x4021, "_fixture_add");
+
+  auto parsed = donkey::parse_binary(file, "tiny-macho-dylib");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  const auto& macho = parsed.value();
+  EXPECT_EQ(macho.format, donkey::BinaryFormat::MachO);
+  EXPECT_EQ(macho.architecture, donkey::Architecture::AArch64);
+  EXPECT_EQ(macho.format_detail, "Mach-O 64 (MH_DYLIB)");
+  EXPECT_EQ(macho.image_base, 0U);
+  ASSERT_EQ(macho.sections.size(), 1U);
+  EXPECT_EQ(macho.sections[0].name, "__TEXT,__text");
+  EXPECT_EQ(macho.sections[0].address, 0xF00U);
+  bool found_symbol = false;
+  for (const auto& symbol : macho.symbols) {
+    if (symbol.name == "_fixture_add") {
+      found_symbol = true;
+      EXPECT_EQ(symbol.kind, donkey::SymbolKind::Function);
+      EXPECT_TRUE(symbol.exported);
+      EXPECT_EQ(symbol.address, 0xF00U);
+    }
+  }
+  EXPECT_TRUE(found_symbol);
+  auto offset = macho.va_to_file_offset(0xF00);
+  ASSERT_TRUE(offset.has_value());
+  EXPECT_EQ(offset.value(), 0xF00U);
+}
+
 TEST(Binary, LoadsFatMachOSlicesAndRejectsMissingSlice) {
   auto default_slice = donkey::load_binary_file(fixture_path("tiny-macho-fat"));
   ASSERT_TRUE(default_slice.has_value()) << default_slice.diagnostic().message;

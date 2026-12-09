@@ -325,17 +325,24 @@ void* find_symbol(void* library, const std::string& name) {
 /// The image address of a runtime symbol: the address the image itself gives it (a PE's
 /// preferred base plus its RVA), not where the loader put it.
 std::optional<std::uint64_t> image_address(void* library, void* symbol, std::uint64_t image_base) {
+  void* runtime_symbol = symbol;
 #if defined(_WIN32)
   const auto base = reinterpret_cast<std::uintptr_t>(library);
 #else
   (void)library;
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+  // An arm64e function pointer from dlsym may carry pointer-authentication bits above the
+  // 48-bit virtual address; they are not part of the address dyld mapped.
+  runtime_symbol =
+      reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(symbol) & 0x0000'FFFF'FFFF'FFFFULL);
+#endif
   Dl_info info{};
-  if (dladdr(symbol, &info) == 0 || info.dli_fbase == nullptr) {
+  if (dladdr(runtime_symbol, &info) == 0 || info.dli_fbase == nullptr) {
     return std::nullopt;
   }
   const auto base = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
 #endif
-  const auto address = reinterpret_cast<std::uintptr_t>(symbol);
+  const auto address = reinterpret_cast<std::uintptr_t>(runtime_symbol);
   if (address < base) {
     return std::nullopt;
   }
@@ -521,7 +528,13 @@ std::vector<Outcome> run_functions(const std::string& library_path, const std::s
       } else if (function == nullptr) {
         outcome.lift = "Missing";
         outcome.verdict = "not-evaluated";
-        outcome.detail = "the analysis found no function at the symbol's address";
+        char text[256];
+        std::snprintf(text, sizeof(text),
+                      "the analysis found no function at the symbol's address 0x%llx "
+                      "(image base 0x%llx)",
+                      static_cast<unsigned long long>(*address),
+                      static_cast<unsigned long long>(image.image_base));
+        outcome.detail = text;
       } else {
         auto lifted = donkey::lift_function(image, *analysis, *function);
         if (!lifted) {
