@@ -865,7 +865,10 @@ set_tests_properties(cli.project_link_pe_save_provider PROPERTIES
 add_test(NAME cli.project_link_pe_reports_calls
          COMMAND donkey-cli project link ${DONKEY_CLI_LINK_PE_DB} --json)
 set_tests_properties(cli.project_link_pe_reports_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"partial\": false.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\""
+  # partial is the analyses' completeness, not the binding's: consumer.exe's CRT code has SEH
+  # protected regions, which G23-T5 reports as analysis.exception_handling_not_modelled, so the
+  # link report is partial even though the IAT call binds.
+  PASS_REGULAR_EXPRESSION "\"partial\": true.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\""
   DEPENDS cli.project_link_pe_save_provider)
 
 
@@ -1312,7 +1315,9 @@ add_test(NAME cli.link_reports_calls_through_iat_slots
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/other.dll
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
 set_tests_properties(cli.link_reports_calls_through_iat_slots PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"partial\": false.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
+  # partial: true, as for cli.project_link_pe_reports_calls: consumer.exe is Partial since
+  # G23-T5 modelled its SEH protected regions as unmodelled exception handling.
+  PASS_REGULAR_EXPRESSION "\"partial\": true.*\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
 
 # A PE call to a MinGW import thunk is bound too: the call goes to the thunk, which jumps through
 # the IAT slot.
