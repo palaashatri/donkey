@@ -348,6 +348,44 @@ void Workspace::draw(bool& quit) {
     ImGui::EndPopup();
   }
 
+  if (state_.local_rename_modal_requested) {
+    ImGui::OpenPopup("Rename local");
+    state_.local_rename_modal_requested = false;
+  }
+  if (ImGui::BeginPopupModal("Rename local", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::Text("Local %s of %s", state_.local_rename_variable.c_str(),
+                components::format_address(state_.local_rename_function).c_str());
+    ImGui::TextDisabled("A C identifier that is not a keyword; an empty name removes it.");
+    ImGui::SetNextItemWidth(420.0f);
+    if (ImGui::IsWindowAppearing()) {
+      ImGui::SetKeyboardFocusHere();
+    }
+    const bool submitted =
+        ImGui::InputText("##localrename", state_.local_rename_buffer,
+                         sizeof(state_.local_rename_buffer), ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool usable =
+        state_.local_rename_buffer[0] == '\0' || user_local_name_usable(state_.local_rename_buffer);
+    if (!usable) {
+      ImGui::TextColored(components::status_color("Unsupported"),
+                         "Not a C identifier, or a C keyword.");
+    }
+    if ((submitted || ImGui::Button("Save")) && usable) {
+      session_.set_local_name(state_.local_rename_function, state_.local_rename_variable,
+                              state_.local_rename_buffer);
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) {
+      session_.set_local_name(state_.local_rename_function, state_.local_rename_variable, "");
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
   draw_component_gallery(gallery_);
 
   draw_command_palette();
@@ -436,6 +474,13 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                    open_annotation_editor(AnnotationKind::Rename,
                                                           state_.selected_address);
                                  }});
+  entries.push_back(PaletteEntry{
+      "Rename Local…", "F2", selected && document && state_.local_to_rename() != nullptr, [this] {
+        const LocalEntry* target = state_.local_to_rename();
+        if (target != nullptr) {
+          state_.request_local_rename(state_.pseudocode_address, target->variable, target->name);
+        }
+      }});
   entries.push_back(PaletteEntry{"Comment…", ";", selected && document, [this] {
                                    open_annotation_editor(AnnotationKind::Comment,
                                                           state_.selected_address);
@@ -802,6 +847,36 @@ std::size_t Workspace::symbol_row_count() {
   return document ? views::symbol_listing(*document, state_).size() : 0;
 }
 
+std::string Workspace::local_key_at(std::size_t row) const {
+  return row < state_.pseudocode_locals.size() ? state_.pseudocode_locals[row].variable
+                                               : std::string();
+}
+
+bool Workspace::select_local(const std::string& selector) {
+  if (selector.empty()) {
+    return false;
+  }
+  const bool digits = selector.find_first_not_of("0123456789") == std::string::npos;
+  if (digits) {
+    if (selector.size() > 9) {
+      return false;
+    }
+    const std::size_t row = static_cast<std::size_t>(std::stoul(selector));
+    if (row >= state_.pseudocode_locals.size()) {
+      return false;
+    }
+    state_.selected_local = state_.pseudocode_locals[row].variable;
+    return true;
+  }
+  for (const LocalEntry& local : state_.pseudocode_locals) {
+    if (local.variable.rfind(selector, 0) == 0) {
+      state_.selected_local = local.variable;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool Workspace::symbol_shown(const std::string& raw, std::string& shown) {
   const auto document = session_.document();
   if (!document) {
@@ -947,9 +1022,6 @@ std::uint64_t Workspace::resolve_location(const std::string& query) const {
 }
 
 void Workspace::open_annotation_editor(AnnotationKind kind, std::uint64_t address) {
-  state_.annotation_kind = kind;
-  state_.annotation_address = address;
-  state_.annotation_buffer[0] = '\0';
   const auto annotations = session_.annotations();
   const std::string* existing = nullptr;
   if (annotations) {
@@ -959,11 +1031,7 @@ void Workspace::open_annotation_editor(AnnotationKind kind, std::uint64_t addres
   if (kind == AnnotationKind::DataRange && annotations) {
     existing = annotations->data_range_at(address);
   }
-  if (existing != nullptr) {
-    std::snprintf(state_.annotation_buffer, sizeof(state_.annotation_buffer), "%s",
-                  existing->c_str());
-  }
-  state_.annotation_modal_requested = true;
+  state_.request_annotation(kind, address, existing != nullptr ? *existing : std::string());
 }
 
 void Workspace::build_default_layout(ImGuiID dockspace_id) {

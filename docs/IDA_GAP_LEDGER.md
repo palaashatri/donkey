@@ -170,7 +170,7 @@ P0 is the most important, P3 the least.
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and x64 MSVC RTTI and vtables (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; 32-bit MSVC, virtual base classes and call-site resolution are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images only), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
-| G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler; no GUI rename gesture, no local types) |
+| G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler, and renamed there by F2 with a scripted test; no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
 | G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; calls through a register loaded from a GOT slot, AArch64 GOT calls, and PE and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
@@ -218,9 +218,9 @@ Still open, in ledger order:
 - G10-T1 to T4: MSVC RTTI and call-site resolution, and the GUI
   demangled-name and class-hierarchy panel.
 - G08 SIMD lifting and G09 library identification: not started.
-- G12-T2 inline listing rows; G12-T3 local types and the GUI rename gesture: not done. G12-T3 local
-  names exist headless, in the CLI and through the session API (with undo); the decompiler shows
-  them, but no GUI gesture sets them yet.
+- G12-T2 inline listing rows; G12-T3 local types: not done. G12-T3 local names exist headless,
+  in the CLI and through the session API (with undo), and the Decompiler renames them with F2
+  (scripted test `rename.donkeyui`).
 - G13: Thumb, lifting for A32, RV64, MIPS and PowerPC, CFG checks, the MIPS branch-likely forms,
   and VLE detection. Not done. MIPS16 and microMIPS images are refused, and 64-bit MIPS and PowerPC
   decode, both with evidence in the decoder tests.
@@ -1477,18 +1477,23 @@ out-of-process RPC. So scripting is RPC.
     and open and restore read them back. The decompiler view applies the
     function's names when it lifts, and its cache key includes them, so a change
     shows at once. A refused set is not applied, and the view shows the refusal
-    code. Not done: the GUI gesture that sets a name; the definition address in
-    the key, so two lifetimes of one slot share a name; register locals
-    (`var_N`); local types; `serve` methods; `tests/ui/edits.donkeyui`.
+    code. The Decompiler lists the lifted function's parameters and frame slots
+    (a slot that only an access names included); F2, a row's context menu or a
+    double click opens a rename modal that forwards the typed name to
+    `Session::set_local_name`, so undo and redo are the session's own. The modal
+    refuses a non-identifier or a C keyword before the call. Not done: local
+    types; the definition address in the key, so two lifetimes of one slot share
+    a name; register locals (`var_N`); `serve` methods.
   - **Tests:** `Project.MigratesVersionSixDatabaseToVersionSevenAndKeepsItsAnnotations`,
     `Project.StoresLocalNamesAndRefusesBadKeysAndNames`,
     `Project.ReplacesEveryLocalNameAtOnceAndKeepsThePreviousSetWhenRefused`,
     `LocalNames.*` (`tests/unit/local_names_test.cpp`), `cli.local_names`
     (`cmake/checks/check_local_names.cmake`, fixture `tests/fixtures/names`),
     `Session.LocalNamesSetUndoRedoAndRefuseBadEdits` and
-    `Session.LocalNamesSaveAndReopenWithTheProject`. Not covered by a test: the
-    decompiler view's rendering of the names (it compiles and is covered only
-    by the applier tests); the UI script is still to add.
+    `Session.LocalNamesSaveAndReopenWithTheProject`. The scripted test
+    `ui.script_rename` (`tests/ui/rename.donkeyui`) renames `main`'s `arg:0` and a
+    frame slot from the Decompiler with F2, checks the name in the pseudocode,
+    undoes and redoes it, and checks the keyword refusal.
 
 ### G13 Processor coverage
 
