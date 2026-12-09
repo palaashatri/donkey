@@ -885,6 +885,138 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
 
 // A corpus library is a shared library: without the program that loads it, where its imports bind
 // is not known (G24-T3), so no call of it runs a model and the callers stay Partial.
+// G27-T1 differential: emulating a corpus function with the argument
+// registers preset the way evaluate_ir would place them (named parameter
+// registers for a floating-point signature, else the convention's table)
+// gives the oracle's return value, step count and output regions, and stops
+// with the oracle's code where the oracle fails. The compiled-code
+// comparison itself stays with CompleteResultsAgreeWithTheCompiledCode.
+TEST(DecompilerCorpus, EmulationMatchesTheOracle) {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
+  GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
+#endif
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    eval_options.callees = callees.get();
+
+    // The presets evaluate_ir's placement would make, and whether every
+    // argument fits in them. Past the argument registers there is no register
+    // to preset, so such a vector also passes its arguments positionally
+    // (presets then re-apply the register ones, with the same values).
+    const auto presets_for = [&](const donkey::IrFunction& function, const VectorInputs& in) {
+      std::vector<donkey::IrRegisterValue> presets;
+      const bool named_parameters = std::any_of(
+          function.parameters.begin(), function.parameters.end(), [](const donkey::IrParameter& p) {
+            return p.abi_register.rfind("xmm", 0) == 0 ||
+                   donkey::internal::scalar_fp_width(p.abi_register) != 0 ||
+                   donkey::internal::is_simd_register(p.abi_register);
+          });
+      const bool register_convention = eval_options.convention == IrCallingConvention::SysV64 ||
+                                       eval_options.convention == IrCallingConvention::Win64 ||
+                                       eval_options.convention == IrCallingConvention::Aapcs64;
+      if (named_parameters && register_convention) {
+        const std::size_t count = std::min<std::size_t>(in.count, function.parameters.size());
+        for (std::size_t i = 0; i < count; ++i) {
+          presets.push_back(donkey::IrRegisterValue{
+              function.parameters[i].abi_register, in.ir_args[i],
+              static_cast<std::uint8_t>(
+                  function.parameters[i].width == 0 ? 8 : function.parameters[i].width)});
+        }
+        return std::pair{presets, in.count <= function.parameters.size()};
+      }
+      static const char* const kSysV[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+      static const char* const kWin64[] = {"rcx", "rdx", "r8", "r9"};
+      static const char* const kAapcs[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+      const char* const* table = nullptr;
+      std::size_t capacity = 0;
+      switch (eval_options.convention) {
+        case IrCallingConvention::SysV64:
+          table = kSysV;
+          capacity = 6;
+          break;
+        case IrCallingConvention::Win64:
+          table = kWin64;
+          capacity = 4;
+          break;
+        case IrCallingConvention::Aapcs64:
+          table = kAapcs;
+          capacity = 8;
+          break;
+        case IrCallingConvention::Cdecl32:
+          break;
+      }
+      for (std::size_t i = 0; i < std::min(in.count, capacity); ++i) {
+        presets.push_back(donkey::IrRegisterValue{table[i], in.ir_args[i], 8});
+      }
+      return std::pair{presets, in.count <= capacity};
+    };
+
+    std::size_t compared = 0;
+    for (const CorpusFunction& entry : kCorpus) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      if (function == nullptr) {
+        continue;
+      }
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      if (!lifted || !donkey::verify_ir(lifted.value())) {
+        continue;
+      }
+      ++compared;
+      Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
+      for (int vector = 0; vector < kVectorCount; ++vector) {
+        VectorInputs in;
+        fill_vector_inputs(in, entry, rng, vector);
+        donkey::IrEvalMemory oracle_memory =
+            vector_memory(loaded.value().image, loaded.value().data, in);
+        auto oracle = donkey::evaluate_ir(lifted.value(), std::span(in.ir_args, in.count),
+                                          oracle_memory, eval_options);
+        donkey::IrEvalMemory memory = vector_memory(loaded.value().image, loaded.value().data, in);
+        donkey::IrEmulationOptions emulate_options;
+        emulate_options.eval = eval_options;
+        const auto [presets, fits_registers] = presets_for(lifted.value(), in);
+        emulate_options.initial_registers = presets;
+        const std::span<const std::uint64_t> positional =
+            fits_registers ? std::span<const std::uint64_t>{}
+                           : std::span<const std::uint64_t>(in.ir_args, in.count);
+        auto outcome = donkey::emulate_ir(lifted.value(), positional, memory, emulate_options);
+        ASSERT_TRUE(outcome.has_value())
+            << entry.name << " vector " << vector << ": " << outcome.diagnostic().code;
+        const donkey::IrEmulationOutcome& result = outcome.value();
+        if (oracle) {
+          ASSERT_EQ(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector << ": stopped " << result.code;
+          ASSERT_TRUE(result.return_value.has_value());
+          EXPECT_EQ(*result.return_value, oracle.value().return_value)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.steps, oracle.value().steps) << entry.name << " vector " << vector;
+        } else {
+          EXPECT_NE(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.code, oracle.diagnostic().code) << entry.name << " vector " << vector;
+          EXPECT_FALSE(result.return_value.has_value());
+        }
+        for (const std::uint64_t base : {kP, kQ, kB, kO, kS, kZ, kY}) {
+          ASSERT_NE(oracle_memory.region(base), nullptr);
+          ASSERT_NE(memory.region(base), nullptr);
+          EXPECT_EQ(*memory.region(base), *oracle_memory.region(base))
+              << entry.name << " vector " << vector << " region 0x" << std::hex << base << std::dec;
+        }
+      }
+    }
+    EXPECT_GT(compared, 0U) << library.path << ": no corpus function compared";
+  }
+}
+
 TEST(DecompilerCorpus, CLibraryCallsNeedTheProgramThatLoadsTheLibrary) {
 #if !defined(__linux__) || !(defined(__x86_64__) || defined(_M_X64))
   GTEST_SKIP() << "measured on Linux x86-64";

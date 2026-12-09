@@ -18,6 +18,7 @@ int command_core(const std::vector<std::string_view>& arguments);
 int command_debuginfo(const std::vector<std::string_view>& arguments);
 int command_cfg(const std::vector<std::string_view>& arguments);
 int command_decompile(const std::vector<std::string_view>& arguments);
+int command_emulate(const std::vector<std::string_view>& arguments);
 int command_xrefs(const std::vector<std::string_view>& arguments);
 int command_analyze(const std::vector<std::string_view>& arguments);
 int command_project(const std::vector<std::string_view>& arguments);

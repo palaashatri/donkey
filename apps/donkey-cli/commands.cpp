@@ -50,6 +50,7 @@
 #include "donkey/debug/debug.h"
 #include "donkey/decode/decode.h"
 #include "donkey/ir/debug_names.h"
+#include "donkey/ir/eval.h"
 #include "donkey/ir/lift.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/patch/patch.h"
@@ -918,6 +919,179 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
   return kExitOk;
 }
 
+/// Options of `emulate` (G27-T1): one function, positional arguments, named
+/// register presets, extra mapped bytes, and the emulation bounds. The
+/// register width of a preset is derived from its name once the image's
+/// architecture is known (`eax` is 4 bytes, `rax` 8, `w3` 4, `x3` 8).
+struct EmulateOptions {
+  std::string path;
+  bool json = false;
+  std::optional<std::uint64_t> function_address;
+  std::vector<std::uint64_t> arguments;
+  std::vector<std::pair<std::string, std::uint64_t>> registers;
+  std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> maps;
+  std::size_t max_steps = 1'000'000;
+  std::size_t stack_size = 64 * 1024;
+  std::size_t max_instructions = 1'000'000;
+  LoadOptions load_options;
+};
+
+constexpr std::size_t kMaxEmulateSteps = 100'000'000;
+constexpr std::size_t kMinEmulateStack = 4 * 1024;
+constexpr std::size_t kMaxEmulateStack = 16 * 1024 * 1024;
+constexpr std::uint64_t kMaxMapBytesTotal = 16ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxMapBytesOne = 1024 * 1024;
+
+bool parse_emulate_hex_bytes(std::string_view text, std::vector<std::uint8_t>& out) {
+  if (text.empty() || text.size() % 2 != 0 || text.size() / 2 > kMaxMapBytesOne) {
+    return false;
+  }
+  out.clear();
+  for (std::size_t i = 0; i < text.size(); i += 2) {
+    const auto digit = [](char c) -> int {
+      if (c >= '0' && c <= '9') {
+        return c - '0';
+      }
+      if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+      }
+      if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+      }
+      return -1;
+    };
+    const int hi = digit(text[i]);
+    const int lo = digit(text[i + 1]);
+    if (hi < 0 || lo < 0) {
+      return false;
+    }
+    out.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+  }
+  return true;
+}
+
+std::string bytes_hex(const std::vector<std::uint8_t>& bytes) {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const std::uint8_t byte : bytes) {
+    out.push_back(kDigits[byte >> 4U]);
+    out.push_back(kDigits[byte & 0xFU]);
+  }
+  return out;
+}
+
+/// The width in bytes a `--register NAME=VALUE` preset writes, from the name
+/// on this architecture: the sub-register spellings keep their own width.
+std::uint8_t emulate_preset_width(const std::string& name, Architecture architecture) {
+  const auto all_digits = [](const std::string& text, std::size_t begin) {
+    return text.size() > begin &&
+           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+  };
+  if (architecture == Architecture::AArch64) {
+    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
+      return 4;
+    }
+    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
+      return 4;
+    }
+    return 8;
+  }
+  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
+                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
+  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
+  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
+                                              "esi", "edi", "ebp", "esp"};
+  if (kOne.count(name) != 0) {
+    return 1;
+  }
+  if (kTwo.count(name) != 0) {
+    return 2;
+  }
+  if (kFour.count(name) != 0) {
+    return 4;
+  }
+  if (name.size() >= 3 && name[0] == 'r' && name.back() == 'd' &&
+      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
+    // r8d..r15d; the digit run is checked by the evaluator, which refuses
+    // names that are no register at all.
+    return 4;
+  }
+  return 8;
+}
+
+/// The calling convention the lifter derives for this image (G27-T1): AArch64
+/// is AAPCS64, a PE x86-64 image Win64, x86-32 cdecl, everything else SysV64.
+IrCallingConvention emulate_convention(const BinaryImage& image) {
+  if (image.architecture == Architecture::AArch64) {
+    return IrCallingConvention::Aapcs64;
+  }
+  if (image.architecture == Architecture::X86) {
+    return IrCallingConvention::Cdecl32;
+  }
+  if (image.architecture == Architecture::X86_64 && image.format == BinaryFormat::Pe) {
+    return IrCallingConvention::Win64;
+  }
+  return IrCallingConvention::SysV64;
+}
+
+/// The callee IR for a resolved direct call, lifted on demand from this image
+/// (the corpus tests' resolver, for the CLI): a callee that does not lift or
+/// does not verify is no callee, and the call stops as `ir.eval_call`.
+class EmulateCallees {
+ public:
+  EmulateCallees(const BinaryImage& image, const AnalysisResult& analysis,
+                 std::shared_ptr<CallSummaryCache> summaries, std::span<const std::byte> file_bytes)
+      : image_(image),
+        analysis_(analysis),
+        resolve_([this](std::uint64_t a) { return lookup(a); }) {
+    options_.call_summaries = std::move(summaries);
+    options_.file_bytes = file_bytes;
+  }
+  EmulateCallees(const EmulateCallees&) = delete;
+  EmulateCallees& operator=(const EmulateCallees&) = delete;
+
+  [[nodiscard]] const std::function<const IrFunction*(std::uint64_t)>* get() const {
+    return &resolve_;
+  }
+
+ private:
+  const IrFunction* lookup(std::uint64_t address) {
+    if (const auto known = lifted_.find(address); known != lifted_.end()) {
+      return &known->second;
+    }
+    for (const Function& candidate : analysis_.functions) {
+      if (candidate.address == address) {
+        auto callee = lift_function(image_, analysis_, candidate, options_);
+        if (!callee || !verify_ir(callee.value())) {
+          return nullptr;
+        }
+        return &(lifted_[address] = std::move(callee.value()));
+      }
+    }
+    return nullptr;
+  }
+
+  const BinaryImage& image_;
+  const AnalysisResult& analysis_;
+  LiftOptions options_;
+  std::map<std::uint64_t, IrFunction> lifted_;
+  std::function<const IrFunction*(std::uint64_t)> resolve_;
+};
+
+/// Half-open ranges `[base, end)`, end saturated at the top of the address
+/// space so a hostile section size cannot wrap the overlap check.
+bool ranges_overlap(std::uint64_t a_base, std::uint64_t a_size, std::uint64_t b_base,
+                    std::uint64_t b_size) {
+  const auto end_of = [](std::uint64_t base, std::uint64_t size) {
+    return size > std::numeric_limits<std::uint64_t>::max() - base
+               ? std::numeric_limits<std::uint64_t>::max()
+               : base + size;
+  };
+  return a_base < end_of(b_base, b_size) && b_base < end_of(a_base, a_size);
+}
+
 }  // namespace
 
 void print_usage(std::FILE* out) {
@@ -940,6 +1114,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli cfg <binary> [--json] [--function A] [--max-instructions N]\n"
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
+      "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
+      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--max-instructions N] [--json]\n"
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
       "--license L --out FILE [--json]\n"
@@ -985,6 +1161,8 @@ void print_usage(std::FILE* out) {
       "bindings and call providers come from the inputs it is given, not from the program.\n"
       "\n"
       "Every command except `debug launch` only reads files and never executes them.\n"
+      "`emulate` interprets lifted IR over a copy of the image's bytes; it never executes the\n"
+      "file's native code, and anything it cannot model stops the run with a diagnostic.\n"
       "`debug launch` runs the program under the native debugger (it stops at the\n"
       "entry point; --run continues through breakpoints and terminates the target\n"
       "when done).\n",
@@ -2166,6 +2344,299 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         text_shown, selected.size());
   }
   return kExitOk;
+}
+
+int command_emulate(const std::vector<std::string_view>& arguments) {
+  EmulateOptions request;
+  std::uint64_t map_bytes_total = 0;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      request.json = true;
+    } else if (argument == "--function") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--function needs an address");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --function address");
+      }
+      if (request.function_address.has_value()) {
+        return usage_error("--function is given twice");
+      }
+      request.function_address = parsed;
+    } else if (argument == "--arg") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--arg needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --arg value");
+      }
+      request.arguments.push_back(parsed);
+    } else if (argument == "--register") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--register needs NAME=VALUE");
+      }
+      const std::size_t equal = value.find('=');
+      std::uint64_t parsed = 0;
+      if (equal == std::string_view::npos || equal == 0 ||
+          !parse_u64(value.substr(equal + 1), parsed)) {
+        return usage_error("invalid --register value (expected NAME=VALUE)");
+      }
+      request.registers.emplace_back(std::string(value.substr(0, equal)), parsed);
+    } else if (argument == "--map") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--map needs ADDRESS=HEXBYTES");
+      }
+      const std::size_t equal = value.find('=');
+      std::uint64_t parsed = 0;
+      std::vector<std::uint8_t> bytes;
+      if (equal == std::string_view::npos || !parse_u64(value.substr(0, equal), parsed) ||
+          !parse_emulate_hex_bytes(value.substr(equal + 1), bytes)) {
+        return usage_error("invalid --map value (expected ADDRESS=HEXBYTES)");
+      }
+      map_bytes_total += bytes.size();
+      if (map_bytes_total > kMaxMapBytesTotal) {
+        return usage_error("--map regions total more than 16 MiB");
+      }
+      request.maps.emplace_back(parsed, std::move(bytes));
+    } else if (argument == "--max-steps") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--max-steps needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed == 0 || parsed > kMaxEmulateSteps) {
+        return usage_error("invalid --max-steps value (expected 1 to 100000000)");
+      }
+      request.max_steps = static_cast<std::size_t>(parsed);
+    } else if (argument == "--stack-size") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--stack-size needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed < kMinEmulateStack || parsed > kMaxEmulateStack) {
+        return usage_error("invalid --stack-size value (expected 4096 to 16777216)");
+      }
+      request.stack_size = static_cast<std::size_t>(parsed);
+    } else if (argument == "--max-instructions") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--max-instructions needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed == 0) {
+        return usage_error("invalid --max-instructions value");
+      }
+      request.max_instructions = static_cast<std::size_t>(parsed);
+    } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return usage_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for emulate");
+    } else if (request.path.empty()) {
+      request.path = std::string(argument);
+    } else {
+      return usage_error("emulate accepts exactly one file");
+    }
+  }
+  if (request.path.empty()) {
+    return usage_error("emulate needs a file path");
+  }
+  if (!request.function_address.has_value()) {
+    return usage_error("emulate needs --function ADDRESS");
+  }
+
+  LoadedBinary loaded;
+  if (!load(request.path, loaded, request.load_options)) {
+    return kExitFailure;
+  }
+  AnalysisOptions options = analysis_options();
+  options.max_instructions = request.max_instructions;
+  auto analysis = analyze(loaded.image, loaded.data, options);
+  if (!analysis) {
+    return fail(analysis.diagnostic());
+  }
+  const Function* function = nullptr;
+  for (const Function& candidate : analysis.value().functions) {
+    if (candidate.address == request.function_address.value()) {
+      function = &candidate;
+      break;
+    }
+  }
+  if (function == nullptr) {
+    return fail(Diagnostic::make(Status::InvalidInput, "cli.unknown_function",
+                                 "no function starts at the requested address",
+                                 request.function_address.value()));
+  }
+
+  // The emulation memory bounds, computed before anything is copied.
+  if (const auto bounds = emulation_memory_bounds(loaded.image, request.stack_size,
+                                                  static_cast<std::size_t>(map_bytes_total));
+      !bounds) {
+    return fail(bounds.diagnostic());
+  }
+  // A --map region that overlaps another map, an image section or the stack
+  // is a usage error, never a partial map.
+  for (std::size_t a = 0; a < request.maps.size(); ++a) {
+    const auto& [a_base, a_bytes] = request.maps[a];
+    for (std::size_t b = a + 1; b < request.maps.size(); ++b) {
+      const auto& [b_base, b_bytes] = request.maps[b];
+      if (ranges_overlap(a_base, a_bytes.size(), b_base, b_bytes.size())) {
+        return usage_error("--map regions overlap");
+      }
+    }
+    for (const Section& section : loaded.image.sections) {
+      if (section.virtual_size != 0 &&
+          ranges_overlap(a_base, a_bytes.size(), section.address, section.virtual_size)) {
+        return usage_error("--map region overlaps an image section");
+      }
+    }
+    constexpr std::uint64_t kStackTop = 0x7fff'f000'0000ULL;
+    if (ranges_overlap(a_base, a_bytes.size(), kStackTop - request.stack_size,
+                       request.stack_size)) {
+      return usage_error("--map region overlaps the emulation stack");
+    }
+  }
+
+  auto summaries = std::make_shared<CallSummaryCache>();
+  LiftOptions lift_options;
+  lift_options.call_summaries = summaries;
+  lift_options.file_bytes = loaded.data;
+  auto lifted = lift_function(loaded.image, analysis.value(), *function, lift_options);
+  if (!lifted) {
+    return fail(lifted.diagnostic());
+  }
+  if (const auto verified = verify_ir(lifted.value()); !verified) {
+    return fail(
+        Diagnostic::make(verified.diagnostic().status, "emulation.invalid_ir",
+                         "the lifted IR does not verify: " + verified.diagnostic().message));
+  }
+
+  IrEvalMemory memory(loaded.image, loaded.data);
+  for (const auto& [base, bytes] : request.maps) {
+    if (!memory.add_region(base, bytes)) {
+      return usage_error("--map region overlaps existing memory");
+    }
+  }
+  EmulateCallees callees(loaded.image, analysis.value(), summaries, loaded.data);
+  IrEmulationOptions emulate_options;
+  emulate_options.eval.architecture = loaded.image.architecture;
+  emulate_options.eval.convention = emulate_convention(loaded.image);
+  emulate_options.eval.max_steps = request.max_steps;
+  emulate_options.eval.stack_size = request.stack_size;
+  emulate_options.eval.callees = callees.get();
+  for (const auto& [name, value] : request.registers) {
+    emulate_options.initial_registers.push_back(
+        IrRegisterValue{name, value, emulate_preset_width(name, loaded.image.architecture)});
+  }
+  auto outcome = emulate_ir(lifted.value(), std::span(request.arguments), memory, emulate_options);
+  if (!outcome) {
+    return fail(outcome.diagnostic());
+  }
+  const IrEmulationOutcome& result = outcome.value();
+  const bool returned = result.return_value.has_value();
+
+  if (request.json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += std::string("  \"lift\": ") + quote(lifted.value().partial ? "Partial" : "Complete") +
+           ",\n";
+    out += "  \"function\": {\"address\": " + quote(hex(function->address)) +
+           ", \"name\": " + quote(display_name(function->name)) + "},\n";
+    out += std::string("  \"outcome\": ") + quote(returned ? "returned" : "stopped") + ",\n";
+    if (returned) {
+      out += "  \"stop\": null,\n";
+    } else {
+      out +=
+          "  \"stop\": {\"code\": " + quote(result.code) +
+          ", \"message\": " + quote(result.message) + ", \"source_address\": " +
+          (result.source_address != 0 ? quote(hex(result.source_address)) : std::string("null")) +
+          ", \"block\": " + std::to_string(result.block) +
+          ", \"statement\": " + std::to_string(result.statement) + "},\n";
+    }
+    out += "  \"return_value\": " +
+           (returned ? quote(hex(*result.return_value)) : std::string("null")) + ",\n";
+    out += "  \"steps\": " + std::to_string(result.steps) +
+           ", \"max_steps\": " + std::to_string(request.max_steps) + ",\n";
+    out += "  \"registers\": [";
+    for (std::size_t i = 0; i < result.registers.size(); ++i) {
+      out += i == 0 ? "" : ", ";
+      out += "{\"name\": " + quote(result.registers[i].name) +
+             ", \"value\": " + quote(hex(result.registers[i].value)) + "}";
+    }
+    out += "],\n";
+    out += "  \"memory_writes\": [";
+    for (std::size_t i = 0; i < result.memory_writes.size(); ++i) {
+      out += i == 0 ? "" : ", ";
+      out += "{\"address\": " + quote(hex(result.memory_writes[i].address)) +
+             ", \"bytes\": " + quote(bytes_hex(result.memory_writes[i].bytes)) + "}";
+    }
+    out += "],\n";
+    out += std::string("  \"memory_writes_truncated\": ") +
+           (result.memory_writes_truncated ? "true" : "false") + ",\n";
+    out += "  \"inputs\": {\"arguments\": [";
+    for (std::size_t i = 0; i < request.arguments.size(); ++i) {
+      out += i == 0 ? "" : ", ";
+      out += quote(hex(request.arguments[i]));
+    }
+    out += "], \"registers\": [";
+    for (std::size_t i = 0; i < request.registers.size(); ++i) {
+      out += i == 0 ? "" : ", ";
+      out += quote(request.registers[i].first + "=" + hex(request.registers[i].second));
+    }
+    out += "], \"maps\": [";
+    for (std::size_t i = 0; i < request.maps.size(); ++i) {
+      out += i == 0 ? "" : ", ";
+      out += "{\"address\": " + quote(hex(request.maps[i].first)) +
+             ", \"size\": " + std::to_string(request.maps[i].second.size()) + "}";
+    }
+    out += "], \"stack_size\": " + std::to_string(request.stack_size) + "}\n";
+    out += "}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  } else {
+    std::printf("Function:  %s (%s)\n", display_name(function->name).c_str(),
+                hex(function->address).c_str());
+    std::printf("Lift:      %s\n", lifted.value().partial ? "Partial" : "Complete");
+    if (returned) {
+      std::printf("Outcome:   returned\n");
+      std::printf("Return:    %s\n", hex(*result.return_value).c_str());
+    } else {
+      std::printf("Outcome:   stopped (%s)\n", result.code.c_str());
+      std::printf("Stop:      %s", result.message.c_str());
+      if (result.source_address != 0) {
+        std::printf(" at %s", hex(result.source_address).c_str());
+      }
+      std::printf(" (block %zu, statement %zu)\n", result.block, result.statement);
+    }
+    std::printf("Steps:     %zu of %zu\n", result.steps, request.max_steps);
+    if (!result.registers.empty()) {
+      std::printf("Registers:\n");
+      for (const IrRegisterValue& reg : result.registers) {
+        std::printf("  %s = %s\n", reg.name.c_str(), hex(reg.value).c_str());
+      }
+    }
+    if (!result.memory_writes.empty()) {
+      std::printf("Memory writes:\n");
+      for (const IrMemoryWrite& write : result.memory_writes) {
+        std::printf("  %s: %s\n", hex(write.address).c_str(), bytes_hex(write.bytes).c_str());
+      }
+      if (result.memory_writes_truncated) {
+        std::printf("  ... (truncated at 64 KiB)\n");
+      }
+    }
+  }
+  return returned ? kExitOk : kExitFailure;
 }
 
 namespace {

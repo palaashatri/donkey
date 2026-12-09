@@ -632,6 +632,38 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
+## Emulation (G27-T1)
+
+`donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
+[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N]
+[--max-instructions N] [--json]` interprets one function's lifted, verified IR
+over a copy of the image's bytes (`emulate_ir` in `donkey/ir/eval.h`, the same
+machine as the corpus oracle `evaluate_ir`). It never executes native code and
+never writes the file. Arguments are placed by the image's convention (AAPCS64
+for AArch64, Win64 for PE x86-64, cdecl for x86-32, System V otherwise);
+presets apply after them and win. Resolved direct calls run the callee's IR
+(lifted on demand, verified), and C library models run as they do for the
+oracle. Evidence: `Emulation.*` (x86-64 and AArch64 preset runs against
+`evaluate_ir`, stopped runs reporting their registers, a caller-provided stack
+left untouched), `DecompilerCorpus.EmulationMatchesTheOracle` (every corpus
+vector: same return value, steps and output regions as the oracle, or the same
+stop code), and `cli.emulate_*` (the calls fixture's `caller_add(40, 2)`
+returns 43; the tiny ELF `_start` stops at its unmodelled call).
+
+Bounds: `--max-steps` 1 to 100,000,000 (default 1,000,000 statements, calls and
+models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
+64 KiB); `--map` at most 16 MiB in total and 1 MiB per region, overlapping maps,
+image sections or the stack refused as a usage error; an image section over
+256 MiB refused by name (`emulation.section_too_large`) and the mapped total
+over 512 MiB refused, both computed before copying
+(`emulation_memory_bounds`). A run that starts and stops prints its outcome
+registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
+1; precondition failures (an unknown register, two presets of one canonical
+register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
+past the registers with a caller-provided stack) are refused before anything
+runs. Not done (G27-T2 to T4): a writable image copy, a heap, import hooks, the
+desktop panel, and starting from a debugger stop.
+
 ## Debugger
 
 | Capability | Linux x86-64 | Linux AArch64 | Windows x64 | Other |
