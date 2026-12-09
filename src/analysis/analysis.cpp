@@ -676,11 +676,13 @@ void add_exception_edges(const BinaryImage& image, std::span<const std::byte> fi
       }
     } else if (function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) {
       const std::vector<CxxIpState>& states = function.exception.ip_states;
+      // Only this function's calls can be in its try blocks: bound the scan once, as the SEH
+      // branch bounds by scope, instead of visiting every call in the image per try block.
+      const auto first_call = std::lower_bound(calls.begin(), calls.end(), function.start);
+      const auto last_call = std::lower_bound(calls.begin(), calls.end(), function_end);
       for (const CxxTryBlock& block : function.exception.try_blocks) {
-        for (const std::uint64_t call : calls) {
-          if (call < function.start || call >= function_end) {
-            continue;
-          }
+        for (auto call_it = first_call; call_it != last_call; ++call_it) {
+          const std::uint64_t call = *call_it;
           // The state at a call is the last IP map entry at or before it.
           const auto after = std::upper_bound(
               states.begin(), states.end(), call,

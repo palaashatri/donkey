@@ -19,9 +19,11 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `UNWIND_INFO` (every unwind code with its extra slots, frame register, chained records followed
   up to 32 links with loop detection, handler flags), the SEH scope tables of
   `__C_specific_handler` and the `FuncInfo` of `__CxxFrameHandler3` (try blocks, catches with the
-  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 10 tests).
+  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 12 tests).
   `__CxxFrameHandler4` is recognised by its handler and counted as undecoded, not shown as try
-  blocks. The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
+  blocks, and a FuncInfo found only by its magic `0x19930522` (handler unnamed) is likewise not
+  decoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
+  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
   funclets, and stays Partial (`analysis.exception_handling_not_modelled`; an unreadable table is
   `analysis.xdata_incomplete`). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC
   19.44 and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not

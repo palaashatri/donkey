@@ -475,6 +475,9 @@ void read_func_info(const BinaryImage& image, const ByteReader& reader, std::uin
       }
     }
   }
+  // Sorted here, before the early returns below, so `ip_states` is sorted by ip on every path.
+  std::sort(exception.ip_states.begin(), exception.ip_states.end(),
+            [](const CxxIpState& a, const CxxIpState& b) { return a.ip < b.ip; });
   if (n_try_blocks.value() > kMaxTryBlocks) {
     exception.incomplete = true;
     return;
@@ -539,8 +542,6 @@ void read_func_info(const BinaryImage& image, const ByteReader& reader, std::uin
     }
     exception.try_blocks.push_back(std::move(block));
   }
-  std::sort(exception.ip_states.begin(), exception.ip_states.end(),
-            [](const CxxIpState& a, const CxxIpState& b) { return a.ip < b.ip; });
 }
 
 /// First dword at `data_rva`, for sniffing a handler's data when its name is not known.
@@ -610,19 +611,35 @@ void read_exception_data(const BinaryImage& image, const ByteReader& reader,
   }
   // No name: the data itself says what it is. A FuncInfo is named by its magic, either at the
   // handler data field (inline) or at the address the field points to (the usual C++ form); a
-  // scope table starts with a count and records that name code inside this function.
-  const auto is_magic = [](std::uint32_t value) {
-    return value == kFuncInfoMagic20 || value == kFuncInfoMagic21 || value == kFuncInfoMagic22;
+  // scope table starts with a count and records that name code inside this function. Magics
+  // 0x19930520/21 belong to __CxxFrameHandler3 alone, so a magic-only match still decodes.
+  // Magic 0x19930522 is shared by __CxxFrameHandler3 and __CxxFrameHandler4, whose tables are
+  // encoded differently: a handler known only by that magic (a stripped or statically linked
+  // FH4, say) is recognised but not decoded, so it yields no try blocks and no edges.
+  const auto is_fh3_magic = [](std::uint32_t value) {
+    return value == kFuncInfoMagic20 || value == kFuncInfoMagic21;
   };
+  const auto is_shared_magic = [](std::uint32_t value) { return value == kFuncInfoMagic22; };
   const auto first = first_dword(image, reader, data_rva);
-  if (first && is_magic(first.value())) {
+  if (first && is_fh3_magic(first.value())) {
     read_func_info(image, reader, data_rva, exception, budget);
+    return;
+  }
+  if (first && is_shared_magic(first.value())) {
+    exception.kind = ExceptionData::Kind::Unknown;
+    exception.func_info_magic = first.value();
     return;
   }
   if (first) {
     const auto pointed = first_dword(image, reader, first.value());
-    if (pointed && is_magic(pointed.value())) {
+    if (pointed && is_fh3_magic(pointed.value())) {
       read_func_info(image, reader, first.value(), exception, budget);
+      return;
+    }
+    if (pointed && is_shared_magic(pointed.value())) {
+      exception.kind = ExceptionData::Kind::Unknown;
+      exception.func_info_magic = pointed.value();
+      exception.rva = first.value();
       return;
     }
   }
@@ -733,13 +750,13 @@ Result<XdataReadResult> read_xdata_of_image(const BinaryImage& image,
     }
     if (function.handler_rva != 0) {
       ++result.handlers;
-      if (function.exception.kind == ExceptionData::Kind::SehScopeTable ||
-          function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) {
+      // Counted once per handler: decoded only when a recognised form was read in full; an
+      // incomplete (truncated) structure is undecoded, not both.
+      if ((function.exception.kind == ExceptionData::Kind::SehScopeTable ||
+           function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) &&
+          !function.exception.incomplete) {
         ++result.exception_data;
       } else {
-        ++result.undecoded_handlers;
-      }
-      if (function.exception.incomplete) {
         ++result.undecoded_handlers;
       }
     }
