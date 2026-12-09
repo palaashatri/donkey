@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -621,4 +623,45 @@ TEST(DecodeIsa, ElfThumbFunctionSymbolKeepsItsRealAddress) {
   ASSERT_EQ(parsed.value().thumb_ranges.size(), 1U);
   EXPECT_TRUE(parsed.value().is_thumb_address(kBase));
   EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 2));
+}
+
+// The CLI fixture (tests/fixtures/isa/arm-thumb-mixed.elf) is the same crafted image the
+// tests above build in memory: this keeps the committed bytes and the builder in step.
+TEST(DecodeIsa, ThumbMixedFixtureMatchesTheCraftedImage) {
+  const std::vector<std::uint8_t> text = {0x00, 0xBF, 0x00, 0x00, 0xA0, 0xE1, 0x70, 0x47};
+  const std::vector<std::byte> expected =
+      arm_elf(text, 0x1000, 0,
+              {{"$t", 0x1000, 0, 0, 0, 1}, {"$a", 0x1002, 0, 0, 0, 1}, {"$t", 0x1006, 0, 0, 0, 1}});
+  std::ifstream file(fixture("arm-thumb-mixed.elf"), std::ios::binary);
+  ASSERT_TRUE(file.good());
+  const std::vector<char> chars((std::istreambuf_iterator<char>(file)),
+                                std::istreambuf_iterator<char>());
+  std::vector<std::byte> actual(chars.size());
+  std::memcpy(actual.data(), chars.data(), chars.size());
+  EXPECT_EQ(actual, expected);
+}
+
+// A Thumb state that has no size of its own (the entry point's low bit, a size-0 function
+// symbol) stops at the next known function start, not at the end of the section: A32 code
+// after a Thumb entry is not painted Thumb.
+TEST(DecodeIsa, ElfThumbHintsStopAtTheNextFunctionStart) {
+  constexpr std::uint32_t kBase = 0x4000;
+  const std::vector<std::uint8_t> text(16, 0x00);
+  const std::vector<std::byte> elf = arm_elf(text, kBase, kBase + 1,
+                                             {{"a32_fn", kBase + 4, 0, 2, 1, 1},
+                                              {"thumb_fn", kBase + 9, 0, 2, 1, 1},
+                                              {"last_fn", kBase + 12, 0, 2, 1, 1}});
+  auto parsed = donkey::parse_binary(elf, "arm-thumb-bounded");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().entry_point, kBase);
+  ASSERT_EQ(parsed.value().thumb_ranges.size(), 2U);
+  // The entry's Thumb range ends at a32_fn.
+  EXPECT_EQ(parsed.value().thumb_ranges[0].address, kBase);
+  EXPECT_EQ(parsed.value().thumb_ranges[0].size, 4U);
+  // The size-0 Thumb symbol at kBase + 8 ends at last_fn.
+  EXPECT_EQ(parsed.value().thumb_ranges[1].address, kBase + 8);
+  EXPECT_EQ(parsed.value().thumb_ranges[1].size, 4U);
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 4));
+  EXPECT_TRUE(parsed.value().is_thumb_address(kBase + 8));
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 12));
 }

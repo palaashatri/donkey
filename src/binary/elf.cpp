@@ -433,6 +433,8 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
   };
   std::vector<ArmMappingMarker> arm_markers;
   std::vector<std::pair<std::uint16_t, ThumbRange>> arm_function_hints;
+  // Every ARM function start (masked), used to bound a hint that has no size of its own.
+  std::vector<std::pair<std::uint16_t, std::uint64_t>> arm_function_starts;
   for (const RawSection& raw : raw_sections) {
     if (raw.type != 2 && raw.type != 11) {
       continue;
@@ -547,10 +549,13 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
       symbol.name = sanitize_name(raw_name.substr(0, terminator));
       std::uint64_t symbol_address = value;
       if (image.architecture == Architecture::Arm && (symbol_type == 2 || symbol_type == 10) &&
-          section_index != 0 && section_index < raw_sections.size() && (symbol_address & 1U) != 0) {
+          section_index != 0 && section_index < raw_sections.size()) {
         // On ARM bit 0 of a function's value is the Thumb state, not part of the address.
-        symbol_address &= ~std::uint64_t{1};
-        arm_function_hints.emplace_back(section_index, ThumbRange{symbol_address, size});
+        arm_function_starts.emplace_back(section_index, value & ~std::uint64_t{1});
+        if ((symbol_address & 1U) != 0) {
+          symbol_address &= ~std::uint64_t{1};
+          arm_function_hints.emplace_back(section_index, ThumbRange{symbol_address, size});
+        }
       }
       symbol.address = symbol_address;
       symbol.size = size;
@@ -631,17 +636,33 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
       }
       i = j;
     }
-    if (entry_thumb) {
+    // The entry point is a function start even when it is A32: a hint that has no size of its
+    // own stops there instead of running to the end of the section.
+    std::optional<std::uint16_t> entry_section;
+    if (image.entry_point != 0) {
       for (std::size_t index = 0; index < raw_sections.size(); ++index) {
-        const std::uint16_t section_index = static_cast<std::uint16_t>(index);
         const RawSection& section = raw_sections[index];
-        if (image.entry_point >= section.address &&
-            image.entry_point - section.address < section.size &&
-            mapped_sections.count(section_index) == 0) {
-          ranges.push_back(
-              ThumbRange{image.entry_point, section_end(section_index) - image.entry_point});
+        if ((section.flags & 0x4U) != 0 && image.entry_point >= section.address &&
+            image.entry_point - section.address < section.size) {
+          entry_section = static_cast<std::uint16_t>(index);
+          arm_function_starts.emplace_back(*entry_section, image.entry_point);
           break;
         }
+      }
+    }
+    std::sort(arm_function_starts.begin(), arm_function_starts.end());
+    // The next known function start after `address` in `index`, or the section's end.
+    const auto next_start = [&](std::uint16_t index, std::uint64_t address) {
+      const auto next = std::upper_bound(arm_function_starts.begin(), arm_function_starts.end(),
+                                         std::pair<std::uint16_t, std::uint64_t>{index, address});
+      return next != arm_function_starts.end() && next->first == index ? next->second
+                                                                       : section_end(index);
+    };
+    if (entry_thumb && entry_section.has_value() && mapped_sections.count(*entry_section) == 0) {
+      const std::uint64_t end =
+          std::min(next_start(*entry_section, image.entry_point), section_end(*entry_section));
+      if (end > image.entry_point) {
+        ranges.push_back(ThumbRange{image.entry_point, end - image.entry_point});
       }
     }
     for (const auto& [section_index, hint] : arm_function_hints) {
@@ -651,9 +672,10 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
       const std::uint64_t end_of_section = section_end(section_index);
       const std::uint64_t start = std::min(hint.address, end_of_section);
       const std::uint64_t hint_end =
-          hint.size == 0 || hint.address > std::numeric_limits<std::uint64_t>::max() - hint.size
-              ? end_of_section
-              : hint.address + hint.size;
+          hint.size == 0 ? next_start(section_index, start)
+                         : (hint.address > std::numeric_limits<std::uint64_t>::max() - hint.size
+                                ? end_of_section
+                                : hint.address + hint.size);
       const std::uint64_t end = std::min(hint_end, end_of_section);
       if (end > start) {
         ranges.push_back(ThumbRange{start, end - start});

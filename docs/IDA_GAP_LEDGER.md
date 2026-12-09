@@ -1547,10 +1547,15 @@ Each ISA, in order: decoder → CFG → lifter → corpus under qemu-user (secti
     chosen per address: `BinaryImage::thumb_ranges` is filled from the ELF
     `$t`/`$a` mapping symbols (`$x`/`$d` end a Thumb range), the entry point's
     low bit and Thumb function symbols (bit 0 of `st_value`, also cleared from
-    the stored address), and the analysis decodes each range with its own
-    decoder (`DecodeIsa.ElfMappingSymbolsSelectTheArmStatePerRange`,
+    the stored address), and both the analysis and `donkey-cli disasm` decode
+    each range with its own decoder
+    (`DecodeIsa.ElfMappingSymbolsSelectTheArmStatePerRange`,
     `DecodeIsa.ElfEntryPointLowBitSelectsThumb`,
-    `DecodeIsa.ElfThumbFunctionSymbolKeepsItsRealAddress`). `.ARM.attributes`
+    `DecodeIsa.ElfThumbFunctionSymbolKeepsItsRealAddress`,
+    `cli.disasm_reads_thumb_ranges`). A Thumb state that has no size of its own
+    (the entry bit, a size-0 function symbol) stops at the next known function
+    start rather than the section end
+    (`DecodeIsa.ElfThumbHintsStopAtTheNextFunctionStart`). `.ARM.attributes`
     is not parsed, so `Tag_THUMB_ISA_use` is not used; a Mach-O, PE or raw
     32-bit ARM image still decodes as A32. Not done: lifting, the CFG check
     and the qemu-arm corpus.
