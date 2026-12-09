@@ -263,6 +263,11 @@ class TableSlice {
     return value_of(jump.structured_operands[0], jump);
   }
 
+  /// The memory reads the slice made for table entries: address and byte size (G24-T5).
+  const std::vector<std::pair<std::uint64_t, std::uint8_t>>& table_reads() const {
+    return table_reads_;
+  }
+
  private:
   static std::int64_t sign_extend(std::uint64_t value, std::uint8_t width) {
     if (width == 0 || width >= 8) {
@@ -360,7 +365,12 @@ class TableSlice {
         if (!address) {
           return std::nullopt;
         }
-        return read_image(*address, operand.size == 0 ? (x86_64_ ? 8 : 4) : operand.size);
+        const std::size_t size = operand.size == 0 ? (x86_64_ ? 8 : 4) : operand.size;
+        auto value = read_image(*address, size);
+        if (value.has_value()) {
+          table_reads_.emplace_back(*address, static_cast<std::uint8_t>(size));
+        }
+        return value;
       }
       case OperandKind::Unknown:
         break;
@@ -380,6 +390,7 @@ class TableSlice {
   bool guard_selector_ = true;
   std::unordered_map<std::string, std::uint64_t> registers_;
   std::map<std::pair<std::string, std::int64_t>, std::uint64_t> slots_;
+  std::vector<std::pair<std::uint64_t, std::uint8_t>> table_reads_;
 
  public:
   static bool is_stack_slot(const MemoryOperand& memory) {
@@ -492,6 +503,11 @@ class Aarch64TableSlice {
       return std::nullopt;
     }
     return read(ops[0].reg);
+  }
+
+  /// The memory reads the slice made for table entries: address and byte size (G24-T5).
+  const std::vector<std::pair<std::uint64_t, std::uint8_t>>& table_reads() const {
+    return table_reads_;
   }
 
  private:
@@ -655,6 +671,7 @@ class Aarch64TableSlice {
     if (!raw.has_value()) {
       return forget(dest.reg);  // an address or contents the slice does not know
     }
+    table_reads_.emplace_back(*address, static_cast<std::uint8_t>(bytes));
     const std::uint64_t value = is_signed ? sign_extend_bytes(*raw, bytes) : *raw;
     return write(dest.reg, value);
   }
@@ -662,7 +679,39 @@ class Aarch64TableSlice {
   const BinaryImage& image_;
   std::span<const std::byte> file_;
   std::array<std::optional<std::uint64_t>, 31> registers_{};
+  std::vector<std::pair<std::uint64_t, std::uint8_t>> table_reads_;
 };
+
+/// Record the table's byte range from the entries the slices read (G24-T5). The reads must be
+/// exactly one per entry, of one size, at base + i * size: then the table is one contiguous
+/// block of data. Any other set (an unrelated memory read in the dispatch code) leaves the
+/// range unknown, and its bytes are not treated as data.
+void record_table_bytes(JumpTable& table,
+                        std::vector<std::pair<std::uint64_t, std::uint8_t>> reads) {
+  if (reads.empty() || table.targets.empty()) {
+    return;
+  }
+  std::sort(reads.begin(), reads.end());
+  reads.erase(std::unique(reads.begin(), reads.end()), reads.end());
+  const std::uint64_t base = reads.front().first;
+  const std::uint8_t size = reads.front().second;
+  if (size == 0 || reads.size() != table.targets.size()) {
+    return;
+  }
+  for (std::size_t i = 0; i < reads.size(); ++i) {
+    if (reads[i].second != size || reads[i].first != base + i * size) {
+      return;
+    }
+  }
+  const std::uint64_t end = base + size * reads.size();
+  for (const std::uint64_t target : table.targets) {
+    if (target >= base && target < end) {
+      return;  // a target inside the bytes: they are code, not a table
+    }
+  }
+  table.table_address = base;
+  table.entry_size = size;
+}
 
 /// Recover the jump table behind the AArch64 `br` at `run.back()`. The bounds
 /// check is the conditional branch nearest before it on the path, and the
@@ -750,6 +799,7 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
   table.check_address = cmp.address;
   table.default_target = followed_taken ? fallthrough : taken;
   table.selector = cmp.structured_operands[0];
+  std::vector<std::pair<std::uint64_t, std::uint8_t>> reads;
   for (std::uint64_t value = 0; value < count; ++value) {
     Aarch64TableSlice slice(image, file, static_cast<unsigned>(selector->index), value);
     for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
@@ -766,8 +816,10 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
     if (section == nullptr || !section->executable || !index_by_address.contains(*target)) {
       return std::nullopt;  // one bad entry: the whole table is unproven
     }
+    reads.insert(reads.end(), slice.table_reads().begin(), slice.table_reads().end());
     table.targets.push_back(*target);
   }
+  record_table_bytes(table, std::move(reads));
   return table;
 }
 
@@ -896,6 +948,7 @@ std::optional<JumpTable> resolve_jump_table(
   table.check_address = cmp.address;
   table.default_target = branch.direct_target.value();
   table.selector = switch_selector;
+  std::vector<std::pair<std::uint64_t, std::uint8_t>> reads;
   for (std::uint64_t value = 0; value < count; ++value) {
     TableSlice slice(image, file, selector, value, x86_64, !subtracts);
     for (std::size_t i = first; i + 1 < run.size(); ++i) {
@@ -915,8 +968,10 @@ std::optional<JumpTable> resolve_jump_table(
     if (section == nullptr || !section->executable || !index_by_address.contains(address)) {
       return std::nullopt;  // one bad entry: the whole table is unproven
     }
+    reads.insert(reads.end(), slice.table_reads().begin(), slice.table_reads().end());
     table.targets.push_back(address);
   }
+  record_table_bytes(table, std::move(reads));
   return table;
 }
 
