@@ -22,8 +22,8 @@ void bookmarks(const Document& document, UiState& state);
 void data_ranges(const Document& document, UiState& state);
 void debugger(const Document& document, UiState& state);
 void diagnostics(const Document& document, UiState& state);
-/// Itanium classes from the image's RTTI (G10-T3): name, kind, direct bases, vtable and slot
-/// count. Selecting a class navigates to its vtable, or its typeinfo when it has none (G10-T4).
+/// Classes from the image's RTTI (G10-T3): name, kind, direct bases, vtable and slot count.
+/// Selecting a class navigates to its vtable, or its typeinfo when it has none (G10-T4).
 void classes(const Document& document, UiState& state);
 /// One node of the cross-reference graph: a function at a call level (0 is the selected one,
 /// negative are callers, positive callees), with its raw symbol and the readable name it is drawn

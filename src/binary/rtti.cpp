@@ -315,6 +315,7 @@ class Reader {
            "a vtable does not point at its class's typeinfo", vtable.address);
     }
     RttiVtableGroup group;
+    group.address = vtable.address + kVtableHeaderSize;
     group.offset_to_top = static_cast<std::int64_t>(words[0].value);
     std::size_t i = 2;
     while (i < words.size()) {
@@ -323,6 +324,7 @@ class Reader {
       if (next_group) {
         cls.groups.push_back(std::move(group));
         group = RttiVtableGroup{};
+        group.address = vtable.address + (i + 2) * kPointerSize;
         group.offset_to_top = static_cast<std::int64_t>(words[i].value);
         i += 2;
         continue;
@@ -416,6 +418,36 @@ const RttiClass* find_rtti_class(const RttiInfo& info, std::uint64_t typeinfo_ad
     return nullptr;
   }
   return &*it;
+}
+
+std::optional<RttiSlotMatch> find_rtti_slot(const RttiInfo& info,
+                                            std::uint64_t slot_address) noexcept {
+  for (const RttiClass& cls : info.classes) {
+    for (std::size_t group = 0; group < cls.groups.size(); ++group) {
+      const RttiVtableGroup& entries = cls.groups[group];
+      for (std::size_t slot = 0; slot < entries.slots.size(); ++slot) {
+        if (entries.address != 0 && entries.address + slot * info.pointer_size == slot_address) {
+          return RttiSlotMatch{&cls, group, slot};
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::string rtti_slot_name(const RttiClass& cls, std::size_t group, std::size_t slot) {
+  if (group >= cls.groups.size() || slot >= cls.groups[group].slots.size()) {
+    return cls.name + "::vtable[?]";
+  }
+  const std::string& name = cls.groups[group].slots[slot].name;
+  if (!name.empty()) {
+    return name;
+  }
+  std::size_t index = slot;
+  for (std::size_t i = 0; i < group; ++i) {
+    index += cls.groups[i].slots.size();
+  }
+  return cls.name + "::vtable[" + std::to_string(index) + "]";
 }
 
 }  // namespace donkey

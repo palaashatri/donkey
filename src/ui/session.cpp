@@ -213,13 +213,13 @@ void attach_debug_info(Document& document, const CancellationToken& token) {
   document.debug_info = std::make_shared<const DebugInfo>(std::move(info.value()));
 }
 
-/// Itanium RTTI for a freshly loaded document (on the worker). Only ELF images are read; the
-/// note says why an image has none, so the Classes panel never shows an empty table silently.
+/// C++ RTTI for a freshly loaded document (on the worker): Itanium for ELF, MSVC for x86/x64 PE.
+/// The note says why an image has none, so the Classes panel never shows an empty table silently.
 void attach_rtti(Document& document) {
-  auto info = read_itanium_rtti(document.loaded.image, document.loaded.data);
+  auto info = read_rtti(document.loaded.image, document.loaded.data);
   if (!info) {
     document.rtti_note = info.diagnostic().code == "rtti.unsupported_image"
-                             ? "This image has no Itanium RTTI (only ELF images are read)"
+                             ? "This image has no C++ RTTI (ELF and x86/x64 PE images are read)"
                              : info.diagnostic().message + " [" + info.diagnostic().code + "]";
     return;
   }

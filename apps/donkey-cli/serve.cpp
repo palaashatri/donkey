@@ -17,6 +17,7 @@
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/image.h"
+#include "donkey/binary/rtti.h"
 #include "donkey/core/json.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
@@ -85,6 +86,9 @@ struct Session {
   bool open = false;
   LoadedBinary loaded;
   std::optional<AnalysisResult> analysis;
+  // G10-T3: the image's C++ RTTI, read when it is opened; null when it has none or the image's
+  // format is not read for it. It names virtual calls in `decompile`.
+  std::shared_ptr<const RttiInfo> rtti;
   // G11: the project that `annotations.list` reads and, when writes are allowed, that the write
   // methods change. Without `--project` there is no project.
   std::string project_path;
@@ -318,6 +322,10 @@ Reply open_method(const JsonValue& params, Session& session) {
   }
   session.loaded = std::move(loaded.value());
   session.analysis.reset();
+  session.rtti.reset();
+  if (auto rtti = read_rtti(session.loaded.image, session.loaded.data); rtti.has_value()) {
+    session.rtti = std::make_shared<const RttiInfo>(std::move(rtti.value()));
+  }
   session.open = true;
   const BinaryImage& image = session.loaded.image;
   return success("{\"path\": " + quote_utf8(image.path) +
@@ -586,6 +594,7 @@ Reply decompile_method(const JsonValue& params, Session& session) {
   }
   LiftOptions lift_options;
   lift_options.file_bytes = session.loaded.data;
+  lift_options.rtti = session.rtti;  // names vtable call sites when the image has RTTI (G10-T3)
   auto lifted = lift_function(session.loaded.image, *session.analysis, *function, lift_options);
   if (!lifted) {
     return failure(kAnalysisFailed, "rpc.lift_failed",

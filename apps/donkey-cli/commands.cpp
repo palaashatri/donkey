@@ -40,6 +40,7 @@
 #include "donkey/binary/image.h"
 #include "donkey/binary/link.h"
 #include "donkey/binary/minidump.h"
+#include "donkey/binary/rtti.h"
 #include "donkey/binary/separate_debug.h"
 #include "donkey/core/checked.h"
 #include "donkey/core/status.h"
@@ -1931,6 +1932,11 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
   lift_options.call_prototypes =
       std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(
           std::move(call_prototypes));
+  // The image's C++ RTTI (G10-T3) names virtual calls through a vtable slot the IR proves. An
+  // image without it (or with an unsupported one) simply has no named virtual call.
+  if (auto rtti = read_rtti(loaded.image, loaded.data); rtti.has_value()) {
+    lift_options.rtti = std::make_shared<const donkey::RttiInfo>(std::move(rtti.value()));
+  }
   auto lift_named = [&](const Function& function) {
     auto lifted = lift_function(loaded.image, analysis.value(), function, lift_options);
     if (lifted && debug) {

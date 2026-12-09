@@ -223,6 +223,10 @@ struct IrStatement {
   /// declared it (`musl-libc 1.2.4`). The callee is an import with no body here, so the call is
   /// not executed and its caller is not Complete; `signature_inferred` stays false.
   std::string signature_source;
+  /// Only for an indirect Call whose vtable slot was proved (G10-T3): the method the slot names,
+  /// or every possible one joined by " | " when the dynamic type is not one value. Display only:
+  /// the call stays indirect and the IR is not changed.
+  std::string virtual_call_name;
 };
 
 /// The `signature_source` of a call of a no-return import with a fixed C prototype (G21-T5): its
