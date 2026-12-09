@@ -212,13 +212,13 @@ void name_followed_members(IrFunction& function, const std::vector<std::string>&
   in[0] = entry_facts(function, names, prototype);
 
   std::vector<std::size_t> worklist = {0};
-  std::vector<bool> queued(count, false);
-  std::vector<bool> seen(count, false);
-  queued[0] = true;
+  std::vector<unsigned char> queued(count, 0);
+  std::vector<unsigned char> seen(count, 0);
+  queued[0] = 1;
   while (!worklist.empty()) {
     const std::size_t block = worklist.back();
     worklist.pop_back();
-    queued[block] = false;
+    queued[block] = 0;
 
     std::optional<TypeFacts> next;
     if (block == 0) {
@@ -227,8 +227,8 @@ void name_followed_members(IrFunction& function, const std::vector<std::string>&
     for (const std::size_t previous : graph.predecessors[block]) {
       next = meet(next, out[previous]);
     }
-    const bool entered = seen[block];
-    seen[block] = true;
+    const bool entered = seen[block] != 0;
+    seen[block] = 1;
     if (entered && next == in[block]) {
       continue;
     }
@@ -246,8 +246,8 @@ void name_followed_members(IrFunction& function, const std::vector<std::string>&
     }
     out[block] = std::move(next_out);
     for (const std::size_t successor : graph.successors[block]) {
-      if (!queued[successor]) {
-        queued[successor] = true;
+      if (queued[successor] == 0) {
+        queued[successor] = 1;
         worklist.push_back(successor);
       }
     }
