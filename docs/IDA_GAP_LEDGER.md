@@ -189,7 +189,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | TODO |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -4310,6 +4310,255 @@ desktop app does.
   file.
 
 **Pitfalls.** Python stays optional (`AGENTS.md`, "Settled decisions").
+
+#### G31-T0 task-level plan (written 2026-12-09, before any G31 code)
+
+**Read at `3692ec3` (this plan changes no code).** PARITY row 15 (`docs/PARITY.md` line 100, "Basic")
+does not move: a plan is not a capability.
+
+**What the server registers today.** `apps/donkey-cli/serve.cpp` is the whole JSON-RPC server (there is
+no `src/server` or `src/rpc`): `dispatch` (726-767) routes 13 names, the same list `hello` advertises
+(298-307): `hello`, `open`, `info`, `functions`, `strings`, `xrefs`, `disasm`, `callgraph`, `decompile`,
+`annotations.list`, `rename`, `comment`, `type.apply`. Unknown names get `rpc.method_not_found` (766).
+`docs/RPC.md` lines 53-67 matches this list exactly. What differs from the desktop is the session
+behind it: the server `Session` (serve.cpp 84-93) owns its own `LoadedBinary`, one cached
+`AnalysisResult` built once with default `AnalysisOptions{}` (284-296, line 289) and an optional
+on-demand `Project`. Writes go straight to SQLite (`set_annotation` 675, `set_type_application` 716),
+gated by `--project` + `--allow-write` (647-653); they are never seen by the desktop's in-memory
+snapshot, and the cached analysis never takes the project's code starts, data ranges or function
+edits into account, so a method added naively would write rows that change no later answer in the
+same serve session. Two more facts the table below relies on: `command_batch` (945-1001) and
+`serve_text` (1007-1036) construct a project-less `Session` (985, 1008), so batch writes are
+impossible today; and `decompile` (563-624) lifts, applies DWARF parameter/stack names (594-600) and
+project string literals (603-610), then prints pseudocode text and discards the `IrFunction`.
+
+**What the desktop does instead.** `src/ui/session.h`: `Document` is immutable once published
+(25-39); `Annotations` holds renames, comments, bookmarks, function edits, code starts, data ranges
+and local names (41-89); `Session` loads, analyses and persists on a worker thread (102-104), edits
+mark the project dirty and persist only on the next explicit save (170-172), and boundary edits
+re-run analysis through `analysis_options_for` (`src/ui/session.cpp` 171-194; deferred while busy,
+1228-1294). Navigation, patch staging and the debugger controller are render-side `UiState`
+(`src/ui/workspace.h` 150-151, 240-282, 309-331). The `.donkeyui` runner (`src/ui/ui_test.cpp`,
+driven from `src/ui/application.cpp` 370-375) is a test harness, not a user scripting surface.
+
+**What the Python client wraps.** `bindings/python/donkey/client.py` starts `serve` with no
+`--project`/`--allow-write` arguments (56-64), so no Python caller can use a write method. Typed
+wrappers exist for 8 of the 13 methods (`hello` 113, `open` 116, `info` 119, `functions` 122,
+`strings` 125, `xrefs` 128, `disasm` 134, `callgraph` 139); `decompile`, `annotations.list`, `rename`,
+`comment` and `type.apply` are reachable only through generic `call` (82-104), which is how
+`bindings/python/tests/test_client.py` 97-109 exercises them. Tests today: `cli.serve_session`,
+`cli.serve_project`, `cli.batch_script` (`tests/CMakeLists.txt` 289-309), conditional
+`python.rpc_client` (328-333), and `fuzz_rpc` over `serve_text` (root `CMakeLists.txt` 359).
+
+**(a) Coverage table for T1, filled at T0 accuracy.** Verdicts: *Covered* = an RPC method performs
+the action; *Partial* = a method exists but a named part of the action is missing; *Missing* = no
+method. Counts: **4 Covered, 3 Partial, 10 Missing** of 17 rows. One cross-cutting caveat:
+`annotations.list` (627-644) returns every persisted kind, so desktop edits saved to the same project
+are *readable* over RPC; none of the Missing rows is *writable* there, and unsaved desktop edits are
+invisible to a separate `serve` process.
+
+| # | User action | Today | Evidence (code read at `3692ec3`) | T1/T2 method and test |
+|---|---|---|---|---|
+| 1 | Open a binary; image info | Partial | `open`/`info` work (serve.cpp 309, 334), but no runtime project attach/close; batch has no project (985); desktop open is async on its worker (`session.h` 112-116) | T1: none new; test the `hello.writes` matrix. T2: live `open` returns when the worker publishes |
+| 2 | List functions, strings; disassemble; call graph | Covered | `functions` 380, `strings` 411, `disasm` 473, `callgraph` 511; `cli.serve_session` | T1: keep; extend limit/error tests |
+| 3 | Cross-references to an address | Covered | `xrefs` 437 (optional `address` filter); `cli.serve_session` | T1: keep |
+| 4 | Decompile a function | Partial | `decompile` 563 returns pseudocode text only: no line/source map, no user renames or local names applied, IR discarded (611) | T1: overlay project renames; T3: `ir` method for the IR itself |
+| 5 | Rename at an address | Covered | `annotation_write_method(..., Rename, ...)` 656-682, dispatch 757-759; gated (647-653) | T1: keep; Python typed wrapper |
+| 6 | Comment at an address | Covered | Same helper, dispatch 760-762 | T1: keep; Python typed wrapper |
+| 7 | Make code (`C`) | Missing | UI: `src/ui/workspace.cpp` 122-124 → `AnnotationKind::CodeStart` (`include/donkey/project/project.h` 35); analysis seed (`include/donkey/analysis/analysis.h` 95). No RPC write | T1: `make_code {address}`; test: write, then `functions`/`disasm` change in the same session |
+| 8 | Make data, array, string (`D`, `Shift+D`, `A`, `W`) and undefine (`U`) | Missing | UI workspace.cpp 125-145; `Session::define_string`/`undefine` (session.cpp 1164-1208) over `DataRange` (project.h 36, forms at 56-68) | T1: `make_data {address, text}` (same text forms, validated by `parse_data_extent`, project.h 63-64), `define_string`, `define_string16` (bounded 4096-byte scan, session.cpp 94-133), `undefine`; tests mirror `tests/ui/data.donkeyui` outcomes over RPC |
+| 9 | Define/remove a function start | Missing | `Session::set_function_edit` (`session.h` 174-176; workspace.cpp 52-55) over `FunctionStart` (project.h 34) | T1: `function_edit {address, action}` (`define`/`remove`/clear); test re-analysis in `cli.serve_project` |
+| 10 | Rename a local (parameter/frame slot) | Missing | `Session::set_local_name` (session.cpp 1142-1154), `Project::set_local_name` (project.h 199-200); no serve method (cf. `docs/SUPPORT_MATRIX.md`, G12-T3 "no serve methods") | T1: `local_rename {function, variable, name}`; test refused keyword/bad key, then decompile shows the name |
+| 11 | Bookmark set/clear (`Ctrl+B`) | Missing | `Session::toggle_bookmark` (session.cpp 1296-1300), `AnnotationKind::Bookmark` (project.h 33); only incidentally readable via `annotations.list` | T1: `bookmark {address, text}` through the existing `annotation_write_method` helper (explicit set/clear, no toggle); test round-trip and clear |
+| 12 | Patch bytes; read bytes; export | Missing | `PatchManager` stage/apply/revert/preview/export (`include/donkey/patch/patch.h` 47-88); CLI `patch apply` (commands.cpp 4289-4385); UI stages in `UiState` (workspace.h 309-326). `disasm` returns bytes only at decoded instructions (serve.cpp 500) | T1: `bytes {address, count}`, `patch.stage`, `patch.list`, `patch.export {path}` on a per-session `PatchManager`; tests: original-byte mismatch refused, export writes only the new file, `--force` semantics kept |
+| 13 | Navigate (go-to, back/forward) | Missing | `UiState::navigate_to`/`nav_back`/`nav_forward` (workspace.h 240-282), `Workspace::go_to` (363-364), `resolve_location` (410) — render-thread state (150-151) | T2 (live only): `ui.navigate`, `ui.back`, `ui.forward`; CLI `serve` keeps `rpc.method_not_found` and must not list them in `hello` |
+| 14 | Search bytes / immediate / regex | Missing | Core `search_bytes`/`search_immediate`/`search_text` (`include/donkey/analysis/search.h` 38-60); UI off-thread `AsyncSearchState` (search_view.cpp 144-173), 10,000-hit cap (line 22) | T1: `search.bytes`, `search.immediate`, `search.text` with `limit` ≤ 10,000; tests mirror `search.*` unit outcomes |
+| 15 | Types: list, add, apply, read back, clear | Partial | Only `type.apply` (serve.cpp 685-724) exists, for an existing `type_id`; no `types.list`, no read-back of applications, clearing via `type_id` 0 (project.h 234) undocumented. Project API has `types()`/`type_applications()` (212, 232); CLI has `project type add\|list\|apply` | T1: `types.list`, `type.applications`; document + test `type_id` 0 clearing |
+| 16 | Debugger: launch, continue, step, breakpoints, registers/memory | Missing | `DebugController` enqueue-only API (`include/donkey/debug/controller.h` 45-71), snapshot (21-43); UI controls and consent modal (debugger_view.cpp 56-141, 143-196). Serve `Session` has no controller | T2 (live only): `debug.*` over the existing `UiState.debug_controller`; CLI `serve` has no debuggee and lists none |
+| 17 | Analysis control: re-run with user edits, cancel, options | Missing | Serve caches one default analysis per `open` and never re-runs (284-296). Desktop: `Session::reanalyze`/`cancel` (session.cpp 1228-1294, 1044), options from annotations (171-194); `AnalysisOptions.cancellation_token` (analysis.h 86) | T1: writes to code/data/function annotations invalidate the cache and the next read re-analyses with annotation-derived options (same construction as `analysis_options_for`); `analyze {}` forces a re-run and reports status. Cancel is a live-session host action (T2), not a CLI method: the sequential serve loop (924-941) cannot cancel its own in-flight request |
+
+**(c) The T2 decision and what it implies for threading.** Taken from the ledger, not invented here:
+the in-app runner talks to the **live** session through the **same RPC** (G31-T2 above). Consequences
+the plan must honour:
+
+- One protocol, two backends. CLI `serve` and the desktop must run the same `dispatch`/`handle_request`
+  code over different session backends (the serve `Session` at serve.cpp 84-93 vs. `ui::Session`).
+  `hello.methods` therefore differs by backend: `ui.*`/`debug.*` exist only live, and the table above
+  records that rather than pretending CLI parity. Extracting the dispatch into a small core library
+  (new `donkey_rpc`: `include/donkey/rpc/rpc.h`, `src/rpc/rpc.cpp`, explicit sources in the root
+  `CMakeLists.txt`) behind a backend interface of core types only keeps `deps.core_has_no_ui_links`
+  true: `donkey_session` (`CMakeLists.txt` 256-268, built headless) implements the live backend over
+  its snapshots, `donkey-cli` keeps its stdin/stdout transport, and `donkey_ui` adds only the
+  render-thread sinks. `apps/donkey-cli/serve.cpp` shrinks to the CLI backend + transport;
+  `fuzz_rpc` (root `CMakeLists.txt` 359) follows the moved sources.
+- Writes go through `ui::Session`, never `Project` directly. Live rename/comment/bookmark/make-*
+  must land in the in-memory `Annotations` snapshot with undo (`Session::set_annotation`,
+  session.cpp 1156-1162; `set_local_name` 1142-1154; `toggle_bookmark` 1296-1300), mark the project
+  dirty (session.h 170-172) and defer re-analysis while the worker is busy (session.cpp 1233-1238) —
+  exactly the desktop's own semantics. A direct-SQLite write from a script would be invisible to the
+  UI, un-undoable and a second writer racing the session's save.
+- Nothing runs on the render thread. The render loop draws via `Workspace::draw`
+  (`src/ui/application.cpp` 446) and `UiState` is render-only (workspace.h 150-151). So: the script
+  runs on its own thread, one request at a time (the same sequential contract `docs/RPC.md` 35-36
+  gives the CLI); reads take immutable `shared_ptr<const Document>`/`Annotations` snapshots
+  (session.h 25-39, 41-89) and need no lock held across analysis; decompile/search go through
+  `JobScheduler` jobs with cancellation tokens and generation checks, as `AsyncDecompileState`
+  (workspace.h 44-90) and `AsyncSearchState` (123-148) already do — a result for a superseded document
+  or a cancelled script is dropped, never published; navigation/selection requests are queued as
+  pending `UiState` actions and applied at the top of the next frame (the existing patterns are
+  `function_edit_requested`, workspace.cpp 52-55, and `pending_command_`, workspace.h 464).
+- Debugger calls are already enqueue-and-return (`include/donkey/debug/controller.h` 45-48): the
+  script thread may call them, responses report the snapshot `revision`/state (21-43), and only a
+  test/script may block in `wait_until` (76-78) — the render thread never does. Launch is the
+  exception that stays a UI act: the consent modal (debugger_view.cpp 56-85) cannot be bypassed by a
+  script; a live `debug.launch` request raises the same pending-launch modal and completes from the
+  script's point of view only when the user confirms or cancels.
+- Lifetime and cancellation. The runner holds pointers to `Session`/`Workspace` owned by `AppState`
+  (application.cpp 27-32): it is stopped and joined before the session is destroyed (declare it after
+  the session, or an explicit `stop()` before the loop exits — pick one in T2 and test it). Stop
+  cancels the in-flight request's token (analysis/search already poll theirs: analysis.h 86,
+  search.h 38-60); a script that ignores its token is bounded by the generation check on publish, and
+  the console says so. `open` in live mode maps to `Session::open` (session.h 112-116): the handler
+  returns after the worker publishes (or a timeout/cancel), which is the one place live timing
+  legitimately differs from the CLI's synchronous load.
+
+**(b) Task plans.**
+
+**G31-T1 — Coverage table in `docs/RPC.md` + the missing CLI methods.** Depends: T0.
+
+- Files: `docs/RPC.md` (table from (a) above, new methods, new/raised error codes if any);
+  `apps/donkey-cli/serve.cpp` (annotation-derived `AnalysisOptions` built from the project's
+  persisted annotations — reuse `parse_data_extent` and the `kMaxDataRangeBytes` cap, project.h 43,
+  63-64, do not re-parse strings by hand; cache invalidation on `CodeStart`/`DataRange`/
+  `FunctionStart` writes, mirroring session.cpp 1214-1221; rename overlay in `functions`/`decompile`
+  names; new `*_method` functions beside their existing neighbours; `dispatch` 726-767; `hello` list
+  303-305); `bindings/python/donkey/client.py` (typed wrappers for `decompile`, `annotations.list`,
+  `rename`, `comment`, `type.apply` and every new method; `Client` gains optional
+  project-path/write arguments passed to `serve`, lines 53-64); `bindings/python/tests/test_client.py`;
+  `cmake/checks/check_serve.cmake`, `cmake/checks/check_serve_project.cmake` (extend, or add
+  `check_serve_coverage.cmake` if the files grow unwieldy); `tests/CMakeLists.txt` (289-333 region);
+  `docs/SUPPORT_MATRIX.md` and the G31 row (ledger rule 7). `fuzz/fuzz_rpc.cpp` needs no change —
+  it drives `serve_text` over the same dispatch — but must still build and run.
+- Steps: (1) read-backs first — `types.list`/`type.applications` (row 15, over `Project::types()`/
+  `type_applications()`, project.h 212, 232) and local names read back through `decompile` (row 10);
+  (2) the write/read methods of rows 7-12 and 14-15, plus row 17's forcing `analyze`, through the
+  existing `write_refused` gate (647-653)
+  so an unprivileged server refuses identically; (3) cache invalidation + rename overlay so writes are
+  observable in the same session; (4) Python wrappers + project-capable `Client`; (5) docs.
+- Tests (exact names to add/extend): `cli.serve_project` gains: make-code then `functions` shows the
+  new start, make-data string then `strings`/`disasm` exclusion, `bookmark` round-trip through
+  `donkey-cli project annotations`, `local_rename` refused for a keyword and visible in `decompile`,
+  `patch.stage` original-byte mismatch refused (new `rpc.patch_failed` code, added to `docs/RPC.md`) and
+  `patch.export` refusing to overwrite the source, `search.bytes` finds the fixture string,
+  `type.apply` with `type_id` 0 clears. `python.rpc_client` gains
+  `test_typed_wrappers_and_writes` against a `--project --allow-write` server.
+- Done when: every row of the table is Covered in CLI `serve` or explicitly live-only (rows 13, 16,
+  and the cancel half of 17); `hello.methods` equals the table; `ui.*`/`debug.*` return
+  `rpc.method_not_found` from the CLI; full headless suite green.
+
+**G31-T2 — Script runner and console in the desktop app, over the same RPC.** Depends: T1 (shared
+dispatch) — may land its extraction first as its own step.
+
+- Files: new `include/donkey/rpc/rpc.h` + `src/rpc/rpc.cpp` (`donkey_rpc` in root `CMakeLists.txt`,
+  explicit source list); `apps/donkey-cli/serve.cpp` (CLI backend/transport only) and
+  `apps/donkey-cli/CMakeLists.txt` (link `donkey_rpc`); `src/ui/session.h`/`src/ui/session.cpp` or a
+  new `src/ui/rpc_live_session.cpp` in the headless `donkey_session` sources (root `CMakeLists.txt`
+  256-259) implementing the backend over `Session`; new `src/ui/script_runner.h/.cpp` and
+  `src/ui/script_console_view.cpp` in `donkey_ui` (295-310) with the window declared in
+  `src/ui/views.h`; `src/ui/workspace.h/.cpp` (pending-action queue drained in `draw`, console
+  toggle, palette entry beside G17-T1's); `src/ui/application.cpp` (runner lifetime, 27-32);
+  `src/ui/components.h/.cpp` only if a shared component is genuinely missing (AGENTS "shared UI
+  components first" — reuse `search_field`/`toolbar_button`); `tests/ui/script_console.donkeyui`
+  (new) + `tests/CMakeLists.txt` UI-script registration; `docs/RPC.md` (live-only method namespace,
+  backend-dependent `hello`).
+- Design (per (c) above): the console sends one JSON-RPC request per line to the script thread; the
+  runner executes a script file's requests sequentially against the live backend and streams results
+  to the console pane under a mutex; Stop cancels the token. **No interpreter is embedded by T2:**
+  "Python stays optional" (AGENTS "Settled decisions"; `bindings/python/donkey/__init__.py` 3-4) rules
+  out a mandatory CPython in the core, so the first script surface is the console + request files —
+  the same wire protocol an external Python script already uses — and embedding any interpreter is a
+  separate later decision this plan does not take.
+- Tests: `Session.*` unit tests for the live backend (snapshot reads while a load is in flight;
+  write visible in `annotations()` and undoable; stale-generation result dropped);
+  `ui.script_console` (.donkeyui): open fixture, run `decompile` + `rename` from the console, assert
+  the pseudocode and the snapshot, run a `ui.navigate` and assert the selection moved, Stop during a
+  search leaves the app responsive (extend the `ui.script_responsiveness` pattern).
+- Done when: a script run inside the app renames, navigates and decompiles through the identical
+  dispatch the CLI tests cover; no frame waits on a script (responsiveness script green with a
+  deliberately slow request outstanding); `deps.core_has_no_ui_links` still passes.
+
+**G31-T3 — Verified IR as versioned JSON.** Depends: T1 (`decompile` method shape); independent of T2.
+
+- Files: new `include/donkey/ir/ir_json.h` + `src/ir/ir_json.cpp` (add to `donkey_ir`, root
+  `CMakeLists.txt` 156-173); `apps/donkey-cli/serve.cpp` (new `ir` method reusing the lift at
+  587-600: unknown function → `rpc.unknown_function`, verifier failure → `rpc.analysis_failed`,
+  never a partial emission); `tests/unit/ir_json_test.cpp` (new, registered in
+  `tests/CMakeLists.txt`); `docs/RPC.md` (schema).
+- Schema sketch (`donkey.ir.v1`, addresses and 64-bit constants as hex strings per RPC.md 48-49 — a
+  JSON number would lose bits past 2^53, serve.cpp 234-240; `op`/`condition` as the stable names
+  from `ir_op_name`/`ir_condition_name` (`include/donkey/ir/ir.h` 90, 118) and `kind` from a new
+  `ir_operand_kind_name` beside them — never enum ordinals, which new ops would silently renumber):
+
+  ```json
+  {"schema": "donkey.ir.v1", "tool_version": "<version>",
+   "address": "0x400100", "name": "_start", "partial": false, "notes": [],
+   "parameters": [{"name": "a0", "width": 8, "abi_register": "rdi",
+                   "floating_point": false, "pointee_struct": ""}],
+   "return_width": 0, "return_floating_point": false, "signature_inferred": true,
+   "locals": [{"name": "v0", "width": 4, "offset": -4, "base_reg": "rbp", "is_parameter": false}],
+   "pointer_structs": [{"parameter": "a0", "base_register": "rdi", "type_name": "a0_fields",
+                         "applied": false,
+                         "fields": [{"offset": 0, "width": 4, "name": ""}]}],
+   "call_names": {"0x400109": "_start"},
+   "unresolved_calls": [{"address": "0x0", "target": "0x0", "kind": "indirect", "name": ""}],
+   "blocks": [{"address": "0x400100", "statements": [
+     {"op": "Assign", "dest": {"kind": "register", "reg": "rax", "width": 8},
+      "a": {"kind": "constant", "constant": "0x1", "width": 8},
+      "b": {"kind": "none"}, "c": {"kind": "none"},
+      "condition": "None", "width": 8, "source_address": "0x400100"}]}]}
+  ```
+  Field rules, from the structs at ir.h 130-226 and 313-339: operand = union by `kind` (`constant`
+  → `constant` hex + `width`; `register` → `reg` + `width`; `memory` → `reg`/`index`/`scale` +
+  signed decimal `displacement` recovered by reinterpreting the stored bits (ir.h 132, 159) +
+  `width`, plus `name` only when non-empty; `block` → `block` index). Statement emission is
+  conditional: `text` only for `Unsupported`; `switch_cases[]` only for `Switch`; `float_model`
+  only for the FP ops; `call_arguments[]`, `signature_inferred`, `no_return`, `call_model`,
+  `signature_source`, `call_writes[]` only for `Call`; `merged_width` only when non-zero;
+  `writes_flags`/`unreachable` only when false/true. Every `IrFunction` field (313-339) appears;
+  `partial` and `notes` are never dropped, so a Partial function still yields honest IR.
+- Tests: `IrJson.GoldenForTinyFunction` (fixture `_start` at `0x400100`, golden compared field by
+  field, not as one brittle string); `IrJson.EveryOpHasAStableName` (iterate the `IrOp` and
+  `IrOperandKind` ranges, assert non-empty and unique names — a new op without a name fails); `IrJson.PartialKeepsNotes`;
+  `IrJson.VerifierFailureEmitsNothing`; RPC-level: `ir` on an unknown address is
+  `rpc.unknown_function`, on a Partial function returns `"partial": true`.
+- Done when: golden + name tests pass, the schema is in `docs/RPC.md` with the version constant
+  named, and `decompile` output is unchanged (the method shares the lift, not the formatter).
+
+**G31-T4 — Batch analysis of a directory, script before and after each file.** Depends: T1.
+
+- Files: `apps/donkey-cli/serve.cpp` (`command_batch` 945-1001: shared `--project`/`--allow-write`
+  parsing with `command_serve` 891-923 instead of a fresh project-less `Session` at 985);
+  `apps/donkey-cli/main.cpp` (99-100) + `apps/donkey-cli/commands.h` (31) only if flags move;
+  `cmake/checks/check_batch.cmake`; `tests/CMakeLists.txt` (`cli.batch_script`, 303-309);
+  `docs/RPC.md` Batch mode section (81-85).
+- Shape: `donkey-cli batch <directory> --before <requests.json> --after <requests.json>
+  [--project <db>] [--allow-write]`. Files are visited in sorted path order (deterministic output);
+  per file: fresh session, `open`, run the before requests, force/await analysis, run the after
+  requests, emit one JSON object `{path, sha256, before: [...], after: [...], error: null|{...}}`
+  into a single JSON array on stdout. A file that fails (unreadable, bad script element) is recorded
+  and the run continues; exit 0 only if every file ran clean, 1 if any file errored, 2 on usage —
+  the existing batch exit contract (RPC.md 83-85) extended per file, stated in the docs update.
+  The 16 MiB script cap applies per script file; request/response handling is the existing
+  `handle_request` (802-845), so notifications stay silent.
+- Tests: `cli.batch_script` gains a two-fixture directory case — before-script `open`-independent
+  (`hello` only), after-script `functions`/`decompile` per file — asserting both result objects,
+  order, and exit status; a write in the after-script refused without `--allow-write`
+  (`rpc.write_disabled` recorded per file) and persisted with it into the `--project` database,
+  read back with `donkey-cli project annotations`.
+- Done when: the directory form runs before/after scripts per file with the exit contract above,
+  the single-file form (`cli.batch_script` as today) is unchanged, and headless CI is green.
+
+**Status:** T0 DONE by this plan (2026-12-09). T1-T4 TODO, in ledger order, T2 after T1's extraction.
 
 ### G32 Collaboration (P3) [owner decision]
 
