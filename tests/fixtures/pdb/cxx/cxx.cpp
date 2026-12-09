@@ -134,6 +134,5 @@ int main() {
   diamond.bottom = 8;
   Variadic variadic;
   variadic.count = 1;
-  return cxx_entry(&square) + poly.value() + diamond_value(&diamond) +
-         variadic.sum("x", 2, 3);
+  return cxx_entry(&square) + poly.value() + diamond_value(&diamond) + variadic.sum("x", 2, 3);
 }

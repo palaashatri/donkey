@@ -16,8 +16,8 @@ base, an abstract class, virtual bases, and a variadic member function.
   The PDB's GUID changes from build to build; the tests do not read it.
 
 - SHA-256: `cxx.cpp`
-  `1fc718802f561a86cfeac1cbdf906fbde99810f44e3475765bd40b50f1864160`; `cxx.pdb`
-  `68de6854808314f3e7b2ce5331c500a263117f2c33b921b340a6f1738de60512`.
+  `2899516777f1742072234464fad91a4e83984ff9bc2c76903de59322a83230ce`; `cxx.pdb`
+  `f3bec57dc129d22710e0e2e5df524eda0700223ebd298809577ad92a2921e00e`.
 
 The oracle is the source and the MSVC x64 ABI layout it compiles to: the tests assert
 `sizeof`/`offsetof` values (Shape 16: vfptr 0, sides 8; Square 24: Shape 0, edge 16; Colored 16:
