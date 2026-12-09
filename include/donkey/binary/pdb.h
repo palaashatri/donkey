@@ -99,7 +99,7 @@ struct PdbMethod {
   std::string name;
   std::uint32_t type = 0;          ///< the LF_MFUNCTION type index
   std::uint16_t attributes = 0;    ///< access (bits 0-1), method property (bits 2-4)
-  std::int32_t vtable_offset = 0;  ///< an introducing virtual method's vftable slot
+  std::int32_t vtable_offset = 0;  ///< an introducing virtual method's byte offset in the vftable
 };
 
 /// One virtual function table shape (LF_VTSHAPE): one CV_VTS_desc_e value per slot.

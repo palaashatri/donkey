@@ -1285,7 +1285,12 @@ class PdbMapper {
         parameters.push_back(derived.this_type);  // the implicit object argument
       }
       parameters.insert(parameters.end(), derived.arguments.begin(), derived.arguments.end());
-      for (const std::uint32_t parameter : parameters) {
+      for (std::size_t i = 0; i < parameters.size(); ++i) {
+        const std::uint32_t parameter = parameters[i];
+        if (parameter == 0 && i + 1 == parameters.size()) {
+          definition.variadic = true;  // T_NOTYPE closes a variable argument list
+          break;
+        }
         const auto parameter_type = map(parameter, depth + 1);
         if (!parameter_type) {
           unmapped(derived.index, "a parameter type is not mapped");

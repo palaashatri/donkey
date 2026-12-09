@@ -2,7 +2,7 @@
 
 `cxx.cpp` is written for this repository: classes with data members, virtual and non-virtual
 member functions, single and multiple inheritance, a polymorphic class after a non-polymorphic
-base, an abstract class, and virtual bases.
+base, an abstract class, virtual bases, and a variadic member function.
 
 - Object and PDB: MSVC 19.44 (`cl` 14.44.35207) for x64, from the Visual Studio 2022 Build
   Tools, run in this directory:
@@ -15,12 +15,18 @@ base, an abstract class, and virtual bases.
   `cxx_obj.pdb`, `cxx.obj`, `cxx.exe` and `cxx.ilk` are build products and are not committed.
   The PDB's GUID changes from build to build; the tests do not read it.
 
+- SHA-256: `cxx.cpp`
+  `1fc718802f561a86cfeac1cbdf906fbde99810f44e3475765bd40b50f1864160`; `cxx.pdb`
+  `68de6854808314f3e7b2ce5331c500a263117f2c33b921b340a6f1738de60512`.
+
 The oracle is the source and the MSVC x64 ABI layout it compiles to: the tests assert
 `sizeof`/`offsetof` values (Shape 16: vfptr 0, sides 8; Square 24: Shape 0, edge 16; Colored 16:
 vfptr 0, rgb 8; ColoredSquare 48: Square 0, Colored 24, alpha 40; PolyAfterPlain 16: vfptr 0,
-Plain 8, extra 12; Abstract 8: vfptr 0; Diamond 24, with a vbptr and virtual bases).
+Plain 8, extra 12; Abstract 8: vfptr 0; Variadic 4: count 0; Diamond 24, with a vbptr and virtual
+bases).
 
 The type stream holds the class records (`LF_CLASS` for `Shape`, `LF_STRUCTURE` for the rest),
 `LF_BCLASS`, `LF_VBCLASS`, `LF_VFUNCTAB`, `LF_VTSHAPE`, `LF_METHOD`, `LF_ONEMETHOD`,
-`LF_METHODLIST` and `LF_MFUNCTION`. It holds no `LF_DERIVED` record (MSVC does not emit one for
-this source), so that reader is not exercised by this fixture.
+`LF_METHODLIST` and `LF_MFUNCTION` (the variadic method `Variadic::sum` has an argument list of
+`const char *` and `T_NOTYPE`). It holds no `LF_DERIVED` record (MSVC does not emit one for this
+source), so that reader is not exercised by this fixture.

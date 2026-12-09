@@ -550,3 +550,37 @@ TEST(PdbTypes, MapsCppClassLayoutsWithTheirBases) {
   }
   EXPECT_TRUE(virtual_base_reported);
 }
+
+// A variadic member function's argument list ends with T_NOTYPE (type 0), as a procedure's does.
+// It maps as a variadic function instead of being dropped: its fields are the implicit this
+// pointer and the named parameter, and the trailing T_NOTYPE is not a parameter.
+TEST(PdbTypes, MapsAVariadicMethod) {
+  const auto file = read_file(fixture("cxx/cxx.pdb"));
+  auto result = donkey::read_pdb(file);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  const donkey::PdbInfo& info = result.value();
+  const donkey::PdbType* variadic = complete_type_named(info, "Variadic");
+  ASSERT_NE(variadic, nullptr);
+  const donkey::PdbMethod* sum = method_named(*variadic, "sum");
+  ASSERT_NE(sum, nullptr);
+
+  std::vector<donkey::Diagnostic> unmapped;
+  const donkey::TypeTable table = donkey::types_from_pdb(info, &unmapped);
+  donkey::TypeId sum_id{};
+  for (const donkey::TypeDefinition& definition : table.list()) {
+    if (definition.name == "Variadic::sum") {
+      sum_id = definition.id;
+    }
+  }
+  ASSERT_TRUE(sum_id.valid());
+  const donkey::TypeDefinition* function = table.find(sum_id);
+  ASSERT_NE(function, nullptr);
+  EXPECT_EQ(function->kind, donkey::TypeKind::Function);
+  EXPECT_TRUE(function->variadic);
+  ASSERT_EQ(function->fields.size(), 2U);  // the implicit this pointer and const char*
+  const donkey::TypeDefinition* parameter = table.find(function->fields[1].type);
+  ASSERT_NE(parameter, nullptr);
+  EXPECT_EQ(parameter->kind, donkey::TypeKind::Pointer);
+  auto valid = table.validate();
+  EXPECT_TRUE(valid.has_value()) << valid.diagnostic().code << ": " << valid.diagnostic().message;
+}

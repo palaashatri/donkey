@@ -599,8 +599,12 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
       entry.type = type.value();
       std::uint64_t name_at = at + 8;
       if (introduces_virtual(entry.attributes)) {
+        if (!fits(name_at, 4, end)) {
+          list.complete = false;
+          break;
+        }
         const auto offset = reader.u32(name_at, Endian::Little);
-        if (!fits(name_at, 4, end) || !offset) {
+        if (!offset) {
           list.complete = false;
           break;
         }

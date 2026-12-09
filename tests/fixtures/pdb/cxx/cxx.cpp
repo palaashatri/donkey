@@ -108,6 +108,17 @@ int diamond_value(Diamond* diamond) {
   return diamond->left + diamond->right + diamond->bottom;
 }
 
+// A variadic member function: its argument list ends with T_NOTYPE.
+struct Variadic {
+  int count;
+  int sum(const char* text, ...) const;
+};
+
+int Variadic::sum(const char* text, ...) const {
+  (void)text;
+  return count;
+}
+
 int main() {
   ColoredSquare square;
   square.sides = 4;
@@ -121,5 +132,8 @@ int main() {
   diamond.left = 6;
   diamond.right = 7;
   diamond.bottom = 8;
-  return cxx_entry(&square) + poly.value() + diamond_value(&diamond);
+  Variadic variadic;
+  variadic.count = 1;
+  return cxx_entry(&square) + poly.value() + diamond_value(&diamond) +
+         variadic.sum("x", 2, 3);
 }
