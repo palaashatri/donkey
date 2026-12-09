@@ -214,7 +214,9 @@ void name_followed_members(IrFunction& function, const std::vector<std::string>&
   std::vector<std::size_t> worklist = {0};
   std::vector<unsigned char> queued(count, 0);
   std::vector<unsigned char> seen(count, 0);
-  queued[0] = 1;
+  if (!queued.empty()) {
+    queued[0] = 1;
+  }
   while (!worklist.empty()) {
     const std::size_t block = worklist.back();
     worklist.pop_back();
