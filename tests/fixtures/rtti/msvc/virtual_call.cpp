@@ -11,4 +11,6 @@ extern "C" int use() {
   Base* volatile p = &d;
   return p->value();
 }
-extern "C" int main() { return use(); }
+extern "C" int main() {
+  return use();
+}
