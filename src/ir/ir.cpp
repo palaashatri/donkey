@@ -1300,11 +1300,23 @@ Result<bool> verify_ir(const IrFunction& function) {
             }
           }
           for (const IrOperand& argument : statement.call_arguments) {
-            if ((argument.kind != IrOperandKind::Register &&
-                 argument.kind != IrOperandKind::Constant) ||
-                argument.width == 0 || argument.width > 8) {
+            // A stack argument (G21-T3) is a read of a stack slot: a memory operand addressed by
+            // the stack pointer, with no index.
+            if (argument.kind == IrOperandKind::Memory) {
+              const std::string family =
+                  argument.reg.empty() ? std::string() : internal::register_family(argument.reg);
+              if ((family != "rsp" && family != "sp") || !argument.index.empty()) {
+                return fail("ir.call_signature",
+                            "a memory call argument must be a stack slot, addressed by the stack "
+                            "pointer");
+              }
+            } else if (argument.kind != IrOperandKind::Register &&
+                       argument.kind != IrOperandKind::Constant) {
               return fail("ir.call_signature",
-                          "a call argument must be a register or constant of 1 to 8 bytes");
+                          "a call argument must be a register, a constant or a stack slot");
+            }
+            if (argument.width == 0 || argument.width > 8) {
+              return fail("ir.call_signature", "a call argument must be 1 to 8 bytes");
             }
           }
           break;

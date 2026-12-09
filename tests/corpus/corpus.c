@@ -416,6 +416,17 @@ CORPUS int c_call_nested(int a, int b) {
   return k_scaled_sum(a, b) + 1;
 }
 
+/* A helper with eight integer arguments: the seventh and eighth are passed on the stack. */
+CORPUS_HELPER long k_many(long a, long b, long c, long d, long e, long f, long g, long h) {
+  return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;
+}
+
+/* Eight arguments: the helper reads the seventh and eighth from the stack, so the call carries the
+   caller's stack slots (G21-T3). */
+CORPUS long c_call_stack(long a, long b, long c, long d, long e, long f, long g, long h) {
+  return k_many(a, b, c, d, e, f, g, h) + 1;
+}
+
 /* ---- C library calls (G21-T7) ----
    Each calls C library functions that have executable models: the interpreter runs the model,
    the compiled code runs the C library. A pointer result is returned as an index, so the compiled

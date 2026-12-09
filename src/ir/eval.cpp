@@ -834,7 +834,9 @@ class Machine {
     while (block < f_.blocks.size()) {
       const IrBlock& b = f_.blocks[block];
       std::optional<std::size_t> next_block = block + 1;  // fallthrough
-      for (const IrStatement& s : b.statements) {
+      for (std::size_t statement_index = 0; statement_index < b.statements.size();
+           ++statement_index) {
+        const IrStatement& s = b.statements[statement_index];
         if (++steps > options_.max_steps) {
           fail("ir.eval_step_limit", "step limit reached");
           return std::nullopt;
@@ -1038,6 +1040,13 @@ class Machine {
             }
             std::vector<std::uint64_t> args;
             for (const IrOperand& argument : s.call_arguments) {
+              if (argument.kind == IrOperandKind::Memory) {
+                // A stack argument (G21-T3): it already sits at the callee's stack slot in the
+                // memory this evaluation shares with the callee (the slot is read there). Passing
+                // it as a register argument would put it in a register the callee does not read,
+                // and a write of the whole slot could overwrite bytes the callee reads.
+                continue;
+              }
               const auto v = value_of(argument);
               if (!v) {
                 fail("ir.eval_call", "a call argument has no value");
@@ -1048,9 +1057,15 @@ class Machine {
             IrEvalOptions nested = options_;
             nested.call_depth = options_.call_depth + 1;
             // x86-64's call pushes the return address the callee's entry expects; AArch64's bl
-            // leaves it in x30, so the callee starts on the caller's sp.
+            // leaves it in x30, so the callee starts on the caller's sp. A tail call (a jump,
+            // lifted as a call followed by a return of the same instruction) pushes nothing:
+            // the return address the callee expects is already on the stack.
+            const bool tail_call =
+                statement_index + 1 < b.statements.size() &&
+                b.statements[statement_index + 1].op == IrOp::Return &&
+                b.statements[statement_index + 1].source_address == s.source_address;
             nested.call_stack_pointer =
-                aarch64_ ? read_register("sp", 8) : read_register("rsp", 8) - 8;
+                aarch64_ ? read_register("sp", 8) : read_register("rsp", 8) - (tail_call ? 0 : 8);
             // The callee runs on what is left of this evaluation's step budget, and its steps
             // count as this evaluation's.
             nested.max_steps = options_.max_steps - steps;

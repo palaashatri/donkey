@@ -120,11 +120,24 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   and result (x86-64 System V; Win64 (PE) calls with arguments stay Partial) when the callee lifts Complete,
   with its own calls resolved the same way up to 8 levels deep (G21-T2: call summaries computed bottom-up
   and cached per image; a recursive callee stays unresolved; corpus `c_call_nested`, a two-level chain,
-  is verified at -O0, -O2 and -O3). A callee that reads a stack argument is not resolved,
-  so its caller is Partial (`Ir.CallerOfAFunctionThatReadsAStackArgumentIsPartial`,
-  `cli.decompile_stack_argument_caller_is_partial`). The clobber check and the callee write set are
-  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`). Six call-heavy corpus functions
-  (`c_call_*`) are Complete and verified at -O0, -O2, -O3 and -O3-x86-64-v2 (48 vectors each). The
+  is verified at -O0, -O2 and -O3). A callee's integer stack arguments (G21-T3) are passed too when
+  every slot it reads is provable: the call reads the caller's stack slots (`[rsp + 8k]` for a call,
+  `[rsp + 8 + 8k]` for a tail jump; `[sp + 8k]` on AArch64), from bytes and executed
+  (`Ir.CallerOfAFunctionThatReadsAStackArgumentPassesIt`, `Ir.AStackArgumentKeepsTheWidthTheCalleeReads`,
+  `Ir.AStackArgumentThroughTheFramePointerIsPassed`, `Ir.AnX86CallPassesItsStackArgumentToTheCallee`,
+  `Ir.AnX86TailCallPassesItsStackArgumentToTheCallee`, `Ir.AnAArch64CallPassesItsStackArguments`,
+  corpus `c_call_stack`). A callee whose stack argument cannot be proved (its address is taken, it
+  is passed on, or a slot is skipped) is not resolved, so its caller is Partial
+  (`Ir.ACalleeWithAGapInItsStackArgumentsStaysUnresolved`,
+  `Ir.ACalleeThatTruncatesAStackAddressStaysUnresolved`,
+  `Ir.VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument`,
+  `cli.decompile_lea_stack_argument_caller_is_partial`, and the through-a-conditional-move and
+  store-and-reload cases). Floating-point arguments (G01) and structures by value are not passed.
+  The clobber check and the callee write set are
+  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`). The call-heavy corpus functions
+  (`c_call_*`, `c_call_stack` with stack arguments included) are exercised at -O0, -O2, -O3 and
+  -O3-x86-64-v2 (48 vectors each): `c_call_nested` is asserted Complete on System V and every
+  `c_call_*` on AArch64. The
   CLI test `cli.decompile_prints_call_arguments` shows a call with its arguments.
 - Variadic arguments (G21-T4): a call through an import stub with a library prototype of a
   printf-family function (`printf`, `fprintf`, `snprintf`, `dprintf`, `syslog`, `err`, `warn` and
@@ -361,7 +374,7 @@ is a call site too; the jump of an import stub through its own slot is not. The 
   function the image defines itself, such as libc's `free@plt`, is `same_image`);
 - `import_slot`: a call through an import's GOT or IAT slot;
 - `same_image`: a direct call of a function of the image whose call summary did not resolve (it is Partial,
-  reads a stack argument, is on a cycle, or is deeper than eight levels);
+  reads a stack argument it cannot prove, is on a cycle, or is deeper than eight levels);
 - `indirect`: a call through a register or memory that is no import slot;
 - `unknown_target`: a direct call of an address that is no function;
 - on AArch64, `aarch64_import` for an unresolved call of an import stub with no C library model, and `aarch64_other` for any other unresolved call (a same-image callee whose summary did not

@@ -109,6 +109,7 @@ constexpr CorpusFunction kCorpus[] = {
     {"c_call_wide", 'l', "ll"},
     {"c_call_chain", 'i', "ii"},
     {"c_call_nested", 'i', "ii"},
+    {"c_call_stack", 'l', "llllllll"},
     {"c_lib_strlen", 'U', "Z"},
     {"c_lib_strlen_scaled", 'l', "Zl"},
     {"c_lib_strchr_index", 'l', "Za"},

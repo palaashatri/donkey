@@ -5156,6 +5156,41 @@ TEST(Ir, VerifierRejectsACallWithArgumentsButNoSignature) {
   EXPECT_EQ(verified.diagnostic().code, "ir.call_signature");
 }
 
+TEST(Ir, VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument) {
+  // A stack argument (G21-T3) is a memory read addressed by the stack pointer; any other memory
+  // operand, or one with an index, is refused.
+  const auto verify_argument = [](donkey::IrOperand argument) {
+    donkey::IrFunction f;
+    f.address = 0x1000;
+    donkey::IrBlock block;
+    donkey::IrStatement call;
+    call.op = donkey::IrOp::Call;
+    call.a = donkey::IrOperand::constant_value(0x2000, 8);
+    call.width = 8;
+    call.signature_inferred = true;
+    call.call_arguments.push_back(std::move(argument));
+    block.statements.push_back(call);
+    IrStatement ret;
+    ret.op = donkey::IrOp::Return;
+    ret.a = donkey::IrOperand::none();
+    ret.width = 8;
+    block.statements.push_back(ret);
+    f.blocks.push_back(block);
+    return donkey::verify_ir(f);
+  };
+  EXPECT_TRUE(verify_argument(donkey::IrOperand::memory_reference("rsp", std::string(), 1, 0, 8))
+                  .has_value());
+  EXPECT_TRUE(verify_argument(donkey::IrOperand::memory_reference("sp", std::string(), 1, 16, 4))
+                  .has_value());
+  const auto not_stack =
+      verify_argument(donkey::IrOperand::memory_reference("rdi", std::string(), 1, 0, 8));
+  ASSERT_FALSE(not_stack.has_value());
+  EXPECT_EQ(not_stack.diagnostic().code, "ir.call_signature");
+  const auto indexed = verify_argument(donkey::IrOperand::memory_reference("rsp", "rax", 8, 0, 8));
+  ASSERT_FALSE(indexed.has_value());
+  EXPECT_EQ(indexed.diagnostic().code, "ir.call_signature");
+}
+
 // Structuring (G8): a conditional branch to the enclosing loop's exit is `if (cond) break;`, not an
 // if region whose body is the exit's code. Hand-built IR: 1 is the loop header (its test leaves to
 // the exit, 5); 2 breaks out of the loop on a compare; 3 is the rest of the body; 4 is the latch.
@@ -6634,10 +6669,12 @@ TEST(Ir, ControlFlowCheckRefusesNestingDeeperThanTheBound) {
   EXPECT_NE(mismatch->find("nests deeper"), std::string::npos) << *mismatch;
 }
 
-TEST(Ir, CallerOfAFunctionThatReadsAStackArgumentIsPartial) {
+TEST(Ir, CallerOfAFunctionThatReadsAStackArgumentPassesIt) {
   // caller (0x1000): call 0x1010; ret.  callee (0x1010): mov rax, [rsp+8]; ret.  The callee reads
-  // its seventh argument, which the caller passes on the stack, so the caller's call cannot be
-  // given the callee's register-only signature: the caller must not be Complete.
+  // its seventh argument, which the caller passes on the stack: the call carries that stack slot as
+  // an argument (G21-T3), so the caller can be Complete. Before stack arguments were passed, the
+  // call was given the callee's register-only signature, with the seventh argument missing, and
+  // the caller had to stay Partial.
   const std::uint8_t bytes[] = {
       0xe8, 0x0b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1010
       0xc3,                                                        // 0x1005: ret
@@ -6662,7 +6699,22 @@ TEST(Ir, CallerOfAFunctionThatReadsAStackArgumentIsPartial) {
   ASSERT_NE(caller, nullptr);
   auto lifted = donkey::lift_function(image, analysis, *caller);
   ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
-  EXPECT_TRUE(lifted.value().partial);
+  EXPECT_FALSE(lifted.value().partial);
+  const donkey::IrStatement* call = nullptr;
+  for (const donkey::IrBlock& block : lifted.value().blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        call = &statement;
+      }
+    }
+  }
+  ASSERT_NE(call, nullptr);
+  ASSERT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
 }
 
 TEST(Ir, IndirectTailJumpCallsItsOperand) {
@@ -6975,9 +7027,9 @@ TEST(Ir, CallerOfAFunctionThatIndexesFromItsStackPointerIsPartial) {
 
 namespace {
 
-/// Whether the caller at 0x1000 of `bytes` (a call to the function right after it, then ret) lifts
-/// Partial.
-bool caller_is_partial(const std::vector<std::uint8_t>& bytes) {
+/// The lifted caller at 0x1000 of `bytes` (a call to the function right after it, then ret), or an
+/// empty function when there is none.
+donkey::IrFunction lifted_caller(const std::vector<std::uint8_t>& bytes) {
   std::vector<std::byte> data(bytes.size());
   for (std::size_t i = 0; i < bytes.size(); ++i) {
     data[i] = static_cast<std::byte>(bytes[i]);
@@ -6986,17 +7038,35 @@ bool caller_is_partial(const std::vector<std::uint8_t>& bytes) {
   auto analyzed = donkey::analyze(image, data);
   EXPECT_TRUE(analyzed.has_value());
   if (!analyzed) {
-    return false;
+    return {};
   }
   for (const donkey::Function& function : analyzed.value().functions) {
     if (function.address == 0x1000) {
       auto lifted = donkey::lift_function(image, analyzed.value(), function);
       EXPECT_TRUE(lifted.has_value());
-      return lifted && lifted.value().partial;
+      return lifted ? lifted.value() : donkey::IrFunction{};
     }
   }
   ADD_FAILURE() << "no caller at 0x1000";
-  return false;
+  return {};
+}
+
+/// Whether the caller at 0x1000 of `bytes` lifts Partial.
+bool caller_is_partial(const std::vector<std::uint8_t>& bytes) {
+  return lifted_caller(bytes).partial;
+}
+
+/// The first call statement of `function`, or null.
+const donkey::IrStatement* call_of(const donkey::IrFunction& function) {
+  const donkey::IrStatement* call = nullptr;
+  for (const donkey::IrBlock& block : function.blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        call = &statement;
+      }
+    }
+  }
+  return call;
 }
 
 }  // namespace
@@ -7043,6 +7113,81 @@ TEST(Ir, CallerOfAFunctionWhoseLoadOverlapsAStackArgumentIsPartial) {
       0xc3,                          // 0x1005: ret
       0x48, 0x8b, 0x04, 0x24,        // 0x1006: mov rax, [rsp]
       0xc3,                          // 0x100a: ret
+  }));
+}
+
+TEST(Ir, ACalleeWithAGapInItsStackArgumentsStaysUnresolved) {
+  // caller (0x1000): call 0x1006; ret.  callee (0x1006): mov rax, [rsp + 16]; ret. The callee reads
+  // only the second stack slot, so the width of the first one is unknown: the caller cannot be
+  // asked for it, and the call stays unresolved rather than reading a slot the callee never named.
+  EXPECT_TRUE(caller_is_partial({
+      0xe8, 0x01, 0x00, 0x00, 0x00,  // 0x1000: call 0x1006
+      0xc3,                          // 0x1005: ret
+      0x48, 0x8b, 0x44, 0x24, 0x10,  // 0x1006: mov rax, [rsp + 16]
+      0xc3,                          // 0x100b: ret
+  }));
+}
+
+TEST(Ir, AStackArgumentKeepsTheWidthTheCalleeReads) {
+  // caller (0x1000): call 0x1006; ret.  callee (0x1006): mov eax, [rsp + 8]; ret. The callee reads
+  // four bytes of its seventh argument, so the call passes a 4-byte stack slot at [rsp].
+  const donkey::IrFunction caller = lifted_caller({
+      0xe8, 0x01, 0x00, 0x00, 0x00,  // 0x1000: call 0x1006
+      0xc3,                          // 0x1005: ret
+      0x8b, 0x44, 0x24, 0x08,        // 0x1006: mov eax, [rsp + 8]
+      0xc3,                          // 0x100a: ret
+  });
+  EXPECT_FALSE(caller.partial);
+  const donkey::IrStatement* call = nullptr;
+  for (const donkey::IrBlock& block : caller.blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        call = &statement;
+      }
+    }
+  }
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].constant, 0U);
+  EXPECT_EQ(call->call_arguments[0].width, 4U);
+}
+
+TEST(Ir, AStackArgumentThroughTheFramePointerIsPassed) {
+  // caller (0x1000): call 0x1008; ret.
+  // callee (0x1008): push rbp; mov rbp, rsp; mov rax, [rbp + 16]; pop rbp; ret.
+  // After the push, rbp is entry rsp - 8, so [rbp + 16] is the first stack argument.
+  const donkey::IrFunction caller = lifted_caller({
+      0xe8, 0x03, 0x00, 0x00, 0x00,  // 0x1000: call 0x1008
+      0xc3,                          // 0x1005: ret
+      0xcc, 0xcc,                    // padding
+      0x55,                          // 0x1008: push rbp
+      0x48, 0x89, 0xe5,              // 0x1009: mov rbp, rsp
+      0x48, 0x8b, 0x45, 0x10,        // 0x100c: mov rax, [rbp + 16]
+      0x5d,                          // 0x1010: pop rbp
+      0xc3,                          // 0x1011: ret
+  });
+  EXPECT_FALSE(caller.partial);
+  const donkey::IrStatement* call = call_of(caller);
+  ASSERT_NE(call, nullptr);
+  ASSERT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+}
+
+TEST(Ir, ACalleeThatTruncatesAStackAddressStaysUnresolved) {
+  // caller (0x1000): call 0x1006; ret.  callee (0x1006): mov eax, esp; mov rcx, [rax + 8]; ret.
+  // A 4-byte write keeps only the low half of the stack address, so [rax + 8] is not known to be
+  // the stack argument: the caller must not be resolved on it.
+  EXPECT_TRUE(caller_is_partial({
+      0xe8, 0x01, 0x00, 0x00, 0x00,  // 0x1000: call 0x1006
+      0xc3,                          // 0x1005: ret
+      0x89, 0xe0,                    // 0x1006: mov eax, esp
+      0x48, 0x8b, 0x48, 0x08,        // 0x1008: mov rcx, [rax + 8]
+      0xc3,                          // 0x100c: ret
   }));
 }
 
@@ -8270,6 +8415,10 @@ namespace {
 ///   0x0e0 stackcallee: str x0, [sp, #-16]!; ldr x0, [sp], #16; sub x0, x0, x1; ret
 ///   0x100 callclobber, 0x120 callunbal, 0x140 callstack: stp x29, x30, [sp, #-16]!;
 ///                      bl clobber19 / unbalanced / stackcallee; ldp x29, x30, [sp], #16; ret
+///   0x150 stackarg:    ldr x0, [sp]; ret
+///   0x170 callstackarg: stp x29, x30, [sp, #-16]!; mov x29, sp; mov x0, #7;
+///                      str x0, [sp, #-16]!; bl stackarg; add sp, sp, #16;
+///                      ldp x29, x30, [sp], #16; ret
 /// Each function is padded with nop to 32 bytes.
 std::vector<std::byte> aarch64_call_program() {
   return aarch64_bytes(
@@ -8284,7 +8433,14 @@ std::vector<std::byte> aarch64_call_program() {
        0xf81f0fe0, 0xf84107e0, 0xcb010000, 0xd65f03c0, 0xd503201f, 0xd503201f, 0xd503201f,
        0xd503201f, 0xa9bf7bfd, 0x97ffffdf, 0xa8c17bfd, 0xd65f03c0, 0xd503201f, 0xd503201f,
        0xd503201f, 0xd503201f, 0xa9bf7bfd, 0x97ffffdf, 0xa8c17bfd, 0xd65f03c0, 0xd503201f,
-       0xd503201f, 0xd503201f, 0xd503201f, 0xa9bf7bfd, 0x97ffffe7, 0xa8c17bfd, 0xd65f03c0});
+       0xd503201f, 0xd503201f, 0xd503201f, 0xa9bf7bfd, 0x97ffffe7, 0xa8c17bfd, 0xd65f03c0,
+       // 0x150 stackarg: ldr x0, [sp]; ret
+       0xf94003e0, 0xd65f03c0, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+       0xd503201f,
+       // 0x170 callstackarg: stp x29, x30, [sp, #-16]!; mov x29, sp; mov x0, #7;
+       // str x0, [sp, #-16]!; bl stackarg; add sp, sp, #16; ldp x29, x30, [sp], #16; ret
+       0xa9bf7bfd, 0x910003fd, 0xd28000e0, 0xf81f0fe0, 0x97fffff4, 0x910043ff, 0xa8c17bfd,
+       0xd65f03c0});
 }
 
 struct CallProgram {
@@ -8317,9 +8473,9 @@ CallProgram analyse_call_program(Architecture architecture, std::vector<std::byt
 }
 
 CallProgram aarch64_calls() {
-  return analyse_call_program(
-      Architecture::AArch64, aarch64_call_program(),
-      {0x1000, 0x1020, 0x1040, 0x1060, 0x1080, 0x10a0, 0x10c0, 0x10e0, 0x1100, 0x1120, 0x1140});
+  return analyse_call_program(Architecture::AArch64, aarch64_call_program(),
+                              {0x1000, 0x1020, 0x1040, 0x1060, 0x1080, 0x10a0, 0x10c0, 0x10e0,
+                               0x1100, 0x1120, 0x1140, 0x1150, 0x1170});
 }
 
 IrFunction lift_at(const CallProgram& program, std::uint64_t address) {
@@ -8399,6 +8555,23 @@ TEST(Ir, AnAArch64TailCallToACompleteCalleeReturnsItsResult) {
   EXPECT_TRUE(has_note_containing(tail, "a jump to a known function is lifted as a call"));
   // tail(10, 3) = (10 + 2) - 3.
   EXPECT_EQ(run_with_callees(program, tail, {10, 3}), std::optional<std::uint64_t>(9));
+}
+
+TEST(Ir, AnAArch64CallPassesItsStackArguments) {
+  // callstackarg stores 7 in the outgoing argument area and calls stackarg, which reads the ninth
+  // argument at entry sp (AArch64 has no return address on the stack) and returns it (G21-T3).
+  const CallProgram program = aarch64_calls();
+  const IrFunction caller = lift_at(program, 0x1170);
+  EXPECT_FALSE(caller.partial) << (caller.notes.empty() ? "" : caller.notes.back());
+  const IrStatement* call = first_call(caller);
+  ASSERT_NE(call, nullptr);
+  ASSERT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "sp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(run_with_callees(program, caller, {}), std::optional<std::uint64_t>(7));
 }
 
 TEST(Ir, AnAArch64CallClobbersX30) {
@@ -8492,6 +8665,202 @@ TEST(IrEval, AnAArch64NestedCallRunsOnTheCallersStack) {
   ASSERT_NE(call, nullptr);
   EXPECT_TRUE(call->signature_inferred);
   EXPECT_EQ(run_with_callees(program, caller, {50, 8}), std::optional<std::uint64_t>(42));
+}
+
+TEST(Ir, AnOptimisedSysVCallPassesItsStackArguments) {
+  // The shape GCC -O2 emits for `k_many(a..h) + 1` under System V (read from a sysv_abi build of
+  // the corpus source, where Linux's long is 64-bit):
+  //   0x1000 caller: sub rsp, 0x10; mov rax, [rsp+0x20]; mov [rsp+8], rax;
+  //                  mov rax, [rsp+0x18]; mov [rsp], rax; call 0x1025;
+  //                  add rsp, 0x10; add rax, 1; ret
+  //   0x1025 callee: k_many's 64-bit arithmetic, reading [rsp+8] and [rsp+0x10].
+  std::vector<std::uint8_t> bytes = {
+      0x48, 0x83, 0xec, 0x10,        // 0x1000: sub rsp, 0x10
+      0x48, 0x8b, 0x44, 0x24, 0x20,  // 0x1004: mov rax, [rsp+0x20]  (h)
+      0x48, 0x89, 0x44, 0x24, 0x08,  // 0x1009: mov [rsp+8], rax
+      0x48, 0x8b, 0x44, 0x24, 0x18,  // 0x100e: mov rax, [rsp+0x18]  (g)
+      0x48, 0x89, 0x04, 0x24,        // 0x1013: mov [rsp], rax
+      0xe8, 0x09, 0x00, 0x00, 0x00,  // 0x1017: call 0x1025
+      0x48, 0x83, 0xc4, 0x10,        // 0x101c: add rsp, 0x10
+      0x48, 0x83, 0xc0, 0x01,        // 0x1020: add rax, 1
+      0xc3,                          // 0x1023: ret
+      0x48, 0x8b, 0x4c, 0x24, 0x08,  // 0x1025: mov rcx, [rsp+8]
+      0x48, 0x8b, 0x54, 0x24, 0x10,  // 0x102a: mov rdx, [rsp+0x10]
+      0x48, 0x01, 0xd1,              // 0x102f: add rcx, rdx
+      0x48, 0x89, 0xc8,              // 0x1032: mov rax, rcx
+      0xc3,                          // 0x1034: ret
+  };
+  std::vector<std::byte> data(bytes.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    data[i] = static_cast<std::byte>(bytes[i]);
+  }
+  const auto image = synthetic_image(data.size());
+  auto analyzed = donkey::analyze(image, data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* caller = nullptr;
+  const donkey::Function* callee = nullptr;
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address == 0x1000) {
+      caller = &function;
+    } else if (function.address == 0x1025) {
+      callee = &function;
+    }
+  }
+  ASSERT_NE(caller, nullptr);
+  ASSERT_NE(callee, nullptr);
+  auto lifted_caller = donkey::lift_function(image, analyzed.value(), *caller);
+  ASSERT_TRUE(lifted_caller.has_value()) << lifted_caller.diagnostic().message;
+  donkey::LiftOptions callee_options;
+  callee_options.resolve_calls = false;
+  auto lifted_callee = donkey::lift_function(image, analyzed.value(), *callee, callee_options);
+  ASSERT_TRUE(lifted_callee.has_value()) << lifted_callee.diagnostic().message;
+  const std::function<const donkey::IrFunction*(std::uint64_t)> resolve =
+      [&](std::uint64_t address) -> const donkey::IrFunction* {
+    return address == 0x1025 ? &lifted_callee.value() : nullptr;
+  };
+  donkey::IrEvalMemory memory;
+  donkey::IrEvalOptions options;
+  options.callees = &resolve;
+  const std::vector<std::uint64_t> arguments{1, 2, 3, 4, 5, 6, 7, 8};
+  auto result = donkey::evaluate_ir(lifted_caller.value(), arguments, memory, options);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 16U);  // g + h + 1 = 7 + 8 + 1
+}
+
+TEST(Ir, APushOfStackRelativeMemoryReadsItBeforeThePush) {
+  // GCC 13.3 at -O2/-O3 passes two stack arguments with a push of stack-relative memory:
+  //   0x1000 caller: pushq 16(%rsp); pushq 16(%rsp); call 0x1020;
+  //                  popq %rdx; popq %rcx; addq $1, %rax; ret
+  //   0x1020 callee: mov rax, [rsp+8]; add rax, [rsp+0x10]; ret
+  // Each push reads its source with the stack pointer of before the push (h, then g); the callee
+  // reads both arguments back. Read after the decrement instead, the first push stored g and the
+  // second stored the return address, and the callee returned the return address as its seventh
+  // argument (the corpus's c_call_stack at -O2/-O3).
+  std::vector<std::uint8_t> bytes(0x30, 0xcc);
+  const std::uint8_t caller_bytes[] = {
+      0xff, 0x74, 0x24, 0x10,        // 0x1000: push qword [rsp+0x10]
+      0xff, 0x74, 0x24, 0x10,        // 0x1004: push qword [rsp+0x10]
+      0xe8, 0x13, 0x00, 0x00, 0x00,  // 0x1008: call 0x1020
+      0x5a,                          // 0x100d: pop rdx
+      0x59,                          // 0x100e: pop rcx
+      0x48, 0x83, 0xc0, 0x01,        // 0x100f: add rax, 1
+      0xc3,                          // 0x1013: ret
+  };
+  const std::uint8_t callee_bytes[] = {
+      0x48, 0x8b, 0x44, 0x24, 0x08,  // 0x1020: mov rax, [rsp+8]
+      0x48, 0x03, 0x44, 0x24, 0x10,  // 0x1025: add rax, [rsp+0x10]
+      0xc3,                          // 0x102a: ret
+  };
+  for (std::size_t i = 0; i < sizeof(caller_bytes); ++i) {
+    bytes[i] = caller_bytes[i];
+  }
+  for (std::size_t i = 0; i < sizeof(callee_bytes); ++i) {
+    bytes[0x20 + i] = callee_bytes[i];
+  }
+  std::vector<std::byte> data(bytes.size());
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    data[i] = static_cast<std::byte>(bytes[i]);
+  }
+  const auto image = synthetic_image(data.size());
+  auto analyzed = donkey::analyze(image, data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* caller = nullptr;
+  const donkey::Function* callee = nullptr;
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address == 0x1000) {
+      caller = &function;
+    } else if (function.address == 0x1020) {
+      callee = &function;
+    }
+  }
+  ASSERT_NE(caller, nullptr);
+  ASSERT_NE(callee, nullptr);
+  auto lifted_caller = donkey::lift_function(image, analyzed.value(), *caller);
+  ASSERT_TRUE(lifted_caller.has_value()) << lifted_caller.diagnostic().message;
+  donkey::LiftOptions callee_options;
+  callee_options.resolve_calls = false;
+  auto lifted_callee = donkey::lift_function(image, analyzed.value(), *callee, callee_options);
+  ASSERT_TRUE(lifted_callee.has_value()) << lifted_callee.diagnostic().message;
+  const std::function<const donkey::IrFunction*(std::uint64_t)> resolve =
+      [&](std::uint64_t address) -> const donkey::IrFunction* {
+    return address == 0x1020 ? &lifted_callee.value() : nullptr;
+  };
+  donkey::IrEvalMemory memory;
+  donkey::IrEvalOptions options;
+  options.callees = &resolve;
+  const std::vector<std::uint64_t> arguments{1, 2, 3, 4, 5, 6, 7, 8};  // g = 7, h = 8 on the stack
+  auto result = donkey::evaluate_ir(lifted_caller.value(), arguments, memory, options);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 16U);  // g + h + 1
+}
+
+TEST(Ir, AnX86CallPassesItsStackArgumentToTheCallee) {
+  //   0x1000: push 7; call 0x1010; add rsp, 8; ret
+  //   0x1010: mov rax, [rsp+8]; ret
+  // The callee reads its seventh argument at entry rsp + 8; the caller's stack slot for it is at
+  // [rsp] (the call pushes the return address below it), and the interpreter runs the callee on
+  // the caller's stack (G21-T3).
+  std::vector<std::byte> x86(0x20, std::byte{0xcc});
+  const std::uint8_t caller_bytes[] = {
+      0x6a, 0x07,                    // 0x1000: push 7
+      0xe8, 0x09, 0x00, 0x00, 0x00,  // 0x1002: call 0x1010
+      0x48, 0x83, 0xc4, 0x08,        // 0x1007: add rsp, 8
+      0xc3,                          // 0x100b: ret
+  };
+  const std::uint8_t callee_bytes[] = {
+      0x48, 0x8b, 0x44, 0x24, 0x08,  // 0x1010: mov rax, [rsp+8]
+      0xc3,                          // 0x1015: ret
+  };
+  for (std::size_t i = 0; i < sizeof(caller_bytes); ++i) {
+    x86[i] = static_cast<std::byte>(caller_bytes[i]);
+  }
+  for (std::size_t i = 0; i < sizeof(callee_bytes); ++i) {
+    x86[0x10 + i] = static_cast<std::byte>(callee_bytes[i]);
+  }
+  const CallProgram program = analyse_call_program(Architecture::X86_64, x86, {0x1000, 0x1010});
+  const IrFunction caller = lift_at(program, 0x1000);
+  EXPECT_FALSE(caller.partial) << (caller.notes.empty() ? "" : caller.notes.back());
+  const IrStatement* call = first_call(caller);
+  ASSERT_NE(call, nullptr);
+  ASSERT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(run_with_callees(program, caller, {}), std::optional<std::uint64_t>(7));
+}
+
+TEST(Ir, AnX86TailCallPassesItsStackArgumentToTheCallee) {
+  //   0x1000: mov qword ptr [rsp+8], 7; jmp 0x1010
+  //   0x1010: mov rax, [rsp+8]; ret
+  // A tail jump pushes no return address: the callee's entry stack pointer is the caller's, so its
+  // seventh argument is at [rsp + 8], not [rsp].
+  std::vector<std::byte> x86(0x20, std::byte{0xcc});
+  const std::uint8_t caller_bytes[] = {
+      0x48, 0xc7, 0x44, 0x24, 0x08, 0x07, 0x00, 0x00, 0x00,  // 0x1000: mov [rsp+8], 7
+      0xe9, 0x02, 0x00, 0x00, 0x00,                          // 0x1009: jmp 0x1010
+  };
+  const std::uint8_t callee_bytes[] = {
+      0x48, 0x8b, 0x44, 0x24, 0x08,  // 0x1010: mov rax, [rsp+8]
+      0xc3,                          // 0x1015: ret
+  };
+  for (std::size_t i = 0; i < sizeof(caller_bytes); ++i) {
+    x86[i] = static_cast<std::byte>(caller_bytes[i]);
+  }
+  for (std::size_t i = 0; i < sizeof(callee_bytes); ++i) {
+    x86[0x10 + i] = static_cast<std::byte>(callee_bytes[i]);
+  }
+  const CallProgram program = analyse_call_program(Architecture::X86_64, x86, {0x1000, 0x1010});
+  const IrFunction caller = lift_at(program, 0x1000);
+  EXPECT_FALSE(caller.partial) << (caller.notes.empty() ? "" : caller.notes.back());
+  const IrStatement* call = first_call(caller);
+  ASSERT_NE(call, nullptr);
+  ASSERT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].constant, 8U);
+  EXPECT_EQ(run_with_callees(program, caller, {}), std::optional<std::uint64_t>(7));
 }
 
 TEST(Ir, ACalleeThatComputesWithACallersRegisterStaysUnresolved) {

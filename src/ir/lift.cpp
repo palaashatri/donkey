@@ -42,10 +42,18 @@ const std::set<std::string>& aapcs64_caller_saved() {
 struct CallSummaryCache::Impl {
   /// What a call to a resolved callee needs and what it changes (G21-T2).
   struct Summary {
+    /// A stack-passed integer argument (G21-T3): `offset` bytes above the callee's entry stack
+    /// pointer (8 for the first on x86-64, whose return address takes the first word; 0 on
+    /// AArch64), `width` bytes wide.
+    struct StackParameter {
+      std::int64_t offset = 0;
+      std::uint8_t width = 8;
+    };
     std::vector<IrParameter> parameters;  // the callee's System V integer arguments, in order
-    std::uint8_t return_width = 0;        // the integer result's width; 0 for none
-    std::vector<std::string> writes;      // every register family the callee's code may write
-    std::size_t height = 1;               // 1 + the tallest callee below it; 1 for a leaf
+    std::vector<StackParameter> stack_parameters;  // after them, in order
+    std::uint8_t return_width = 0;                 // the integer result's width; 0 for none
+    std::vector<std::string> writes;  // every register family the callee's code may write
+    std::size_t height = 1;           // 1 + the tallest callee below it; 1 for a leaf
   };
   /// The verdict of a summary for the budget it is asked with. Positive: a summary of height at
   /// most the budget exists (the one stored). Negative: none exists at any budget. Cut: none of
@@ -87,28 +95,36 @@ std::string hex_address(std::uint64_t value) {
   return std::string(buffer);
 }
 
-// Whether a callee's code may read an argument passed on the stack (the seventh and later integer
-// arguments, at entry rsp + 8 and up on x86-64; the ninth and later, at entry sp and up on
-// AArch64, which puts no return address on the stack). `stack_pointer` is the stack pointer's
-// family and `first_argument` the offset of the first stack argument from its entry value. The
-// check runs a dataflow over the callee's IR (the lift without passes): every register is tracked
-// as an offset from the entry rsp when it holds a stack address, and an access, a lea or a stack
-// address passed to a call at offset 8 or more is taken as an incoming argument. Whatever cannot be
-// followed (a stack address of unknown offset, or a stack address stored into a register the
-// tracking does not model) is taken as an incoming argument too, so the caller is never resolved on
-// a guess. Returns true when the callee may read one.
-bool reads_incoming_stack_argument(const IrFunction& function, const std::string& stack_pointer,
-                                   std::int64_t first_argument) {
+// A callee's incoming stack arguments (G21-T3): the seventh and later integer arguments, at entry
+// rsp + 8 and up on x86-64; the ninth and later, at entry sp and up on AArch64, which puts no
+// return address on the stack. `stack_pointer` is the stack pointer's family and `first_argument`
+// the offset of the first stack argument from its entry value. The check runs a dataflow over the
+// callee's IR (the lift without passes): every register is tracked as an offset from the entry
+// stack pointer when it holds a stack address, and each read through one is mapped to an offset
+// from the entry stack pointer. Returns one parameter per 8-byte slot from the first argument up
+// to the highest slot read (a slot in between that is not read refuses: its width is unknown),
+// each as wide as the bytes read in it. Returns nullopt when a stack address cannot be followed
+// (an indexed access, a stack address stored or passed to a call, an unknown offset) or a read
+// straddles slots: such a callee stays unresolved, never resolved on a guess.
+using StackParameter = CallSummaryCache::Impl::Summary::StackParameter;
+std::optional<std::vector<StackParameter>> incoming_stack_parameters(
+    const IrFunction& function, const std::string& stack_pointer, std::int64_t first_argument) {
   // A register family's value: absent (not a stack address), a known offset from the entry rsp, or
   // nullopt (a stack address of unknown offset).
   using StackValues = std::map<std::string, std::optional<std::int64_t>>;
   const std::size_t count = function.blocks.size();
   if (count == 0) {
-    return false;
+    return std::vector<StackParameter>{};
   }
   std::vector<std::optional<StackValues>> entry(count);
   entry[0] = StackValues{{stack_pointer, 0}};
   bool refused = false;
+  /// One read through a stack address at or above the first argument.
+  struct Read {
+    std::int64_t offset = 0;
+    std::int64_t size = 0;
+  };
+  std::vector<Read> reads;
 
   auto join = [](const StackValues& a, const StackValues& b) {
     StackValues out;
@@ -129,9 +145,11 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
   };
   auto same = [](const StackValues& a, const StackValues& b) { return a == b; };
 
-  // `access` is false for a lea, which only computes the address; an access covers the operand's
-  // bytes, so it reaches an argument when any of them is at entry rsp + 8 or above.
-  auto check_memory = [&](const IrOperand& operand, const StackValues& values, bool access) {
+  // `access` is false for a lea, which only computes the address; `reads_value` says whether the
+  // operand's bytes are read (a store's address operand writes them instead). An access covers
+  // the operand's bytes, so it reaches an argument when any of them is at entry rsp + 8 or above.
+  auto check_memory = [&](const IrOperand& operand, const StackValues& values, bool access,
+                          bool reads_value) {
     if (operand.kind != IrOperandKind::Memory) {
       return;
     }
@@ -162,17 +180,25 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
     const auto displacement = static_cast<std::int64_t>(operand.constant);
     const std::int64_t first = *found->second + displacement;
     const std::int64_t size = access ? (operand.width == 0 ? 8 : operand.width) : 1;
-    if (first + size > first_argument) {
-      refused = true;  // an incoming stack argument (entry rsp + 8, or entry sp, and up)
+    if (first + size <= first_argument) {
+      return;  // below the arguments: the return address and the callee's own saves
+    }
+    if (!access || first < first_argument) {
+      refused = true;  // a lea of an argument's address, or an access that starts below it
+      return;
+    }
+    if (reads_value) {
+      reads.push_back(Read{first, size});
     }
   };
 
   auto transfer = [&](const IrStatement& statement, StackValues& values) {
     const bool lea = statement.op == IrOp::Lea;
-    check_memory(statement.dest, values, true);
-    check_memory(statement.a, values, !lea);
-    check_memory(statement.b, values, true);
-    check_memory(statement.c, values, true);
+    const bool store = statement.op == IrOp::Store;  // `a` is the address written, not read
+    check_memory(statement.dest, values, true, true);
+    check_memory(statement.a, values, !lea, !store);
+    check_memory(statement.b, values, true, true);
+    check_memory(statement.c, values, true, true);
     auto tracked = [&](const IrOperand& operand) {
       return operand.kind == IrOperandKind::Register &&
              values.count(internal::register_family(operand.reg)) != 0;
@@ -181,6 +207,8 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
       for (const IrOperand& argument : statement.call_arguments) {
         if (tracked(argument)) {
           refused = true;  // a stack address escapes into the callee
+        } else if (argument.kind == IrOperandKind::Memory) {
+          check_memory(argument, values, true, true);  // the argument is read there
         }
       }
     }
@@ -258,6 +286,12 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
         }
       }
     }
+    if (result.has_value() && statement.dest.width != 0 && statement.dest.width < 8) {
+      // A write narrower than the pointer keeps only the low bits of a stack address (a 4-byte
+      // write zero-extends), so the register no longer holds the address it seems to: refuse.
+      refused = true;
+      return;
+    }
     if (result.has_value()) {
       values[dest] = *result;
     } else {
@@ -276,7 +310,7 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
     for (const IrStatement& statement : function.blocks[block].statements) {
       transfer(statement, values);
       if (refused) {
-        return true;
+        return std::nullopt;
       }
     }
     const IrStatement& terminator = function.blocks[block].statements.back();
@@ -287,11 +321,11 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
       successors.push_back(terminator.b.block);
       successors.push_back(block + 1);
     } else if (terminator.op == IrOp::Switch) {
-      return true;  // not followed through a jump table
+      return std::nullopt;  // not followed through a jump table
     }
     for (const std::size_t successor : successors) {
       if (successor >= count) {
-        return true;
+        return std::nullopt;
       }
       if (!entry[successor].has_value()) {
         entry[successor] = values;
@@ -305,7 +339,40 @@ bool reads_incoming_stack_argument(const IrFunction& function, const std::string
       }
     }
   }
-  return refused;
+  if (refused) {
+    return std::nullopt;
+  }
+  // One parameter per 8-byte slot: each read fits in one slot, and every slot from the first
+  // argument up to the highest one read is there.
+  std::map<std::int64_t, std::pair<std::int64_t, std::int64_t>> slots;
+  for (const Read& read : reads) {
+    if (read.size <= 0 || read.size > 8) {
+      return std::nullopt;
+    }
+    const std::int64_t slot = (read.offset - first_argument) / 8;
+    const std::int64_t start = first_argument + slot * 8;
+    if (read.offset + read.size > start + 8) {
+      return std::nullopt;  // it reads two slots: a wider argument, or a misaligned one
+    }
+    auto [found, inserted] =
+        slots.emplace(slot, std::make_pair(read.offset, read.offset + read.size));
+    if (!inserted) {
+      found->second.first = std::min(found->second.first, read.offset);
+      found->second.second = std::max(found->second.second, read.offset + read.size);
+    }
+  }
+  std::vector<StackParameter> parameters;
+  const std::int64_t highest = slots.empty() ? -1 : slots.rbegin()->first;
+  for (std::int64_t slot = 0; slot <= highest; ++slot) {
+    const auto found = slots.find(slot);
+    if (found == slots.end()) {
+      return std::nullopt;  // a gap: the slot in between is not read, so its width is unknown
+    }
+    parameters.push_back(
+        StackParameter{found->second.first,
+                       static_cast<std::uint8_t>(found->second.second - found->second.first)});
+  }
+  return parameters;
 }
 
 using namespace donkey;
@@ -826,9 +893,11 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
   if (!raw || raw.value().partial) {
     return negative;
   }
-  // A callee that reads a stack-passed argument has more parameters than the registers show.
-  if (aarch64 ? reads_incoming_stack_argument(raw.value(), "sp", 0)
-              : reads_incoming_stack_argument(raw.value(), "rsp", 8)) {
+  // A callee that reads a stack-passed argument has more parameters than the registers show, and
+  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read.
+  auto stack_parameters = aarch64 ? incoming_stack_parameters(raw.value(), "sp", 0)
+                                  : incoming_stack_parameters(raw.value(), "rsp", 8);
+  if (!stack_parameters.has_value()) {
     return negative;
   }
   // A caller keeps its callee-saved registers and its stack pointer across the call, and the call
@@ -841,6 +910,7 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
   result.kind = Verdict::Positive;
   KnownCallee& summary = result.summary;
   summary.parameters = lifted.value().parameters;
+  summary.stack_parameters = std::move(*stack_parameters);
   summary.return_width = lifted.value().return_width;
   std::size_t tallest = 0;
   for (const IrBlock& block : raw.value().blocks) {
@@ -974,13 +1044,22 @@ std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const Analy
 }
 
 /// Gives a call statement the callee's signature: the arguments are the caller's registers at the
-/// call, in the callee's ABI order, and the result is the whole of `result_register` (rax, or x0).
-/// Reads after the call are checked by check_call_clobbers, not assumed here.
+/// call, in the callee's ABI order, then its stack arguments as the caller's stack slots (G21-T3),
+/// and the result is the whole of `result_register` (rax, or x0). Reads after the call are checked
+/// by check_call_clobbers, not assumed here.
 void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
-                        const char* result_register) {
+                        const char* result_register, const char* stack_pointer,
+                        std::uint8_t return_address_size) {
   for (const IrParameter& parameter : callee.parameters) {
     statement.call_arguments.push_back(IrOperand::register_ref(
         parameter.abi_register, parameter.width == 0 ? 8 : parameter.width));
+  }
+  for (const KnownCallee::StackParameter& parameter : callee.stack_parameters) {
+    // The callee's argument at entry sp + k is the caller's at its own sp + k, less the return
+    // address x86 pushes (AArch64 pushes none).
+    statement.call_arguments.push_back(IrOperand::memory_reference(
+        stack_pointer, std::string(), 1,
+        parameter.offset - static_cast<std::int64_t>(return_address_size), parameter.width));
   }
   if (callee.return_width > 0) {
     // After the call, the caller's result register is the callee's: all 64 bits, whatever width
@@ -2472,6 +2551,24 @@ struct Lifter {
       unsupported(block, instruction);
       return;
     }
+    // The source is read before the push changes the stack pointer. A memory source addressed
+    // through it would be read at the decremented value if it were stored after the decrement:
+    // read it into a temporary first, in the state the instruction reads it in.
+    IrOperand stored = source;
+    const std::string stack_family = internal::register_family(stack_pointer);
+    if (source.kind == IrOperandKind::Memory &&
+        ((!source.reg.empty() && internal::register_family(source.reg) == stack_family) ||
+         (!source.index.empty() && internal::register_family(source.index) == stack_family))) {
+      const std::uint32_t id = temporary_id();
+      IrStatement read;
+      read.op = IrOp::Assign;
+      read.dest = temp_operand(id, pointer_width);
+      read.a = source;
+      read.width = pointer_width;
+      read.source_address = instruction.address;
+      push(block, std::move(read));
+      stored = temp_operand(id, pointer_width);
+    }
     IrStatement decrement;
     decrement.op = IrOp::Sub;
     decrement.dest = IrOperand::register_ref(stack_pointer, pointer_width);
@@ -2488,7 +2585,7 @@ struct Lifter {
     IrStatement store;
     store.op = IrOp::Store;
     store.a = slot;
-    store.b = source;
+    store.b = stored;
     store.width = pointer_width;
     store.source_address = instruction.address;
     push(block, std::move(store));
@@ -2565,8 +2662,9 @@ struct Lifter {
     return known_callee_of(image, analysis, options, instruction);
   }
 
-  static void resolve_call_statement(IrStatement& statement, const KnownCallee& callee) {
-    apply_known_callee(statement, callee, "rax");
+  void resolve_call_statement(IrStatement& statement, const KnownCallee& callee,
+                              std::uint8_t return_address_size) const {
+    apply_known_callee(statement, callee, return_register, stack_pointer, return_address_size);
   }
 
   /// The model of the C function a call target runs (G21-T7); see internal::modelled_libc_call.
@@ -2752,7 +2850,7 @@ struct Lifter {
       return;
     }
     if (const auto callee = known_callee(instruction)) {
-      resolve_call_statement(statement, *callee);
+      resolve_call_statement(statement, *callee, pointer_width);
       push(block, std::move(statement));
       return;
     }
@@ -3870,8 +3968,9 @@ bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis
   if (!callee) {
     return false;
   }
-  apply_known_callee(statement, *callee,
-                     image.architecture == Architecture::AArch64 ? "x0" : "rax");
+  apply_known_callee(statement, *callee, image.architecture == Architecture::AArch64 ? "x0" : "rax",
+                     image.architecture == Architecture::AArch64 ? "sp" : "rsp",
+                     image.architecture == Architecture::AArch64 ? 0 : 8);
   return true;
 }
 
@@ -4178,8 +4277,10 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
             lifter.push(out_block, std::move(call));
           } else if (const auto callee = lifter.known_callee(instruction)) {
             // A tail call to a function of the image with a known signature: the callee runs with
-            // the caller's argument registers, and its result is what this function returns.
-            Lifter::resolve_call_statement(call, *callee);
+            // the caller's argument registers, and its result is what this function returns. A
+            // jump pushes no return address, so the callee's entry stack pointer is this
+            // function's (0), and its stack arguments are at [rsp + offset] (G21-T3).
+            lifter.resolve_call_statement(call, *callee, 0);
             lifter.push(out_block, std::move(call));
             lifter.out.notes.push_back(
                 "a jump to a known function is lifted as a call with its inferred arguments and "
@@ -4412,7 +4513,8 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         // A conditional tail call of a bound no-return import with a fixed prototype (G21-T5).
         internal::apply_no_return_prototype(image, call, *prototype);
       } else if (const auto callee = lifter.known_callee(instruction)) {
-        Lifter::resolve_call_statement(call, *callee);
+        // A conditional tail call: the branch pushes no return address either (G21-T3).
+        lifter.resolve_call_statement(call, *callee, 0);
         const std::string note =
             "a conditional jump to a known function is lifted as a branch to a call with its "
             "inferred arguments and result, followed by a return";
