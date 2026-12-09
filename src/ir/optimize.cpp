@@ -1,6 +1,7 @@
 #include "optimize.h"
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -502,18 +503,22 @@ void forward_compare_loads(IrFunction& function) {
 
 namespace {
 
-/// A frame slot whose value is the register `source`: stored from it, and neither the slot nor
-/// the register has been written since.
-struct SlotValue {
-  IrOperand slot;
-  std::string source;
-};
-
 /// Whether two memory operands name the same slot exactly.
 bool same_slot(const IrOperand& a, const IrOperand& b) {
   return a.kind == b.kind && a.reg == b.reg && a.index == b.index && a.scale == b.scale &&
          a.constant == b.constant && a.width == b.width;
 }
+
+/// A frame slot whose value is the register `source`: stored from it, and neither the slot nor
+/// the register has been written since.
+struct SlotValue {
+  IrOperand slot;
+  std::string source;
+
+  bool operator==(const SlotValue& other) const {
+    return source == other.source && same_slot(slot, other.slot);
+  }
+};
 
 /// Whether a write to `written` may change any byte of `slot`. The write is known not to
 /// overlap only when both name the same base with no index, and their byte ranges are apart.
@@ -528,6 +533,74 @@ bool may_overlap(const IrOperand& written, const IrOperand& slot) {
          start_slot < start_written + static_cast<std::int64_t>(written.width);
 }
 
+/// The slot values after one statement, given those before it. When `rewrite` is set, a load
+/// of a slot that still holds a register becomes a copy of that register.
+std::vector<SlotValue> transfer_slots(IrStatement& statement, std::vector<SlotValue> known,
+                                      bool rewrite) {
+  if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
+    return {};  // the callee or the unknown statement may write any slot or register
+  }
+  if (rewrite && (statement.op == IrOp::Assign || statement.op == IrOp::Load) &&
+      statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
+      !is_temporary(statement.dest.reg) && statement.a.kind == IrOperandKind::Memory &&
+      statement.dest.width == 8 && statement.a.width == 8 && statement.width == 8) {
+    for (const SlotValue& value : known) {
+      if (same_slot(value.slot, statement.a)) {
+        if (family(value.source) != family(statement.dest.reg)) {
+          statement.op = IrOp::Assign;
+          statement.a = IrOperand::register_ref(value.source, 8);
+        }
+        break;
+      }
+    }
+  }
+  if (statement.op == IrOp::Store || statement.dest.kind == IrOperandKind::Memory) {
+    const IrOperand& written = statement.op == IrOp::Store ? statement.a : statement.dest;
+    known.erase(std::remove_if(known.begin(), known.end(),
+                               [&written](const SlotValue& value) {
+                                 return may_overlap(written, value.slot);
+                               }),
+                known.end());
+  }
+  if (writes_destination(statement.op) && statement.dest.kind == IrOperandKind::Register &&
+      !statement.dest.reg.empty()) {
+    const std::string written = family(statement.dest.reg);
+    known.erase(
+        std::remove_if(known.begin(), known.end(),
+                       [&written](const SlotValue& value) {
+                         return value.source == written || family(value.slot.reg) == written ||
+                                (!value.slot.index.empty() && family(value.slot.index) == written);
+                       }),
+        known.end());
+  }
+  if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory &&
+      statement.a.width == 8 && statement.b.kind == IrOperandKind::Register &&
+      statement.b.width == 8 && !statement.b.reg.empty() && !is_temporary(statement.b.reg)) {
+    known.push_back(SlotValue{statement.a, family(statement.b.reg)});
+  }
+  return known;
+}
+
+/// The values held at a join: only those both sides agree on. No value means every value may
+/// hold (top), so it constrains nothing.
+std::optional<std::vector<SlotValue>> meet_values(const std::optional<std::vector<SlotValue>>& a,
+                                                  const std::optional<std::vector<SlotValue>>& b) {
+  if (!a) {
+    return b;
+  }
+  if (!b) {
+    return a;
+  }
+  std::vector<SlotValue> out;
+  for (const SlotValue& value : *a) {
+    if (std::find_if(b->begin(), b->end(),
+                     [&value](const SlotValue& other) { return value == other; }) != b->end()) {
+      out.push_back(value);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 void forward_slot_copies(IrFunction& function) {
@@ -535,51 +608,77 @@ void forward_slot_copies(IrFunction& function) {
   // register it was stored from. The load becomes a register copy, which copy propagation then
   // carries into the accesses that follow, so an access through a spilled parameter reads that
   // parameter. Only an 8-byte store and an 8-byte load are forwarded.
-  for (IrBlock& block : function.blocks) {
-    std::vector<SlotValue> known;
-    for (IrStatement& statement : block.statements) {
-      if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
-        known.clear();  // the callee or the unknown statement may write any slot or register
-        continue;
+  //
+  // The store and the load may be in different blocks: the facts at a block's entry are the
+  // intersection of those at its predecessors' exits, so a value is forwarded across a block
+  // boundary only when every path to the load has the same slot value. A block not reached
+  // from the entry has no facts.
+  const std::size_t count = function.blocks.size();
+  if (count == 0) {
+    return;
+  }
+  std::vector<std::vector<std::size_t>> successors(count);
+  std::vector<std::vector<std::size_t>> predecessors(count);
+  for (std::size_t b = 0; b < count; ++b) {
+    successors[b] = successors_of(function, b);
+    for (const std::size_t next : successors[b]) {
+      predecessors[next].push_back(b);
+    }
+  }
+
+  using Values = std::optional<std::vector<SlotValue>>;  // no value: top
+  std::vector<Values> in(count);
+  std::vector<Values> out(count);
+  in[0] = std::vector<SlotValue>{};
+
+  std::vector<std::size_t> worklist = {0};
+  std::vector<bool> queued(count, false);
+  std::vector<bool> seen(count, false);
+  queued[0] = true;
+  while (!worklist.empty()) {
+    const std::size_t block = worklist.back();
+    worklist.pop_back();
+    queued[block] = false;
+    Values next;
+    if (block == 0) {
+      next = in[0];  // the entry's own values always hold
+    }
+    for (const std::size_t previous : predecessors[block]) {
+      next = meet_values(next, out[previous]);
+    }
+    const bool entered = seen[block];
+    seen[block] = true;
+    if (entered && next == in[block]) {
+      continue;
+    }
+    in[block] = next;
+    Values next_out;
+    if (next) {
+      std::vector<SlotValue> values = *next;
+      for (IrStatement& statement : function.blocks[block].statements) {
+        values = transfer_slots(statement, std::move(values), false);
       }
-      if ((statement.op == IrOp::Assign || statement.op == IrOp::Load) &&
-          statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
-          !is_temporary(statement.dest.reg) && statement.a.kind == IrOperandKind::Memory &&
-          statement.dest.width == 8 && statement.a.width == 8 && statement.width == 8) {
-        for (const SlotValue& value : known) {
-          if (same_slot(value.slot, statement.a)) {
-            if (family(value.source) != family(statement.dest.reg)) {
-              statement.op = IrOp::Assign;
-              statement.a = IrOperand::register_ref(value.source, 8);
-            }
-            break;
-          }
-        }
+      next_out = std::move(values);
+    }
+    if (entered && next_out == out[block]) {
+      continue;
+    }
+    out[block] = std::move(next_out);
+    for (const std::size_t successor : successors[block]) {
+      if (!queued[successor]) {
+        queued[successor] = true;
+        worklist.push_back(successor);
       }
-      if (statement.op == IrOp::Store || statement.dest.kind == IrOperandKind::Memory) {
-        const IrOperand& written = statement.op == IrOp::Store ? statement.a : statement.dest;
-        known.erase(std::remove_if(known.begin(), known.end(),
-                                   [&written](const SlotValue& value) {
-                                     return may_overlap(written, value.slot);
-                                   }),
-                    known.end());
-      }
-      if (writes_destination(statement.op) && statement.dest.kind == IrOperandKind::Register &&
-          !statement.dest.reg.empty()) {
-        const std::string written = family(statement.dest.reg);
-        known.erase(std::remove_if(
-                        known.begin(), known.end(),
-                        [&written](const SlotValue& value) {
-                          return value.source == written || family(value.slot.reg) == written ||
-                                 (!value.slot.index.empty() && family(value.slot.index) == written);
-                        }),
-                    known.end());
-      }
-      if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory &&
-          statement.a.width == 8 && statement.b.kind == IrOperandKind::Register &&
-          statement.b.width == 8 && !statement.b.reg.empty() && !is_temporary(statement.b.reg)) {
-        known.push_back(SlotValue{statement.a, family(statement.b.reg)});
-      }
+    }
+  }
+
+  for (std::size_t block = 0; block < count; ++block) {
+    if (!in[block]) {
+      continue;
+    }
+    std::vector<SlotValue> values = *in[block];
+    for (IrStatement& statement : function.blocks[block].statements) {
+      values = transfer_slots(statement, std::move(values), true);
     }
   }
 }

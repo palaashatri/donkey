@@ -31,6 +31,7 @@
 #include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
 #include "donkey/ir/lift.h"
+#include "donkey/ir/prototype.h"
 #include "ir_internal.h"
 #include "lift_internal.h"
 #include "registers.h"
@@ -2988,6 +2989,155 @@ TEST(Ir, ASlotThatIsStoredAgainIsNotForwardedFromTheFirstStore) {
   }
   ASSERT_EQ(function.pointer_structs.size(), 1U);
   EXPECT_EQ(function.pointer_structs.front().base_register, "rsi");
+}
+
+TEST(Ir, ASlotReloadedInAnotherBlockIsForwarded) {
+  // mov [rbp - 8], rdi; test esi, esi; je L; mov rax, [rbp - 8]; mov eax, [rax + 4]; ret;
+  // L: mov rdx, [rbp - 8]; mov ecx, [rdx + 8]; mov eax, ecx; ret. The store is in the entry
+  // block and both reloads are in successors, which every path reaches through the store, so
+  // both accesses are accesses through the parameter.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64(
+      {0x48, 0x89, 0x7d, 0xf8, 0x85, 0xf6, 0x74, 0x08, 0x48, 0x8b, 0x45, 0xf8, 0x8b,
+       0x40, 0x04, 0xc3, 0x48, 0x8b, 0x55, 0xf8, 0x8b, 0x4a, 0x08, 0x89, 0xc8, 0xc3},
+      function));
+  ASSERT_EQ(function.pointer_structs.size(), 1U);
+  EXPECT_EQ(function.pointer_structs.front().base_register, "rdi");
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("a0->f_4"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("a0->f_8"), std::string::npos) << text.value();
+}
+
+TEST(Ir, ASlotStoredOnOnePathOnlyIsNotForwardedAtTheJoin) {
+  // test esi, esi; je L; mov [rbp - 8], rdi; L: mov rax, [rbp - 8]; mov eax, [rax + 4]; ret.
+  // One path never stores rdi, so the reload at the join is not provably rdi and is not
+  // forwarded: no access goes through the parameter.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64({0x85, 0xf6, 0x74, 0x04, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x8b, 0x45,
+                               0xf8, 0x8b, 0x40, 0x04, 0xc3},
+                              function));
+  EXPECT_TRUE(function.pointer_structs.empty())
+      << "the slot value was forwarded although one path does not store it";
+}
+
+/// A prototype for `int node_value(struct node *p, ...)`, with
+/// `struct node { struct node *next; int value; }`; the parameters after the first keep
+/// the widths and classes the function inferred.
+donkey::IrPrototype node_prototype(const donkey::IrFunction& function) {
+  auto node = std::make_shared<donkey::IrTypeLayout>();
+  node->name = "node";
+  node->fields.push_back(donkey::IrTypeField{"next", 0, 8, node});
+  node->fields.push_back(donkey::IrTypeField{"value", 8, 4, nullptr});
+  donkey::IrPrototype prototype;
+  prototype.name = "node_value";
+  prototype.return_width = function.return_width;
+  prototype.return_floating_point = function.return_floating_point;
+  for (const donkey::IrParameter& parameter : function.parameters) {
+    prototype.parameters.push_back(donkey::IrPrototypeParameter{
+        parameter.name, parameter.width, parameter.floating_point, std::nullopt});
+  }
+  if (!prototype.parameters.empty()) {
+    prototype.parameters[0] = donkey::IrPrototypeParameter{"p", 8, false, *node};
+  }
+  return prototype;
+}
+
+/// Runs a one-argument function on the two-node list at 0x10000: its next is 0x20000, and the
+/// node there has value 42 at offset 8.
+donkey::Result<donkey::IrEvalResult> evaluate_node_list(const donkey::IrFunction& function) {
+  donkey::IrEvalMemory memory;
+  std::vector<std::uint8_t> head(16, 0);
+  std::vector<std::uint8_t> tail(16, 0);
+  constexpr std::uint64_t kSecond = 0x20000;
+  constexpr std::uint64_t kValue = 42;
+  for (std::size_t i = 0; i < 8; ++i) {
+    head[i] = static_cast<std::uint8_t>(kSecond >> (8 * i));
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    tail[8 + i] = static_cast<std::uint8_t>(kValue >> (8 * i));
+  }
+  EXPECT_TRUE(memory.add_region(0x10000, head, false));
+  EXPECT_TRUE(memory.add_region(0x20000, tail, false));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x10000};
+  return donkey::evaluate_ir(function, arguments, memory, options);
+}
+
+TEST(Ir, APointerMemberLoadedFromATypedParameterIsFollowedToItsPointee) {
+  // mov rax, [rdi]; mov eax, [rax + 8]; ret, typed as struct node *p: p->next->value.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64({0x48, 0x8b, 0x07, 0x8b, 0x40, 0x08, 0xc3}, function));
+  auto before = evaluate_node_list(function);
+  ASSERT_TRUE(before.has_value()) << before.diagnostic().message;
+
+  auto applied = donkey::apply_prototype(function, node_prototype(function));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("p->next->value"), std::string::npos) << text.value();
+
+  // Only names changed: the value is the same.
+  auto after = evaluate_node_list(function);
+  ASSERT_TRUE(after.has_value()) << after.diagnostic().message;
+  EXPECT_EQ(after.value().return_value, before.value().return_value);
+  EXPECT_EQ(after.value().return_value, 42U);
+}
+
+TEST(Ir, AFollowedPointerTypeSurvivesACopy) {
+  // mov rax, [rdi]; mov rdx, rax; mov eax, [rax + 8]; mov ecx, [rdx + 8]; add eax, ecx; ret.
+  // The first access overwrites rax, so rdx is the only holder of p->next after it; the copy
+  // carries the type, and both accesses print as p->next->value.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64(
+      {0x48, 0x8b, 0x07, 0x48, 0x89, 0xc2, 0x8b, 0x40, 0x08, 0x8b, 0x4a, 0x08, 0x01, 0xc8, 0xc3},
+      function));
+  auto applied = donkey::apply_prototype(function, node_prototype(function));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  std::size_t count = 0;
+  for (std::size_t at = text.value().find("p->next->value"); at != std::string::npos;
+       at = text.value().find("p->next->value", at + 1)) {
+    ++count;
+  }
+  EXPECT_EQ(count, 2U) << text.value();
+}
+
+TEST(Ir, AFollowedPointerAccessAtAnotherWidthIsNotNamed) {
+  // mov rax, [rdi]; mov rax, [rax + 8]; ret: value is 4 bytes and is read as 8, so the
+  // second access does not match the layout and keeps its plain form.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64({0x48, 0x8b, 0x07, 0x48, 0x8b, 0x40, 0x08, 0xc3}, function));
+  auto applied = donkey::apply_prototype(function, node_prototype(function));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("p->next"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("p->next->"), std::string::npos) << text.value();
+}
+
+TEST(Ir, AFollowedPointerAtAJoinNeedsBothPaths) {
+  // mov rax, [rdi]; test esi, esi; je L; mov rax, rdx; L: mov eax, [rax + 8]; ret. One path
+  // overwrites rax before the join, so rax does not provably hold p->next there and the
+  // access is not named.
+  donkey::IrFunction function;
+  ASSERT_TRUE(lift_raw_x86_64(
+      {0x48, 0x8b, 0x07, 0x85, 0xf6, 0x74, 0x03, 0x48, 0x89, 0xd0, 0x8b, 0x40, 0x08, 0xc3},
+      function));
+  auto applied = donkey::apply_prototype(function, node_prototype(function));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("p->next"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("p->next->"), std::string::npos) << text.value();
 }
 
 TEST(Ir, X86ReturnIsDeterminedWhenOnePathWritesFourBytes) {
