@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "donkey/analysis/analysis.h"
@@ -62,10 +64,12 @@ std::vector<std::byte> bytes(std::initializer_list<int> values) {
 }
 
 /// Lifts the function at 0x1000 of `code`, with `prototypes` and no same-image call resolution
-/// (the callee at 0x1010 stands in for an import stub).
+/// (the callee at 0x1010 stands in for an import stub). `import_name`, when given, is the name
+/// the stub imports; `code` is also the loaded file, so a format string in it is readable.
 IrFunction lift_with(const std::vector<std::byte>& code,
                      std::map<std::uint64_t, donkey::CallPrototype> prototypes,
-                     donkey::BinaryFormat format = donkey::BinaryFormat::Raw) {
+                     donkey::BinaryFormat format = donkey::BinaryFormat::Raw,
+                     const std::string& import_name = {}, std::uint64_t import_stub = 0x1010) {
   donkey::BinaryImage image = raw_image(code.size());
   image.format = format;
   auto analyzed = donkey::analyze(image, code);
@@ -73,6 +77,13 @@ IrFunction lift_with(const std::vector<std::byte>& code,
   IrFunction none;
   if (!analyzed) {
     return none;
+  }
+  if (!import_name.empty()) {
+    for (donkey::Function& function : analyzed.value().functions) {
+      if (function.address == import_stub) {
+        function.import_name = import_name;
+      }
+    }
   }
   const auto& functions = analyzed.value().functions;
   const auto found = std::find_if(functions.begin(), functions.end(),
@@ -83,6 +94,7 @@ IrFunction lift_with(const std::vector<std::byte>& code,
   }
   donkey::LiftOptions options;
   options.resolve_calls = false;
+  options.file_bytes = std::span<const std::byte>(code);
   options.call_prototypes =
       std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(std::move(prototypes));
   auto lifted = donkey::lift_function(image, analyzed.value(), *found, options);
@@ -165,6 +177,179 @@ TEST(Ir, VariadicPrototypeLeavesTheCallPartial) {
   EXPECT_TRUE(has_note(function, "variadic call shows its fixed arguments only"));
   // A variadic callee may read rdx: no mismatch is reported.
   EXPECT_FALSE(has_note(function, "possible argument mismatch"));
+}
+
+namespace {
+
+/// A function at 0x1000: `setup` (which sets the argument registers), then a call of the stub at
+/// 0x1030, `xor eax, eax; ret`. The stub is a `ret` at 0x1030 and `format` is at 0x1040.
+std::vector<std::byte> printf_program(const std::vector<int>& setup, std::string_view format) {
+  std::vector<std::byte> code;
+  for (const int value : setup) {
+    code.push_back(static_cast<std::byte>(value));
+  }
+  const std::int64_t after_call = static_cast<std::int64_t>(0x1000 + code.size() + 5);
+  const std::int64_t displacement = static_cast<std::int64_t>(0x1030) - after_call;
+  EXPECT_GE(displacement, 0);
+  EXPECT_LE(displacement, 0x7fffffff);
+  const std::uint32_t value = static_cast<std::uint32_t>(displacement);
+  code.insert(code.end(), {std::byte{0xe8}, std::byte(value & 0xff), std::byte((value >> 8) & 0xff),
+                           std::byte((value >> 16) & 0xff), std::byte((value >> 24) & 0xff)});
+  code.insert(code.end(), {std::byte{0x31}, std::byte{0xc0}, std::byte{0xc3}});  // xor eax; ret
+  code.resize(0x30, std::byte{0x90});  // up to the stub at 0x1030
+  code.push_back(std::byte{0xc3});     // the "import": ret
+  code.resize(0x40, std::byte{0x90});  // up to the format at 0x1040
+  for (const char c : format) {
+    code.push_back(static_cast<std::byte>(c));
+  }
+  code.push_back(std::byte{0});
+  return code;
+}
+
+/// lea rdi, [rip+0x39] (the format at 0x1040); mov esi, 7; mov edx, 9.
+const std::vector<int> kFormatSetup = {0x48, 0x8d, 0x3d, 0x39, 0x00, 0x00, 0x00, 0xbe, 0x07,
+                                       0x00, 0x00, 0x00, 0xba, 0x09, 0x00, 0x00, 0x00};
+
+}  // namespace
+
+// printf's prototype is variadic, and the constant format at rdi names two integer arguments:
+// rsi and rdx follow it in the call, each as wide as its conversion.
+TEST(Ir, VariadicCallCountsItsArgumentsFromAConstantFormatString) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 3U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->call_arguments[1].reg, "rsi");
+  EXPECT_EQ(call->call_arguments[1].width, 4U);
+  EXPECT_EQ(call->call_arguments[2].reg, "rdx");
+  EXPECT_EQ(call->call_arguments[2].width, 4U);
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_TRUE(function.partial);  // the import is not executed
+  EXPECT_FALSE(has_note(function, "variadic call"));
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(
+      text.value().find("rax = printf(rdi, (u32)rsi, (u32)rdx); /* prototype from test-lib 1 */"),
+      std::string::npos)
+      << text.value();
+}
+
+// A pointer conversion is 8 bytes wide, and a literal %% reads nothing.
+TEST(Ir, VariadicCallWidthsFollowTheConversions) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%% %s %p"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 3U);
+  EXPECT_EQ(call->call_arguments[1].width, 8U);
+  EXPECT_EQ(call->call_arguments[2].width, 8U);
+}
+
+// The format register is not a constant of this block (it comes in as rbp): the fixed part
+// stays and the call says why.
+TEST(Ir, VariadicCallWithoutAConstantFormatKeepsItsFixedArguments) {
+  // mov rdi, rbp; nops; mov esi, 7; mov edx, 9
+  const std::vector<int> setup = {0x48, 0x89, 0xef, 0x90, 0x90, 0x90, 0x90, 0xbe, 0x07,
+                                  0x00, 0x00, 0x00, 0xba, 0x09, 0x00, 0x00, 0x00};
+  const IrFunction function =
+      lift_with(printf_program(setup, "%d %d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_TRUE(has_note(function, "format string is not a constant"));
+}
+
+// A double goes in an SSE register (G01 is not done): the integer arguments before it are
+// passed, and the call says the rest is missing.
+TEST(Ir, VariadicCallWithAFloatingPointConversionStopsThere) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %f %d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 2U);  // rdi and the %d's rsi
+  EXPECT_EQ(call->call_arguments[1].reg, "rsi");
+  EXPECT_TRUE(has_note(function, "floating-point argument"));
+}
+
+// Seven integer arguments need the seventh on the stack (G21-T3): the six registers print.
+TEST(Ir, VariadicCallPastSixIntegerArgumentsStopsAtTheStack) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %d %d %d %d %d %d"),
+                {{0x1030, prototype({8}, 4, true)}}, donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 6U);
+  EXPECT_EQ(call->call_arguments.back().reg, "r9");
+  EXPECT_TRUE(has_note(function, "stack argument"));
+}
+
+// `open` is variadic too, but its extra argument is no format string: no argument is read.
+TEST(Ir, VariadicCallOfANonFormatFunctionKeepsItsFixedArguments) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %d"), {{0x1030, prototype({8, 4}, 4, true)}},
+                donkey::BinaryFormat::Raw, "open", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->call_arguments.size(), 2U);  // the two fixed parameters
+  EXPECT_TRUE(has_note(function, "variadic call shows its fixed arguments only"));
+}
+
+// A conversion the format reader does not model stops the count, and the call says where.
+TEST(Ir, VariadicCallStopsAtAnUnmodelledConversion) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %y"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 2U);
+  EXPECT_TRUE(has_note(function, "up to the first not modelled"));
+}
+
+// A call between the format's load and the printf call may change rdi: the earlier lea is
+// stale, so the format is not taken for the call's.
+TEST(Ir, VariadicCallDoesNotFollowTheFormatAcrossAnEarlierCall) {
+  // lea rdi, [rip+0x39]; call 0x1020; mov esi, 7
+  const std::vector<int> setup = {0x48, 0x8d, 0x3d, 0x39, 0x00, 0x00, 0x00, 0xe8, 0x14,
+                                  0x00, 0x00, 0x00, 0xbe, 0x07, 0x00, 0x00, 0x00};
+  const IrFunction function =
+      lift_with(printf_program(setup, "%d %d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "printf", 0x1030);
+  const IrStatement* call = nullptr;
+  for (const auto& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op == IrOp::Call && statement.a.constant == 0x1030) {
+        call = &statement;
+      }
+    }
+  }
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_TRUE(has_note(function, "format string is not a constant"));
+}
+
+// The format is the last fixed parameter, not always the first: for
+// snprintf(char*, size_t, const char*, ...) it is rdx, and the variadic arguments follow in
+// rcx and r8.
+TEST(Ir, VariadicCallFindsTheFormatInItsPrototypePosition) {
+  // lea rdx, [rip+0x39]; mov ecx, 7; mov r8d, 9
+  const std::vector<int> setup = {0x48, 0x8d, 0x15, 0x39, 0x00, 0x00, 0x00, 0xb9, 0x07,
+                                  0x00, 0x00, 0x00, 0x41, 0xb8, 0x09, 0x00, 0x00, 0x00};
+  const IrFunction function =
+      lift_with(printf_program(setup, "%d %d"), {{0x1030, prototype({8, 8, 8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "snprintf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 5U);
+  EXPECT_EQ(call->call_arguments[3].reg, "rcx");
+  EXPECT_EQ(call->call_arguments[4].reg, "r8");
+  EXPECT_FALSE(has_note(function, "variadic call"));
 }
 
 // `mov edx, 1` before a call to a one-parameter function, and rdx is not read before the call: the

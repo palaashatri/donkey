@@ -20,7 +20,9 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
                                             const std::vector<UserLocalName>& locals,
                                             const std::map<std::uint64_t, std::string>& literals) {
   AsyncDecompileState::Output out;
-  auto lifted = lift_function(document.loaded.image, document.analysis, target);
+  LiftOptions options;
+  options.file_bytes = document.loaded.data;
+  auto lifted = lift_function(document.loaded.image, document.analysis, target, options);
   if (!lifted) {
     out.status = "Unsupported";
     out.code = lifted.diagnostic().code;
@@ -35,9 +37,9 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
       out.code = applied.diagnostic().code;
     }
   }
-  PseudocodeOptions options;
-  options.string_literals = literals;
-  auto text = format_pseudocode_lines(lifted.value(), options);
+  PseudocodeOptions pseudo_options;
+  pseudo_options.string_literals = literals;
+  auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
   if (!text) {
     out.status = "InvalidIR";
     out.code = text.diagnostic().code;

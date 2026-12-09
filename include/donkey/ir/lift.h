@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,10 @@ struct CallPrototype {
 struct LiftOptions {
   std::size_t max_statements = 200'000;
   std::size_t max_blocks = 20'000;
+  /// The loaded file's bytes, to read constant data the code refers to: a variadic
+  /// call's format string (G21-T4). Empty when the caller does not have them, and
+  /// then such a call keeps its fixed arguments and stays Partial.
+  std::span<const std::byte> file_bytes;
   /// Run run_ir_passes on the lifted function (the default). Tests set this to
   /// false to see the lifter's output and run the passes themselves.
   bool run_passes = true;
