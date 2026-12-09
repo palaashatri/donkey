@@ -514,12 +514,6 @@ void decompiler(const Document& document, UiState& state) {
       break;
     }
   }
-  if (state.follow_selection) {
-    // Followed: the selected line, or the function shown when the address is inside it but has
-    // no line of its own (G17-T5).
-    state.followed(SynchronisedView::Decompiler) =
-        selected_line != static_cast<std::size_t>(-1) ? state.selected_address : function->address;
-  }
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
   if (state.pseudocode_in_progress) {
@@ -546,6 +540,9 @@ void decompiler(const Document& document, UiState& state) {
       if (row < ImGui::GetScrollY() || row > ImGui::GetScrollY() + visible) {
         ImGui::SetScrollY(std::max(0.0f, row - visible / 3.0f));
       }
+      // Followed: the selected line is in view (scrolled to it when it was not). Set only here,
+      // with finished lines, so a lift in progress never claims to have followed (G17-T5).
+      state.followed(SynchronisedView::Decompiler) = state.selected_address;
     }
     for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
       const auto& line = state.pseudocode_lines[i];
@@ -563,7 +560,7 @@ void decompiler(const Document& document, UiState& state) {
       ImGui::SameLine();
       if (ImGui::Selectable(line.text.c_str(), selected)) {
         if (has_addr) {
-          state.navigate_to(line.source_address, &document, SynchronisedView::Decompiler);
+          state.navigate_to(line.source_address, &document);
         }
       }
       ImGui::PopID();

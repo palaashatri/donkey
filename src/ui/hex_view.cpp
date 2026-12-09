@@ -374,7 +374,7 @@ void hex(const Document& document, UiState& state) {
             fill_editor(state, byte_offset);
             // A click selects the byte's address for every view (G17-T5).
             if (auto va = image.file_offset_to_va(byte_offset)) {
-              state.navigate_to(va.value(), &document, SynchronisedView::Hex);
+              state.navigate_to(va.value(), &document);
               // The byte is on screen: do not move the dump to it.
               state.followed(SynchronisedView::Hex) = va.value();
             }

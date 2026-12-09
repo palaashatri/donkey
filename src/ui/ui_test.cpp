@@ -328,6 +328,15 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
                      std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
     return false;
   }
+  if (c.name == "wait_pseudocode") {
+    // wait_pseudocode [MS]: wait until the decompiler has finished the function containing the
+    // selection (default 30 s).
+    waiting_pseudocode_ = true;
+    pseudocode_command_ = &c;
+    pseudocode_deadline_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
+    return false;
+  }
   if (c.name == "key") {
     push_key(arg(0), host, c);
     wait_frames_ = kSettleFrames;
@@ -1205,6 +1214,16 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
     }
     host.pending_screenshot.clear();
     screenshot_command_ = nullptr;
+  }
+  if (waiting_pseudocode_) {
+    if (host.workspace->pseudocode_ready_for_selection()) {
+      waiting_pseudocode_ = false;
+    } else if (std::chrono::steady_clock::now() > pseudocode_deadline_) {
+      fail(*pseudocode_command_, "the pseudocode did not finish at the deadline");
+      waiting_pseudocode_ = false;
+    } else {
+      return;
+    }
   }
   if (waiting_idle_) {
     if (host.session->busy()) {

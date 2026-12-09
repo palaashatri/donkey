@@ -80,7 +80,7 @@ void Workspace::select_in_view(const std::string& view, std::uint64_t address) {
   if (address == 0 || !synchronised_view_from_name(view, synchronised)) {
     return;
   }
-  state_.navigate_to(address, session_.document().get(), synchronised);
+  state_.navigate_to(address, session_.document().get());
 }
 
 void Workspace::draw(bool& quit) {
@@ -971,6 +971,15 @@ void Workspace::set_symbol_filter(const std::string& filter) {
 
 void Workspace::wait_search() {
   state_.search->wait();
+}
+
+bool Workspace::pseudocode_ready_for_selection() const {
+  const auto document = session_.document();
+  if (!document || state_.pseudocode_in_progress) {
+    return false;
+  }
+  const Function* function = views::function_containing_address(*document, state_.selected_address);
+  return function != nullptr && state_.pseudocode_address == function->address;
 }
 
 std::size_t Workspace::search_hit_count() {

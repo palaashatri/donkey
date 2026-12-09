@@ -106,7 +106,8 @@ frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
 `follow_selection 0|1`, `screenshot NAME`,
 `debug_run_to NAME`, `debug_terminate`.
 
-Flow: `frames N`, `wait_idle [ms]`, `measure LABEL FRAMES`,
+Flow: `frames N`, `wait_idle [ms]`, `wait_pseudocode [ms]` (until the decompiler has finished the
+function containing the selection), `measure LABEL FRAMES`,
 `sweep LABEL FRAMES` (jumps the gallery table every frame),
 `hover_sweep XSTEP YSTEP WINDOW` (moves the mouse over the panel WINDOW on a grid, one stop a frame, and
 fails if Dear ImGui reports items with conflicting IDs under it),

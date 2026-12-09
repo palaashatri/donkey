@@ -134,18 +134,14 @@ void disassembly(const Document& document, UiState& state) {
       const std::string address =
           (bookmarked ? "[*] " : "") + components::format_address(instruction.address);
       if (ImGui::Selectable(address.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns)) {
-        state.navigate_to(instruction.address, &document, SynchronisedView::Disassembly);
+        state.navigate_to(instruction.address, &document);
         state.followed(SynchronisedView::Disassembly) = instruction.address;  // already on screen
       }
       if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         if (instruction.direct_target.has_value()) {
-          state.navigate_to(instruction.direct_target.value(), &document,
-                            SynchronisedView::Disassembly);
-          state.followed(SynchronisedView::Disassembly) = instruction.direct_target.value();
+          state.navigate_to(instruction.direct_target.value(), &document);
         } else if (!instruction.data_references.empty()) {
-          state.navigate_to(instruction.data_references.front(), &document,
-                            SynchronisedView::Disassembly);
-          state.followed(SynchronisedView::Disassembly) = instruction.data_references.front();
+          state.navigate_to(instruction.data_references.front(), &document);
         }
       }
       if (ImGui::BeginPopupContextItem("##disasmcontext")) {

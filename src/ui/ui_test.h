@@ -104,6 +104,9 @@ class UiScriptRunner {
   bool waiting_idle_ = false;
   std::chrono::steady_clock::time_point wait_deadline_{};
   const Command* waiting_command_ = nullptr;
+  bool waiting_pseudocode_ = false;
+  std::chrono::steady_clock::time_point pseudocode_deadline_{};
+  const Command* pseudocode_command_ = nullptr;
   bool done_ = false;
   std::vector<std::string> failures_;
   std::vector<std::string> log_;

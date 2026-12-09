@@ -5,11 +5,13 @@ wait_idle
 frames 5
 assert_no_error
 
-# A click in the Hex view selects main: every code view follows the shared selection.
+# A click in the Hex view selects main: every code view follows the shared selection. The
+# decompiler follows only finished pseudocode, so wait for its lift before asserting it.
 select_in_view hex main
 frames 3
 assert_view_followed disassembly main
 assert_view_followed hex main
+wait_pseudocode
 assert_view_followed decompiler main
 assert_view_followed graph main
 
@@ -25,6 +27,7 @@ assert_view_followed graph main
 # Turning it back on brings every view to the current selection.
 follow_selection 1
 frames 3
+wait_pseudocode
 assert_view_followed disassembly donkey_debuggee_tick
 assert_view_followed hex donkey_debuggee_tick
 assert_view_followed decompiler donkey_debuggee_tick

@@ -393,7 +393,7 @@ void cfg_graph(const Document& document, UiState& state) {
   }
 
   if (clicked_address != 0) {
-    state.navigate_to(clicked_address, &document, SynchronisedView::Graph);
+    state.navigate_to(clicked_address, &document);
     state.followed(SynchronisedView::Graph) = clicked_address;
   }
 

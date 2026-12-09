@@ -182,8 +182,6 @@ struct UiState {
   /// the decompiler shows, the block the graph centred. A view compares it with
   /// `selected_address` to know when to follow again.
   std::uint64_t followed_address[kSynchronisedViewCount] = {};
-  /// The view that made the current selection, when it came from a code view.
-  SynchronisedView selection_source = SynchronisedView::None;
   /// The hex dump's top row (a virtual address). It follows the selection while
   /// `follow_selection` is on and stays where it is otherwise.
   std::uint64_t hex_anchor = 0;
@@ -264,13 +262,8 @@ struct UiState {
   // --- navigation history ---------------------------------------------------
   NavigationHistory nav_history;
 
-  void navigate_to(std::uint64_t address, const Document* doc = nullptr,
-                   SynchronisedView source = SynchronisedView::None) {
-    if (address == 0) {
-      return;
-    }
-    if (selected_address == address) {
-      selection_source = source;
+  void navigate_to(std::uint64_t address, const Document* doc = nullptr) {
+    if (address == 0 || selected_address == address) {
       return;
     }
     // The selection may have been set without history (the entry point at
@@ -278,7 +271,6 @@ struct UiState {
     nav_history.record_location(selected_address);
     nav_history.navigate_to(address);
     selected_address = address;
-    selection_source = source;
     if (doc != nullptr) {
       const Section* s = doc->loaded.image.section_for_va(address);
       if (s != nullptr) {
@@ -439,6 +431,8 @@ class Workspace {
   [[nodiscard]] bool symbol_kind(const std::string& raw, std::string& kind);
   /// Blocks until the search that is running has finished (UI scripts only).
   void wait_search();
+  /// True when the decompiler has finished the function containing the selection (UI scripts).
+  [[nodiscard]] bool pseudocode_ready_for_selection() const;
   [[nodiscard]] std::size_t search_hit_count();
   [[nodiscard]] bool search_has_hit(std::uint64_t address);
   /// The shown text of a hit, or false when the address is not a hit.
