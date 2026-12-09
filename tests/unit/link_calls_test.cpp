@@ -499,3 +499,100 @@ TEST(LinkCalls, APeCallToAnImportNoInputExportsIsListedUnbound) {
   EXPECT_EQ(abort_call->provider, donkey::kUnboundImport);
   EXPECT_EQ(abort_call->to, 0U);
 }
+
+// A name imported from two DLLs must not be attributed to the first binding. The slots carry the
+// DLL, so each call takes its own import's binding.
+TEST(LinkCalls, ADuplicateImportNameIsBoundByItsDllNotToTheFirstBinding) {
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Pe;
+  image.path = "consumer.exe";
+  donkey::Symbol from_a;
+  from_a.name = "foo";
+  from_a.imported = true;
+  from_a.module = "a.dll";
+  from_a.address = 0x1000;
+  donkey::Symbol from_b = from_a;
+  from_b.module = "b.dll";
+  from_b.address = 0x1008;
+  image.symbols = {from_a, from_b};
+
+  donkey::AnalysisResult analysis;
+  analysis.import_slots = {{0x1000, "foo"}, {0x1008, "foo"}};
+  donkey::Instruction first;
+  first.address = 0x10;
+  first.classification = donkey::InstructionClass::Call;
+  donkey::Instruction second;
+  second.address = 0x20;
+  second.classification = donkey::InstructionClass::Call;
+  analysis.instructions = {first, second};
+  analysis.xrefs = {{0x10, 0x1000, donkey::XrefKind::Data}, {0x20, 0x1008, donkey::XrefKind::Data}};
+
+  donkey::LinkResult linked;
+  donkey::ImportBinding to_a;
+  to_a.importer = 0;
+  to_a.name = "foo";
+  to_a.provider = 1;
+  to_a.address = 0x2000;
+  to_a.library = "a.dll";
+  donkey::ImportBinding to_b = to_a;
+  to_b.provider = 2;
+  to_b.address = 0x3000;
+  to_b.library = "b.dll";
+  linked.bindings = {to_a, to_b};
+
+  const std::vector<donkey::LinkInput> inputs{{&image, {}}, {nullptr, {}}};
+  const std::vector<donkey::AnalysisResult> analyses{analysis, {}};
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  const donkey::ImportCall* call_a = nullptr;
+  const donkey::ImportCall* call_b = nullptr;
+  for (const donkey::ImportCall& call : resolved.value()) {
+    if (call.from == 0x10) {
+      call_a = &call;
+    } else if (call.from == 0x20) {
+      call_b = &call;
+    }
+  }
+  ASSERT_NE(call_a, nullptr);
+  ASSERT_NE(call_b, nullptr);
+  EXPECT_EQ(call_a->provider, 1U);
+  EXPECT_EQ(call_a->to, 0x2000U);
+  EXPECT_EQ(call_b->provider, 2U);
+  EXPECT_EQ(call_b->to, 0x3000U);
+}
+
+// With no DLL to tell two imports of one name apart, the call stays unbound instead of taking the
+// first binding.
+TEST(LinkCalls, ADuplicateImportNameWithNoDllToTellItApartStaysUnbound) {
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.path = "consumer.so";
+  donkey::AnalysisResult analysis;
+  analysis.import_slots = {{0x1000, "foo"}};
+  donkey::Instruction call_instruction;
+  call_instruction.address = 0x10;
+  call_instruction.classification = donkey::InstructionClass::Call;
+  analysis.instructions = {call_instruction};
+  analysis.xrefs = {{0x10, 0x1000, donkey::XrefKind::Data}};
+
+  donkey::LinkResult linked;
+  donkey::ImportBinding first;
+  first.importer = 0;
+  first.name = "foo";
+  first.provider = 1;
+  first.address = 0x2000;
+  first.library = "a.so";
+  donkey::ImportBinding second = first;
+  second.provider = donkey::kUnboundImport;
+  second.address = 0;
+  second.library.clear();
+  linked.bindings = {first, second};
+
+  const std::vector<donkey::LinkInput> inputs{{&image, {}}, {nullptr, {}}};
+  const std::vector<donkey::AnalysisResult> analyses{analysis, {}};
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value());
+  ASSERT_EQ(resolved.value().size(), 1U);
+  EXPECT_EQ(resolved.value().front().provider, donkey::kUnboundImport);
+  EXPECT_EQ(resolved.value().front().to, 0U);
+}

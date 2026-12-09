@@ -1712,7 +1712,10 @@ platform; do not write new, weaker ones.
       `AnalysisResult::import_slots`, which the analysis fills with the IAT slots of a PE image, and a
       MinGW `jmp *slot(%rip)` import thunk is a stub (the analysis names it by its import), so a call
       to the thunk binds too. The provider is the DLL the import descriptor names, matched against
-      the provider's file name. Evidence: `Link.APeImport*` (2), `LinkCalls.APe*` (4), CTest
+      the provider's file name, and a name imported from two DLLs is matched to the binding of its
+      own DLL through the slot (never to the first binding); a name that appears twice with no DLL
+      to tell them apart is left unbound. Evidence: `Link.APeImport*` (2), `LinkCalls.APe*` (4),
+      `LinkCalls.ADuplicate*` (2), CTest
       `cli.link_binds_pe_imports_by_dll`, `cli.link_reports_calls_through_iat_slots`,
       `cli.link_reports_calls_through_import_thunks` and `cli.project_link_pe_*`, on
       `tests/fixtures/link/pe/` (MinGW-w64 GCC; see its PROVENANCE.md). Mutations checked: removing
@@ -1723,9 +1726,8 @@ platform; do not write new, weaker ones.
       not read the slot itself, so it is not bound; `libconsumer_got.so`'s `_init` is the
       fixture for this); imports used as data pointers (their xrefs are data, not calls); Mach-O
       cross-image calls (no `__stubs` reader, so there is nothing to bind yet); AArch64 GOT calls
-      (`adrp`/`ldr`/`blr`); ordinal imports, forwarded exports and PE delay-load imports; an import
-      name that two DLLs provide (a call's binding is looked up by name, so the first binding wins).
-      The project does not store the cross-image results: `project link` recomputes them.
+      (`adrp`/`ldr`/`blr`); ordinal imports, forwarded exports and PE delay-load imports. The
+      project does not store the cross-image results: `project link` recomputes them.
 - **G15-T3 Dumps and firmware.** ELF core files (show threads and memory),
   Windows minidumps (MIT-licensed format docs), Intel HEX and S-records as raw
   images.
