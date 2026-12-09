@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "components.h"
@@ -15,6 +17,65 @@
 namespace donkey::ui {
 
 namespace {
+
+/// At most this many locals are listed for one function (the list is a menu, not a report).
+constexpr std::size_t kMaxLocals = 128;
+
+/// True for the registers recover_stack_variables treats as a frame or stack base: the ones a
+/// "frame:<base>:<offset>" key can name.
+bool is_frame_register(const std::string& reg) {
+  return reg == "rbp" || reg == "ebp" || reg == "bp" || reg == "x29" || reg == "rsp" ||
+         reg == "esp" || reg == "sp";
+}
+
+/// The parameters and frame slots of a lifted function, each with the key a user name is stored
+/// under (G12-T3). Parameters come first; frame slots follow in (base, offset) order, including
+/// slots that only a memory access names, so they can be named before they have a local.
+std::vector<LocalEntry> locals_of(const IrFunction& function) {
+  std::vector<LocalEntry> locals;
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < function.parameters.size() && locals.size() < kMaxLocals; ++i) {
+    LocalEntry entry;
+    entry.variable = "arg:" + std::to_string(i);
+    entry.name = function.parameters[i].name;
+    seen.insert(entry.variable);
+    locals.push_back(std::move(entry));
+  }
+  std::map<std::pair<std::string, std::int64_t>, std::string> frames;
+  for (const IrLocalVariable& local : function.local_variables) {
+    frames[{local.base_reg, local.offset}] = local.name;
+  }
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      for (const IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+        if (operand->kind != IrOperandKind::Memory || !operand->index.empty() ||
+            !is_frame_register(operand->reg)) {
+          continue;
+        }
+        const auto key = std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+        auto found = frames.find(key);
+        if (found == frames.end()) {
+          frames.emplace(key, operand->name);
+        } else if (found->second.empty()) {
+          found->second = operand->name;
+        }
+      }
+    }
+  }
+  for (const auto& [key, name] : frames) {
+    if (locals.size() >= kMaxLocals) {
+      break;
+    }
+    LocalEntry entry;
+    entry.variable = "frame:" + key.first + ":" + std::to_string(key.second);
+    if (!seen.insert(entry.variable).second) {
+      continue;
+    }
+    entry.name = name;
+    locals.push_back(std::move(entry));
+  }
+  return locals;
+}
 
 AsyncDecompileState::Output lift_and_format(const Document& document, const Function& target,
                                             const std::vector<UserLocalName>& locals,
@@ -37,6 +98,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
       out.code = applied.diagnostic().code;
     }
   }
+  out.locals = locals_of(lifted.value());
   PseudocodeOptions pseudo_options;
   pseudo_options.string_literals = literals;
   auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
@@ -120,6 +182,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
       ready_code = hit->second.code;
       ready_text = hit->second.text;
       ready_lines = hit->second.lines;
+      ready_locals = hit->second.locals;
       ready_address = request.function.address;
       ready_name = key;
       ready = true;
@@ -146,6 +209,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
           ready_code = std::move(out.code);
           ready_text = std::move(out.text);
           ready_lines = std::move(out.lines);
+          ready_locals = std::move(out.locals);
           ready_address = request.function.address;
           ready_name = key;
           ready = true;
@@ -253,6 +317,10 @@ void refresh(UiState& state, const Document& document, const Function& function)
       state.pseudocode_code = std::move(state.async_decompile->ready_code);
       state.pseudocode_text = std::move(state.async_decompile->ready_text);
       state.pseudocode_lines = std::move(state.async_decompile->ready_lines);
+      state.pseudocode_locals = std::move(state.async_decompile->ready_locals);
+      if (state.selected_local.empty() && !state.pseudocode_locals.empty()) {
+        state.selected_local = state.pseudocode_locals.front().variable;
+      }
       state.pseudocode_address = function.address;
       state.pseudocode_function = identity;
       state.pseudocode_in_progress = false;
@@ -268,6 +336,12 @@ void refresh(UiState& state, const Document& document, const Function& function)
   }
 
   // 4. Otherwise, initiate asynchronous lift off the UI render thread.
+  // A different function or document starts a new local list; renaming a local of the same
+  // function keeps the list while its new text lifts.
+  if (state.pseudocode_document != &document || state.pseudocode_address != function.address) {
+    state.pseudocode_locals.clear();
+    state.selected_local.clear();
+  }
   state.pseudocode_document = &document;
   state.pseudocode_address = function.address;
   state.pseudocode_function = identity;
@@ -327,6 +401,16 @@ void decompiler(const Document& document, UiState& state) {
   }
   refresh(state, document, *function);
 
+  // F2 (IDA's rename key): rename the selected local. Function renames keep their N gesture.
+  // The modal is drawn by the Workspace.
+  if (!ImGui::GetIO().WantTextInput &&
+      ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+      ImGui::IsKeyPressed(ImGuiKey_F2, false)) {
+    if (const LocalEntry* target = state.local_to_rename()) {
+      state.request_local_rename(function->address, target->variable, target->name);
+    }
+  }
+
   components::heading("Pseudocode");
   ImGui::SameLine();
   ImGui::TextDisabled("%s", components::format_address(function->address).c_str());
@@ -360,6 +444,65 @@ void decompiler(const Document& document, UiState& state) {
   ImGui::TextUnformatted(header_name.c_str());
   if (ImGui::IsItemHovered() && header_name != function->name) {
     ImGui::SetTooltip("%s", function->name.c_str());
+  }
+  if (ImGui::BeginPopupContextItem("##functionmenu")) {
+    const std::string* rename =
+        state.annotations != nullptr ? state.annotations->rename_at(function->address) : nullptr;
+    if (ImGui::MenuItem("Rename function…")) {
+      state.request_annotation(AnnotationKind::Rename, function->address,
+                               rename != nullptr ? *rename : function->name);
+    }
+    if (ImGui::MenuItem("Comment…")) {
+      const std::string* comment =
+          state.annotations != nullptr ? state.annotations->comment_at(function->address) : nullptr;
+      state.request_annotation(AnnotationKind::Comment, function->address,
+                               comment != nullptr ? *comment : std::string());
+    }
+    ImGui::EndPopup();
+  }
+
+  // The locals of the lift (G12-T3): a parameter ("arg:<index>") or a frame slot
+  // ("frame:<base>:<offset>"). A row is renamed by its context menu, a double click or F2.
+  if (!state.pseudocode_locals.empty() &&
+      ImGui::CollapsingHeader("Locals", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const ImGuiTableFlags local_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
+    if (ImGui::BeginTable("##locals", 2, local_flags, ImVec2(0.0f, 110.0f))) {
+      ImGui::TableSetupScrollFreeze(0, 1);
+      ImGui::TableSetupColumn("Local", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+      ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+      ImGui::TableHeadersRow();
+      for (const LocalEntry& local : state.pseudocode_locals) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::PushID(local.variable.c_str());
+        if (ImGui::Selectable(
+                local.name.empty() ? "<slot>" : local.name.c_str(),
+                local.variable == state.selected_local,
+                ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+          state.selected_local = local.variable;
+          if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            state.request_local_rename(function->address, local.variable, local.name);
+          }
+        }
+        if (ImGui::BeginPopupContextItem("##localmenu")) {
+          if (ImGui::MenuItem("Rename…", "F2")) {
+            state.selected_local = local.variable;
+            state.request_local_rename(function->address, local.variable, local.name);
+          }
+          if (ImGui::MenuItem("Remove name", nullptr, false, !local.name.empty())) {
+            state.selected_local = local.variable;
+            state.request_local_rename(function->address, local.variable, "");
+          }
+          ImGui::EndPopup();
+        }
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextDisabled("%s", local.variable.c_str());
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+    ImGui::TextDisabled("F2 renames the selected local; a name is display only.");
   }
   ImGui::Separator();
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,

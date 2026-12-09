@@ -77,6 +77,7 @@ SDL_Scancode scancode_for(const std::string& key) {
       {"pageup", SDL_SCANCODE_PAGEUP},
       {"pagedown", SDL_SCANCODE_PAGEDOWN},
       {"semicolon", SDL_SCANCODE_SEMICOLON},
+      {"f2", SDL_SCANCODE_F2},
       {"f6", SDL_SCANCODE_F6},
   };
   for (const auto& entry : kNamed) {
@@ -520,6 +521,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     wait_frames_ = 3;
     return false;
   }
+  if (c.name == "select_local") {
+    // select_local ROW|KEY-PREFIX: select the local F2 renames, by row of the Decompiler's
+    // Locals list or by the start of its key ("arg", "frame", "frame:rbp").
+    if (!workspace.select_local(arg(0))) {
+      fail(c, "the Decompiler lists no local matching '" + arg(0) + "'");
+    }
+    return true;
+  }
   if (c.name == "quit") {
     done_ = true;
     return false;
@@ -557,6 +566,92 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
       fail(c, "annotation is '" + (got != nullptr ? *got : std::string("<none>")) + "', wanted '" +
                   want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_rows_min") {
+    // assert_local_rows_min N: the Decompiler's Locals list has at least N rows (G12-T3).
+    const auto want = static_cast<std::size_t>(number(0, 1.0));
+    const std::size_t got = workspace.state().pseudocode_locals.size();
+    if (got < want) {
+      fail(c, "the Decompiler lists " + std::to_string(got) + " locals, wanted at least " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_local_key") {
+    // assert_local_key ROW KEY: the local at that row is stored under KEY (G12-T3).
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    const std::string got = workspace.local_key_at(row);
+    if (got != arg(1)) {
+      fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted '" + arg(1) + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_kind") {
+    // assert_local_kind ROW arg|frame: the local at that row is a parameter or a stack slot.
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    const std::string got = workspace.local_key_at(row);
+    const std::string want = arg(1);
+    const bool matches = want == "arg"     ? got.rfind("arg:", 0) == 0
+                         : want == "frame" ? got.rfind("frame:", 0) == 0
+                                           : false;
+    if (!matches) {
+      fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted a " + want);
+    }
+    return true;
+  }
+  if (c.name == "assert_local_shown") {
+    // assert_local_shown ROW NAME: the Decompiler's Locals list shows NAME for that row
+    // (the name the pseudocode prints; "-" means no name).
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    std::string got;
+    const auto& locals = workspace.state().pseudocode_locals;
+    if (row < locals.size()) {
+      got = locals[row].name;
+    }
+    const std::string want = arg(1) == "-" ? std::string() : arg(1);
+    if (row >= locals.size() || got != want) {
+      fail(c, "the local at row " + arg(0) + " is shown as '" + got + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_pseudocode_absent") {
+    // assert_pseudocode_absent TEXT: the decompiler's current text does not contain TEXT.
+    const std::string& shown = workspace.state().pseudocode_text;
+    if (c.rest.empty() || shown.find(c.rest) != std::string::npos) {
+      fail(c, "the pseudocode still contains '" + c.rest + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_name") {
+    // assert_local_name FUNCTION ROW NAME|-: the local at that row has that user name (G12-T3).
+    const std::uint64_t address = workspace.resolve_location(arg(0));
+    const std::size_t row = static_cast<std::size_t>(number(1, -1.0));
+    const std::string key = workspace.local_key_at(row);
+    const auto annotations = session.annotations();
+    const std::string* got = annotations != nullptr && !key.empty() && address != 0
+                                 ? annotations->local_name_at(address, key)
+                                 : nullptr;
+    const std::string want = arg(2);
+    if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
+      fail(c, "the local at row " + arg(1) + " (" + key + ") is '" +
+                  (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_name_selected") {
+    // assert_local_name_selected FUNCTION NAME|-: the selected local has that user name.
+    const std::uint64_t address = workspace.resolve_location(arg(0));
+    const std::string& key = workspace.state().selected_local;
+    const auto annotations = session.annotations();
+    const std::string* got = annotations != nullptr && !key.empty() && address != 0
+                                 ? annotations->local_name_at(address, key)
+                                 : nullptr;
+    const std::string want = arg(1);
+    if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
+      fail(c, "the selected local (" + key + ") is '" +
+                  (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
     }
     return true;
   }

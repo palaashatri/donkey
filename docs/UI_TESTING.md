@@ -43,6 +43,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `symbols` | G17-T3 | The Symbols window lists the hierarchy fixture's 90 symbols (the loader's count, as `donkey-cli info` reports), shows `_ZN5ShapeD2Ev` as `Shape::~Shape()`, and filters case-insensitively: `Shape` keeps 7 symbols and `shape ~` keeps 3, both as `nm -C` finds them. Runs on Linux x86-64 only, because it asserts that fixture's loader counts. |
 | `search` | G17-T2 | The Search window: bytes (with ?? wildcards) find the one `/lib64` at 0x318, an immediate number (8) finds `sub rsp, 8` at 0x1004, a regular expression finds the pushes, and refused patterns report `search.pattern`, `search.regex` and `search.value`. Hits are shown with their bytes or instruction text. Runs on Linux x86-64 only, because it asserts that debuggee's fixed offsets. |
 | `command_palette` | G17-T1 | Ctrl/Cmd+Shift+P opens the palette; words filter the commands, Down and Enter run the chosen one, Escape closes it; a "Show" command shows and focuses its window; a disabled command (Undo with nothing to undo) is listed but does not run. Checked by mutation: Undo always enabled fails it. |
+| `rename` | G12-T3 | F2 in the Decompiler renames the selected local through the session: a parameter, then a frame slot; the typed name appears in the pseudocode, undo/redo take it back and reapply it, and a C keyword is refused in the modal. |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
 | `responsiveness` | DESIGN §12.2 | With 8 background analysis threads, input-to-frame p95 ≤ 50 ms. |
@@ -99,7 +100,8 @@ macOS and Ctrl elsewhere, `ctrl+z`, `alt+left`, `semicolon`,
 `focus_gained`, `scale F`, `move_window X Y`, `display_removed`,
 `device_lost`, `undock WINDOW`, `gallery_open`, `gallery_close`,
 `focus_window WINDOW`, `os_focus_lost` (an unmarked focus loss in the same
-frame as the next input), `select_function NAME`, `screenshot NAME`,
+frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
+(selects the local F2 renames), `screenshot NAME`,
 `debug_run_to NAME`, `debug_terminate`.
 
 Flow: `frames N`, `wait_idle [ms]`, `measure LABEL FRAMES`,
@@ -111,9 +113,14 @@ fails if Dear ImGui reports items with conflicting IDs under it),
 `end_require`, `dump_nav`, `quit`.
 
 Assertions: `assert_selected ADDRESS|NAME`, `assert_pseudocode TEXT` (the decompiler's current text
-contains TEXT),
+contains TEXT), `assert_pseudocode_absent TEXT` (it does not),
 `assert_annotation rename|comment|code|data ADDRESS|NAME TEXT|-` (`-` means the
 annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
+`assert_local_rows_min N` (the Decompiler's Locals list),
+`assert_local_key ROW KEY`, `assert_local_kind ROW arg|frame`,
+`assert_local_shown ROW NAME|-` (the name the list shows),
+`assert_local_name FUNCTION ROW NAME|-` (the user name the session stores for that row),
+`assert_local_name_selected FUNCTION NAME|-` (for the selected row),
 `assert_focus WINDOW`, `assert_text_input 0|1`, `assert_ime_rect`,
 `assert_scale F`, `assert_window_on_display`, `assert_graphics_resets N`,
 `assert_floating WINDOW`, `assert_docked WINDOW`,

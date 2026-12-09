@@ -1,0 +1,85 @@
+# G12-T3: F2 in the Decompiler renames a parameter and a frame slot of the lifted
+# function through the session (one undo step each), the pseudocode shows the name,
+# and undo/redo take it back and reapply it. A C keyword is refused in the modal.
+# Opens the debuggee: main has two parameters and stack slots on every host.
+wait_idle
+frames 5
+assert_no_error
+
+key g
+assert_focus Go to
+text main
+key enter
+assert_selected main
+wait_idle
+frames 10
+
+# The Locals list of the lift: the parameters first, then the frame slots.
+assert_local_rows_min 3
+assert_local_key 0 arg:0
+assert_local_kind 1 arg
+assert_local_kind 2 frame
+assert_local_shown 0 a0
+
+focus_window Decompiler
+assert_focus Decompiler
+
+# F2 renames the selected parameter; Enter saves the typed name.
+select_local 0
+key f2
+assert_focus Rename local
+text first_param
+key enter
+assert_local_name main 0 first_param
+frames 10
+assert_local_shown 0 first_param
+assert_pseudocode first_param
+
+# Undo takes the name back, redo puts it back, undo removes it again.
+key shortcut+z
+assert_local_name main 0 -
+frames 10
+assert_local_shown 0 a0
+assert_pseudocode_absent first_param
+key shortcut+shift+z
+assert_local_name main 0 first_param
+key shortcut+z
+assert_local_name main 0 -
+
+# A frame slot is renamed the same way, selected by the start of its key.
+focus_window Decompiler
+select_local frame
+key f2
+assert_focus Rename local
+text saved_total
+key enter
+assert_local_name_selected main saved_total
+frames 10
+assert_pseudocode saved_total
+key shortcut+z
+assert_local_name_selected main -
+
+# A C keyword is refused in the modal, which stays open; Escape cancels it.
+focus_window Decompiler
+select_local 0
+key f2
+assert_focus Rename local
+text int
+key enter
+assert_focus Rename local
+key escape
+assert_local_name main 0 -
+
+# The command palette runs the same gesture.
+key shortcut+shift+p
+assert_command_palette 1
+text rename local
+key enter
+assert_command_palette 0
+assert_focus Rename local
+text palette_name
+key enter
+assert_local_name main 0 palette_name
+key shortcut+z
+assert_local_name main 0 -
+assert_no_error

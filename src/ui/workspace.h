@@ -2,6 +2,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <memory>
@@ -32,6 +33,14 @@ struct LiftRequest {
   std::map<std::uint64_t, std::string> string_literals;
 };
 
+/// One local of a lifted function (G12-T3): the key a user name is stored under
+/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot) and the
+/// name the pseudocode shows for it.
+struct LocalEntry {
+  std::string variable;
+  std::string name;
+};
+
 struct AsyncDecompileState {
   AsyncDecompileState() = default;
   ~AsyncDecompileState() = default;
@@ -51,6 +60,9 @@ struct AsyncDecompileState {
     std::string code;
     std::string text;
     std::vector<PseudocodeLine> lines;
+    /// The parameters and frame slots of the lifted function, in key order, so the view can
+    /// offer to rename each (G12-T3).
+    std::vector<LocalEntry> locals;
   };
 
   std::mutex mutex;
@@ -63,6 +75,7 @@ struct AsyncDecompileState {
   std::string ready_code;
   std::string ready_text;
   std::vector<PseudocodeLine> ready_lines;
+  std::vector<LocalEntry> ready_locals;
 
   /// Results for one document, keyed by "address:name|local names" (renames and local names change
   /// the printed text, so they are separate entries).
@@ -166,6 +179,37 @@ struct UiState {
   AnnotationKind annotation_kind = AnnotationKind::Rename;
   std::uint64_t annotation_address = 0;
   char annotation_buffer[512] = {};
+  /// Asks for the annotation editor, pre-filled with `existing` (G12).
+  void request_annotation(AnnotationKind kind, std::uint64_t address, const std::string& existing) {
+    annotation_kind = kind;
+    annotation_address = address;
+    std::snprintf(annotation_buffer, sizeof(annotation_buffer), "%s", existing.c_str());
+    annotation_modal_requested = true;
+  }
+
+  // --- local rename editor (G12-T3) ----------------------------------------
+  // The decompiler lists a lifted function's parameters and frame slots; F2 or a row's context
+  // menu asks for this modal, and Workspace forwards the typed name to Session::set_local_name.
+  bool local_rename_modal_requested = false;
+  std::uint64_t local_rename_function = 0;
+  std::string local_rename_variable;
+  char local_rename_buffer[160] = {};
+  void request_local_rename(std::uint64_t function, const std::string& variable,
+                            const std::string& name) {
+    local_rename_function = function;
+    local_rename_variable = variable;
+    std::snprintf(local_rename_buffer, sizeof(local_rename_buffer), "%s", name.c_str());
+    local_rename_modal_requested = true;
+  }
+  /// The local the rename gesture acts on: the selected row, or the first one.
+  [[nodiscard]] const LocalEntry* local_to_rename() const {
+    for (const LocalEntry& local : pseudocode_locals) {
+      if (local.variable == selected_local) {
+        return &local;
+      }
+    }
+    return pseudocode_locals.empty() ? nullptr : &pseudocode_locals.front();
+  }
   /// Function-boundary edit request ("define", "remove" or "" to clear).
   bool function_edit_requested = false;
   std::uint64_t function_edit_address = 0;
@@ -184,6 +228,9 @@ struct UiState {
   std::string pseudocode_code;
   std::string pseudocode_text;
   std::vector<PseudocodeLine> pseudocode_lines;
+  /// The locals of the lifted function, and the row the rename gesture acts on (G12-T3).
+  std::vector<LocalEntry> pseudocode_locals;
+  std::string selected_local;
   bool pseudocode_in_progress = false;
   std::shared_ptr<AsyncDecompileState> async_decompile = std::make_shared<AsyncDecompileState>();
 
@@ -332,6 +379,11 @@ class Workspace {
   /// The Symbols window: how many symbols it lists under the filter, and the readable name of the
   /// first symbol with a raw name (UI scripts only; the window draws the same rows).
   [[nodiscard]] std::size_t symbol_row_count();
+  /// The key of the local at `row` of the Decompiler's Locals list ("" when out of range), and
+  /// selecting the local the F2 gesture renames, by row number or by the start of its key
+  /// ("arg", "frame", "frame:rbp"). UI scripts set the gesture up with them.
+  [[nodiscard]] std::string local_key_at(std::size_t row) const;
+  bool select_local(const std::string& selector);
   /// The cross-reference graph of the selected function: its node and edge counts and the readable
   /// names of its nodes. False when no function is selected.
   [[nodiscard]] bool xref_graph_snapshot(std::size_t& nodes, std::size_t& edges,
