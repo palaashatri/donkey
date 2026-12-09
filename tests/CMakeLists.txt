@@ -169,6 +169,7 @@ add_executable(donkey_unit_tests
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
+  unit/demangle_rust_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/signature_gen_test.cpp
@@ -462,6 +463,16 @@ add_test(NAME cli.info_demangles_itanium_exports_json
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/cpp-exports-x86_64.so --json)
 set_tests_properties(cli.info_demangles_itanium_exports_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6shapes4areaERKNS_3BoxEi\", \"demangled\": \"shapes::area\\(shapes::Box const&, int\\)\"")
+
+# Rust exports keep their raw name and gain the Rust demangling, not an Itanium one (G25-T2).
+add_test(NAME cli.info_demangles_rust_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-exports-x86_64.o)
+set_tests_properties(cli.info_demangles_rust_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "export +_RNvCs6OfmMC9Gti3_6sample5plain +0x[0-9a-f]+ +\\[sample::plain\\]")
+add_test(NAME cli.info_demangles_rust_legacy_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-legacy-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.

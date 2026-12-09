@@ -99,6 +99,7 @@ add_library(donkey_binary STATIC
   src/binary/pe.cpp
   src/binary/demangle.cpp
   src/binary/demangle_msvc.cpp
+  src/binary/demangle_rust.cpp
   src/binary/rtti.cpp
   src/binary/rtti_msvc.cpp
   src/binary/link.cpp
