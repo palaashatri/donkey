@@ -1699,7 +1699,8 @@ TEST(DecompilerCorpus, FrameSlotsTakeTheNamesOfTheDebugInformation) {
   // GCC stores the locals at rsp - 0x8 .. 0x18; Clang at rsp - 0x4 .. 0x10. Both are frame slots.
   EXPECT_NE(before.value().find("*(u32 *)(rsp - "), std::string::npos) << before.value();
 
-  auto applied = donkey::apply_debug_stack_names(named, *debug, info.value());
+  auto applied = donkey::apply_debug_stack_names(named, *debug, info.value(),
+                                                 loaded.value().image.architecture);
   ASSERT_TRUE(applied.has_value()) << applied.diagnostic().code;
   EXPECT_TRUE(applied.value());
   auto text = donkey::format_pseudocode(named);
@@ -1715,7 +1716,8 @@ TEST(DecompilerCorpus, FrameSlotsTakeTheNamesOfTheDebugInformation) {
   donkey::DebugFunction bare = *debug;
   bare.stack_slots.clear();
   donkey::IrFunction unchanged = lifted.value();
-  auto none = donkey::apply_debug_stack_names(unchanged, bare, info.value());
+  auto none = donkey::apply_debug_stack_names(unchanged, bare, info.value(),
+                                              loaded.value().image.architecture);
   ASSERT_TRUE(none.has_value());
   EXPECT_FALSE(none.value());
   auto kept = donkey::format_pseudocode(unchanged);
@@ -1725,7 +1727,8 @@ TEST(DecompilerCorpus, FrameSlotsTakeTheNamesOfTheDebugInformation) {
   // A slot named like a called function (G24-T4) keeps its frame form; the other slots are named.
   donkey::IrFunction calls = lifted.value();
   calls.call_names.emplace(0x1234, "total");
-  auto partly = donkey::apply_debug_stack_names(calls, *debug, info.value());
+  auto partly = donkey::apply_debug_stack_names(calls, *debug, info.value(),
+                                                loaded.value().image.architecture);
   ASSERT_TRUE(partly.has_value());
   auto partly_text = donkey::format_pseudocode(calls);
   ASSERT_TRUE(partly_text.has_value());

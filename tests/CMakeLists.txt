@@ -198,6 +198,7 @@ add_executable(donkey_unit_tests
   unit/graph_layout_test.cpp
   unit/ir_test.cpp
   unit/local_names_test.cpp
+  unit/stack_delta_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
   unit/patch_test.cpp

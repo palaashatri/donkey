@@ -592,7 +592,8 @@ Reply decompile_method(const JsonValue& params, Session& session) {
   if (auto read = read_debug_info(session.loaded.image, session.loaded.data); read.has_value()) {
     if (const DebugFunction* named = read.value().function_at(function->address)) {
       (void)apply_debug_parameter_names(lifted.value(), *named, read.value());
-      (void)apply_debug_stack_names(lifted.value(), *named, read.value());
+      (void)apply_debug_stack_names(lifted.value(), *named, read.value(),
+                                    session.loaded.image.architecture);
     }
   }
   // The strings the project defines for this binary print as literals (G12-T2). Without a project

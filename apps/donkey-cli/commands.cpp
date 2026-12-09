@@ -1935,7 +1935,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
     if (lifted && debug) {
       if (const DebugFunction* named = debug->function_at(function.address)) {
         (void)apply_debug_parameter_names(lifted.value(), *named, *debug);
-        (void)apply_debug_stack_names(lifted.value(), *named, *debug);
+        (void)apply_debug_stack_names(lifted.value(), *named, *debug, loaded.image.architecture);
       }
     }
     if (lifted) {

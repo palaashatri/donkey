@@ -2056,7 +2056,7 @@ TEST(Ir, RecoversStackVariablesAndFormatsArrayExpressions) {
   function.blocks.push_back(std::move(b0));
 
   // Run recover_stack_variables
-  donkey::recover_stack_variables(function);
+  donkey::recover_stack_variables(function, donkey::Architecture::X86);
   ASSERT_EQ(function.local_variables.size(), 2U);
   EXPECT_EQ(function.local_variables[0].name, "local_4");
   EXPECT_FALSE(function.local_variables[0].is_parameter);
@@ -2691,8 +2691,8 @@ TEST(Ir, PointerRecoveryCountsAMemoryDivisor) {
   EXPECT_EQ(fields[1].width, 8);
 }
 
-TEST(Ir, StackRecoveryCountsAMemoryDivisor) {
-  // div dword [ebp - 8]: the only use of the local at -8 is the divisor, so it is recovered only if
+TEST(Ir, StackRecoveryCountsAMemoryDivisor) {  // div dword [ebp - 8]: the only use of the local at
+                                               // -8 is the divisor, so it is recovered only if
   // recovery inspects the divisor as well as the other operands.
   donkey::IrFunction function;
   function.name = "divide_by_local";
@@ -2708,10 +2708,67 @@ TEST(Ir, StackRecoveryCountsAMemoryDivisor) {
   block.statements.push_back(return_statement());
   function.blocks.push_back(std::move(block));
 
-  donkey::recover_stack_variables(function);
+  donkey::recover_stack_variables(function, donkey::Architecture::X86);
   ASSERT_EQ(function.local_variables.size(), 1U);
   EXPECT_EQ(function.local_variables[0].name, "local_8");
   EXPECT_EQ(function.local_variables[0].offset, -8);
+}
+
+TEST(Ir, StackSlotsThroughRbpAndRspShareAName) {
+  // push rbp; mov rbp, rsp; sub rsp, 0x20; [rbp - 0x18] = eax; [rsp + 8] = eax; ...
+  // Both stores address entry rsp - 0x20, so they are one slot and get one name. The
+  // per-statement stack dataflow (G24-T6) resolves the rsp access after the subtraction.
+  donkey::IrFunction function;
+  function.name = "slot_views";
+  donkey::IrBlock block;
+  auto add = [&block](donkey::IrOp op, donkey::IrOperand dest, donkey::IrOperand a,
+                      donkey::IrOperand b = donkey::IrOperand{}) {
+    donkey::IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = statement.dest.width != 0 ? statement.dest.width : statement.a.width;
+    block.statements.push_back(std::move(statement));
+  };
+  const auto rsp = donkey::IrOperand::register_ref("rsp", 8);
+  const auto eight = donkey::IrOperand::constant_value(8, 8);
+  add(donkey::IrOp::Sub, rsp, rsp, eight);  // push rbp
+  add(donkey::IrOp::Store, donkey::IrOperand{},
+      donkey::IrOperand::memory_reference("rsp", "", 1, 0, 8),
+      donkey::IrOperand::register_ref("rbp", 8));
+  add(donkey::IrOp::Assign, donkey::IrOperand::register_ref("rbp", 8), rsp);
+  add(donkey::IrOp::Sub, rsp, rsp, donkey::IrOperand::constant_value(0x20, 8));
+  add(donkey::IrOp::Store, donkey::IrOperand{},
+      donkey::IrOperand::memory_reference("rbp", "", 1, -0x18, 4),
+      donkey::IrOperand::register_ref("eax", 4));
+  add(donkey::IrOp::Store, donkey::IrOperand{},
+      donkey::IrOperand::memory_reference("rsp", "", 1, 8, 4),
+      donkey::IrOperand::register_ref("eax", 4));
+  add(donkey::IrOp::Add, rsp, rsp, donkey::IrOperand::constant_value(0x20, 8));
+  add(donkey::IrOp::Load, donkey::IrOperand::register_ref("rbp", 8),
+      donkey::IrOperand::memory_reference("rsp", "", 1, 0, 8));
+  add(donkey::IrOp::Add, rsp, rsp, eight);
+  block.statements.push_back(return_statement());
+  function.blocks.push_back(std::move(block));
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::recover_stack_variables(function, donkey::Architecture::X86_64);
+  // Three operand forms: [rbp - 0x18] and [rsp + 8] are the same local, and [rsp] is the
+  // saved frame pointer (both the push's store and the pop's load).
+  ASSERT_EQ(function.local_variables.size(), 3U);
+  EXPECT_EQ(function.local_variables[0].name, "local_20");
+  EXPECT_EQ(function.local_variables[1].name, "saved_fp");
+  EXPECT_EQ(function.local_variables[2].name, "local_20");
+  EXPECT_FALSE(function.local_variables[0].is_parameter);
+  EXPECT_FALSE(function.local_variables[2].is_parameter);
+
+  // The declaration is printed once even though two operand forms map to it.
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("u32 local_20;"), std::string::npos) << text.value();
+  const std::size_t first = text.value().find("u32 local_20;");
+  EXPECT_EQ(text.value().find("u32 local_20;", first + 1), std::string::npos) << text.value();
 }
 
 TEST(Ir, StatementBudgetKeepsEveryBlockTerminated) {

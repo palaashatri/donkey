@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -10,6 +12,7 @@
 
 #include "donkey/ir/abi.h"
 #include "donkey/ir/libc_models.h"
+#include "donkey/ir/stack_delta.h"
 #include "ir_internal.h"
 #include "optimize.h"
 #include "registers.h"
@@ -1629,8 +1632,9 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   signature += ") {";
   append_line(signature);
 
+  std::set<std::string> declared;
   for (const auto& var : function.local_variables) {
-    if (!var.is_parameter) {
+    if (!var.is_parameter && declared.insert(var.name).second) {
       append_line("  " + std::string(width_type(var.width)) + " " + var.name + ";");
     }
   }
@@ -1786,70 +1790,120 @@ void recover_pointer_structs(IrFunction& function) {
   }
 }
 
-void recover_stack_variables(IrFunction& function) {
+void recover_stack_variables(IrFunction& function, Architecture architecture) {
   function.local_variables.clear();
 
-  auto is_frame_reg = [](std::string_view reg) {
-    return reg == "rbp" || reg == "ebp" || reg == "bp" || reg == "x29";
+  const std::string stack_family = architecture == Architecture::AArch64 ? "sp" : "rsp";
+  const std::string frame_family = architecture == Architecture::AArch64 ? "x29" : "rbp";
+  const StackDeltas deltas = stack_deltas(function, architecture);
+  const std::int64_t return_address = deltas.return_address_size;
+
+  auto is_frame_reg = [&](std::string_view reg) {
+    return internal::register_family(std::string(reg)) == frame_family;
   };
-  auto is_stack_reg = [](std::string_view reg) {
-    return reg == "rsp" || reg == "esp" || reg == "sp";
+  auto is_stack_reg = [&](std::string_view reg) {
+    return internal::register_family(std::string(reg)) == stack_family;
   };
 
-  auto inspect_operand = [&](const IrOperand& op) {
-    if (op.kind != IrOperandKind::Memory) {
-      return;
+  // One name per slot, so both views of a slot (through rbp and through rsp) print the same
+  // variable. A slot at or above the return address is an argument; below it is a local.
+  std::map<std::int64_t, std::string> slot_names;
+  auto slot_name = [&](std::int64_t slot, bool& is_parameter) -> std::string {
+    is_parameter = slot >= return_address;
+    const auto found = slot_names.find(slot);
+    if (found != slot_names.end()) {
+      return found->second;
     }
-    const auto disp = static_cast<std::int64_t>(op.constant);
+    char buffer[32];
     std::string name;
-    bool is_param = false;
-    if (is_frame_reg(op.reg)) {
-      if (disp > 0) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "arg_%llx", static_cast<unsigned long long>(disp));
-        name = buf;
-        is_param = true;
-      } else if (disp < 0) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "local_%llx", static_cast<unsigned long long>(-disp));
-        name = buf;
-      } else {
-        name = "saved_fp";
-      }
-    } else if (is_stack_reg(op.reg)) {
-      char buf[32];
-      if (disp >= 0) {
-        std::snprintf(buf, sizeof(buf), "local_sp_%llx", static_cast<unsigned long long>(disp));
-      } else {
-        std::snprintf(buf, sizeof(buf), "local_sp_neg_%llx",
-                      static_cast<unsigned long long>(-disp));
-      }
-      name = buf;
+    if (is_parameter) {
+      std::snprintf(buffer, sizeof(buffer), "arg_%llx", static_cast<unsigned long long>(slot));
+      name = buffer;
+    } else if (return_address != 0 && slot == 0) {
+      name = "saved_ret";
+    } else if (return_address != 0 && slot == -return_address) {
+      name = "saved_fp";
+    } else if (slot < 0) {
+      std::snprintf(buffer, sizeof(buffer), "local_%llx", static_cast<unsigned long long>(-slot));
+      name = buffer;
     } else {
+      std::snprintf(buffer, sizeof(buffer), "saved_%llx", static_cast<unsigned long long>(slot));
+      name = buffer;
+    }
+    slot_names.emplace(slot, name);
+    return name;
+  };
+
+  std::set<std::pair<std::string, std::int64_t>> seen;
+  auto add = [&](const IrOperand& op, std::string name, bool is_parameter) {
+    const auto displacement = static_cast<std::int64_t>(op.constant);
+    if (!seen.emplace(op.reg, displacement).second) {
       return;
     }
-
-    for (const auto& existing : function.local_variables) {
-      if (existing.base_reg == op.reg && existing.offset == disp) {
-        return;
-      }
-    }
-
     IrLocalVariable var;
     var.name = std::move(name);
     var.width = op.width != 0 ? op.width : 4;
-    var.offset = disp;
+    var.offset = displacement;
     var.base_reg = op.reg;
-    var.is_parameter = is_param;
+    var.is_parameter = is_parameter;
     function.local_variables.push_back(std::move(var));
   };
 
-  for (const auto& block : function.blocks) {
-    for (const auto& stmt : block.statements) {
-      inspect_operand(stmt.dest);
-      inspect_operand(stmt.a);
-      inspect_operand(stmt.b);
-      inspect_operand(stmt.c);
+  for (std::size_t block = 0; block < function.blocks.size(); ++block) {
+    const auto& statements = function.blocks[block].statements;
+    for (std::size_t index = 0; index < statements.size(); ++index) {
+      const IrStatement& statement = statements[index];
+      const StackDelta* delta = deltas.statement(static_cast<std::uint32_t>(block), index);
+      std::optional<std::int64_t> frame_offset;
+      if (block < deltas.frame_pointer.size() && index < deltas.frame_pointer[block].size()) {
+        frame_offset = deltas.frame_pointer[block][index];
+      }
+      for (const IrOperand* op : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+        if (op->kind != IrOperandKind::Memory || op->reg.empty() || !op->index.empty()) {
+          continue;
+        }
+        const auto displacement = static_cast<std::int64_t>(op->constant);
+        std::optional<std::int64_t> base;
+        if (is_stack_reg(op->reg)) {
+          base = delta != nullptr ? delta->before : std::nullopt;
+        } else if (is_frame_reg(op->reg)) {
+          base = frame_offset;
+        } else {
+          continue;
+        }
+        if (base.has_value()) {
+          bool is_parameter = false;
+          const std::string name = slot_name(*base + displacement, is_parameter);
+          add(*op, name, is_parameter);
+          continue;
+        }
+        // Unknown offset: keep the literal register and displacement.
+        char buffer[32];
+        std::string name;
+        bool is_parameter = false;
+        if (is_stack_reg(op->reg)) {
+          if (displacement >= 0) {
+            std::snprintf(buffer, sizeof(buffer), "local_sp_%llx",
+                          static_cast<unsigned long long>(displacement));
+          } else {
+            std::snprintf(buffer, sizeof(buffer), "local_sp_neg_%llx",
+                          static_cast<unsigned long long>(-displacement));
+          }
+          name = buffer;
+        } else if (displacement > 0) {
+          std::snprintf(buffer, sizeof(buffer), "arg_%llx",
+                        static_cast<unsigned long long>(displacement));
+          name = buffer;
+          is_parameter = true;
+        } else if (displacement < 0) {
+          std::snprintf(buffer, sizeof(buffer), "local_%llx",
+                        static_cast<unsigned long long>(-displacement));
+          name = buffer;
+        } else {
+          name = "saved_fp";
+        }
+        add(*op, name, is_parameter);
+      }
     }
   }
 
