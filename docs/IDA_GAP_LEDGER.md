@@ -1598,23 +1598,30 @@ platform; do not write new, weaker ones.
     (`src/debug/gdb_remote_protocol.{h,cpp}`) frames `$...#xx` packets, verifies checksums,
     sends and honours `+`/`-` acknowledgements with bounded retransmission, switches to
     no-ack mode after `QStartNoAckMode`, decodes `}` escapes and run-length encoding, and
-    bounds every packet (the negotiated `PacketSize`, at most 64 KiB) and every read by a
-    timeout. Requests: `qSupported` (PacketSize, QStartNoAckMode, vContSupported,
-    qXfer:features/libraries), `?`, `g`, `P`, `m`, `M`, `Z0`/`z0`, `c`, `s`, `vCont;c`,
-    `vCont;s`, `qC`, `qfThreadInfo`/`qsThreadInfo`, `qThreadExtraInfo`, `qHostInfo`/
+    bounds every packet (the negotiated `PacketSize`, at most 64 KiB) and every acknowledgement
+    wait, reply read and stop wait by a total timeout that arriving bytes cannot reset (packets
+    sent ahead of an acknowledgement are also capped). Requests: `qSupported` (PacketSize,
+    QStartNoAckMode, vContSupported, qXfer:features/libraries), `?`, `g`/`G`, `p`/`P`, `m`, `M`,
+    `Z0`/`z0`, `c`, `s`, `vCont;c`, `vCont;s`, `qC`, `qfThreadInfo`/`qsThreadInfo`,
+    `qThreadExtraInfo`, `qHostInfo`/
     `qProcessInfo`, `qXfer:features:read` (target.xml and its includes),
     `qXfer:libraries:read`, `D` and `k`. Replies: `S`/`T`/`W`/`X` stop replies are parsed,
     `O`/`N` packets are skipped, and `E` replies become diagnostics. The adapter reads
-    registers by splitting `g` with the target description, writes one register with `P`,
-    chunks memory reads and writes to the packet size, inserts and removes breakpoints,
-    continues without blocking (the controller polls), steps, steps over a call with a
-    temporary breakpoint, interrupts with a raw 0x03, and lists threads and libraries.
-    Evidence: `GdbRemote.*` (23 framing, parser and integration tests and 30 adapter tests
-    against an in-process mock GDB server on loopback TCP, covering a malformed reply, a
-    truncated packet, a bad checksum, a timeout and an oversized packet) and `fuzz_rsp`.
+    registers by splitting `g` with the target description, reads one register with `p`, writes
+    one register with `P` and a set with `G` (preserving every unmentioned register, wider ones
+    included, from a preceding `g` reply and sending nothing when the description and that reply
+    do not agree, a value does not fit its register, or an assignment names a register wider
+    than 64 bits), chunks memory reads and writes to the packet size, inserts and removes
+    breakpoints, continues without blocking (the controller polls), steps, steps over a call with
+    a temporary breakpoint, interrupts with a raw 0x03, and lists threads and libraries.
+    Evidence: `GdbRemote.*` (29 framing, parser, client-deadline and integration tests and 37
+    adapter tests against an in-process mock GDB server on loopback TCP, covering a malformed
+    reply, a truncated packet, a bad checksum, a timeout, an oversized packet, short and
+    malformed `p` replies, refused `G` requests, and acknowledgement and output floods stopped
+    by the total deadline) and `fuzz_rsp`.
     `GdbRemote.RealGdbserverSession` runs `donkey_test_debuggee spin` under the host's
     gdbserver (Mingw on Windows here) and reads its registers and memory; it skips when
-    gdbserver is not installed. Not done: `G` and `p`; `Z1`-`Z4` (T5); thread selection
+    gdbserver is not installed. Not done: `Z1`-`Z4` (T5); thread selection
     (`Hc`/`Hg`): the session is all-stop; multiprocess; qemu -g and lldb-server were not
     tried; registers beyond the target description (pseudo-registers); stack unwinding (the
     call stack is the current frame only); a UI gesture with the network consent, since the

@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "donkey/debug/debug.h"
@@ -57,7 +58,21 @@ class GdbRemoteAdapter : public DebugAdapter {
   [[nodiscard]] Result<std::size_t> write_memory(std::uint64_t address,
                                                  std::span<const std::byte> data) override;
   [[nodiscard]] Result<std::vector<RegisterValue>> read_registers() override;
+  /// Read one register with a `p` packet, using the same register-number
+  /// mapping as `g`. A reply that is short, long, non-hexadecimal or marked
+  /// unavailable (`x` digits) is a diagnostic, never a guessed value, as is a
+  /// register wider than 64 bits (which `RegisterValue` cannot carry).
+  [[nodiscard]] Result<RegisterValue> read_register(const std::string& name);
   [[nodiscard]] Result<bool> write_register(const std::string& name, std::uint64_t value) override;
+  /// Write registers with one `G` packet. The values name the registers to
+  /// change (`size` is ignored; the target description governs each width);
+  /// every other register is preserved verbatim from a preceding `g` reply,
+  /// including wider ones. Refused without sending `G` when the description
+  /// or that reply does not match (unknown, duplicate or unavailable
+  /// registers, a reply that is not exactly the described set, a value that
+  /// does not fit its register, or an assignment to a register wider than
+  /// 64 bits): `G` has no way to say "leave this one alone".
+  [[nodiscard]] Result<bool> write_registers(std::span<const RegisterValue> values);
   [[nodiscard]] Result<std::vector<StackFrame>> call_stack() override;
   [[nodiscard]] Result<std::vector<DebugThread>> threads() override;
   [[nodiscard]] Result<std::vector<DebugModule>> modules() override;
