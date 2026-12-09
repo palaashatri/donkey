@@ -42,6 +42,9 @@ struct Function {
   bool from_exception_handler = false;
   /// The start is in the Mach-O LC_FUNCTION_STARTS table (G23-T3): the linker lists it.
   bool from_function_starts = false;
+  /// The start is an entry of the Go pclntab (G25-T1): `.gopclntab` (ELF) or
+  /// `__TEXT,__gopclntab` (Mach-O) names it, with the table's name when one was read.
+  bool from_gopclntab = false;
   /// The start is an ELF initialisation or termination function (G24): DT_INIT, DT_FINI, an entry
   /// of an init, fini or preinit array, or the start of `.init` or `.fini`.
   bool from_init_fini = false;

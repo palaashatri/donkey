@@ -10,6 +10,22 @@ machines the author could not run are left for CI and marked as such.
 
 What these tests prove, beyond the state of `main` at `1a92abf`.
 
+- Go pclntab (G25-T1): `.gopclntab` (ELF) and `__gopclntab` (Mach-O; `__DATA_CONST` in the
+  Go 1.23 darwin fixture, matched by section component) in the 1.2, 1.16, 1.18 and 1.20
+  layouts seed a stripped Go binary's functions, marked `from_gopclntab` and named from the
+  table (an existing symbol name wins, then the table name, then a stub name); their ranges
+  join the gap heuristic's. Unknown magic refuses the whole read (`Status::Unsupported`,
+  `gopclntab.unknown_version`), as do a bad header and a table running past its section
+  (`gopclntab.bad_header`/`.truncated`); malformed entries are skipped and counted, and any
+  of these leaves the analysis Partial (`analysis.gopclntab_incomplete`) with the other seeds
+  standing. A PE image yields nothing (no named section; the file is never magic-scanned),
+  and build information is not parsed. Tested on hand-built synthetic tables of all four
+  layouts and on stripped Go 1.23.0 fixtures (linux/amd64, darwin/arm64) whose starts match
+  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`;
+  `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
+  pclntab name and loses its name (start kept), which alone makes those analyses Partial.
+  Fuzzed (`fuzz_gopclntab`: the harness body ran 200,000 mutated inputs clean;
+  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`).
 - Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 18 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
