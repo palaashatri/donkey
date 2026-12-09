@@ -188,7 +188,7 @@ P0 is the most important, P3 the least.
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
-| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
+| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
@@ -5223,6 +5223,345 @@ of a program to the next.
 - **T4 [owner decision].** WebAssembly.
 - **T5 [owner decision].** DEX, Java class files and .NET metadata. These are
   not native code and need their own IR. Decide the scope first.
+
+#### G30-T0 task-level plan (written 2026-12-09, before any G30 code)
+
+Checked against `main` at `3692ec3`:
+
+- `src/binary/image.cpp`: `detect_format` recognises only ELF, PE (`MZ`) and
+  Mach-O magics and otherwise returns `Raw`; `parse_binary` dispatches on that
+  to `parse_elf`/`parse_pe`/`parse_macho`/`parse_raw`; `parse_raw` makes one
+  segment and one section at `LoadOptions::raw_base_address`; `load_binary`
+  maps files at least `map_threshold_bytes` (default 64 MiB) read-only through
+  `ByteBuffer::map_file` (`include/donkey/binary/byte_buffer.h`, which records
+  the same truncation/SIGBUS caveat), refuses files over `max_file_bytes`
+  (default 2 GiB) before mapping, and already special-cases two container
+  kinds before `parse_binary`: Intel HEX/S-records (decoded to one flat raw
+  image) and relocatable ELF (laid out and patched, buffer replaced).
+- `src/binary/macho.cpp`: `parse_thin(reader, image, base, is_64, is_fat)`
+  reads a thin header at offset 0 of the reader it is given, walks
+  `LC_SEGMENT`/`LC_SEGMENT_64`, `LC_UUID`, `LC_MAIN`, `LC_SYMTAB` and
+  `LC_FUNCTION_STARTS`, and adds `base` to every segment and section file
+  offset (fat slices pass their slice offset, and the thin reader is the
+  slice). Segment ranges are checked against that reader; section ranges
+  against `image.file_size`. `include/donkey/binary/image.h` exposes
+  `segments`, `sections`, `symbols`, `fat_architectures`, `uuid` and the
+  function-starts range on `BinaryImage`, and `va_to_file_offset` /
+  `file_offset_to_va` work in absolute file offsets, so a container-wide
+  buffer with container-absolute offsets fits them unchanged.
+- `include/donkey/binary/archive.h` / `src/binary/archive.cpp` (`read_archive`
+  on a span, capped `ArchiveIndex` kept with a `partial`/`note` at the first
+  malformed header) and `include/donkey/binary/records.h` /
+  `src/binary/records.cpp` (`decode_records` to one flat image at its lowest
+  address, 0xFF gaps) are the two container precedents, and
+  `apps/donkey-cli/commands.cpp` has their shapes: `command_archive` (`list`,
+  `--json`, whole-file read under a 1 GiB cap) and `try_parse_load_flag`
+  (`--raw`, `--arch`, `--base`, `--entry`, `--bits`, `--endian` into
+  `LoadOptions`). There is no user memory-map format, no SVD reader and no
+  XML parser in the binary layer today (the only hand-written XML scanner is
+  the GDB target-description one in `src/debug/gdb_remote_protocol.cpp`, not
+  reusable from `donkey_binary`); the explicit source list for `donkey_binary`
+  and the per-target fuzz blocks are in `CMakeLists.txt`, and
+  `src/binary/isolation.cpp` serialises `LoadOptions` field by field for the
+  isolated loader, so any new option must be added there or refused under
+  `isolate` (fail closed, never silently dropped).
+
+**T1 — COFF objects and import libraries: already read where #145 put it; no
+new G30 work planned here, and the residual is named.** Verified 2026-12-09:
+PR #145 (merged, `d72cdfb`) is G09-T2, not a loader task.
+`src/analysis/signature_gen.cpp` reads x86-64 PE COFF objects, static archives
+of them and PE import-library stubs for signature generation (stubs are
+reported, not signed; other machines are `sig.machine`), with fixtures in
+`tests/fixtures/sig/gen_coff/` and `tests/fixtures/sig/import/`, tests
+`SignatureGen.*COFF*` and `cli.sig_make_writes_a_set_from_a_coff_archive`, and
+the `fuzz_sig_object` seed. That is the COFF/import-library reading that
+exists on `main`, and it is done in that sense only: it is **not** a
+`BinaryImage` loader (`detect_format` has no COFF case, so a `.obj` through
+`load_binary` falls through to `Raw`), and the G15 summary row still marks
+G15-T1 PARTIAL (archives listed; members not yet opened as binaries). So
+T1 is not replanned below. If the owner wants COFF objects loadable and
+analysable as images, that is a new scoped task written after this T0 (its
+own section-layout/base/relocation plan, like ELF relocatable objects in
+`src/binary/relocate.cpp`); #145 must not be silently counted as it.
+
+**T2 — dyld shared cache, and Mach-O kernel collections: list a cache, open
+one image from it.** Format facts below are public format knowledge, cited
+as such: the `dyld_cache_header` / mapping / image-info layouts as published
+in Apple's open-source dyld headers (`CacheFileHeader.h`, `DyldSharedCache.h`)
+and as read by LLVM's Mach-O dyld-cache reader. Implement from those
+definitions in Donkey's own words, bounds-check every field with
+`donkey/core/checked.h`, and vendor nothing from them. No real dyld cache is
+fetched, committed or needed.
+
+1. *Index reader (new `include/donkey/binary/dyld_cache.h`,
+   `src/binary/dyld_cache.cpp`, following `read_archive`'s shape).*
+   `read_dyld_cache_index(span, DyldCacheOptions{}) -> Result<DyldCacheIndex>`
+   with `DyldCacheImageInfo {path, address, file_offset}` per image and
+   `DyldCacheIndex {images, subcaches, slide_info_present, dyld_base_address,
+   partial, note}`. Checks, in order: 16-byte magic is a known public
+   `dyld_v1` variant (`dyld_cache.bad_magic`); header is at least the classic
+   header size and the mapping array (`mappingOffset`/`mappingCount`), image
+   array (`imagesOffset`/`imagesCount`) and path string pool behind each
+   `pathFileOffset` lie inside the span (a truncated header or array is
+   `InvalidInput` with no partial index — nothing is trustworthy; a malformed
+   entry after valid ones keeps the valid prefix with `partial` and `note`,
+   like `read_archive`); counts are capped (proposed: 1,024 mappings, 200,000
+   images, 4,096-byte paths, names sanitised as everywhere else); each
+   mapping's `address + size` and `fileOffset + size` do not wrap and lie in
+   range, mappings are sorted and non-overlapping, and `initProt` bits beyond
+   `maxProt` are refused; each image `address` lies inside exactly one
+   mapping. Optional tables the index does not need (`slideInfoOffset/Size`,
+   code-signature, local-symbols, branch-pool offsets) are recorded as
+   present/absent only: nonzero but out of range makes the index Partial with
+   a note, never a fatal error, and none of them is interpreted in T2.
+   *Subcache structure:* when the header advertises a subcache array (offset
+   and count fields in the public header generations that have them), the
+   array range, entry count (cap 64) and each entry's extension string
+   (printable, one path component, no `/`) are validated and listed in
+   `subcaches`. Images that live only in a named subcache file are not
+   listed from this file alone (their index entries are in that sibling);
+   selecting one without the sibling supplied by the user is
+   `dyld_cache.subcache_unavailable`. Resolving
+   and opening sibling subcache files is explicitly **not** in T2's
+   done-when; it is recorded as the follow-up, not guessed at.
+2. *Open one image (the Mach-O plug-in).* API: `parse_dyld_cache_image(span,
+   cache_path, selector, options) -> Result<BinaryImage>` for tests and
+   fuzzing, and the buffering twin used by `load_binary` below. `selector`
+   is an exact stored image path or `#<index>`; an unknown selector is
+   `dyld_cache.image_not_found`, and there is no default-to-first image.
+   The refactor is in `src/binary/macho.cpp` / `src/binary/parsers.h`:
+   generalise `parse_thin`'s `base` into a container context (the header's
+   offset in the reader, plus, for a cache, the validated mapping table and
+   a single translate step from (segment vmaddr, segment fileoff) to an
+   absolute file offset). Thin and fat behaviour must stay byte-identical —
+   the existing Mach-O tests are the regression proof — and in the cache
+   case the reader is the whole cache span, `image.file_size` is the cache
+   size, and every segment, section, `LC_SYMTAB` and `LC_FUNCTION_STARTS`
+   offset is stored cache-absolute through that one step. The convention is
+   decided by validation, not assumed: the image-info `address` (the Mach-O
+   header's virtual address) must lie inside the `__TEXT` segment the header
+   declares, and the mapping-translated file offset of that address must
+   equal the header's actual file offset; a segment whose fileoff convention
+   disagrees is `dyld_cache.image_inconsistent`, never a silently shifted
+   image. Slide information is **not** applied: when present the image is
+   `partial` with diagnostic `dyld_cache.slide_not_applied` saying addresses
+   are the stored cache addresses, and `format_detail` names the cache, the
+   image path inside it and the cache's dyld base. `BinaryImage::path` stays
+   the cache path (project identity and SHA-256 are the cache's); the
+   selector is in `format_detail` only.
+   *Routing:* `LoadOptions` gains `std::optional<std::string> dyld_image`
+   (`include/donkey/binary/image.h`), carried by `try_parse_load_flag` as
+   `--dyld-image <path|#index>` and serialised in `src/binary/isolation.cpp`
+   (or refused under `isolate`). In `load_binary`, when the selector is set
+   the dyld-cache magic is checked next to the records branch and the cache
+   is parsed over the (possibly mapped) whole-cache `ByteBuffer`, so
+   `LoadedBinary::data` shares that mapping and no second copy of a
+   multi-gigabyte cache is made; when the selector is not set, a cache file
+   is `InvalidInput` `dyld_cache.needs_image` naming `--dyld-image` — never
+   `Raw`, never the first image. `parse_binary` refuses the same way.
+3. *Kernel collections.* A kernelcache/kernel collection is already a Mach-O
+   the current loader opens; T2 adds a synthetic fixture proving the
+   collection's own segments and entry load through that path, and records
+   the boundary: per-kext extraction from the prelink text is **not** done
+   (it needs the prelink-info dictionary read and validated first), so a
+   collection is one kernel image in T2, listed as such.
+4. *CLI and fixtures.* `donkey-cli dyld list <cache> [--json]` modelled on
+   `command_archive` (human and JSON forms, `partial`/`note` shown), plus
+   `--dyld-image` on the existing load-flag commands. Fixture:
+   `tests/fixtures/dyld_cache/make_sample_dyld_cache.py`, a hand-built
+   generator **written for this repository** (precedent:
+   `tests/fixtures/minidump/make_sample_minidump.py`) that writes two minimal
+   Mach-O 64-bit images (x86_64 and arm64 CPU types, `__TEXT`/`__DATA`/
+   `__LINKEDIT` segments, `LC_UUID`, one `LC_SYMTAB` symbol) inside a cache
+   with two mappings, an image array, a path pool, a dummy slide-info range
+   and one subcache entry, and also writes each Mach-O standalone.
+   `tests/fixtures/dyld_cache/PROVENANCE.md` states that no Apple cache,
+   toolchain output or vendor file is used and names the public header
+   definitions the layouts follow. Ground truth: an image opened from the
+   cache has the same segments, sections and symbols as the standalone file
+   (compared in the test, allowing only `file_size`, `path` and
+   `format_detail` to differ).
+
+   *Tests:* `DyldCache.ListsBothImagesWithPathsAndAddresses`,
+   `DyldCache.OpensOneImageIdenticalToTheStandaloneOne`,
+   `DyldCache.OpensTheSecondImageByIndexSelector`,
+   `DyldCache.UnknownSelectorIsRefused`,
+   `DyldCache.ACacheWithoutASelectorIsNeverRaw`,
+   `DyldCache.TruncatedHeaderIsRefused`,
+   `DyldCache.MappingPastEndOfFileIsRefused`,
+   `DyldCache.UnterminatedImagePathIsRefused`,
+   `DyldCache.WrappingMappingAddressIsRefused`,
+   `DyldCache.ImageOutsideEveryMappingIsRefused`,
+   `DyldCache.InconsistentSegmentConventionIsRefused`,
+   `DyldCache.SubcacheEntriesAreListedAndTheirImagesUnavailable`,
+   `DyldCache.SlideInfoIsReportedNotApplied`,
+   `DyldCache.KernelCollectionOpensAsOneMachOImage`,
+   `cli.dyld_list` and `cli.dyld_list_json`.
+   *Fuzz:* `fuzz/fuzz_dyld_cache.cpp` — index a span, then open image 0 and
+   the last image when valid; assert every returned segment and section lies
+   inside the input and counts stay within the caps (the `fuzz_archive`
+   assertion shape). Corpus seeds are the generated fixture and truncations
+   of it under `tests/fuzz/corpus/dyld_cache/`; CMake source and fuzz-block
+   entries are added beside `archive.cpp` and `fuzz_archive`.
+   *Done when:* the tests above pass on the headless presets; `dyld list`
+   and `--dyld-image` work from the CLI; `fuzz_dyld_cache` runs 60 s under
+   ASan/UBSan with no finding; the implementing PR updates
+   `docs/SUPPORT_MATRIX.md` and `docs/DESIGN.md` §17.2 in the same change.
+   *Pitfalls:* the default `max_file_bytes` (2 GiB) refuses many real caches
+   before mapping — T2 does not raise it silently and does not bypass it for
+   mapped files; a cache truncated by another process while mapped is the
+   existing `ByteBuffer` SIGBUS caveat, inherited unchanged.
+
+**T3 — Firmware: user memory map, Cortex-M vector table, CMSIS-SVD names.**
+Steps in this order; each is separately testable, and if the implementing
+work is split, the split (map reader, vector table, SVD) is recorded in the
+ledger rows rather than merged into one oversized PR. No memory-map format
+exists today: the raw path is the single-segment `parse_raw` above (CLI
+`--raw --base --entry --arch --bits --endian`), and `records.cpp` flattens
+HEX/S-records to one image at the lowest written address with 0xFF gaps.
+
+1. *Memory-map reader (new `include/donkey/binary/firmware.h`,
+   `src/binary/firmware.cpp`, following `records.h`'s span-in/`Result` shape).*
+   Proposed grammar — one directive per line, `#` comments and blank lines
+   ignored, numbers decimal or `0x`-hex, every error `InvalidInput` under
+   `fwmap.` naming its 1-based line:
+
+   ```
+   arch arm
+   bits 32
+   endian little
+   region <name> <address> <size> <perms>   # perms: subset of rwx, e.g. r-x
+   file <file-offset> <address> <size>      # a slice of the firmware file
+   vector-table <address>                   # optional, at most one
+   entry <address>                          # optional, at most one
+   ```
+
+   Validation: at most 256 regions and 1,024 file slices and 4,096 lines;
+   names sanitised and unique; `address + size` never wraps and `size > 0`;
+   regions non-overlapping; each file slice lies inside the file span and
+   inside exactly one region, slices do not overlap; singleton directives
+   (`arch`, `bits`, `endian`, `vector-table`, `entry`) appear at most once
+   and an unknown directive is an error, never skipped; the total mapped
+   span is capped by a `max_mapped_bytes` parameter (proposed default
+   256 MiB) so no allocation is sized from the map alone. The loader builds
+   one `Segment`+`Section` per file slice (permissions from its region,
+   name from the region), plus a zero-file-size segment per region with no
+   slice (so RAM the file does not cover is still known, e.g. for the stack
+   check below), sorted by address; `format` stays `Raw` with
+   `format_detail` "firmware (user memory map)"; entry is the `entry`
+   directive, else the vector-table reset handler (step 2), else the lowest
+   file-slice address. Integration: `LoadOptions` gains
+   `std::optional<MemoryMap> memory_map`; `load_binary` takes a branch beside
+   the records branch (original bytes kept, file offsets absolute — no
+   decoded copy), `parse_binary` handles the in-memory/fuzz path, and
+   `parse_raw`'s single-segment behaviour is unchanged when no map is set.
+   CLI: `--memory-map <file>` in `try_parse_load_flag`; the CLI reads the
+   map file whole (proposed cap 1 MiB, like the archive-list read) and parses
+   it before loading, so the library API stays span-based.
+2. *Cortex-M vector table (in `firmware.cpp`, declared in `firmware.h` for
+   tests).* Public basis: the ARMv7-M/ARMv8-M architecture references for the
+   exception vector table (word 0: initial main stack pointer; word 1:
+   reset handler; words 2-15: NMI, HardFault, MemManage, BusFault,
+   UsageFault, reserved, SVCall, DebugMon, reserved, PendSV, SysTick;
+   word 16+n: IRQ *n*), implemented in own words. Opt-in only: validation
+   runs when the map declares `vector-table`, never guessed on arbitrary raw
+   bytes. Strict checks (failure is `fw.bad_vector_table`, naming the word):
+   the table's first 16 words lie inside one file-backed slice; word 0 is
+   nonzero, 8-byte aligned and inside a writable region; word 1 is odd
+   (Thumb bit set) and, bit 0 cleared, inside an executable file-backed
+   region. Beyond that, each later odd word in an executable region is a
+   handler: recorded as a Function symbol with the bit cleared (named in
+   step 3 when an SVD names it, else `handler_<index>`); even, zero or
+   out-of-range words are unused slots, not errors. `entry_point` becomes
+   the reset handler. Honest limit, stated in the implementing PR's docs:
+   Thumb decoding/lifting is G13 and not done, so this step makes a firmware
+   image loadable, validated and entry-correct — it does not make its code
+   decompile.
+3. *CMSIS-SVD subset (new `include/donkey/binary/svd.h`,
+   `src/binary/svd.cpp`).* User-supplied file only: read by the caller/CLI
+   (`--svd <file>`, whole-file read under a proposed 16 MiB cap) and parsed
+   from a span as `read_svd(span, options) -> Result<SvdIndex>`, so the
+   library never opens vendor paths itself. Hand-written bounded scanner in
+   the `gdb_remote_protocol.cpp` style — there is no XML library in the
+   build and T3 adds none; unknown elements are skipped by subtree, depth
+   capped (32), the five predefined entities decoded, CDATA and any other
+   entity refused with `svd.` codes rather than half-parsed. Subset read:
+   `peripheral` (`name`, `baseAddress`, `addressBlock/size` recorded,
+   `derivedFrom` resolved to an earlier peripheral with a chain cap of 8
+   and cycle refusal), its `register`s (`name`, `addressOffset`, optional
+   `description` dropped) and `interrupt`s (`name`, `value`), and register
+   `field`s (`name`, `bitOffset`/`bitWidth` or `bitRange`) recorded but not
+   yet printed. Not read: `enumeratedValues`, `dim`/`dimIndex` array
+   expansion, clusters, `alternateRegister`, access/read/write enums —
+   each named as not done when the implementing PR lands. Caps (proposed):
+   4,096 peripherals, 65,536 registers, 128-byte names; duplicate peripheral
+   names and a `derivedFrom` naming nothing are errors. Use: register names
+   become Object symbols at `baseAddress + addressOffset` with the
+   peripheral in `Symbol::module`, and SVD interrupt names label the step-2
+   handler symbols (vector index = 16 + IRQ value); `format_detail` records
+   that names came from the user-supplied SVD file. No SVD file is bundled:
+   the test fixture is hand-written with invented peripheral names.
+
+   *Fixtures* (`tests/fixtures/firmware/`, with `PROVENANCE.md`): a
+   hand-written memory map (flash `0x08000000`, RAM `0x20000000`), a small
+   Python generator for the firmware bytes (vector table words plus filler;
+   bytes are never asserted decoded, per the Thumb limit), and a tiny
+   hand-written SVD (one base peripheral, one `derivedFrom`, registers,
+   fields, two interrupts). No vendor file, header or register manual is
+   copied; SVD element names follow the public CMSIS-SVD schema documents
+   (Arm) in own words.
+   *Tests:* `FirmwareMap.ParsesRegionsSlicesAndSingletons`,
+   `FirmwareMap.RefusesOverlappingRegions`,
+   `FirmwareMap.RefusesASliceOutsideAnyRegion`,
+   `FirmwareMap.RefusesASlicePastEndOfFile`,
+   `FirmwareMap.RefusesDuplicatesUnknownDirectivesAndWrappingSizes`,
+   `FirmwareMap.RamWithoutFileBytesIsStillASegment`,
+   `FirmwareMap.EntryComesFromVectorTableThenLowestSlice`,
+   `VectorTable.ResetHandlerBecomesTheEntryPoint`,
+   `VectorTable.RefusesAMisalignedOrNonRamStackPointer`,
+   `VectorTable.RefusesANonThumbOrOutOfImageResetHandler`,
+   `VectorTable.HandlersBecomeSymbolsAndUnusedSlotsDoNot`,
+   `Svd.ReadsPeripheralsRegistersFieldsAndInterrupts`,
+   `Svd.ResolvesDerivedFromAndRefusesCycles`,
+   `Svd.RefusesTruncatedUnboundedAndDuplicateInput`,
+   `Firmware.SvdNamesRegistersAndInterruptHandlers`,
+   `cli.firmware_memory_map_loads`, `cli.svd_marks_register_symbols`.
+   *Fuzz:* `fuzz/fuzz_memory_map.cpp` (map text over a fixed tiny image;
+   asserts segments never wrap or overlap and stay within the caps) and
+   `fuzz/fuzz_svd.cpp` (asserts accepted peripherals/registers stay within
+   caps and derived-from names resolve), corpora seeded from the fixtures.
+   *Done when:* the tests above pass; a HEX/S-record file and a mapped raw
+   file still load exactly as before (existing `Records.*` and raw tests
+   green); `fuzz_memory_map` and `fuzz_svd` each run 60 s clean; the
+   implementing PR updates `docs/SUPPORT_MATRIX.md` and `docs/DESIGN.md`
+   §17.2, including the Thumb limit in the same sentence as the loader.
+
+**T4 [owner decision] — WebAssembly: scope question only, not planned.**
+Nothing is promised beyond the question. For the owner to decide before any
+T4 plan is written: binary modules only, or also the text format; validation
+and listing only, or translation into Donkey's IR (which is modelled on
+native integer code and has no linear-memory/call-indirect story yet); the
+MVP core only, or also SIMD, threads and the component model; and whether
+Wasm is in scope at all beside the native formats. No files, tests or
+fixtures are planned for T4 here.
+
+**T5 [owner decision] — DEX, Java class files and .NET metadata: scope
+question only, not planned.** These are managed formats with their own
+verification and runtime semantics (the ledger's original wording stands:
+they need their own IR story before decompilation can be claimed). For the
+owner to decide: which of the three first, if any; metadata listing only
+(sources, types, methods) as a first step vs. bytecode translation; how
+much of each runtime (Android framework for DEX, JVM class libraries,
+the .NET base library) is in scope; and the licence/attribution basis for
+any public format documentation used. No files, tests or fixtures are
+planned for T5 here.
+
+**Order and status.** T0 (this plan) first. T1 is closed as verified-existing
+in the G09-T2 sense above, with the loader residual named for the owner.
+Then T2 (index API modelled on `read_archive`, reusing the Mach-O loader),
+then T3 (map reader, vector table, SVD subset). T4 and T5 stop at the owner
+decisions recorded above; per sections 1-3, do not start them on an
+assumption.
 
 ### G31 Scripting inside the app and full API coverage (P1)
 
