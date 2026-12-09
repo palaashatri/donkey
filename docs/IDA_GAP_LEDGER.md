@@ -167,7 +167,7 @@ P0 is the most important, P3 the least.
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). Not read: C++ class layouts; structs with base classes, virtual tables or methods are reported and left out | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and the fixtures; C++ class layouts TODO) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
 | G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Unsupported: vectorised loops are Partial | P1 | TODO |
-| G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 ELF objects and static archives, `donkey-cli sig make` (T2, partial: no shared objects, PE import libraries or AArch64). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
+| G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and x64 MSVC RTTI and vtables (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; 32-bit MSVC, virtual base classes and call-site resolution are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images only), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler; no GUI rename gesture, no local types) |
@@ -1230,22 +1230,30 @@ own code.
   NAME --version V --out FILE`. Reads relocations to build the masks. Needs
   ELF relocatable support (G15-T1) for `.a`.
   - **Status:** PARTIAL. Done: `generate_signatures` (`include/donkey/analysis/signature_gen.h`,
-    `src/analysis/signature_gen.cpp`) reads the raw bytes of x86-64 ELF relocatable objects and of the
-    relocatable members of static archives, without laying them out. The global and weak functions with a
-    size are named. Each relocation inside a function makes a wildcard of its width, and a function that
+    `src/analysis/signature_gen.cpp`) reads ELF relocatable objects (`ET_REL`) and shared objects
+    (`ET_DYN` with entry point 0) for x86-64 and AArch64, x86-64 PE COFF objects, and the object members
+    of static archives (PE import libraries included), without laying anything out. Global, weak and
+    local functions with an extent are named. ELF sizes are `st_size`; COFF has none, so it takes the
+    aux record's `TotalSize`, else the next function symbol in the section, else the section's used
+    length (its aux record, else the header). Each relocation inside a function makes a wildcard of its
+    width (a shared object's dynamic relocations are mapped by virtual address), and a function that
     cannot be described exactly (an unknown relocation type, a relocation past its end, a compressed or
     out-of-file section) is skipped with a note. `donkey-cli sig make` writes the set, with `--license`
-    required because the format requires it. Local (static) functions are named as well as global and weak
-    ones: a static body identical to a global one is then ambiguous, not named after the global (see
-    `docs/SIGNATURES.md`, "Which functions"). Evidence: `SignatureGen.*` (ten tests, on
-    `tests/fixtures/sig/gen/`), whose match test links the library into `sig_static` and checks that the
-    five library functions (four global, one static) are named and nothing else is;
-    `cli.sig_make_writes_a_set_from_an_archive` and `cli.sig_make_refuses_an_executable`;
-    `fuzz_sig_object`. Mutations checked: ignoring relocations fails three tests; dropping the local
-    functions fails `Signatures.IdentifyMuslFunctionsInAStaticBinary` with two wrong names, and restoring
-    them passes. Not done: shared objects (`.so`), PE import libraries, an AArch64 generator, and the
-    `--lib` name taken from the file itself. Known gap: the wildcards do not cover a linker's relaxation of
-    an opcode (GOTPCRELX `mov` to `lea`), which leaves some functions unmatched.
+    required because the format requires it. An import library's stubs are reported and not signed:
+    their bytes are the same for every import of every DLL. Local (static) functions are named as well
+    as global and weak ones: a static body identical to a global one is then ambiguous, not named after
+    the global (see `docs/SIGNATURES.md`, "Which functions"). Evidence: `SignatureGen.*` (twenty-six
+    tests, on `tests/fixtures/sig/gen/`, `sig/gen_coff/` and `sig/import/`, and the committed ELF shared
+    objects and AArch64 objects), whose ELF and COFF match tests link the library into a program and
+    check that the library functions are named and nothing else is;
+    `cli.sig_make_writes_a_set_from_an_archive`, `cli.sig_make_writes_a_set_from_a_coff_archive` and
+    `cli.sig_make_refuses_an_executable`; `fuzz_sig_object`. Mutations checked: ignoring relocations
+    fails three tests; dropping the local functions fails
+    `Signatures.IdentifyMuslFunctionsInAStaticBinary` with two wrong names, and restoring them passes.
+    Not done: Mach-O objects, 32-bit objects, COFF for machines other than x86-64 (no toolchain here),
+    the `--lib` name taken from the file itself, and signatures for import stubs. Known gap: the
+    wildcards do not cover a linker's relaxation of an opcode (GOTPCRELX `mov` to `lea`), which leaves
+    some functions unmatched.
 - **G09-T3 Signature sets.** Status: PARTIAL, one set shipped and an owner decision open.
   - Shipped: `signatures/musl-1.2.4.json` (musl 1.2.4, MIT, 2,096 signatures), with its provenance in
     `signatures/PROVENANCE.md`. Identification on a static musl program (`tests/fixtures/sig/musl/`):

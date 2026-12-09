@@ -45,6 +45,37 @@ const donkey::Signature* signature_named(const donkey::SignatureGenResult& resul
   return nullptr;
 }
 
+std::uint16_t read_u16(const std::vector<std::byte>& bytes, std::size_t offset) {
+  return static_cast<std::uint16_t>(
+      std::to_integer<std::uint8_t>(bytes[offset]) |
+      (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[offset + 1])) << 8U));
+}
+
+std::uint32_t read_u32(const std::vector<std::byte>& bytes, std::size_t offset) {
+  return static_cast<std::uint32_t>(read_u16(bytes, offset)) |
+         (static_cast<std::uint32_t>(read_u16(bytes, offset + 2)) << 16U);
+}
+
+std::uint64_t read_u64(const std::vector<std::byte>& bytes, std::size_t offset) {
+  return static_cast<std::uint64_t>(read_u32(bytes, offset)) |
+         (static_cast<std::uint64_t>(read_u32(bytes, offset + 4)) << 32U);
+}
+
+void write_u16(std::vector<std::byte>& bytes, std::size_t offset, std::uint16_t value) {
+  bytes[offset] = static_cast<std::byte>(value & 0xffU);
+  bytes[offset + 1] = static_cast<std::byte>((value >> 8U) & 0xffU);
+}
+
+void write_u32(std::vector<std::byte>& bytes, std::size_t offset, std::uint32_t value) {
+  write_u16(bytes, offset, static_cast<std::uint16_t>(value & 0xffffU));
+  write_u16(bytes, offset + 2, static_cast<std::uint16_t>(value >> 16U));
+}
+
+void write_u64(std::vector<std::byte>& bytes, std::size_t offset, std::uint64_t value) {
+  write_u32(bytes, offset, static_cast<std::uint32_t>(value & 0xffffffffU));
+  write_u32(bytes, offset + 4, static_cast<std::uint32_t>(value >> 32U));
+}
+
 donkey::SignatureGenOptions library_options() {
   donkey::SignatureGenOptions options;
   options.library = "sigfuncs";
@@ -240,4 +271,314 @@ TEST(SignatureGen, AFunctionWithAnUnknownRelocationIsSkippedWithANote) {
                       note.find("does not know") != std::string::npos);
   }
   EXPECT_TRUE(noted);
+}
+
+// PE COFF (G09-T2): the library is ../gen/sigfuncs.c built by MinGW gcc 16.2.0 with
+// -O0 -ffunction-sections into a COFF object and an archive (gen_coff/PROVENANCE.md).
+TEST(SignatureGen, NamesTheFunctionsOfACoffArchiveIncludingTheStaticOnes) {
+  const std::vector<std::byte> archive = read_fixture("sig/gen_coff/libsigfuncs_coff.a");
+  auto generated = donkey::generate_signatures(archive, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::SignatureGenResult& result = generated.value();
+  std::set<std::string> names;
+  for (const donkey::Signature& signature : result.set.signatures) {
+    names.insert(signature.name);
+  }
+  EXPECT_EQ(names, (std::set<std::string>{"sig_add", "sig_mul", "sig_lookup", "sig_call_external",
+                                          "sig_local"}));
+  EXPECT_EQ(result.functions, 5U);
+  EXPECT_EQ(result.skipped, 0U);
+  EXPECT_FALSE(result.partial);
+  EXPECT_TRUE(result.notes.empty());
+  EXPECT_EQ(result.set.architecture, "x86_64");
+}
+
+// COFF records no size for a symbol. A section's aux record holds its used length
+// (objdump -t: 0x12, 0x14, 0x13, 0x3b, 0x1e), and each function here is alone in its
+// section, so that is its length. The section headers are padded (0x20 and 0x40), so a
+// length taken from them would fail this test.
+TEST(SignatureGen, CoffLengthsAreTheUsedLengthsTheObjectRecords) {
+  const std::vector<std::byte> object = read_fixture("sig/gen_coff/sigfuncs_coff.o");
+  auto generated = donkey::generate_signatures(object, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const std::map<std::string, std::uint32_t> expected = {{"sig_local", 0x12},
+                                                         {"sig_add", 0x14},
+                                                         {"sig_mul", 0x13},
+                                                         {"sig_lookup", 0x3b},
+                                                         {"sig_call_external", 0x1e}};
+  for (const auto& [name, length] : expected) {
+    const donkey::Signature* signature = signature_named(generated.value(), name);
+    ASSERT_NE(signature, nullptr) << name;
+    EXPECT_EQ(signature->length, length) << name;
+  }
+}
+
+// Without -ffunction-sections the functions share .text, and each ends where the next
+// symbol starts (objdump -t: 0x12, 0x26, 0x39, 0x74). The last ends at the section's used
+// length, 0x92, so it is 0x1e, not the padded 0xa0 - 0x74 = 0x2c.
+TEST(SignatureGen, CoffPlainObjectLengthsRunToTheNextSymbol) {
+  const std::vector<std::byte> object = read_fixture("sig/gen_coff/sigfuncs_plain.o");
+  auto generated = donkey::generate_signatures(object, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const std::map<std::string, std::uint32_t> expected = {{"sig_local", 0x12},
+                                                         {"sig_add", 0x14},
+                                                         {"sig_mul", 0x13},
+                                                         {"sig_lookup", 0x3b},
+                                                         {"sig_call_external", 0x1e}};
+  for (const auto& [name, length] : expected) {
+    const donkey::Signature* signature = signature_named(generated.value(), name);
+    ASSERT_NE(signature, nullptr) << name;
+    EXPECT_EQ(signature->length, length) << name;
+  }
+}
+
+// objdump -r sigfuncs_coff.o: .text$sig_lookup has IMAGE_REL_AMD64_REL32 at 0x21 (the
+// .rdata address) and at 0x2e (the call to sig_local); .text$sig_call_external has one at
+// 0x11. Each patches four bytes.
+TEST(SignatureGen, CoffRelocatedBytesBecomeWildcards) {
+  const std::vector<std::byte> archive = read_fixture("sig/gen_coff/libsigfuncs_coff.a");
+  auto generated = donkey::generate_signatures(archive, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::Signature* lookup = signature_named(generated.value(), "sig_lookup");
+  ASSERT_NE(lookup, nullptr);
+  ASSERT_EQ(lookup->wildcards.size(), 2U);
+  EXPECT_EQ(lookup->wildcards[0].offset, 0x21U);
+  EXPECT_EQ(lookup->wildcards[0].length, 4U);
+  EXPECT_EQ(lookup->wildcards[1].offset, 0x2eU);
+  EXPECT_EQ(lookup->wildcards[1].length, 4U);
+  const donkey::Signature* call = signature_named(generated.value(), "sig_call_external");
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->wildcards.size(), 1U);
+  EXPECT_EQ(call->wildcards[0].offset, 0x11U);
+  EXPECT_EQ(call->wildcards[0].length, 4U);
+  const donkey::Signature* add = signature_named(generated.value(), "sig_add");
+  ASSERT_NE(add, nullptr);
+  EXPECT_TRUE(add->wildcards.empty());
+}
+
+// The generated signatures name the library's functions in the program that links the
+// archive, and nothing else. The program is sig_static.exe, built with the MinGW runtime,
+// so its starts are every function symbol the PE loader reads, and the extents are not
+// needed (start mode): COFF symbols carry no size.
+TEST(SignatureGen, AMatchInTheLinkedCoffProgramNamesTheLibraryFunctionsAndNoOther) {
+  const std::vector<std::byte> archive = read_fixture("sig/gen_coff/libsigfuncs_coff.a");
+  auto generated = donkey::generate_signatures(archive, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  auto program = donkey::load_binary(fixture("sig/gen_coff/sig_static.exe"));
+  ASSERT_TRUE(program.has_value()) << program.diagnostic().code;
+
+  std::vector<std::uint64_t> starts;
+  for (const donkey::Symbol& symbol : program.value().image.symbols) {
+    if (symbol.kind == donkey::SymbolKind::Function) {
+      starts.push_back(symbol.address);
+    }
+  }
+  ASSERT_FALSE(starts.empty());
+  auto matches = donkey::identify_at_starts(generated.value().set, program.value().image,
+                                            program.value().data, starts, {});
+  ASSERT_TRUE(matches.has_value()) << matches.diagnostic().code;
+  std::set<std::string> names;
+  for (const donkey::SignatureMatch& match : matches.value()) {
+    EXPECT_FALSE(match.ambiguous) << match.address;
+    if (!match.name.empty()) {
+      names.insert(match.name);
+    }
+  }
+  EXPECT_EQ(names, (std::set<std::string>{"sig_add", "sig_mul", "sig_lookup", "sig_call_external",
+                                          "sig_local"}));
+}
+
+// A PE import library (dlltool from mydll.def, sig/import/PROVENANCE.md) is an archive of
+// short import objects. Their only executable symbols are the stubs, `jmp [rip + disp]`
+// through the IAT slot: the bytes carry neither the library nor the function, so they are
+// reported and not signed.
+TEST(SignatureGen, AnImportLibraryIsReadAndItsStubsAreReported) {
+  const std::vector<std::byte> library = read_fixture("sig/import/libmydll.a");
+  auto generated = donkey::generate_signatures(library, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::SignatureGenResult& result = generated.value();
+  EXPECT_TRUE(result.set.signatures.empty());
+  EXPECT_EQ(result.set.architecture, "x86_64");
+  EXPECT_EQ(result.functions, 2U);
+  EXPECT_EQ(result.skipped, 2U);
+  EXPECT_FALSE(result.partial);
+  std::size_t stubs = 0;
+  for (const std::string& note : result.notes) {
+    if (note.find("import stub") != std::string::npos) {
+      ++stubs;
+    }
+  }
+  EXPECT_EQ(stubs, 2U);
+}
+
+// Shared objects (G09-T2): an ET_DYN library whose entry point is 0 (a PIE is refused).
+// Its functions are laid out and relocated, and its symbol table has their sizes.
+TEST(SignatureGen, NamesTheFunctionsOfASharedObject) {
+  const std::vector<std::byte> library = read_fixture("link/libtailcall.so");
+  auto generated = donkey::generate_signatures(library, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::SignatureGenResult& result = generated.value();
+  EXPECT_EQ(result.set.architecture, "x86_64");
+  EXPECT_FALSE(result.partial);
+  auto loaded = donkey::load_binary(fixture("link/libtailcall.so"));
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().code;
+  std::set<std::string> checked;
+  for (const donkey::Symbol& symbol : loaded.value().image.symbols) {
+    if (symbol.kind != donkey::SymbolKind::Function || symbol.size == 0) {
+      continue;
+    }
+    const donkey::Signature* signature = signature_named(result, symbol.name);
+    ASSERT_NE(signature, nullptr) << symbol.name;
+    EXPECT_EQ(signature->length, symbol.size) << symbol.name;
+    checked.insert(symbol.name);
+  }
+  EXPECT_EQ(checked, (std::set<std::string>{"use_callee", "tail_fn", "callee_fn"}));
+}
+
+// A stripped shared object has only .dynsym. .symtab's section header is turned into
+// SHT_NULL here, so the dynamic symbols are the only source of names.
+TEST(SignatureGen, ASharedObjectWithoutItsSymbolTableIsReadFromTheDynamicSymbols) {
+  std::vector<std::byte> library = read_fixture("link/libprovider.so.1");
+  const std::uint64_t shoff = read_u64(library, 40);
+  const std::uint16_t shentsize = read_u16(library, 58);
+  const std::uint16_t shnum = read_u16(library, 60);
+  ASSERT_EQ(shentsize, 64);
+  std::size_t removed = 0;
+  for (std::uint16_t i = 0; i < shnum; ++i) {
+    const std::size_t base = static_cast<std::size_t>(shoff) + i * shentsize;
+    if (read_u32(library, base + 4) == 2) {  // SHT_SYMTAB
+      write_u32(library, base + 4, 0);
+      ++removed;
+    }
+  }
+  ASSERT_EQ(removed, 1U);
+  auto generated = donkey::generate_signatures(library, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  EXPECT_NE(signature_named(generated.value(), "provided_fn"), nullptr);
+}
+
+// A dynamic relocation's offset is a virtual address, not a section offset, and the
+// generator maps it through the sections. Entry 0 of libtailcall.so's .rela.dyn is moved
+// onto use_callee (0x1160) + 2 and given R_X86_64_PC32, which patches four bytes: those
+// become a wildcard of the signature.
+TEST(SignatureGen, ADynamicRelocationInsideAFunctionBecomesAWildcard) {
+  std::vector<std::byte> library = read_fixture("link/libtailcall.so");
+  const std::uint64_t shoff = read_u64(library, 40);
+  const std::uint16_t shentsize = read_u16(library, 58);
+  const std::uint16_t shnum = read_u16(library, 60);
+  std::size_t rela_dyn = 0;
+  bool found = false;
+  for (std::uint16_t i = 0; i < shnum && !found; ++i) {
+    const std::size_t base = static_cast<std::size_t>(shoff) + i * shentsize;
+    if (read_u32(library, base + 4) == 4 /*SHT_RELA*/ && read_u32(library, base + 44) == 0) {
+      rela_dyn = static_cast<std::size_t>(read_u64(library, base + 24));  // sh_offset
+      found = true;
+    }
+  }
+  ASSERT_TRUE(found);
+  write_u64(library, rela_dyn, 0x1160 + 2);  // r_offset: inside use_callee
+  write_u64(library, rela_dyn + 8, 2);       // r_info: symbol 0, R_X86_64_PC32
+  auto generated = donkey::generate_signatures(library, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::Signature* signature = signature_named(generated.value(), "use_callee");
+  ASSERT_NE(signature, nullptr);
+  ASSERT_EQ(signature->wildcards.size(), 1U);
+  EXPECT_EQ(signature->wildcards[0].offset, 2U);
+  EXPECT_EQ(signature->wildcards[0].length, 4U);
+}
+
+// A position-independent executable is ET_DYN too, but its entry point is set: it is
+// refused instead of being signed as a library.
+TEST(SignatureGen, APositionIndependentExecutableIsNotASharedObject) {
+  std::vector<std::byte> library = read_fixture("link/libprovider.so.1");
+  write_u64(library, 24, 0x1000);  // e_entry
+  auto refused = donkey::generate_signatures(library, library_options());
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "sig.not_relocatable");
+}
+
+// AArch64 (G09-T2): the committed AArch64 shared objects have sized functions, so the
+// AArch64 path is testable. readelf names machine 183 (AArch64) and the sizes below.
+TEST(SignatureGen, ReadsAnAArch64SharedObject) {
+  const std::vector<std::byte> library = read_fixture("link/aarch64/libconsumer.so");
+  auto generated = donkey::generate_signatures(library, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  EXPECT_EQ(generated.value().set.architecture, "aarch64");
+  const donkey::Signature* signature = signature_named(generated.value(), "consumer_fn");
+  ASSERT_NE(signature, nullptr);
+  EXPECT_EQ(signature->length, 52U);
+}
+
+// AArch64 relocatable objects (G09-T2): objects/reloc-aarch64.o's functions are
+// global_helper (24 bytes), call_global (40) and call_external (36), with CALL26
+// relocations at 0x2c and 0x54 (readelf -r), four bytes each.
+TEST(SignatureGen, ReadsAnAArch64RelocatableObject) {
+  const std::vector<std::byte> object = read_fixture("objects/reloc-aarch64.o");
+  auto generated = donkey::generate_signatures(object, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::SignatureGenResult& result = generated.value();
+  EXPECT_EQ(result.set.architecture, "aarch64");
+  const std::map<std::string, std::uint32_t> expected = {
+      {"global_helper", 24}, {"call_global", 40}, {"call_external", 36}};
+  for (const auto& [name, length] : expected) {
+    const donkey::Signature* signature = signature_named(result, name);
+    ASSERT_NE(signature, nullptr) << name;
+    EXPECT_EQ(signature->length, length) << name;
+  }
+  const donkey::Signature* call_global = signature_named(result, "call_global");
+  ASSERT_NE(call_global, nullptr);
+  ASSERT_EQ(call_global->wildcards.size(), 1U);
+  EXPECT_EQ(call_global->wildcards[0].offset, 0x2cU - 0x18U);
+  EXPECT_EQ(call_global->wildcards[0].length, 4U);
+  const donkey::Signature* call_external = signature_named(result, "call_external");
+  ASSERT_NE(call_external, nullptr);
+  ASSERT_EQ(call_external->wildcards.size(), 1U);
+  EXPECT_EQ(call_external->wildcards[0].offset, 0x54U - 0x40U);
+  EXPECT_EQ(call_external->wildcards[0].length, 4U);
+}
+
+// objects/reloc-got-aarch64.o: get_value_address (12 bytes) has ADR_GOT_PAGE at 0 and
+// LD64_GOT_LO12_NC at 4 (readelf -r), two adjacent four-byte fields: two wildcards, not
+// one. read_value (16 bytes) has the same at 0xc and 0x10.
+TEST(SignatureGen, AArch64GotRelocationsBecomeWildcards) {
+  const std::vector<std::byte> object = read_fixture("objects/reloc-got-aarch64.o");
+  auto generated = donkey::generate_signatures(object, library_options());
+  ASSERT_TRUE(generated.has_value()) << generated.diagnostic().code;
+  const donkey::Signature* first = signature_named(generated.value(), "get_value_address");
+  ASSERT_NE(first, nullptr);
+  ASSERT_EQ(first->wildcards.size(), 2U);
+  EXPECT_EQ(first->wildcards[0].offset, 0U);
+  EXPECT_EQ(first->wildcards[0].length, 4U);
+  EXPECT_EQ(first->wildcards[1].offset, 4U);
+  EXPECT_EQ(first->wildcards[1].length, 4U);
+  const donkey::Signature* second = signature_named(generated.value(), "read_value");
+  ASSERT_NE(second, nullptr);
+  ASSERT_EQ(second->wildcards.size(), 2U);
+  EXPECT_EQ(second->wildcards[0].offset, 0U);
+  EXPECT_EQ(second->wildcards[0].length, 4U);
+  EXPECT_EQ(second->wildcards[1].offset, 4U);
+  EXPECT_EQ(second->wildcards[1].length, 4U);
+}
+
+TEST(SignatureGen, APeImageIsNotARelocatableObject) {
+  const std::vector<std::byte> program = read_fixture("sig/gen_coff/sig_static.exe");
+  auto refused = donkey::generate_signatures(program, library_options());
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "sig.not_relocatable");
+}
+
+TEST(SignatureGen, ACoffObjectForAnotherMachineIsRefused) {
+  std::vector<std::byte> object = read_fixture("sig/gen_coff/sigfuncs_coff.o");
+  write_u16(object, 0, 0x014c);  // IMAGE_FILE_MACHINE_I386
+  auto refused = donkey::generate_signatures(object, library_options());
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "sig.machine");
+}
+
+TEST(SignatureGen, ACoffObjectCutShortIsRefusedWithoutAPartialSet) {
+  std::vector<std::byte> object = read_fixture("sig/gen_coff/sigfuncs_coff.o");
+  object.resize(16);  // the COFF header is 20 bytes
+  auto refused = donkey::generate_signatures(object, library_options());
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "sig.truncated");
 }

@@ -1,0 +1,4 @@
+LIBRARY mydll.dll
+EXPORTS
+    dll_add
+    dll_mul

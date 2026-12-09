@@ -3,12 +3,14 @@
 Status: **G09-T1 partial, G09-T2 partial, G09-T3 partial.** The format, the reader and writer, and the
 matcher are implemented and tested (`include/donkey/analysis/signatures.h`,
 `src/analysis/signatures.cpp`). The generator (G09-T2, `include/donkey/analysis/signature_gen.h`,
-`src/analysis/signature_gen.cpp`, `donkey-cli sig make`) makes a set from x86-64 ELF relocatable objects
-and static archives. One set is shipped: musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT), identified in a
+`src/analysis/signature_gen.cpp`, `donkey-cli sig make`) makes a set from ELF relocatable objects and
+shared objects (x86-64 and AArch64), PE COFF objects (x86-64), and static archives of them, PE import
+libraries included. One set is shipped: musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT), identified in a
 static program by `Signatures.IdentifyMuslFunctionsInAStaticBinary`; see "Shipped set: musl 1.2.4".
-Not yet: shared objects, PE import libraries, an AArch64 generator, a CLI command that matches a set
-against a binary, the other libraries of the plan (compiler-rt, libc++, MinGW CRT, FreeBSD libc), and the
-owner's decision on the naming bar (see below). Nothing is named from signatures unless a user loads a set.
+Not yet: Mach-O objects, 32-bit objects, COFF for machines other than x86-64, signatures for import
+stubs, a CLI command that matches a set against a binary, the other libraries of the plan
+(compiler-rt, libc++, MinGW CRT, FreeBSD libc), and the owner's decision on the naming bar (see below).
+Nothing is named from signatures unless a user loads a set.
 
 ## The format: `donkey.signatures.v1`
 
@@ -71,36 +73,59 @@ different function.
 
 ## Generating a set (G09-T2)
 
-    donkey-cli sig make libfoo.a --lib foo --version 1.2 --license MIT --out foo.sig.json [--json]
+    donkey-cli sig make <object|archive> --lib foo --version 1.2 --license MIT --out foo.sig.json [--json]
 
-The input is an ELF relocatable object (`.o`, x86-64, 64-bit little-endian) or a static archive whose
-relocatable members are read one by one. The file is read as the compiler wrote it. It is not laid out
-or relocated, and nothing is run.
+The input is one object file or a static archive (`ar`, PE import libraries included). The objects
+read are:
 
-- **Which functions:** the `FUNC` symbols that have a size and are in an executable section, global,
-  weak and local (`static`) alike. An alias (two names for one body, in the same or in another member)
-  gives two signatures with identical bytes, which the matcher reports as ambiguous and names nothing.
-  Local functions are included because a static body that is byte-identical to a global one would
-  otherwise be named after the global, which is a wrong name for the linked binary; with both in the
-  set the two are ambiguous instead. This reversed the first design, which named only global functions
-  (see Verification).
-- **Wildcards:** each relocation in a function's section that patches bytes inside the function makes
-  a wildcard of the width its type patches (for example 4 bytes for `R_X86_64_PLT32`, 8 for
-  `R_X86_64_64`). Overlapping wildcards are merged.
+- **ELF relocatable objects** (`.o`, `ET_REL`) and **ELF shared objects** (`.so`, `ET_DYN` with entry
+  point 0), 64-bit little-endian, x86-64 or AArch64. A shared object is already laid out and linked;
+  its dynamic relocations (`.rela.dyn`) carry virtual addresses, which are mapped back to their
+  sections. A PIE or an ELF executable is refused (`sig.not_relocatable`).
+- **PE COFF objects** (`.o`, `.obj`), x86-64 only. A PE image (`.exe`, `.dll`) is refused
+  (`sig.not_relocatable`), and COFF for another machine (i386, ARM, ARM64) is `sig.machine`.
+- **Static archives** of any of them, read member by member. A member that is not an object is skipped
+  with a note, and so is an object whose architecture differs from the set's first.
+
+The file is read as the compiler or linker wrote it. Nothing is laid out by the generator and nothing
+is run.
+
+- **Which functions:** the function symbols in executable sections that have an extent, global, weak
+  and local (`static`) alike. An alias (two names for one body, in the same or in another member) gives
+  two signatures with identical bytes, which the matcher reports as ambiguous and names nothing. Local
+  functions are included because a static body that is byte-identical to a global one would otherwise
+  be named after the global, which is a wrong name for the linked binary; with both in the set the two
+  are ambiguous instead. This reversed the first design, which named only global functions (see
+  Verification).
+- **ELF sizes** are the symbol's `st_size`.
+- **COFF sizes:** a COFF symbol has no size field. The generator takes, in order, the aux record's
+  `TotalSize` (MSVC writes it), the distance to the next function symbol in the same section (MinGW
+  objects), and the section's used length (a section symbol's aux record has it, else the section
+  header's padded size). A MinGW `-ffunction-sections` object therefore gets exact lengths, while a
+  function in a shared `.text` may include its padding.
+- **Wildcards:** each relocation in a function's section that patches bytes inside the function makes a
+  wildcard of the width its type patches (for example 4 bytes for `R_X86_64_PLT32`, `R_AARCH64_CALL26`
+  or `IMAGE_REL_AMD64_REL32`, 8 for `R_X86_64_64`). Overlapping wildcards are merged. A
+  shared object's dynamic relocations count too when they land in a function.
 - **Skipped, with a note:** a function whose relocation has a type the generator does not know, whose
   relocation runs past its end, whose section is compressed or has no bytes in the file, or whose
   bytes lie outside the file. The skipped count and the notes say which, and at most 64 notes are kept.
-- **Refused:** the whole file, with a code, when it is not an ELF object or an archive
-  (`sig.input`), is another ELF type (`sig.not_relocatable`), is not x86-64 (`sig.machine`), or has a
+- **Import stubs are reported, not signed:** an import library's members hold `jmp [rip + disp32]`
+  stubs, whose only varying bytes are the IAT displacement (a wildcard) and padding. The bytes carry
+  neither the library nor the function, so a signature could name the wrong import; each stub is
+  counted and noted instead, and an import library alone gives an empty set.
+- **Refused:** the whole file, with a code, when it is not an object or an archive (`sig.input`), is
+  another file type (`sig.not_relocatable`), is not a supported architecture (`sig.machine`), or has a
   header or table that lies outside the file (`sig.truncated`). A member of an archive that cannot be
   read is skipped with a note instead, and the rest of the archive is still read.
 - **Licence and provenance:** the library, version and licence are required, and they become the
   set's fields. The matcher reports them as the provenance of each match.
 
-Tests: `SignatureGen.*` (ten tests) and `cli.sig_make_*` (two) on a fixture library, `sig/gen/` (provenance in
-`tests/fixtures/sig/gen/PROVENANCE.md`). They check the names, the lengths against the object's own
-symbol sizes, the wildcard offsets against `readelf -r`, a match of the library's functions in a program
-that links it (with no other name), the refusals, and a function with an unknown relocation type.
+Tests: `SignatureGen.*` (twenty-six) and `cli.sig_make_*` (three) on fixture libraries, `sig/gen/`,
+`sig/gen_coff/` and `sig/import/` (provenance in their `PROVENANCE.md`). They check the names, the
+lengths against the object's own symbol sizes and section records, the wildcard offsets against
+`readelf -r` and `objdump -r`, a match of the library's functions in a program that links it (with no
+other name), the refusals, and a function with an unknown relocation type.
 Mutations checked: ignoring the relocations fails three tests, including the linked-program match.
 Dropping the local functions from the set (the first design) fails `Signatures.IdentifyMuslFunctionsInAStaticBinary`
 with two wrong names (`0x401700` named `__libc_malloc_impl`, which is the body of the static
@@ -152,8 +177,13 @@ generator's wildcards, not in the matcher.
 
 - **The wildcards are what the generator must find.** Relocated bytes are the only bytes a build may
   change in a matching function. A function that differs in any other byte is not identified, which
-  is the safe direction: a missed name is better than a wrong one. The generator (G09-T2) will read the
+  is the safe direction: a missed name is better than a wrong one. The generator (G09-T2) reads the
   relocations to find them.
+- **A COFF length can include padding.** COFF symbols carry no size, so a function that is not the
+  last of its section ends where the next symbol starts, padding included, and a MinGW object gets
+  the section's used length from its aux record. A signature with padding still matches the same
+  bytes in a linked program; it just fails on a build that lays the padding out differently.
+- **Import stubs have no signature.** Their bytes are the same for every import of every library.
 - **The start mode looks only at candidate starts** (the analysis's functions and each 16-byte boundary
   in an executable section). Code that starts at another offset is not searched; a byte-by-byte scan
   would cost one comparison per byte and is not done.
