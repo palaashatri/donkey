@@ -290,7 +290,8 @@ struct IrUnresolvedCall {
     /// A call through an import's GOT or IAT slot (`call *slot`) with no model.
     ImportSlot,
     /// A direct call of a function of this image whose summary did not resolve: it is Partial, it
-    /// reads a stack argument, it is on a cycle, or it is deeper than the depth limit.
+    /// reads a stack argument it cannot prove, it is on a cycle, or it is deeper than the depth
+    /// limit.
     SameImage,
     /// A direct call of an address that is no function the analysis found.
     UnknownTarget,
