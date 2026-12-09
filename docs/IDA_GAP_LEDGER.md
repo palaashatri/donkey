@@ -166,7 +166,7 @@ P0 is the most important, P3 the least.
 | G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). Not read: C++ class layouts; structs with base classes, virtual tables or methods are reported and left out | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and the fixtures; C++ class layouts TODO) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
-| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); integer packed forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 to T5 TODO) |
+| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating/widening/shuffle forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves and wrap add/sub done, rest open; T3 to T5 TODO) |
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
@@ -1320,7 +1320,8 @@ decomposition.
 - **Status:** DONE for this scope on that host (evidence: the four tests
   above). What it does not do is the rest of this section.
 
-**G08-T2 x86 SSE2 integer packed subset** (depends: G08-T1)
+**G08-T2 x86 SSE2 integer packed subset** (depends: G08-T1) — PARTIAL:
+moves and wrap-around add/subtract done; the rest below stays open.
 
 - **Goal:** `movdqa`/`movdqu`, `paddd`/`psubd` and the other integer packed
   arithmetic at 8/16/32/64-bit lanes, `pand`/`por`/`pxor` with a memory
@@ -1335,6 +1336,32 @@ decomposition.
 - **Tests:** unit lanes of the same shape as G08-T1 (edge lanes: carry out
   of one lane must not enter the next), then corpus functions in
   `corpus_simd.c`.
+- **Status:** PARTIAL. Done, stacked on G08-T1 (PR #156's branch): `movdqa`/
+  `movdqu` register and memory forms, and `paddb`/`paddw`/`paddd`/`paddq` +
+  `psubb`/`psubw`/`psubd`/`psubq` at 1/2/4/8-byte lanes, lowered lane-wise
+  with the generalised `integer_lane`/`insert_integer_lane` helpers (the
+  64-bit lanes are the two halves directly; narrower lanes extract, operate
+  at the lane width, and merge back keeping the other lanes). Wrap-around
+  is exact in the IR's integer ops, so these functions are Complete, not
+  Partial: evidence `Ir.PackedIntegerArithmeticMatchesNativeLanes`
+  (native bits at every width, including a byte-lane carry that must not
+  cross into the next lane, and the self-source `paddd xmm0, xmm0`),
+  `Ir.PackedIntegerMovesCopyAllBytes`, and the nine new `simd_*_i*`
+  functions of `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`
+  (all Complete). Not done, still Unsupported by test
+  (`Ir.PackedIntegerSaturatingAndWideningFormsStayUnsupported` pins
+  `paddsb` and `pmuludq`): saturating forms, `pmuludq`/`pmullw` and the
+  other multiplies, `pand`/`por`/`pxor` with a memory source (register
+  forms exist), `pcmpeqd` compares-to-mask, `pshufd` and shuffles/unpacks,
+  `movd`/`movq` GP<->XMM transfers. Measured effect on the -O3 integer
+  corpus (Windows GCC host): of its 42 packed moves, 35 (`movdqa` 29,
+  `movdqu` 6) and of its 36 packed integer arithmetic instructions, 32
+  (`paddd` 31, `psubd` 1) now lift; the vectorised loops stay Partial,
+  their first unmodelled instruction now deeper in the loop (`psrldq` in
+  `c_sum_array`, `psrlq` in `c_dot`, `movd` in `c_count_eq`/`c_fill`,
+  `punpckhbw` in `c_bytes_sum`, per the corpus report), which is the
+  shopping list G08-T5 starts from. The remaining static counts in that
+  build are `pmuludq` 4, `pshufd` 12, `punpck*` 14, `pcmpeqd` 2.
 
 **G08-T3 true vector values, AVX, vector arguments** (depends: G08-T1)
 
@@ -1388,6 +1415,12 @@ baseline T2/T5 move. In the new packed corpus build the same count is
 8 packed FP arithmetic instructions (one of each form) and 28 packed moves
 (`movups` 19, `movupd` 9), all of which now lift with no `Unsupported`
 statement left (the arithmetic functions Partial for the MXCSR reason).
+G08-T2 then lifted 35 of those 42 integer-corpus packed moves
+(`movdqa`/`movdqu`) and 32 of its 36 packed integer arithmetic instructions
+(`paddd`/`psubd`), leaving `pmuludq` 4, `pshufd` 12, `punpck*` 14 and
+`pcmpeqd` 2 as the static counts T5 starts from; loop-evaluation detail in
+the corpus report names `psrldq`/`psrlq`/`movd`/`punpckhbw` as the first
+unmodelled instructions of the five vectorised loops at -O3.
 
 ### G09 Library function identification
 

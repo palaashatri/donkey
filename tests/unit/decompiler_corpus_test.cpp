@@ -1592,7 +1592,8 @@ TEST(DecompilerCorpus, FloatResultsAgreeWithTheCompiledCode) {
 }
 #endif
 
-// G08-T1: packed single/double SSE functions from corpus_simd.c. Each takes
+// G08-T1/T2: packed single/double and integer SSE functions from
+// corpus_simd.c. Each takes
 // pointers to 16 bytes of lanes and writes 16 bytes, so the arguments are
 // general registers on System V and Win64 alike and every lane is observed in
 // memory. Arithmetic functions are Partial for the MXCSR rounding reason (as
@@ -1609,17 +1610,27 @@ struct PackedFunction {
   const char* name;
   bool single;
   bool arithmetic;
+  // G08-T2 integer lanes: exact wrap-around integer ops, so Complete (unlike
+  // the FP arithmetic entries, which are Partial for MXCSR rounding).
+  bool integer = false;
 };
 
 constexpr PackedFunction kPackedFunctions[] = {
-    {"simd_copy_ps", true, false}, {"simd_add_ps", true, true},  {"simd_sub_ps", true, true},
-    {"simd_mul_ps", true, true},   {"simd_div_ps", true, true},  {"simd_copy_pd", false, false},
-    {"simd_add_pd", false, true},  {"simd_sub_pd", false, true}, {"simd_mul_pd", false, true},
-    {"simd_div_pd", false, true},
+    {"simd_copy_ps", true, false},       {"simd_add_ps", true, true},
+    {"simd_sub_ps", true, true},         {"simd_mul_ps", true, true},
+    {"simd_div_ps", true, true},         {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},        {"simd_sub_pd", false, true},
+    {"simd_mul_pd", false, true},        {"simd_div_pd", false, true},
+    {"simd_copy_i", false, false, true}, {"simd_add_i8", false, true, true},
+    {"simd_sub_i8", false, true, true},  {"simd_add_i16", false, true, true},
+    {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
+    {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
+    {"simd_sub_i64", false, true, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
 using NativePackedPd = void (*)(const double*, const double*, double*);
+using NativePackedInt = void (*)(const std::int32_t*, const std::int32_t*, std::int32_t*);
 
 void put_u32_le(std::vector<std::uint8_t>& bytes, std::size_t lane, std::uint32_t value) {
   for (unsigned part = 0; part < 4; ++part) {
@@ -1656,6 +1667,23 @@ std::uint64_t packed_pd_bits(Rng& rng, int vector, std::size_t lane) {
     return kSpecial[(static_cast<std::size_t>(vector) + lane) % std::size(kSpecial)];
   }
   return rng.next();
+}
+
+// Integer lane bits for G08-T2: wrap edges at every lane width (a lane at its
+// maximum plus one, a lane at its minimum minus one, a carry out of a low lane
+// that must not enter the next), then random bits. Viewed as four 32-bit lanes
+// the special patterns put those edges at 8-, 16-, 32- and 64-bit boundaries
+// across the rotation.
+std::uint32_t packed_int_bits(Rng& rng, int vector, std::size_t lane) {
+  static const std::uint32_t kSpecial[] = {
+      0x00000000U, 0xffffffffU, 0x00000001U, 0x7fffffffU, 0x80000000U, 0x0000ffffU,
+      0x00010000U, 0xffff0000U, 0x000000ffU, 0x00000100U, 0x7f7f7f7fU, 0x80808080U,
+      0x00ff00ffU, 0xff000000U, 0x00000080U, 0x01010101U,
+  };
+  if (vector < static_cast<int>(std::size(kSpecial))) {
+    return kSpecial[(static_cast<std::size_t>(vector) + 3 * lane) % std::size(kSpecial)];
+  }
+  return static_cast<std::uint32_t>(rng.next());
 }
 
 TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
@@ -1704,7 +1732,15 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
             << entry.name << " leaves a packed instruction unsupported: " << statement.text;
       }
     }
-    if (entry.arithmetic) {
+    if (entry.integer) {
+      // Integer packed add/subtract wrap exactly in the IR's integer ops and
+      // the packed moves are copies: nothing here is rounding-dependent or
+      // unmodelled, so the function is Complete (and still compared below).
+      EXPECT_FALSE(ir_function.partial)
+          << entry.name << ": integer packed forms are exact; notes: "
+          << (ir_function.notes.empty() ? std::string() : ir_function.notes.front());
+    }
+    if (entry.arithmetic && !entry.integer) {
       // Packed arithmetic rounds under MXCSR, which is not modelled: the
       // function is Partial with that reason, exactly as scalar FP is. The
       // evaluation below still compares it, under round-to-nearest.
@@ -1728,7 +1764,19 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
       double native_a_pd[2] = {};
       double native_b_pd[2] = {};
       double native_out_pd[2] = {};
-      if (entry.single) {
+      std::int32_t native_a_int[4] = {};
+      std::int32_t native_b_int[4] = {};
+      std::int32_t native_out_int[4] = {};
+      if (entry.integer) {
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          const std::uint32_t bits_a = packed_int_bits(rng, vector, lane);
+          const std::uint32_t bits_b = packed_int_bits(rng, vector, 2 * lane + 1);
+          put_u32_le(a_bytes, lane, bits_a);
+          put_u32_le(b_bytes, lane, bits_b);
+          std::memcpy(&native_a_int[lane], &bits_a, sizeof bits_a);
+          std::memcpy(&native_b_int[lane], &bits_b, sizeof bits_b);
+        }
+      } else if (entry.single) {
         for (std::size_t lane = 0; lane < 4; ++lane) {
           const std::uint32_t bits_a = packed_ps_bits(rng, vector, lane);
           const std::uint32_t bits_b = packed_ps_bits(rng, vector, 2 * lane + 1);
@@ -1756,7 +1804,19 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
                                     memory, eval_options);
       ASSERT_TRUE(ir.has_value()) << entry.name << " vector " << vector << ": "
                                   << ir.diagnostic().code << " " << ir.diagnostic().message;
-      if (entry.single) {
+      if (entry.integer) {
+        reinterpret_cast<NativePackedInt>(symbol)(native_a_int, native_b_int, native_out_int);
+        const std::vector<std::uint8_t>* out = memory.region(kOut);
+        ASSERT_NE(out, nullptr);
+        ASSERT_EQ(out->size(), 16U);
+        std::vector<std::uint8_t> want(16, 0);
+        for (std::size_t lane = 0; lane < 4; ++lane) {
+          std::uint32_t bits = 0;
+          std::memcpy(&bits, &native_out_int[lane], sizeof bits);
+          put_u32_le(want, lane, bits);
+        }
+        EXPECT_EQ(*out, want) << entry.name << " vector " << vector;
+      } else if (entry.single) {
         reinterpret_cast<NativePackedPs>(symbol)(native_a_ps, native_b_ps, native_out_ps);
         const std::vector<std::uint8_t>* out = memory.region(kOut);
         ASSERT_NE(out, nullptr);
@@ -1784,7 +1844,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 10);
+  EXPECT_EQ(total, 19);
 #endif
 }
 #else

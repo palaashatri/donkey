@@ -4602,6 +4602,114 @@ TEST(Ir, PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported) {
   EXPECT_TRUE(saw_high_lane_note) << "the vector-argument limit must be recorded";
 }
 
+// G08-T2: packed integer wrap-around add/subtract at 8/16/32/64-bit lanes on a
+// memory source. The expected bytes come from running the same instructions
+// natively (SSE2 intrinsics): lane 0 of the inputs is 0x7f, 0xff, 0x80, 0x01
+// against 0x01, 0x01, 0x80, 0xff, so a byte add wraps 0xff + 0x01 to 0x00 in
+// its own lane and must not carry into the next lane, at every width.
+TEST(Ir, PackedIntegerArithmeticMatchesNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xfc,
+       {0x80, 0x00, 0x00, 0x00, 0x81, 0x81, 0x00, 0x03, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "paddb"},
+      {0xf8,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x54, 0x00,
+        0xfe},
+       "psubb"},
+      {0xfd,
+       {0x80, 0x00, 0x00, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x81, 0x00, 0x00, 0x01, 0x00,
+        0x00},
+       "paddw"},
+      {0xf9,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubw"},
+      {0xfe,
+       {0x80, 0x00, 0x01, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x00, 0x01, 0x01,
+        0x00},
+       "paddd"},
+      {0xfa,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubd"},
+      {0xd4,
+       {0x80, 0x00, 0x01, 0x01, 0x82, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x01, 0x01, 0x01,
+        0x00},
+       "paddq"},
+      {0xfb,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7e, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xa9, 0x53, 0x00,
+        0xfe},
+       "psubq"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    const auto out = run_packed(code, a, b);
+    EXPECT_EQ(out, c.expected) << c.name;
+  }
+
+  // movdqu xmm0, [rdi]; paddd xmm0, xmm0; movdqu [rdx], xmm0; ret: the source is
+  // the destination register, read lane by lane before each lane is overwritten.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xfe}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05,
+                                                0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01, 0xfe};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "paddd xmm0, xmm0";
+}
+
+// G08-T2: the integer packed moves copy all 16 bytes through memory, aligned
+// (movdqa) and unaligned (movdqu) forms alike.
+TEST(Ir, PackedIntegerMovesCopyAllBytes) {
+  const std::vector<std::uint8_t> a{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const std::vector<std::uint8_t> b(16, 0);
+  // movdqa xmm0, [rdi]; movdqa [rdx], xmm0; ret
+  const std::vector<std::byte> aligned{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6f},
+                                       std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                       std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(aligned)));
+  EXPECT_EQ(run_packed(aligned, a, b), a) << "movdqa";
+  // movdqu xmm0, [rdi]; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> unaligned{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                         std::byte{0x07}, std::byte{0xf3}, std::byte{0x0f},
+                                         std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(unaligned)));
+  EXPECT_EQ(run_packed(unaligned, a, b), a) << "movdqu";
+}
+
+// G08-T2 boundary: saturating and widening packed integer forms are not the
+// wrap-around lane operations, so they stay Unsupported (with the function
+// Partial) rather than being lowered by guesswork.
+TEST(Ir, PackedIntegerSaturatingAndWideningFormsStayUnsupported) {
+  // paddsb xmm0, xmm1; ret
+  const donkey::IrFunction saturated = lift_x86_64_code(
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xec}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(saturated.partial);
+  EXPECT_TRUE(has_unsupported_statement(saturated));
+  // pmuludq xmm0, xmm1; ret
+  const donkey::IrFunction widened = lift_x86_64_code(
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf4}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(widened.partial);
+  EXPECT_TRUE(has_unsupported_statement(widened));
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());

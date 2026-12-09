@@ -1,4 +1,5 @@
-/* Packed floating-point corpus (G08-T1): x86-64 SSE single/double code.
+/* Packed floating-point corpus (G08-T1) and packed integer corpus (G08-T2):
+ * x86-64 SSE single/double and integer code.
  *
  * Every function takes pointers to 16 bytes of lanes (four floats or two
  * doubles) and writes 16 bytes of result lanes, through SSE intrinsics, so
@@ -12,6 +13,7 @@
  * intrinsics header does not exist for AArch64. */
 
 #include <immintrin.h>
+#include <stdint.h>
 
 /* Every function is exported (and not inlined or cloned), as in corpus.c. */
 #if defined(_WIN32)
@@ -60,4 +62,54 @@ CORPUS void simd_mul_pd(const double* a, const double* b, double* out) {
 
 CORPUS void simd_div_pd(const double* a, const double* b, double* out) {
   _mm_storeu_pd(out, _mm_div_pd(_mm_loadu_pd(a), _mm_loadu_pd(b)));
+}
+
+/* Integer packed lanes (G08-T2): the same pointer shape, 16 bytes viewed as
+ * int32 lanes; the lane width each function operates on is the intrinsic's.
+ * Only wrap-around add/subtract and moves: saturating forms, pmuludq/pmullw
+ * and shuffles are not modelled and have no function here. */
+
+CORPUS void simd_copy_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_loadu_si128((const __m128i*)a));
+}
+
+CORPUS void simd_add_i8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_add_epi8(_mm_loadu_si128((const __m128i*)a),
+                                               _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sub_i8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sub_epi8(_mm_loadu_si128((const __m128i*)a),
+                                               _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_add_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_add_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sub_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sub_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_add_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_add_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sub_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sub_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_add_i64(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_add_epi64(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sub_i64(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sub_epi64(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
 }

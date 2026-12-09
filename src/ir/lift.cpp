@@ -719,7 +719,8 @@ std::string high_lane(const std::string& xmm) {
 
 /// Scalar single and double SSE instructions that the lifter models, the packed
 /// logical operations that combine both lanes of two registers, and the packed
-/// single/double arithmetic and moves of G08-T1, which are lowered lane by lane.
+/// single/double arithmetic and moves of G08-T1 and the packed integer moves and
+/// wrap-around add/subtract of G08-T2, which are lowered lane by lane.
 bool is_scalar_sse(const std::string& mnemonic) {
   static const char* const kNames[] = {
       "addss",    "addsd",    "subss",     "subsd",     "mulss",    "mulsd",    "divss",
@@ -728,7 +729,8 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "ucomisd",  "comiss",   "comisd",    "xorps",     "xorpd",    "pxor",     "andps",
       "andpd",    "andnps",   "andnpd",    "orps",      "orpd",     "cmpltsd",  "addps",
       "addpd",    "subps",    "subpd",     "mulps",     "mulpd",    "divps",    "divpd",
-      "movups",   "movupd",
+      "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
+      "paddq",    "psubb",    "psubw",     "psubd",     "psubq",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
 }
@@ -2335,6 +2337,53 @@ struct Lifter {
     push(block, std::move(merge));
   }
 
+  /// One integer lane of `lane_width` bytes (1, 2 or 4) from an 8-byte value, at
+  /// lane index `lane` within the half (G08-T2): the lane's bits in a temporary
+  /// read at the lane width. Lane 0 is masked, the others are shifted down.
+  IrOperand integer_lane(IrBlock& block, const Instruction& instruction, const IrOperand& source,
+                         std::uint8_t lane_width, unsigned lane) {
+    const std::uint32_t id = temporary_id();
+    const unsigned offset = lane * static_cast<unsigned>(lane_width) * 8U;
+    if (offset == 0) {
+      const std::uint64_t lane_mask = lane_width >= 8 ? ~0ULL : ((1ULL << (lane_width * 8U)) - 1U);
+      push(block, statement_of(IrOp::And, temp_operand(id, 8), source,
+                               IrOperand::constant_value(lane_mask, 8), 8, instruction));
+    } else {
+      push(block, statement_of(IrOp::Shr, temp_operand(id, 8), source,
+                               IrOperand::constant_value(offset, 8), 8, instruction));
+    }
+    return temp_operand(id, lane_width);
+  }
+
+  /// Writes the temporary `value` (of `lane_width` bytes) into lane `lane` of the
+  /// 8-byte register `destination`, keeping every other lane (G08-T2). The merge
+  /// into the top lane of a half is a full 8-byte value, so its merged width is
+  /// 8, as in insert_single_lane.
+  void insert_integer_lane(IrBlock& block, const Instruction& instruction,
+                           const std::string& destination, std::uint32_t value,
+                           std::uint8_t lane_width, unsigned lane) {
+    const unsigned offset = lane * static_cast<unsigned>(lane_width) * 8U;
+    const std::uint64_t lane_mask = lane_width >= 8 ? ~0ULL : ((1ULL << (lane_width * 8U)) - 1U);
+    const std::uint32_t widened = temporary_id();
+    push(block, statement_of(IrOp::ZeroExtend, temp_operand(widened, 8),
+                             temp_operand(value, lane_width), IrOperand::none(), 8, instruction));
+    IrOperand shifted = temp_operand(widened, 8);
+    if (offset != 0) {
+      const std::uint32_t shifted_id = temporary_id();
+      push(block, statement_of(IrOp::Shl, temp_operand(shifted_id, 8), temp_operand(widened, 8),
+                               IrOperand::constant_value(offset, 8), 8, instruction));
+      shifted = temp_operand(shifted_id, 8);
+    }
+    const std::uint32_t kept = temporary_id();
+    push(block,
+         statement_of(IrOp::And, temp_operand(kept, 8), IrOperand::register_ref(destination, 8),
+                      IrOperand::constant_value(~(lane_mask << offset), 8), 8, instruction));
+    IrStatement merge = statement_of(IrOp::Or, IrOperand::register_ref(destination, 8),
+                                     temp_operand(kept, 8), shifted, 8, instruction);
+    merge.merged_width = offset + static_cast<unsigned>(lane_width) * 8U == 64U ? 8 : lane_width;
+    push(block, std::move(merge));
+  }
+
   /// True when register `name` is written by a statement already lifted into an
   /// earlier block or into `block` before the current instruction.
   bool written_before(const IrBlock& block, const std::string& name) const {
@@ -2481,6 +2530,57 @@ struct Lifter {
       return true;
     }
 
+    // Packed integer wrap-around add and subtract (G08-T2): paddb/paddw/paddd/
+    // paddq and the psub forms. Each lane is the scalar integer operation of
+    // the lane width, whose wrap-around modulo 2^(8*width) is exactly the
+    // packed lane's wrap (no carry crosses a lane in either), so the lowering
+    // is exact with no rounding assumption and, unlike the FP forms above,
+    // the function can be Complete. The 64-bit lanes are the two 8-byte halves
+    // directly; narrower lanes go through integer_lane/insert_integer_lane,
+    // in lane order, with a memory source read by packed_halves before any
+    // destination lane is written and a register source that is the
+    // destination itself read lane by lane before that lane is overwritten.
+    // Saturating forms (paddsb and friends), pmuludq/pmullw and shuffles are
+    // not this lowering: they stay Unsupported.
+    static const char* const kPackedIntBinary[] = {"paddb", "paddw", "paddd", "paddq",
+                                                   "psubb", "psubw", "psubd", "psubq"};
+    if (std::find(std::begin(kPackedIntBinary), std::end(kPackedIntBinary), m) !=
+        std::end(kPackedIntBinary)) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      const auto halves = packed_halves(block, instruction, ops[1]);
+      if (!halves) {
+        return false;
+      }
+      const IrOp op = m[1] == 'a' ? IrOp::Add : IrOp::Sub;
+      const std::uint8_t lane_width = m.back() == 'b'   ? 1
+                                      : m.back() == 'w' ? 2
+                                      : m.back() == 'd' ? 4
+                                                        : 8;
+      for (const bool high : {false, true}) {
+        const std::string destination = high ? high_lane(ops[0].reg) : ops[0].reg;
+        const IrOperand& source = high ? halves->second : halves->first;
+        if (lane_width == 8) {
+          push(block,
+               statement_of(op, IrOperand::register_ref(destination, 8),
+                            IrOperand::register_ref(destination, 8), source, 8, instruction));
+          continue;
+        }
+        const unsigned lanes = 8U / lane_width;
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+          const IrOperand left = integer_lane(
+              block, instruction, IrOperand::register_ref(destination, 8), lane_width, lane);
+          const IrOperand right = integer_lane(block, instruction, source, lane_width, lane);
+          const std::uint32_t result = temporary_id();
+          push(block, statement_of(op, temp_operand(result, lane_width), left, right, lane_width,
+                                   instruction));
+          insert_integer_lane(block, instruction, destination, result, lane_width, lane);
+        }
+      }
+      return true;
+    }
+
     // Scalar moves. The register form keeps the bits the instruction does not write.
     if (m == "movss" || m == "movsd") {
       const std::uint8_t width = single ? 4 : 8;
@@ -2520,12 +2620,15 @@ struct Lifter {
       }
       return false;
     }
-    // Packed moves (G08-T1): movaps/movapd/movups/movupd copy all 128 bits. The
-    // register forms copy the low lane and the high lane; the memory forms are
-    // two 8-byte accesses (the second at the address plus 8), as packed_halves
-    // models a 128-bit memory source. Only the forms the instruction encodes
-    // (XMM register and 128-bit memory) are modelled.
-    if (m == "movaps" || m == "movapd" || m == "movups" || m == "movupd") {
+    // Packed moves (G08-T1, integer forms G08-T2): movaps/movapd/movups/movupd
+    // and movdqa/movdqu copy all 128 bits. The register forms copy the low lane
+    // and the high lane; the memory forms are two 8-byte accesses (the second
+    // at the address plus 8), as packed_halves models a 128-bit memory source.
+    // Only the forms the instruction encodes (XMM register and 128-bit memory)
+    // are modelled. The packed-store high-lane guard (note_high_lane_read)
+    // applies to these integer stores as it does to the FP ones.
+    if (m == "movaps" || m == "movapd" || m == "movups" || m == "movupd" || m == "movdqa" ||
+        m == "movdqu") {
       if (is_xmm(ops[0]) && is_xmm(ops[1])) {
         push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8),
                                  IrOperand::register_ref(ops[1].reg, 8), IrOperand::none(), 8,
