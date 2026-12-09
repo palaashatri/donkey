@@ -328,6 +328,7 @@ std::optional<std::uint64_t> image_address(void* library, void* symbol, std::uin
 #if defined(_WIN32)
   const auto base = reinterpret_cast<std::uintptr_t>(library);
 #else
+  (void)library;
   Dl_info info{};
   if (dladdr(symbol, &info) == 0 || info.dli_fbase == nullptr) {
     return std::nullopt;
