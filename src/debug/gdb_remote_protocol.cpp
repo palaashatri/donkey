@@ -418,7 +418,7 @@ Result<StopReply> parse_stop_reply(std::string_view payload) {
                                  "an empty stop reply");
   }
   StopReply reply;
-  const auto parse_signal = [&payload](std::string_view text) -> Result<int> {
+  const auto parse_signal = [](std::string_view text) -> Result<int> {
     std::uint64_t value = 0;
     if (text.size() < 2 || !parse_hex(text.substr(0, 2), value)) {
       return make_error<int>(Status::InvalidInput, "debug.rsp_malformed",
