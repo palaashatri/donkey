@@ -183,7 +183,7 @@ P0 is the most important, P3 the least.
 | G22 | Type libraries | Type libraries (Ghidra: data type archives) for the major platforms | One bundled library, musl 1.2.4 for x86-64 Linux (1,563 declarations), made by `donkey-cli typelib make` (G22-T2) in the library file format, with its bounded reader (G22-T1, `docs/TYPELIBS.md`). A library loads into a project, and `project type library apply` gives an import stub the library's prototype as a `library` application when the import is shown to bind to a file the library provides (musl's loader for the musl library) and the library fits the image's ABI, shown by the CLI and noted on the stub in `decompile --project` (G22-T3). A direct call through such a stub prints the prototype's integer and pointer arguments and result on x86-64 System V, labelled with the library, and its caller stays Partial, since the import is not executed (T4). The type store, the C declaration parser and the CLI's type applications are G05 | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 DONE: format, reader, fuzz target and install rule; T2 DONE: generator and the musl 1.2.4 library; T3 DONE for ELF x86-64 and PE import stubs whose imports bind to a file the library provides: 727 of 2,428 stubs of six Alpine 3.18 (musl 1.2.4) programs get a prototype, none of the glibc audit binaries'; T4 PARTIAL: x86-64 System V calls through those stubs, integer and pointer arguments; 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs print them) |
 | G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, LSDA, compact unwind encodings and ARM64 unwind data are not interpreted; x64 `.xdata` and its SEH and C++ handler data are (T5) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4 TODO; T5 PARTIAL: x64 UNWIND_INFO (codes, chains, handler flags), SEH scope tables and __CxxFrameHandler3 FuncInfo read, handler funclets linked as CFG edges; __CxxFrameHandler4 recognised but not decoded) |
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
-| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | TODO |
+| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 to T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | TODO |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
@@ -4289,6 +4289,395 @@ this; Donkey ignores it.
 
 **Pitfalls.** These are parsers of untrusted bytes: bounded, with fuzz
 targets.
+
+#### G25-T0 task-level plan (written 2026-12-09, before any G25 code)
+
+Checked against: the three loaders (`src/binary/elf.cpp` `parse_elf` puts every
+section of an ELF image, `.gopclntab` included, into `BinaryImage::sections` with its
+name from `.shstrtab` and never interprets the name; `src/binary/macho.cpp`
+`parse_thin` names sections `"<segment>,<section>"` — `__TEXT,__text`,
+`__TEXT,__unwind_info` — and reads only `LC_UUID`, `LC_MAIN`, `LC_UNIXTHREAD`,
+`LC_FUNCTION_STARTS` and `LC_SYMTAB`, skipping every other load command by its size,
+so there is no `LC_DYLD_INFO` or `LC_DYLD_CHAINED_FIXUPS` reading and no Mach-O
+relocation handling anywhere; `src/binary/pe.cpp` `parse_pe` names sections from the
+8-character header name or the COFF string table, and no PE section is named for a
+Go runtime table); the section-lookup readers the new ones copy
+(`read_eh_frame_of_image` finds `.eh_frame` by name in `src/binary/eh_frame.cpp`,
+`read_unwind_info_of_image` finds `__TEXT,__unwind_info` in
+`src/binary/unwind_info.cpp`, `find_section` in `src/binary/dwarf.cpp` accepts an ELF
+name, a Mach-O name, or the part after the comma); the seed block of `analyze_pass`
+in `src/analysis/analysis.cpp` (entry point, exported and typed function symbols,
+call-target xrefs, PLT stubs, `.eh_frame`, `LC_FUNCTION_STARTS`, `__unwind_info`,
+init/fini and `.pdata` starts become seeds, each gated by `executable_contains`, a
+start only a table names is marked with a `Function::from_*` flag from
+`include/donkey/analysis/cfg.h` and printed by `functions --json` in
+`apps/donkey-cli/commands.cpp`, and a table that cannot be read in full makes the
+analysis `partial` with a diagnostic while the other seeds stand); the demanglers
+(`include/donkey/binary/demangle.h` `DemangleOptions` and the `demangle.*` codes,
+`src/binary/demangle.cpp` and `src/binary/demangle_msvc.cpp`, reached from
+`readable_name` in `src/ui/names.cpp` and from `demangled_name` in
+`apps/donkey-cli/commands.cpp`, both of which try MSVC then Itanium and nothing
+else); and the fuzz pattern (`fuzz/fuzz_eh_frame.cpp`, `fuzz/fuzz_xdata.cpp`,
+`fuzz/fuzz_demangle.cpp`, one explicit target each in the root `CMakeLists.txt`
+fuzz block, linked against `donkey::binary`).
+
+Rules shared by T1 to T4:
+
+1. New readers live in `donkey_binary` (explicit source list in the root
+   `CMakeLists.txt`, headers in `include/donkey/binary/`, code in `src/binary/`),
+   take a `BinaryImage` plus the file bytes, and never depend on decode, analysis
+   or UI (DESIGN §2.3: `binary` depends on no other Donkey module). Demanglers are
+   functions of the same target, like the existing two.
+2. Every read is bounds-checked with `donkey/core/checked.h` and `ByteReader`,
+   every result is a `Result<T>` with a stable dotted code, and every count taken
+   from the file (functions, classes, methods, name length) has a named cap in the
+   `kEhFrameMaxRecords` style before it sizes anything. No allocation is sized
+   from file data without a cap (ledger rule 3).
+3. Two failure shapes only, copied from the readers above: a fault that makes the
+   whole table untrustworthy (bad magic or version, a table that runs past its
+   section, a count over the cap) refuses the read with a stable code; a fault in
+   one entry (a name offset outside its table, an unmapped pointer) skips that
+   entry, counts it in a `malformed` field and returns the rest. Either way the
+   analysis adds a `Status::Partial` diagnostic (`analysis.gopclntab_incomplete`,
+   `analysis.objc_incomplete` and the like, as `analysis.eh_frame_incomplete`
+   does) and keeps every other seed. Nothing crashes, and no start outside an
+   executable section is ever seeded.
+4. Reader-produced names are analysis names only, seeded exactly like symbol
+   names: an existing symbol name wins over a runtime-table name, a stub name
+   comes next, and the synthetic `sub_<hex>` name is last. A user rename in a
+   project still wins over all of them, because that rule lives above this layer.
+   Names are validated printable ASCII within the length cap before they are
+   kept; an invalid name loses the name, not the function start (Go), or loses
+   the entry (Objective-C classes).
+5. Oracles are external tools run on the generating host, with their output
+   recorded as checked-in expected data and a recipe: the `itanium-pairs.txt` and
+   `tests/fixtures/unwind_info/PROVENANCE.md` pattern. `.github/workflows/ci.yml`
+   installs no Go, no Rust, no Swift and no `llvm-objdump` (its steps are Python,
+   CMake and Ninja, plus the apt packages of the GUI and R1 jobs), and whatever a
+   runner image happens to carry is unpinned, so no required test may call an
+   oracle live. Each fixture directory gets a `PROVENANCE.md` in the
+   `tests/fixtures/cpp/PROVENANCE.md` shape (own source, pinned toolchain, exact
+   commands, oracle output, SHA-256).
+6. G25 changes seeds and names only. It does not change lifting, calling
+   conventions or the decompiler's `Complete`, so a Go or Objective-C function is
+   `Complete` only on the same evidence as any other.
+
+**T1 [ground truth] — Go: `.gopclntab` function names and ranges.**
+
+- **Goal.** Read the Go PC-to-line table (the 1.2, 1.16, 1.18 and 1.20 layouts) so
+  a stripped Go binary gets every function start and name the table carries,
+  compared against the unstripped build of the same source. Build information is
+  read when a named section carries it; the `moduledata` struct itself is not
+  parsed (its layout changes per Go release and is needed only to *find* a table
+  that has no section, which is the PE case below).
+- **Files.**
+  - `include/donkey/binary/gopclntab.h`, `src/binary/gopclntab.cpp` (new):
+    `GoFunction{start, size, name}`, a read result with the layout version, the
+    functions, a `malformed` count and a `truncated` flag, `read_gopclntab(span,
+    section_address, endian)` in the `read_eh_frame` shape, and
+    `read_gopclntab_of_image(image, file)` in the `read_eh_frame_of_image` shape.
+  - Root `CMakeLists.txt`: the new source in the `donkey_binary` list; no loader
+    change is needed, because `parse_elf` and `parse_thin` already enumerate
+    `.gopclntab` (ELF) and `__TEXT,__gopclntab` (Mach-O), the names the reader
+    looks up. PE has no such section, so a PE image yields an empty result here
+    (the `read_pdata_of_image` non-PE precedent); locating a PE table — through
+    `runtime.firstmoduledata` when a symbol names it, or any other route — is a
+    named follow-up after the ELF/Mach-O evidence, and T1 must not scan the file
+    for the magic or guess.
+  - `src/analysis/analysis.cpp` (seed block of `analyze_pass`, beside the
+    `.eh_frame` block), `include/donkey/analysis/cfg.h` (`Function::from_gopclntab`
+    beside `from_unwind`), `apps/donkey-cli/commands.cpp` (the `from_gopclntab`
+    field beside `from_function_starts` in `functions --json`).
+  - `tests/unit/gopclntab_test.cpp`, `tests/CMakeLists.txt` (unit list and one
+    `cli.functions_go_json` test), `tests/fixtures/go/` (source, stripped and
+    unstripped binaries, expected list, `PROVENANCE.md`),
+    `fuzz/fuzz_gopclntab.cpp` plus its root-`CMakeLists.txt` target.
+- **Steps.**
+  1. Dispatch on the 32-bit magic at offset 0, read in the image's byte order:
+     `0xfffffffb` (Go 1.2), `0xfffffffa` (1.16), `0xfffffff0` (1.18),
+     `0xfffffff1` (1.20). The layouts are implemented from Go's public
+     `runtime/symtab.go` (`pcHeader`, `moduledata`, `_func`) at those releases, in
+     our own words, one decoder per layout: a common prefix (magic, two pad
+     bytes, quantum/minLC, pointer size), then per-version counts and table
+     offsets, a functab whose entries are pointer-sized `(pc, funcdata)` pairs in
+     1.2/1.16 and `(entryoff, funcoff)` 32-bit pairs in 1.18/1.20, and `_func`
+     records whose first field and field sizes differ accordingly. The name of a
+     function is the NUL-terminated string at `funcnameOffset + nameoff`.
+  2. Validate before trusting: pointer size is 4 or 8 and matches the image,
+     quantum is 1, 2 or 4, every table offset lies inside the section
+     (`checked::in_range`), the functab of `nfunc + 1` entries fits (checked
+     multiply), and `nfunc` is at most the cap (`1 << 20`, the other readers'
+     cap). A function's range is its entry to the next entry (the last functab
+     entry is the end sentinel, so no size is read from the file); an empty or
+     decreasing range, a `_func` offset outside the pcln table, a name offset
+     outside the funcname table or a name with no NUL inside the section makes
+     that entry malformed, not the table.
+  3. Unknown magic, a header cut short, or a functab that runs past the section
+     refuses the whole read: `Status::Unsupported` and `gopclntab.unknown_version`
+     for a magic outside the four, `gopclntab.bad_header` and
+     `gopclntab.truncated` for the rest. The analysis then records the diagnostic
+     as Partial and seeds nothing from Go; the image still opens and decompiles
+     from its other seeds. Truncation and unknown versions are therefore a
+     stated limitation, never a crash and never a guess at a layout.
+  4. Analysis: each function whose start `executable_contains` admits becomes a
+     seed marked `from_gopclntab`, and its `[start, start+size)` range joins the
+     ranges the gap heuristic treats as inside a function, so G24 does not invent
+     starts inside Go functions. A nonzero `malformed` count or the `truncated`
+     flag makes the analysis Partial with `analysis.gopclntab_incomplete`.
+  5. Build information: read only from a section the fixture is shown to carry
+     (the PR records the names its ELF and Mach-O fixtures actually have:
+     `.go.buildinfo` on ELF, the `__go_buildinfo` section on Mach-O). The result
+     carries the parsed Go version and module path when present, an empty string
+     and no diagnostic when absent; the `\xff Go buildinf:` blob is never searched
+     for across the file.
+- **Ground truth and CI.** One own-source Go program (a `main` package with a few
+  named functions, one reached only through a function value). Fixtures are built
+  with a pinned Go version, `GOOS=linux GOARCH=amd64` and `GOOS=darwin
+  GOARCH=arm64`, unstripped and stripped (`-ldflags="-s -w"` and `strip`); the
+  expected list is `go tool nm` on the unstripped build. The test reads the
+  *stripped* fixture and compares every start and name with that list. The old
+  layouts (1.2, 1.16) get synthetic byte-built tables in the test, in the builder
+  style of `tests/unit/eh_frame_test.cpp`, so no historical toolchain is needed.
+  CI has no Go (rule 5 above): the fixtures and expected list are checked in and
+  the regeneration commands live in `tests/fixtures/go/PROVENANCE.md`.
+- **Tests.** `GoPcLnTab.ReadsTheStrippedFixtureAgainstTheUnstrippedBuild` (both
+  fixtures, every function), `GoPcLnTab.DispatchesTheFourLayouts` (the synthetic
+  tables; one function each, hand-computed), `GoPcLnTab.UnknownVersionIsRefused`,
+  `GoPcLnTab.TruncatedTableIsRefused`, `GoPcLnTab.MalformedEntriesAreSkippedAndCounted`,
+  `GoPcLnTab.AnImageWithoutATableYieldsNothing` (`tiny-elf-x86_64`),
+  `Analysis.GoTableSeedsAStrippedBinary` (every user function found and named,
+  `from_gopclntab` set, none wrongly named), `cli.functions_go_json`. The fuzz
+  harness feeds raw bytes as one section, accepts only `gopclntab.` codes, and
+  asserts strictly increasing starts, nonzero sizes and the count cap; seeds are
+  the synthetic tables and the fixture's own `.gopclntab` extracted into
+  `tests/fuzz/corpus/gopclntab/`.
+- **Done when.** The stripped fixtures yield exactly the ground-truth function
+  set (before T1 a stripped Go binary is seeded only by its entry point and call
+  targets, which the PR measures and reports), the four layouts pass, and the
+  fuzz target runs clean locally for 60 s with the run recorded in the PR.
+- **Pitfalls.** Go names (`main.main`, `runtime.main`) are not C identifiers;
+  they are kept as function names and the existing `is_c_identifier` gate decides
+  what pseudocode prints. The table lives in a non-executable section, so its
+  bytes are never swept as code. Mach-O section lookup must use the
+  `"<segment>,<section>"` string the loader built, as `read_unwind_info_of_image`
+  does.
+
+**T2 — Rust: legacy and v0 demangling.**
+
+- **Goal.** Demangle both Rust schemes so Rust symbols print readably, and stop
+  legacy names (`_ZN...E`) from taking the Itanium path, where they print with
+  their hash component or not at all.
+- **Files.**
+  - `include/donkey/binary/demangle.h`: `is_rust_name`, `demangle_rust(name,
+    options)` beside the Itanium and MSVC pair, same `DemangleOptions` limits and
+    `demangle.*` codes. `src/binary/demangle_rust.cpp` (new, its own parser class
+    like `MsvcParser` in `src/binary/demangle_msvc.cpp`; the Itanium tree printer
+    in `src/binary/demangle.cpp` is not reused).
+  - Root `CMakeLists.txt`: the new source in the `donkey_binary` list.
+  - `src/ui/names.cpp` (`readable_name`) and `apps/donkey-cli/commands.cpp`
+    (`demangled_name`): try Rust *before* Itanium, because a legacy name is also
+    `_Z`-prefixed; both files need the same order or the two surfaces disagree.
+  - `tests/unit/demangle_rust_test.cpp`, `tests/CMakeLists.txt` (unit list, one
+    `cli.info_demangles_rust_exports` test), `tests/fixtures/rust/` (own source,
+    legacy and v0 binaries, `rust-pairs.txt`, `PROVENANCE.md`),
+    `fuzz/fuzz_demangle.cpp` (dispatch Rust names to the new entry point; no new
+    target).
+- **Steps.** Detection: a name is Rust when, after the one extra Mach-O
+  underscore the existing spellings already strip, it starts `_R` (v0) or `_ZN`
+  and ends its path with the legacy hash form (a final length-prefixed `h`
+  element of 16 hex digits, optionally followed by `.llvm.<hex>`).
+  Legacy: read the length-prefixed elements, decode the `$...$` escapes (`$SP$`,
+  `$BP$`, `$RF$`, `$LT$`, `$GT$`, `$LP$`, `$RP$`, `$C$` and `$u<hex>$` unicode),
+  drop the hash element, and join with `::`. v0 (RFC 2603): parse the path
+  grammar — crate, inherent and trait impls, generic arguments with basic types,
+  backreferences `B<base62>`, punycode identifiers, binders and lifetimes
+  (printed or dropped exactly as the oracle spells them), `const` arguments and
+  function-pointer types — and print in `rustfilt`'s spelling. Anything outside
+  that grammar (an unknown basic type, a backreference past the start of the
+  input, a truncated length) is `demangle.syntax` or `demangle.unsupported`,
+  never a best-effort string, and the input, depth and output caps of
+  `DemangleOptions` apply throughout.
+- **Oracle and CI.** `rustfilt` on the generating host, over symbols from an own
+  source crate (nested modules, a generic function, a trait impl, a closure)
+  built twice with `rustc -C symbol-mangling-version=legacy` and `=v0` at a
+  recorded rustc version; the pairs file is checked in like
+  `tests/fixtures/cpp/itanium-pairs.txt`. CI installs no rustc or rustfilt, so
+  the pairs are the evidence. A small checked-in cdylib fixture carries the
+  `cli.info_demangles_rust_exports` test, in the shape of
+  `cli.info_demangles_itanium_exports`.
+- **Tests.** `RustDemangle.LegacyPairsMatchRustfilt`,
+  `RustDemangle.V0PairsMatchRustfilt` (both read the pairs file through
+  `DONKEY_FIXTURE_DIR` in the `Demangle.ItaniumCorpus` style: a pair the demangler
+  calls unsupported is printed and counted, and the unsupported set must equal
+  the residual list recorded in `PROVENANCE.md`, so a new unsupported name is a
+  failure, not a silent skip), `RustDemangle.TheHashAndLlvmSuffixAreDropped`,
+  `RustDemangle.MalformedNamesAreRefused` (bad length, bad punycode, backreference
+  before the start, legacy name whose hash element is malformed),
+  `RustDemangle.LegacyNamesAreNotItanium` (the dispatch order, through
+  `is_rust_name` before `is_itanium_name`).
+- **Done when.** Every legacy pair matches `rustfilt` exactly, every v0 pair
+  matches or is in the recorded unsupported residual, and `fuzz_demangle` runs
+  clean locally for 60 s with Rust seeds added under
+  `tests/fuzz/corpus/demangle/`.
+
+**T4 — Swift: demangling. Type metadata stays out.**
+
+- **Goal.** Demangle the `$s`/`$S` scheme so Swift symbols print readably. No
+  reflection or type-metadata section is read in T4 (the ledger's "type metadata
+  later"); those sections stay ignored, as they are today.
+- **Files.** Same shape as T2: the `is_swift_name`/`demangle_swift` pair in
+  `include/donkey/binary/demangle.h`, `src/binary/demangle_swift.cpp`, the root
+  source list, the same two display call sites (`src/ui/names.cpp`,
+  `apps/donkey-cli/commands.cpp`; the Swift prefix is disjoint from `_Z` and `?`,
+  so the order only has to stay consistent), `tests/unit/demangle_swift_test.cpp`,
+  `tests/CMakeLists.txt`, `tests/fixtures/swift/`, and the `fuzz_demangle`
+  dispatch.
+- **Steps.** Accept `$s...` and `$S...`, and the Mach-O spelling with one extra
+  leading underscore (`_$s...`, stripped exactly once as `itanium_spelling` does
+  for `__Z`). Parse the public mangling grammar (implemented from the Swift
+  ABI's Mangling document, not from any demangler's source): module, entity kind
+  (function, variable, subscript, initializer, accessor), nominal types, tuple
+  and function types, generic arguments and the standard substitutions
+  (`s` for the Swift module, `Si` for `Swift.Int` and the rest), printed in
+  `swift demangle`'s spelling. The pre-4.2 `_T` mangling is `demangle.unsupported`
+  by decision, recorded as such, not guessed. Caps and codes are T2's.
+- **Oracle and CI.** `swift demangle` on a host with a Swift toolchain, over
+  symbols from an own source file (a struct with methods, a generic function, a
+  computed property, an enum case), recorded into `swift-pairs.txt` with the
+  Swift version in `PROVENANCE.md`. CI installs no Swift, so the pairs are the
+  evidence; the macOS runner image's incidental Swift is unpinned and must not
+  become the oracle. One small checked-in Mach-O fixture built with `swiftc` on
+  the generating host carries `cli.info_demangles_swift_exports`, in the shape of
+  the `tiny-macho-arm64` tests.
+- **Tests.** `SwiftDemangle.PairsMatchSwiftDemangle` (the pairs discipline of
+  T2, unsupported set equals the recorded residual),
+  `SwiftDemangle.MachOPrefixUnderscoreIsStripped`,
+  `SwiftDemangle.OldManglingIsUnsupported`, `SwiftDemangle.MalformedNamesAreRefused`.
+- **Done when.** The pairs match or are recorded residuals, the Mach-O
+  underscore case passes, and `fuzz_demangle` runs clean locally for 60 s.
+
+**T3 — Objective-C: class lists, method lists and selector references.**
+
+- **Goal.** Name Objective-C classes and methods and seed each method's `imp` as
+  a function, so a stripped Mach-O binary's methods are found and named
+  (`-[Foo bar:]`, `+[Foo bar:]`) and an `objc_msgSend` call site's selector can be
+  resolved. This is the only G25 task that needs a loader change, and the only
+  one whose input can be unreadable in principle (below), so it goes last.
+- **Files.**
+  - `include/donkey/binary/objc.h`, `src/binary/objc.cpp` (new):
+    `ObjcClass{name, address, methods}`, `ObjcMethod{selector, imp, types}`,
+    a read result with classes, a selector-reference map (slot address to
+    selector string), a `malformed` count and the chained-fixups refusal,
+    `read_objc_of_image(image, file)` in the `read_unwind_info_of_image` shape
+    (Mach-O only; ELF and PE yield an empty result — the GNU Objective-C runtime
+    tables on ELF are out of scope for v1 and stay ignored).
+  - `src/binary/macho.cpp` (`parse_thin`) and `include/donkey/binary/image.h`:
+    record the presence of `LC_DYLD_CHAINED_FIXUPS` (and its file range) on
+    `BinaryImage`, beside the `function_starts_offset`/`_size` fields, instead of
+    skipping the command by size. No other loader change: the class list and
+    selector sections are already enumerated as `__objc_classlist` (in `__DATA`
+    or `__DATA_CONST`), `__objc_selrefs` and `__objc_methname` sections.
+  - `src/analysis/analysis.cpp` (seed block; `AnalysisResult::selector_refs`
+    beside `import_slots` in `include/donkey/analysis/analysis.h`),
+    `Function::from_objc` in `include/donkey/analysis/cfg.h`, the
+    `from_objc` field in `functions --json`, and the xrefs `to_name` resolution
+    in `apps/donkey-cli/commands.cpp`.
+  - Root `CMakeLists.txt` (source list and fuzz target), `tests/CMakeLists.txt`,
+    `tests/unit/objc_test.cpp`, `tests/fixtures/objc/` (own `.m` source, stripped
+    x86_64 and arm64 binaries, expected list, `PROVENANCE.md`),
+    `fuzz/fuzz_objc.cpp`, which follows `fuzz/fuzz_xdata.cpp` (the input is a
+    whole file: `parse_binary`, then `read_objc_of_image`).
+- **Steps.**
+  1. Gate on pointer encoding first. `parse_thin` today reads no dyld fixup
+     information, so a pointer read from the file is a plain virtual address only
+     in an image with no chained fixups. When the recorded fields say chained
+     fixups are present, the reader refuses with `objc.chained_fixups` and the
+     analysis is Partial with that diagnostic: encoded pointers are never
+     interpreted as addresses. Decoding chained fixups is separate work and not
+     smuggled into T3. (An `MH_OBJECT` with relocations is likewise out of
+     scope: nothing applies its relocations today.)
+  2. Walk the class list: each entry is one pointer-sized address of a `class_t`;
+     the `data` pointer (with the documented `FAST_DATA_MASK` bits stripped from
+     the public Objective-C runtime headers) leads to `class_rw_t`, then to the
+     read-only `class_ro_t` holding the class name and the base method list. A
+     metaclass (`isa` chain) is walked the same way for class methods. Every
+     chased pointer is turned into a file offset with
+     `BinaryImage::va_to_file_offset` and checked before it is read; an unmapped
+     or misaligned pointer makes that class malformed and skipped, and the count
+     is reported.
+  3. Walk each method list: `entsizeAndFlags` and `count` first (both capped:
+     classes, methods per class and total methods have named limits, and the
+     count is cross-checked against the bytes remaining in the section the list
+     lies in), then entries in either form the flag selects — three pointers
+     (selector, types, imp), or the relative form (three 32-bit offsets from the
+     entry) when the `0x80000000` flag is set. Selector and types are bounded
+     C strings at their addresses; an `imp` of 0 or outside every executable
+     section is kept in the result with its selector but seeds nothing (the
+     analysis gate decides, as for every seed).
+  4. Selector references: each `__objc_selrefs` slot holds a pointer to a
+     selector string; the reader returns slot address to string for the slots it
+     could read. Analysis exposes the map as `AnalysisResult::selector_refs` and
+     the CLI resolves an xref whose target is a slot through it. Associating a
+     selector with the preceding `objc_msgSend` call instruction needs
+     block-local dataflow over the instructions that load the slot; that is a
+     recorded follow-up (`fold_aarch64_data_references` in
+     `src/analysis/analysis.cpp` is the precedent), not part of T3, and T3 must
+     not guess the association from proximity in the byte stream.
+  5. Analysis: every `imp` an executable section admits becomes a seed marked
+     `from_objc`, named `-[Class selector]` or `+[Class selector]`, with symbol
+     names still winning (rule 4 above) and the first class in class-list order
+     winning a shared `imp`. Method `types` strings are kept in the reader
+     result and not parsed into prototypes in T3. A nonzero malformed count makes
+     the analysis Partial with `analysis.objc_incomplete`.
+- **Oracle and CI.** `llvm-objdump --objc-meta-data` on the unstripped builds of
+  an own `.m` source (two classes, a subclass, a category, class and instance
+  methods, one method reached only through the class list, one selector used
+  only at a send site), built in the `tests/fixtures/unwind_info` style (clang
+  and `ld64.lld` with `--target=...-apple-macos13`, then `llvm-strip`), for
+  x86_64 and arm64. Classes, selectors and `imp` addresses from the oracle are
+  recorded in `PROVENANCE.md` and as the expected list. CI installs no
+  `llvm-objdump`, so the recorded list is the evidence. A chained-fixups image
+  is covered by construction in the test (a `BinaryImage` with the recorded
+  fields set), not by a fixture, unless the generating host's linker can emit
+  one; if it cannot, the PR says so rather than claiming the case.
+- **Tests.** `Objc.ReadsClassesAndMethodsOfTheFixtures` (both architectures,
+  equal to the recorded oracle list),
+  `Analysis.ObjcMethodsSeedAStrippedBinary` (every oracle `imp` found, named and
+  marked `from_objc` in the stripped fixtures),
+  `Objc.SelectorRefsResolveToStrings`, `Objc.ChainedFixupsAreRefusedNotGuessed`,
+  `Objc.MalformedClassPointerIsSkippedAndCounted` (a fixture copy with one class
+  pointer overwritten, built in the test from the fixture bytes),
+  `Objc.NonMachOYieldsNothing`, `cli.functions_objc_json`.
+- **Done when.** On both stripped fixtures every oracle method is seeded and
+  named, selector slots resolve, the chained-fixups gate is tested, and the
+  fuzz target runs clean locally for 60 s over the fixtures with its run
+  recorded in the PR.
+- **Pitfalls.** On arm64e the pointers in the class struct are authenticated or
+  obscured beyond the mask in step 2; a class whose fields do not validate as
+  mapped addresses is malformed and skipped, never repaired by clearing bits
+  until something maps. `superclass` and `isa` chains can cycle in a crafted
+  file: the walk is bounded by the class cap and a visited set, not by trust in
+  the file. Class and selector strings are untrusted bytes and go through the
+  same printable/length validation as every other name (rule 4).
+
+**Order: T1 (Go), then T2 (Rust), then T4 (Swift), then T3 (Objective-C).**
+
+1. **Go first** because it is the only task that adds function *discovery* on
+   stripped binaries — the measured win the rest of G25 does not have — and the
+   cheapest parse of the four: everything it needs is offsets inside one
+   section, with no pointer chasing, no relocations and no loader change, seeded
+   through the exact path `.eh_frame` and `LC_FUNCTION_STARTS` already proved.
+   Its ground truth is also the strongest available here (the unstripped build's
+   own symbol list).
+2. **Rust second** because it is self-contained in `donkey_binary`, reuses the
+   pairs-file and `fuzz_demangle` harness whole, and fixes a wrong answer users
+   can already see (legacy Rust names through the Itanium demangler).
+3. **Swift third**, as a demangler of the same shape done while T2's harness is
+   fresh; its metadata is explicitly deferred, so nothing here can regress.
+4. **Objective-C last** because it needs a loader change, chases pointers
+   through four section kinds, has two method-entry encodings, and on modern
+   arm64e images may be unreadable until chained fixups are decoded — a
+   limitation that then belongs to one gated task instead of to all of G25.
 
 ### G26 Processor strategy (P1) [owner decision]
 
