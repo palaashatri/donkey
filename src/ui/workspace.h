@@ -147,6 +147,13 @@ struct AsyncSearchState {
   JobScheduler scheduler{1};
 };
 
+/// A view that follows the shared selection (G17-T5). The code views keep one
+/// selection, `UiState::selected_address`: a click in any of them changes it and
+/// the others bring it into view.
+enum class SynchronisedView : int { None = 0, Disassembly, Hex, Decompiler, Graph, Count };
+
+inline constexpr int kSynchronisedViewCount = static_cast<int>(SynchronisedView::Count);
+
 /// Selection and filter state shared by every panel. It is render-thread
 /// state only; the parsed document stays immutable.
 struct UiState {
@@ -166,7 +173,25 @@ struct UiState {
   std::string xref_filter;
   std::string disassembly_filter;
   bool show_hex_bytes = true;
+  /// Follow the shared selection: when on, each code view brings a new
+  /// selection into view (G17-T5). The selection itself is always shared; off
+  /// only stops the views from scrolling to it.
   bool follow_selection = true;
+  /// The address each synchronised view last followed, by SynchronisedView
+  /// index: the disassembly's scrolled row, the hex dump's anchor, the function
+  /// the decompiler shows, the block the graph centred. A view compares it with
+  /// `selected_address` to know when to follow again.
+  std::uint64_t followed_address[kSynchronisedViewCount] = {};
+  /// The hex dump's top row (a virtual address). It follows the selection while
+  /// `follow_selection` is on and stays where it is otherwise.
+  std::uint64_t hex_anchor = 0;
+
+  [[nodiscard]] std::uint64_t& followed(SynchronisedView view) {
+    return followed_address[static_cast<int>(view)];
+  }
+  [[nodiscard]] std::uint64_t followed(SynchronisedView view) const {
+    return followed_address[static_cast<int>(view)];
+  }
 
   /// Current annotation snapshot for this frame, owned by the caller. Views
   /// only read it; edits go through Workspace's modal into the session.
@@ -363,6 +388,16 @@ class Workspace {
   /// Navigate like "Go to" does (history, section, view scrolling).
   void go_to(std::uint64_t address) { state_.navigate_to(address, session_.document().get()); }
 
+  /// Whether the code views follow the shared selection (G17-T5).
+  [[nodiscard]] bool follow_selection() const { return state_.follow_selection; }
+  void set_follow_selection(bool follow) { state_.follow_selection = follow; }
+  /// The address a synchronised view last followed ("disassembly", "hex",
+  /// "decompiler" or "graph"). False for an unknown view.
+  [[nodiscard]] bool view_followed(const std::string& view, std::uint64_t& address) const;
+  /// Select `address` as a click in `view` does (UI scripts): the shared
+  /// selection then reaches the other views on the next frames.
+  void select_in_view(const std::string& view, std::uint64_t address);
+
   /// Skip the built-in dock layout because a saved one was loaded.
   void set_layout_restored(bool restored) { layout_initialized_ = restored; }
   /// Rebuild the default dock layout on the next frame.
@@ -396,6 +431,8 @@ class Workspace {
   [[nodiscard]] bool symbol_kind(const std::string& raw, std::string& kind);
   /// Blocks until the search that is running has finished (UI scripts only).
   void wait_search();
+  /// True when the decompiler has finished the function containing the selection (UI scripts).
+  [[nodiscard]] bool pseudocode_ready_for_selection() const;
   [[nodiscard]] std::size_t search_hit_count();
   [[nodiscard]] bool search_has_hit(std::uint64_t address);
   /// The shown text of a hit, or false when the address is not a hit.

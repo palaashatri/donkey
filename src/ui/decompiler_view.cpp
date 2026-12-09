@@ -506,6 +506,15 @@ void decompiler(const Document& document, UiState& state) {
     ImGui::TextDisabled("F2 renames the selected local; a name is display only.");
   }
   ImGui::Separator();
+  // The line the shared selection points at, if the pseudocode has one.
+  std::size_t selected_line = static_cast<std::size_t>(-1);
+  for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
+    const auto& line = state.pseudocode_lines[i];
+    if (line.source_address != 0 && line.source_address == state.selected_address) {
+      selected_line = i;
+      break;
+    }
+  }
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
   if (state.pseudocode_in_progress) {
@@ -525,6 +534,22 @@ void decompiler(const Document& document, UiState& state) {
           "return an explicit refusal instead of wrong pseudocode.");
     }
   } else {
+    if (state.follow_selection) {
+      if (selected_line != static_cast<std::size_t>(-1)) {
+        const float row_height = ImGui::GetTextLineHeightWithSpacing();
+        const float visible = ImGui::GetWindowHeight() - 2.0f * row_height;
+        const float row = static_cast<float>(selected_line) * row_height;
+        if (row < ImGui::GetScrollY() || row > ImGui::GetScrollY() + visible) {
+          ImGui::SetScrollY(std::max(0.0f, row - visible / 3.0f));
+        }
+      }
+      // Followed: the finished pseudocode of this function is on screen (the selected line is
+      // scrolled to when the address maps to one). A function entry need not be the source of a
+      // line -- prologue instructions can print none -- so the marker is the function shown, not
+      // the exact selection (G17-T5). Set only with finished lines, so a lift in progress never
+      // claims to have followed.
+      state.followed(SynchronisedView::Decompiler) = function->address;
+    }
     for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
       const auto& line = state.pseudocode_lines[i];
       const bool has_addr = line.source_address != 0;

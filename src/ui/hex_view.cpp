@@ -268,9 +268,20 @@ void hex(const Document& document, UiState& state) {
   ImGui::TextUnformatted("16 bytes per row; start follows the selection; patched bytes in orange");
   ImGui::PopStyleColor();
 
+  // Follow the shared selection (G17-T5): anchor the dump on its row. With
+  // following off the dump stays where it is, so one region can be read while
+  // the selection moves elsewhere.
+  bool followed_now = false;
+  if (state.follow_selection && state.selected_address != state.followed(SynchronisedView::Hex) &&
+      image.va_to_file_offset(state.selected_address)) {
+    state.hex_anchor = state.selected_address & ~std::uint64_t{15};
+    state.followed(SynchronisedView::Hex) = state.selected_address;
+    followed_now = true;
+  }
+
   // Anchor on the selection when it is backed by file data, otherwise fall
   // back to the entry point or the first mapped section.
-  std::uint64_t base = state.selected_address & ~std::uint64_t{15};
+  std::uint64_t base = state.hex_anchor & ~std::uint64_t{15};
   if (!image.va_to_file_offset(base)) {
     base = 0;
     if (image.has_entry_point() && image.va_to_file_offset(image.entry_point)) {
@@ -286,6 +297,7 @@ void hex(const Document& document, UiState& state) {
         }
       }
     }
+    state.hex_anchor = base;
   }
 
   auto file_offset = image.va_to_file_offset(base);
@@ -316,6 +328,10 @@ void hex(const Document& document, UiState& state) {
     ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 3.2f);
     ImGui::TableSetupColumn("ASCII", ImGuiTableColumnFlags_WidthStretch, 1.0f);
     ImGui::TableHeadersRow();
+    if (followed_now) {
+      // The anchor row is the table's first row.
+      ImGui::SetScrollY(0.0f);
+    }
 
     const ImVec4 patched_color(0.98f, 0.62f, 0.25f, 1.0f);
     const ImVec4 cursor_color(0.99f, 0.84f, 0.45f, 1.0f);
@@ -356,6 +372,12 @@ void hex(const Document& document, UiState& state) {
           ImGui::PushID(row);
           if (ImGui::Selectable(label, cursor, 0, ImGui::CalcTextSize("00 "))) {
             fill_editor(state, byte_offset);
+            // A click selects the byte's address for every view (G17-T5).
+            if (auto va = image.file_offset_to_va(byte_offset)) {
+              state.navigate_to(va.value(), &document);
+              // The byte is on screen: do not move the dump to it.
+              state.followed(SynchronisedView::Hex) = va.value();
+            }
           }
           ImGui::PopID();
           if (patched || cursor) {

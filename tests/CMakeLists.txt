@@ -599,6 +599,7 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
   donkey_ui_script(command_palette)
+  donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and
   # instruction text (the .interp at 0x318, "sub rsp, 8" at 0x1004, and the call graph counts), so
   # they run only where that debuggee is built, as the data and strings scripts above do.

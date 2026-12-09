@@ -15,7 +15,6 @@ struct DisassemblyCache {
   const Document* document = nullptr;
   std::string filter;
   std::vector<std::uint32_t> indices;
-  std::uint64_t scrolled_to = 0;  ///< selection the view last scrolled to
   /// Functions by entry address, for the readable names of call targets (G10-T4).
   std::unordered_map<std::uint64_t, const Function*> functions_at;
 };
@@ -103,14 +102,15 @@ void disassembly(const Document& document, UiState& state) {
   // When the selection changes elsewhere (Go to, Functions, Xrefs, history),
   // bring its row into view; clicks inside this table do not jump.
   const float row_height = ImGui::GetTextLineHeightWithSpacing();
-  if (state.selected_address != cache.scrolled_to) {
-    cache.scrolled_to = state.selected_address;
+  if (state.follow_selection &&
+      state.selected_address != state.followed(SynchronisedView::Disassembly)) {
     const auto row_of =
         std::lower_bound(cache.indices.begin(), cache.indices.end(), state.selected_address,
                          [&](std::uint32_t index, std::uint64_t address) {
                            return instructions[index].address < address;
                          });
     if (row_of != cache.indices.end()) {
+      state.followed(SynchronisedView::Disassembly) = state.selected_address;
       const float row = static_cast<float>(row_of - cache.indices.begin());
       const float top = ImGui::GetScrollY();
       const float visible = ImGui::GetWindowHeight() - 2.0f * row_height;
@@ -135,7 +135,7 @@ void disassembly(const Document& document, UiState& state) {
           (bookmarked ? "[*] " : "") + components::format_address(instruction.address);
       if (ImGui::Selectable(address.c_str(), selected, ImGuiSelectableFlags_SpanAllColumns)) {
         state.navigate_to(instruction.address, &document);
-        cache.scrolled_to = instruction.address;  // already on screen
+        state.followed(SynchronisedView::Disassembly) = instruction.address;  // already on screen
       }
       if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
         if (instruction.direct_target.has_value()) {

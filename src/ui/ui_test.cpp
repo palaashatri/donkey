@@ -328,6 +328,15 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
                      std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
     return false;
   }
+  if (c.name == "wait_pseudocode") {
+    // wait_pseudocode [MS]: wait until the decompiler has finished the function containing the
+    // selection (default 30 s).
+    waiting_pseudocode_ = true;
+    pseudocode_command_ = &c;
+    pseudocode_deadline_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
+    return false;
+  }
   if (c.name == "key") {
     push_key(arg(0), host, c);
     wait_frames_ = kSettleFrames;
@@ -408,6 +417,12 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
   if (c.name == "focus_window") {
     ImGui::SetWindowFocus(c.rest.c_str());
     wait_frames_ = kSettleFrames;
+    return false;
+  }
+  if (c.name == "follow_selection") {
+    // follow_selection 0|1: the code views do or do not scroll to the shared selection (G17-T5).
+    workspace.set_follow_selection(number(0, 1) != 0.0);
+    wait_frames_ = 2;
     return false;
   }
   if (c.name == "measure") {
@@ -529,6 +544,27 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "select_in_view") {
+    // select_in_view VIEW ADDRESS-OR-NAME: select as a click in that view does (G17-T5). The
+    // shared selection reaches the other views on the next frames.
+    const std::size_t space = c.rest.find(' ');
+    const std::string view = c.rest.substr(0, space);
+    const std::string location =
+        space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    std::uint64_t ignored = 0;
+    if (!workspace.view_followed(view, ignored)) {
+      fail(c, "unknown view '" + view + "'");
+      return true;
+    }
+    const std::uint64_t address = workspace.resolve_location(location);
+    if (address == 0) {
+      fail(c, "no function, symbol or address named '" + location + "'");
+      return true;
+    }
+    workspace.select_in_view(view, address);
+    wait_frames_ = 3;
+    return false;
+  }
   if (c.name == "quit") {
     done_ = true;
     return false;
@@ -541,6 +577,24 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     if (want == 0 || got != want) {
       char buffer[96];
       std::snprintf(buffer, sizeof(buffer), "selected 0x%llx, wanted 0x%llx",
+                    static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
+      fail(c, buffer);
+    }
+    return true;
+  }
+  if (c.name == "assert_view_followed") {
+    // assert_view_followed VIEW ADDRESS-OR-NAME: the view last brought that address into view
+    // (G17-T5).
+    const std::string view = arg(0);
+    const std::uint64_t want = workspace.resolve_location(arg(1));
+    std::uint64_t got = 0;
+    if (want == 0) {
+      fail(c, "no function, symbol or address named '" + arg(1) + "'");
+    } else if (!workspace.view_followed(view, got)) {
+      fail(c, "unknown view '" + view + "'");
+    } else if (got != want) {
+      char buffer[160];
+      std::snprintf(buffer, sizeof(buffer), "%s followed 0x%llx, wanted 0x%llx", view.c_str(),
                     static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
       fail(c, buffer);
     }
@@ -1160,6 +1214,16 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
     }
     host.pending_screenshot.clear();
     screenshot_command_ = nullptr;
+  }
+  if (waiting_pseudocode_) {
+    if (host.workspace->pseudocode_ready_for_selection()) {
+      waiting_pseudocode_ = false;
+    } else if (std::chrono::steady_clock::now() > pseudocode_deadline_) {
+      fail(*pseudocode_command_, "the pseudocode did not finish at the deadline");
+      waiting_pseudocode_ = false;
+    } else {
+      return;
+    }
   }
   if (waiting_idle_) {
     if (host.session->busy()) {
