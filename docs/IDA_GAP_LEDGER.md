@@ -2136,7 +2136,12 @@ platform; do not write new, weaker ones.
     server (its writes do not change analysis options today), in-text jump tables, carrying a
     surviving gap function's previous slice instead of re-walking it, data edits that avoid
     re-decoding the touched section's pieces, and trimming the fixed linear work (seed
-    collection, xref/call-graph rebuilds) that bounds the saving.
+    collection, xref/call-graph rebuilds) that bounds the saving. Regression from this
+    slice, fixed separately: `collect_seeds` gathered the `.eh_frame`/`.pdata` ranges into
+    a local that never reached `SeedCollection::unwind_ranges`, so both passes handed
+    `gap_function_starts` an empty range set and it invented starts inside unwind ranges;
+    `GapStarts.CandidateInsideAnUnwindRangeIsNotAStart` fails without the fix and passes
+    with it (the benchmark numbers above were not re-measured for the fix).
 
 ### G17 UI breadth (P3)
 

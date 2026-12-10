@@ -936,7 +936,7 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
   // Partial and says why.
   std::set<std::uint64_t> unwind_starts;
   // Address ranges the unwind tables give (G24): code inside one belongs to that function.
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> unwind_ranges;
+  ByteRanges& unwind_ranges = collection.unwind_ranges;
   // Itanium LSDA (G23-T4): the protected ranges of each function, keyed by its start, and the
   // landing pads they name. The pads are seeded as functions of their own below, so handler
   // code is disassembled and lifted; the function they belong to stays Partial.
