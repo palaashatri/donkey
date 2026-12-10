@@ -641,6 +641,360 @@ void fold_aarch64_data_references(std::vector<Instruction>& instructions) {
   }
 }
 
+/// Whether `name` names `objc_msgSend`: an import's own name, a stub's `name@plt`, or a
+/// Mach-O symbol's `_objc_msgSend` (one leading underscore and any `@` suffix stripped).
+bool is_objc_msg_send_name(std::string_view name) {
+  if (!name.empty() && name.front() == '_') {
+    name.remove_prefix(1);
+  }
+  if (const std::size_t at = name.find('@'); at != std::string_view::npos) {
+    name = name.substr(0, at);
+  }
+  return name == "objc_msgSend";
+}
+
+/// The addresses a direct call or tail jump to which is a message send (G25-T3 follow-up):
+/// functions Donkey already names `objc_msgSend` (an ELF PLT stub's import, a PE import thunk,
+/// or a symbol at the stub), plus provable one-jump thunks to them (at most 8 links, as in
+/// `name_thunks`). The G25-T0 plan names only `objc_msgSend`, so the `objc_msgSendSuper`
+/// family is not included. A Mach-O `__stubs` entry has no name today (there is no `__stubs`
+/// reader, G15), so on a stripped Mach-O image nothing is named and no xref is emitted.
+std::set<std::uint64_t> objc_msg_send_targets(const AnalysisResult& result) {
+  std::set<std::uint64_t> targets;
+  for (const Function& function : result.functions) {
+    if (is_objc_msg_send_name(function.import_name) ||
+        is_objc_msg_send_name(function.stub_target) || is_objc_msg_send_name(function.name)) {
+      targets.insert(function.address);
+    }
+  }
+  for (int link = 0; link < 8; ++link) {
+    bool changed = false;
+    for (const Function& function : result.functions) {
+      if (function.thunk && targets.contains(function.thunk_target) &&
+          targets.insert(function.address).second) {
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+  return targets;
+}
+
+/// The x86-64 register family a name belongs to (`esi` is `rsi`'s family, `r8d` is `r8`'s).
+std::string x86_register_family(const std::string& reg) {
+  static const std::map<std::string, std::string> kFamilies = {
+      {"rax", "rax"}, {"eax", "rax"}, {"ax", "rax"},  {"al", "rax"},  {"ah", "rax"},
+      {"rbx", "rbx"}, {"ebx", "rbx"}, {"bx", "rbx"},  {"bl", "rbx"},  {"bh", "rbx"},
+      {"rcx", "rcx"}, {"ecx", "rcx"}, {"cx", "rcx"},  {"cl", "rcx"},  {"ch", "rcx"},
+      {"rdx", "rdx"}, {"edx", "rdx"}, {"dx", "rdx"},  {"dl", "rdx"},  {"dh", "rdx"},
+      {"rsi", "rsi"}, {"esi", "rsi"}, {"si", "rsi"},  {"sil", "rsi"}, {"rdi", "rdi"},
+      {"edi", "rdi"}, {"di", "rdi"},  {"dil", "rdi"}, {"rbp", "rbp"}, {"ebp", "rbp"},
+      {"bp", "rbp"},  {"bpl", "rbp"}, {"rsp", "rsp"}, {"esp", "rsp"}, {"sp", "rsp"},
+      {"spl", "rsp"},
+  };
+  if (const auto found = kFamilies.find(reg); found != kFamilies.end()) {
+    return found->second;
+  }
+  // r8..r15 with a d/w/b suffix.
+  if (reg.size() >= 3 && reg.front() == 'r' &&
+      (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b')) {
+    const std::string base = reg.substr(0, reg.size() - 1);
+    if (base.size() >= 2 &&
+        std::all_of(base.begin() + 1, base.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+      return base;
+    }
+  }
+  return reg;
+}
+
+bool is_x86_64_register(const std::string& reg) {
+  const std::string family = x86_register_family(reg);
+  return family == reg &&
+         (family == "rax" || family == "rbx" || family == "rcx" || family == "rdx" ||
+          family == "rsi" || family == "rdi" || family == "rbp" || family == "rsp" ||
+          (family.size() >= 2 && family.front() == 'r' &&
+           std::all_of(family.begin() + 1, family.end(),
+                       [](char c) { return c >= '0' && c <= '9'; })));
+}
+
+/// The AArch64 register family a name belongs to (`w1` is `x1`'s family).
+std::string aarch64_register_family(const std::string& reg) {
+  if (reg == "wzr") {
+    return "xzr";
+  }
+  if (reg == "wsp") {
+    return "sp";
+  }
+  if (reg.size() >= 2 && reg.front() == 'w' &&
+      std::all_of(reg.begin() + 1, reg.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+    return "x" + reg.substr(1);
+  }
+  return reg;
+}
+
+bool is_aarch64_x_register(const std::string& reg) {
+  return reg.size() >= 2 && reg.front() == 'x' &&
+         std::all_of(reg.begin() + 1, reg.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
+/// Message-send selector cross-references (G25-T3 follow-up, the association the G25-T0 plan
+/// recorded there). A direct call (or tail jump) to a function named `objc_msgSend` gets a
+/// data xref to the selector-reference slot when, in the same basic block, the selector
+/// register provably holds that slot's contents: a 64-bit load from the slot, or a copy of a
+/// register that holds it, with no intervening write to the register, call, control flow, or
+/// store that could overwrite the slot. The selector is the second argument: `rsi` on x86-64
+/// System V (Mach-O and ELF, `src/ir/abi.cpp`) and `x1` on AAPCS64. The xref's target is the
+/// slot, whose name the CLI already resolves to the selector. The receiver is not followed,
+/// so no method `imp` is named: the reader exposes no class-reference slots, and a receiver
+/// load would still not prove the receiver's class. Tracking is block-local over the decoded
+/// instructions (the `fold_aarch64_data_references` precedent above, but reset at every block
+/// start): a load through the stack, a partial (32-bit) load, and anything without structured
+/// operands proves nothing and yields no xref.
+void add_objc_msg_send_xrefs(AnalysisResult& result) {
+  if (result.selector_refs.empty()) {
+    return;
+  }
+  const Architecture architecture = result.architecture;
+  if (architecture != Architecture::X86_64 && architecture != Architecture::AArch64) {
+    return;
+  }
+  const std::set<std::uint64_t> targets = objc_msg_send_targets(result);
+  if (targets.empty()) {
+    return;
+  }
+  const std::string selector_register = architecture == Architecture::X86_64 ? "rsi" : "x1";
+  std::set<std::uint64_t> block_starts;
+  for (const BasicBlock& block : result.cfg.blocks) {
+    block_starts.insert(block.address);
+  }
+  std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint8_t>> seen;
+  for (const Xref& xref : result.xrefs) {
+    seen.emplace(xref.from, xref.to, static_cast<std::uint8_t>(xref.kind));
+  }
+  // family -> the selref slot whose contents the register provably holds.
+  std::map<std::string, std::uint64_t> loaded;
+  // AArch64 only: family -> the known address the register provably holds (adrp/adr/add).
+  std::map<std::string, std::uint64_t> address_of;
+  // Slots (or, with `taint_all`, every slot) a store in this sweep may have overwritten; a
+  // load from a tainted slot proves nothing. Taint is not reset at block starts.
+  std::set<std::uint64_t> tainted;
+  bool taint_all = false;
+  const auto clear_value = [&](const std::string& family) {
+    loaded.erase(family);
+    address_of.erase(family);
+  };
+  const auto clear_all = [&]() {
+    loaded.clear();
+    address_of.clear();
+  };
+
+  std::optional<std::uint64_t> previous_end;
+  for (const Instruction& instruction : result.instructions) {
+    if (block_starts.contains(instruction.address)) {
+      clear_all();
+    }
+    if (previous_end.has_value() && instruction.address != *previous_end) {
+      clear_all();
+    }
+    previous_end = instruction.address + instruction.length;
+
+    const InstructionClass classification = instruction.classification;
+    const bool direct_send =
+        (classification == InstructionClass::Call || classification == InstructionClass::Jump) &&
+        instruction.direct_target.has_value() && targets.contains(*instruction.direct_target);
+    if (direct_send) {
+      if (const auto found = loaded.find(selector_register);
+          found != loaded.end() && !tainted.contains(found->second) && !taint_all) {
+        const std::tuple<std::uint64_t, std::uint64_t, std::uint8_t> key{
+            instruction.address, found->second, static_cast<std::uint8_t>(XrefKind::Data)};
+        if (seen.insert(key).second) {
+          result.xrefs.push_back(Xref{instruction.address, found->second, XrefKind::Data});
+        }
+      }
+    }
+    if (classification == InstructionClass::Call || classification == InstructionClass::Jump ||
+        classification == InstructionClass::ConditionalJump ||
+        classification == InstructionClass::Return ||
+        classification == InstructionClass::Interrupt) {
+      clear_all();
+      continue;
+    }
+    const std::vector<Operand>& operands = instruction.structured_operands;
+    if (operands.empty()) {
+      clear_all();
+      continue;
+    }
+    const std::string& mnemonic = instruction.mnemonic;
+
+    if (architecture == Architecture::AArch64) {
+      const auto register_operand = [&](std::size_t index) -> const Operand* {
+        return index < operands.size() && operands[index].kind == OperandKind::Register
+                   ? &operands[index]
+                   : nullptr;
+      };
+      if ((mnemonic == "adrp" || mnemonic == "adr") && operands.size() >= 2 &&
+          register_operand(0) != nullptr && operands[1].kind == OperandKind::Immediate) {
+        const std::string family = aarch64_register_family(operands[0].reg);
+        address_of[family] = static_cast<std::uint64_t>(operands[1].immediate);
+        loaded.erase(family);
+        continue;
+      }
+      if (mnemonic == "add" && operands.size() >= 3 && register_operand(0) != nullptr &&
+          register_operand(1) != nullptr && operands[2].kind == OperandKind::Immediate) {
+        const std::string source = aarch64_register_family(operands[1].reg);
+        const auto known = address_of.find(source);
+        if (known != address_of.end()) {
+          const std::string family = aarch64_register_family(operands[0].reg);
+          address_of[family] = known->second + static_cast<std::uint64_t>(operands[2].immediate);
+          loaded.erase(family);
+          continue;
+        }
+      }
+      if (mnemonic.rfind("st", 0) == 0) {  // str, stp, stur and their sized forms
+        for (const Operand& operand : operands) {
+          if (operand.kind != OperandKind::Memory) {
+            continue;
+          }
+          const MemoryOperand& memory = operand.memory;
+          const std::string base = aarch64_register_family(memory.base);
+          const auto known = address_of.find(base);
+          if (known != address_of.end() && memory.index.empty()) {
+            if (result.selector_refs.contains(known->second +
+                                              static_cast<std::uint64_t>(memory.displacement))) {
+              tainted.insert(known->second + static_cast<std::uint64_t>(memory.displacement));
+            }
+          } else if (base != "sp" && base != "x29") {
+            taint_all = true;
+          }
+          if (memory.writeback) {
+            clear_value(base);
+          }
+        }
+        continue;
+      }
+      if ((mnemonic == "ldr" || mnemonic == "ldur") && operands.size() >= 2 &&
+          register_operand(0) != nullptr && is_aarch64_x_register(operands[0].reg) &&
+          operands[1].kind == OperandKind::Memory && operands[1].memory.index.empty()) {
+        const std::string family = aarch64_register_family(operands[0].reg);
+        const MemoryOperand& memory = operands[1].memory;
+        const auto known = address_of.find(aarch64_register_family(memory.base));
+        clear_value(family);
+        if (known != address_of.end()) {
+          const std::uint64_t effective =
+              known->second + static_cast<std::uint64_t>(memory.displacement);
+          if (result.selector_refs.contains(effective) && !tainted.contains(effective) &&
+              !taint_all) {
+            loaded[family] = effective;
+          }
+        }
+        continue;
+      }
+      if (mnemonic == "mov" && operands.size() >= 2 && register_operand(0) != nullptr &&
+          is_aarch64_x_register(operands[0].reg) && register_operand(1) != nullptr) {
+        const std::string family = aarch64_register_family(operands[0].reg);
+        const std::string source = aarch64_register_family(operands[1].reg);
+        const auto held = loaded.find(source);
+        const auto addressed = address_of.find(source);
+        const std::optional<std::uint64_t> held_value =
+            held == loaded.end() ? std::nullopt : std::optional<std::uint64_t>(held->second);
+        const std::optional<std::uint64_t> addressed_value =
+            addressed == address_of.end() ? std::nullopt
+                                          : std::optional<std::uint64_t>(addressed->second);
+        clear_value(family);
+        if (held_value.has_value()) {
+          loaded[family] = *held_value;
+        }
+        if (addressed_value.has_value()) {
+          address_of[family] = *addressed_value;
+        }
+        continue;
+      }
+      if (mnemonic == "ldp") {
+        for (std::size_t index = 0; index < operands.size() && index < 2; ++index) {
+          if (register_operand(index) != nullptr) {
+            clear_value(aarch64_register_family(operands[index].reg));
+          }
+        }
+        continue;
+      }
+      if (register_operand(0) != nullptr && mnemonic != "cmp" && mnemonic != "cmn" &&
+          mnemonic != "tst") {
+        clear_value(aarch64_register_family(operands[0].reg));
+        if (operands.size() >= 2 && operands[1].kind == OperandKind::Memory &&
+            operands[1].memory.writeback) {
+          clear_value(aarch64_register_family(operands[1].memory.base));
+        }
+      }
+      continue;
+    }
+
+    // x86-64.
+    if (mnemonic == "mov" && operands.size() >= 2 && operands[0].kind == OperandKind::Register) {
+      const Operand& dest = operands[0];
+      const bool full_width = dest.size == 8 || (dest.size == 0 && is_x86_64_register(dest.reg));
+      const std::string family = x86_register_family(dest.reg);
+      if (full_width && operands[1].kind == OperandKind::Memory &&
+          operands[1].memory.base == "rip" && operands[1].memory.index.empty()) {
+        const std::uint64_t resolved = instruction.address + instruction.length +
+                                       static_cast<std::uint64_t>(operands[1].memory.displacement);
+        clear_value(family);
+        if (result.selector_refs.contains(resolved) && !tainted.contains(resolved) && !taint_all) {
+          loaded[family] = resolved;
+        }
+        continue;
+      }
+      if (full_width && operands[1].kind == OperandKind::Register) {
+        const auto held = loaded.find(x86_register_family(operands[1].reg));
+        const std::optional<std::uint64_t> held_value =
+            held == loaded.end() ? std::nullopt : std::optional<std::uint64_t>(held->second);
+        clear_value(family);
+        if (held_value.has_value()) {
+          loaded[family] = *held_value;
+        }
+        continue;
+      }
+    }
+    if (mnemonic == "xchg") {
+      for (const Operand& operand : operands) {
+        if (operand.kind == OperandKind::Register) {
+          clear_value(x86_register_family(operand.reg));
+        }
+      }
+      continue;
+    }
+    if (!operands.empty() && operands[0].kind == OperandKind::Memory && mnemonic != "cmp" &&
+        mnemonic != "test" && mnemonic != "push") {
+      // A store (or read-modify-write) through the first operand.
+      const MemoryOperand& memory = operands[0].memory;
+      if (memory.base == "rip" && memory.index.empty()) {
+        const std::uint64_t resolved = instruction.address + instruction.length +
+                                       static_cast<std::uint64_t>(memory.displacement);
+        if (result.selector_refs.contains(resolved)) {
+          tainted.insert(resolved);
+        }
+      } else if ((x86_register_family(memory.base) == "rsp" ||
+                  x86_register_family(memory.base) == "rbp") &&
+                 memory.index.empty()) {
+        // A frame store cannot alias a selref slot.
+      } else {
+        taint_all = true;
+      }
+      continue;
+    }
+    if (mnemonic == "leave") {
+      clear_value("rbp");
+      clear_value("rsp");
+      continue;
+    }
+    if (!operands.empty() && operands[0].kind == OperandKind::Register && mnemonic != "cmp" &&
+        mnemonic != "test" && mnemonic != "push" && mnemonic != "nop") {
+      clear_value(x86_register_family(operands[0].reg));
+    }
+  }
+}
+
 /// Exception handler edges (G23-T5): a call inside a region an exception table protects may
 /// transfer to the handler's funclets (a SEH filter or body, a C++ catch). The tables are read,
 /// never executed, and the handler semantics are not modelled, so an analysis with any stays
@@ -1564,6 +1918,10 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
   if (options.build_control_flow && !result.cfg.blocks.empty()) {
     add_exception_edges(image, file, result);
   }
+
+  // Selector cross-references for provable `objc_msgSend` calls (G25-T3 follow-up); the sort
+  // below orders them with the decode sweep's xrefs.
+  add_objc_msg_send_xrefs(result);
 
   std::sort(result.xrefs.begin(), result.xrefs.end(), [](const Xref& a, const Xref& b) {
     if (a.from != b.from) {
