@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <optional>
@@ -823,6 +824,220 @@ TypeTable types_from_debug_info(const DebugInfo& info) {
     table.put(std::move(definition));
   }
   return table;
+}
+
+namespace {
+
+/// The identity of a type when DWARF types are merged: name, size and kind. An unnamed type has
+/// no key, so it is never merged with another.
+struct TypeKey {
+  std::string name;
+  std::uint64_t size = 0;
+  TypeKind kind = TypeKind::Void;
+  bool operator<(const TypeKey& other) const {
+    if (name != other.name) {
+      return name < other.name;
+    }
+    if (size != other.size) {
+      return size < other.size;
+    }
+    return static_cast<std::uint8_t>(kind) < static_cast<std::uint8_t>(other.kind);
+  }
+};
+
+std::optional<TypeKey> type_key(const TypeDefinition& type) {
+  if (type.name.empty()) {
+    return std::nullopt;
+  }
+  return TypeKey{type.name, type.size, type.kind};
+}
+
+/// The type ids `type` refers to: its target and its members' types.
+std::vector<TypeId> referenced_types(const TypeDefinition& type) {
+  std::vector<TypeId> out;
+  if (type.target.valid()) {
+    out.push_back(type.target);
+  }
+  for (const TypeField& field : type.fields) {
+    if (field.type.valid()) {
+      out.push_back(field.type);
+    }
+  }
+  return out;
+}
+
+/// Whether `validate` checks no layout for `id`: it is a function, an array of unknown bound, or
+/// a record that is only declared (directly or through typedefs).
+bool checked_without_layout(const TypeTable& table, TypeId id) {
+  for (int hop = 0; hop < kMaxNesting && id.valid(); ++hop) {
+    const TypeDefinition* type = table.find(id);
+    if (type == nullptr) {
+      return false;
+    }
+    if (type->kind == TypeKind::Function || (type->kind == TypeKind::Array && !type->count_known) ||
+        ((type->kind == TypeKind::Struct || type->kind == TypeKind::Union) && !type->complete)) {
+      return true;
+    }
+    if (type->kind != TypeKind::Typedef) {
+      return false;
+    }
+    id = type->target;
+  }
+  return false;
+}
+
+/// A name short enough for a diagnostic line.
+std::string bounded_name(const std::string& name) {
+  constexpr std::size_t kMaxName = 120;
+  return name.size() <= kMaxName ? name : name.substr(0, kMaxName) + "...";
+}
+
+/// A DWARF reference for a diagnostic message: ids of the converted table are DIE offsets plus
+/// one, and a part type (the high bit) has no offset.
+std::string reference_text(TypeId id) {
+  if (id.value() >= (std::uint64_t{1} << 62)) {
+    return "part type #" + std::to_string(id.value());
+  }
+  return "DWARF offset " + std::to_string(id.value() - 1);
+}
+
+std::string describe_definition(const TypeDefinition& type) {
+  const std::string kind = type_kind_name(type.kind);
+  return type.name.empty() ? kind + " #" + std::to_string(type.id.value())
+                           : kind + " '" + bounded_name(type.name) + "'";
+}
+
+}  // namespace
+
+TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
+                             DebugTypeAttach* summary, std::vector<Diagnostic>* diagnostics) {
+  DebugTypeAttach counts;
+  TypeTable dwarf = types_from_debug_info(info);
+
+  // Which types refer to each type, so that dropping one re-checks only what depends on it.
+  std::map<TypeId, std::vector<TypeId>> dependents;
+  std::vector<TypeId> all;
+  for (const TypeDefinition& type : dwarf.list()) {
+    all.push_back(type.id);
+    for (const TypeId reference : referenced_types(type)) {
+      dependents[reference].push_back(type.id);
+    }
+  }
+  std::deque<TypeId> queue(all.begin(), all.end());
+  std::set<TypeId> queued(all.begin(), all.end());
+  auto drop = [&](TypeId id, std::string reason) {
+    const TypeDefinition* type = dwarf.find(id);
+    if (type == nullptr) {
+      return;
+    }
+    // A DWARF offset is the id minus one; a part type (the high bit set) has no offset.
+    std::optional<std::uint64_t> offset;
+    if (id.value() < (std::uint64_t{1} << 62)) {
+      offset = id.value() - 1;
+    }
+    if (diagnostics != nullptr) {
+      diagnostics->push_back(Diagnostic::make(
+          Status::Partial, "type.dwarf_skipped",
+          "skipped DWARF " + describe_definition(*type) + ": " + std::move(reason), offset));
+    }
+    ++counts.skipped;
+    dwarf.remove(id);
+    for (const TypeId dependent : dependents[id]) {
+      if (queued.insert(dependent).second) {
+        queue.push_back(dependent);
+      }
+    }
+  };
+  while (!queue.empty()) {
+    const TypeId id = queue.front();
+    queue.pop_front();
+    queued.erase(id);
+    const TypeDefinition* type = dwarf.find(id);
+    if (type == nullptr) {
+      continue;  // dropped with the type it depended on
+    }
+    std::string missing;
+    if (type->target.valid() && dwarf.find(type->target) == nullptr) {
+      missing = "its target type is at " + reference_text(type->target) +
+                ", which the DWARF reader did not record";
+    }
+    for (const TypeField& field : type->fields) {
+      if (missing.empty() && field.type.valid() && dwarf.find(field.type) == nullptr) {
+        missing = "member '" + bounded_name(field.name) + "' has a type at " +
+                  reference_text(field.type) + ", which the DWARF reader did not record";
+      }
+    }
+    if (!missing.empty()) {
+      drop(id, std::move(missing));
+      continue;
+    }
+    if (checked_without_layout(dwarf, id)) {
+      continue;
+    }
+    if (auto layout = dwarf.size_of(id); !layout) {
+      drop(id, layout.diagnostic().message);
+    }
+  }
+
+  // The table is merged, not replaced: user types and type libraries stay. Should a type the
+  // checks above accepted still fail the whole-table validation, nothing is merged rather than
+  // storing an invalid table.
+  if (auto valid = dwarf.validate(); !valid) {
+    if (diagnostics != nullptr) {
+      diagnostics->push_back(
+          Diagnostic::make(Status::InternalError, "type.dwarf_merge_invalid",
+                           "no DWARF type was attached: the converted table is not valid: " +
+                               valid.diagnostic().message));
+    }
+    counts.skipped += dwarf.size();
+    if (summary != nullptr) {
+      *summary = counts;
+    }
+    return existing;
+  }
+
+  TypeTable merged = existing;
+  std::map<TypeKey, TypeId> by_key;
+  for (const TypeDefinition& type : existing.list()) {
+    if (auto key = type_key(type)) {
+      by_key.emplace(std::move(*key), type.id);
+    }
+  }
+  std::map<TypeId, TypeId> remap;
+  std::vector<TypeId> fresh;
+  TypeId next = merged.next_id();
+  for (const TypeDefinition& type : dwarf.list()) {
+    if (auto key = type_key(type)) {
+      const auto found = by_key.find(*key);
+      if (found != by_key.end()) {
+        remap.emplace(type.id, found->second);
+        ++counts.reused;
+        continue;
+      }
+      by_key.emplace(std::move(*key), next);
+    }
+    remap.emplace(type.id, next);
+    fresh.push_back(type.id);
+    next = TypeId(next.value() + 1);
+  }
+  const auto final_id = [&remap](TypeId id) {
+    const auto found = remap.find(id);
+    return found == remap.end() ? id : found->second;
+  };
+  for (const TypeId id : fresh) {
+    TypeDefinition copy = *dwarf.find(id);
+    copy.id = final_id(id);
+    copy.target = final_id(copy.target);
+    for (TypeField& field : copy.fields) {
+      field.type = final_id(field.type);
+    }
+    merged.put(std::move(copy));
+    ++counts.added;
+  }
+  if (summary != nullptr) {
+    *summary = counts;
+  }
+  return merged;
 }
 
 bool TypeTable::names_function(TypeId id) const {

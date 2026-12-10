@@ -134,6 +134,18 @@ struct TypeLibraryLoad {
   std::uint64_t collisions = 0;
 };
 
+/// What Project::import does beyond the image rows (G05-T1). When the caller has read the
+/// image's debug information, its DWARF types are attached to the project's type store in the
+/// same transaction as the image.
+struct ImportOptions {
+  /// The image's debug information, or null when it was not read.
+  const DebugInfo* debug_info = nullptr;
+  /// Filled with what the attachment did: added, reused and skipped types.
+  DebugTypeAttach* types = nullptr;
+  /// One diagnostic per skipped DWARF type (see attach_debug_types).
+  std::vector<Diagnostic>* type_diagnostics = nullptr;
+};
+
 struct ProjectImage {
   std::int64_t id = 0;
   std::string path;
@@ -182,9 +194,13 @@ class Project {
 
   /// Insert or update one image and its derived sections, functions and
   /// analysis summary in a single transaction. Re-importing the same SHA-256
-  /// replaces the previous derived rows instead of duplicating them.
+  /// replaces the previous derived rows instead of duplicating them. With
+  /// `options.debug_info`, the image's DWARF types are attached to the type store in
+  /// the same transaction (G05-T1); a type that cannot be represented is skipped and
+  /// reported, never stored guessed, and does not fail the import.
   [[nodiscard]] Result<std::int64_t> import(const LoadedBinary& loaded,
-                                            const AnalysisResult& analysis);
+                                            const AnalysisResult& analysis,
+                                            const ImportOptions& options = {});
 
   [[nodiscard]] Result<std::vector<ProjectImage>> images() const;
 

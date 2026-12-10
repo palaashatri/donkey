@@ -163,6 +163,24 @@ class TypeTable {
 /// and come out empty. The result is not validated; call `validate` on it.
 [[nodiscard]] TypeTable types_from_debug_info(const DebugInfo& info);
 
+/// What attaching a debuggee's DWARF types to a table did (G05-T1).
+struct DebugTypeAttach {
+  std::size_t added = 0;    ///< types written into the table
+  std::size_t reused = 0;   ///< types already there with the same name, size and kind
+  std::size_t skipped = 0;  ///< types left out because they cannot be represented
+};
+
+/// Merges the DWARF types of `info` into `existing`, which must be valid. A type is
+/// deduplicated by (name, size, kind): the same struct or enum described by two compilation
+/// units, or already in the table, keeps one entry, and an unnamed type is never merged with
+/// another. A type that refers to a DIE the reader did not record, or whose layout the ABI rules
+/// refuse, is skipped together with everything that depends on it, and each skip is reported in
+/// `diagnostics` with code `type.dwarf_skipped`: an unknown type is dropped, never guessed. The
+/// result is valid. `summary` (when given) receives the counts.
+[[nodiscard]] TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
+                                           DebugTypeAttach* summary = nullptr,
+                                           std::vector<Diagnostic>* diagnostics = nullptr);
+
 struct PdbInfo;
 
 /// Converts the PDB types (G06-T3) into a table with the provenance Pdb. A record's id is its type

@@ -1029,7 +1029,13 @@ int Project::schema_version() const noexcept {
   return impl_ != nullptr ? impl_->schema_version : 0;
 }
 
-Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisResult& analysis) {
+namespace {
+// Defined below; an import with debug information writes the attached types in its transaction.
+Result<void> write_type_rows(sqlite3* db, const TypeTable& table);
+}  // namespace
+
+Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisResult& analysis,
+                                     const ImportOptions& options) {
   if (!is_open()) {
     return make_error<std::int64_t>(Status::InvalidInput, "project.not_open",
                                     "no project database is open");
@@ -1192,6 +1198,34 @@ Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisR
     if (!insert.execute_statement()) {
       return fail(Status::InternalError, "project.insert_failed",
                   storage_error(db, "project.insert_failed", "analysis").message);
+    }
+  }
+
+  // The image's DWARF types join the project's type store in the same transaction (G05-T1). A
+  // type that cannot be represented is skipped and reported by attach_debug_types; only a
+  // storage failure fails the import.
+  if (options.debug_info != nullptr && !options.debug_info->types.empty()) {
+    auto stored = types();
+    if (!stored) {
+      // A stored table that cannot be read or validated is reported, not a reason to fail the
+      // import: the image rows do not depend on the types.
+      if (options.type_diagnostics != nullptr) {
+        options.type_diagnostics->push_back(
+            Diagnostic::make(stored.diagnostic().status, "type.dwarf_existing_invalid",
+                             "no DWARF types attached: the stored type table is not usable: " +
+                                 stored.diagnostic().message));
+      }
+    } else {
+      DebugTypeAttach attached;
+      const TypeTable merged = attach_debug_types(stored.value(), *options.debug_info, &attached,
+                                                  options.type_diagnostics);
+      if (options.types != nullptr) {
+        *options.types = attached;
+      }
+      if (auto written = write_type_rows(db, merged); !written) {
+        return fail(written.diagnostic().status, written.diagnostic().code,
+                    written.diagnostic().message);
+      }
     }
   }
 
