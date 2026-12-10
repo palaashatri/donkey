@@ -771,10 +771,27 @@ entry stop), `cli.debug_native_emulate_at_stop_json` and
 `NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget` (a real
 breakpoint stop on the debuggee, behind the existing native host gating;
 under ASLR the run is the named `emulation.address_space` refusal and the
-target still exits 42). Partial because there is no desktop stop action
-(G27-T4b) and, under a non-zero delta, functions with absolute in-image
-operands are refused rather than rebased (a lifter change, not an emulation
-guess). G27-T2 is partial in that
+target still exits 42). The desktop form (G27-T4b) is the Debugger panel's
+"Emulate from stop" button (Navigate-menu and palette entries carry the same
+rule), enabled only while the target is stopped: the capture is T4a's
+verbatim on the emulation scheduler -- registers from the controller's
+published snapshot, stack bytes through `DebugController::read_memory`
+round-trips on the controller thread -- starting the function containing the
+stop's static PC at that PC, with every refusal (`emulation.target_not_stopped`
+when not stopped, a PC in no function, `emulation.address_space` under a
+delta) shown as the core's diagnostic, including the refused registers and
+the runtime-space flag on a completed run; a from-stop result stores through
+the T3 comment/data paths with `from stop` provenance. Evidence:
+`ui.script_emulate_stop` (the not-stopped refusal asserted on every host;
+behind `require_native_debugger`, a real `donkey_debuggee_tick` breakpoint
+stop emulated from with its static PC asserted and the target still stopped
+afterwards, verified on Windows x64, where that stop's core outcome is the
+`emulation.address_space` refusal the script accepts beside a completed
+outcome). Partial because the from-stop comment store is not script-proven
+(no outcome exists to store at that ASLR stop; the store paths are T3's and
+script-proven there) and, under a non-zero delta, functions with absolute
+in-image operands are refused rather than rebased (a lifter change, not an
+emulation guess). G27-T2 is partial in that
 the CLI hook answers a fixed return value only (general host callbacks are
 library-level `IrImportHook`s), and the heap has no free.
 

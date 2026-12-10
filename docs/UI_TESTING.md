@@ -47,6 +47,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `rename` | G12-T3 | F2 in the Decompiler renames the selected local through the session: a parameter, then a frame slot; the typed name appears in the pseudocode, undo/redo take it back and reapply it, and a C keyword is refused in the modal. |
 | `sync` | G17-T5 | The disassembly, hex dump, decompiler and graph share one selection: a selection made in one view reaches the others, and turning Follow Selection off freezes them where they were until it is turned back on. Addresses are looked up by name, so it runs on every platform. |
 | `emulate` | G27-T3 | The Decompiler's Emulate panel gesture (`emulate_run`, as its Run button and the menu/palette entries drive it) interprets the selected function's verified IR on a scheduler thread: the debuggee's `donkey_debuggee_tick` with `rdi=7` and a writable image returns (the preset register is asserted in the outcome) and the result is stored as a comment at the function and asserted; read-only, the same run stops with `ir.eval_memory` and that comment is stored too. Runs on x86-64 hosts only, because the preset register name is x86-64's. |
+| `emulate_stop` | G27-T4b | The "Emulate from stop" gesture (`emulate_from_stop`, as the Debugger panel's stopped-only button and the menu/palette entries drive it) captures a debugger stop through T4a on a scheduler thread: with no target stopped it is refused `emulation.target_not_stopped` (asserted on every host); behind `require_native_debugger`, a real breakpoint stop at `donkey_debuggee_tick` is emulated from -- the captured static PC is that function (`assert_emulate_from_stop_pc`, `assert_emulate_from_stop_ran`: a completed outcome, or T4a's `emulation.address_space` refusal at the ASLR stop, which is the core outcome on Windows x64) and the target is still stopped there afterwards (`assert_debug_stopped`), never resumed or written. The from-stop comment store is not script-proven (no outcome exists at that ASLR stop; the store paths are `emulate`'s). |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
 | `responsiveness` | DESIGN §12.2 | With 8 background analysis threads, input-to-frame p95 ≤ 50 ms. |
@@ -107,11 +108,17 @@ macOS and Ctrl elsewhere, `ctrl+z`, `alt+left`, `semicolon`,
 frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
 (selects the local F2 renames), `select_in_view VIEW ADDRESS|NAME`,
 `follow_selection 0|1`, `screenshot NAME`,
-`debug_run_to NAME`, `debug_terminate`. Emulation (G27-T3): `emulate_run
+`debug_run_to NAME`, `debug_terminate`, `assert_debug_stopped` (fails unless
+the target is stopped). Emulation (G27-T3): `emulate_run
 [--writable] [--heap BYTES] [--max-steps N] [name=value ...]` (runs the selected
 function with the Emulate panel's inputs), `wait_emulate` (blocks until the run
 finishes; scripts only, like `wait_search`), `emulate_store_comment`,
 `emulate_store_data` (stores the last run's result as an ordinary annotation).
+Emulation from a stop (G27-T4b): `emulate_from_stop` (runs the stopped-only
+gesture; refused `emulation.target_not_stopped` while no target is stopped),
+`assert_emulate_from_stop_ran` (a core outcome was reached: an emulation
+outcome, or the `emulation.address_space` refusal at an ASLR stop),
+`assert_emulate_from_stop_pc ADDRESS|NAME` (the captured stop's static PC).
 
 Flow: `frames N`, `wait_idle [ms]`, `wait_pseudocode [ms]` (until the decompiler has finished the
 function containing the selection), `measure LABEL FRAMES`,

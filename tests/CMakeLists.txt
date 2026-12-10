@@ -616,6 +616,12 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     donkey_ui_script(emulate)
   endif()
+  # The emulate-from-stop gesture (G27-T4b): with no target stopped the run
+  # is refused with emulation.target_not_stopped, and where a native
+  # debugger exists a real breakpoint stop is emulated from (its static PC
+  # asserted, the target still stopped afterwards). Hosts without a native
+  # debugger skip the stop half behind require_native_debugger.
+  donkey_ui_script(emulate_stop)
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and
