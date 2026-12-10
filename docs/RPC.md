@@ -131,7 +131,7 @@ session owns it; G31-T2).
 
 | # | User action | `serve` method(s) | Status |
 |---|---|---|---|
-| 1 | Open a binary; image info | `open`, `info` | Partial (no project attach/close at runtime; the project is fixed at start-up, and batch has none) |
+| 1 | Open a binary; image info | `open`, `info` | Partial (no project attach/close at runtime; the project is fixed at start-up, for `serve` and for both batch forms) |
 | 2 | List functions, strings; disassemble; call graph | `functions`, `strings`, `disasm`, `callgraph` | Covered |
 | 3 | Cross-references to an address | `xrefs` | Covered |
 | 4 | Decompile a function | `decompile`, `ir` | Partial (pseudocode text with project renames, local names and string literals, and the verified IR as `donkey.ir.v1` JSON from G31-T3; no line/source map linking pseudocode lines to statements) |
@@ -217,10 +217,53 @@ answers identically over the CLI backend and the live session (`RpcBackend.*`).
 prints one JSON array of responses. The script is limited to 16 MiB. Notifications have no
 response, and a malformed element gets its own error in its place. Exit status is 0 when the
 script was read and run (even if some requests failed), 1 when the file is missing, is not valid
-JSON, or is not an array, and 2 for a usage error.
+JSON, or is not an array, and 2 for a usage error. `--project <database>` and `--allow-write`
+may be given here too, with the same meaning as for `serve` (the script's `open` must name a
+binary the project holds for writes to land).
 
 ```bash
 donkey-cli batch session.json
+```
+
+### Directory batch (G31-T4)
+
+```bash
+donkey-cli batch <directory> --before <requests.json> --after <requests.json>
+               [--project <database>] [--allow-write]
+```
+
+Both scripts are required, and each is a JSON array of requests capped at 16 MiB. The directory
+is walked recursively (directory symlinks are not followed; the before/after script files
+themselves are never analysed, wherever they sit) and its files are visited in sorted path
+order, at most 10,000 of them. A file larger than the loader limit (2 GiB) and a non-regular
+file are skipped and recorded, not opened.
+
+Per file the batch uses a fresh session: it `open`s the file, runs the before requests (so a
+before script sees the open binary — `info` works — but runs before the analysis is forced, so a
+before write still shapes it), forces the analysis, then runs the after requests. Requests go
+through the same `donkey_rpc` dispatch as `serve` and the in-app runner, in order, and
+notifications stay silent. Writes follow the `serve` rules: refused with `rpc.write_disabled`
+unless `--project` and `--allow-write` are given, and persisted to that project when they are.
+
+Stdout is one JSON array with one object per file, in the same sorted order:
+
+```json
+{"path": "<path>", "sha256": "<hex, empty when the file was not opened>",
+ "before": [<responses>], "after": [<responses>],
+ "error": null | {"code": "<donkey_code>", "message": "<text>"}}
+```
+
+`error` is the first failure for that file: a skipped file (`batch.not_regular_file`,
+`batch.stat_failed`, `batch.file_too_large`, `batch.project_failed`), a failed `open`
+(`rpc.open_failed`), a failed forced analysis (`rpc.analysis_failed`), or the first error
+response a before/after request returned (its `donkey_code` and message; the full response
+stays in `before`/`after`). A request that errors does not stop the requests after it, and a
+file that fails does not abort the batch. Exit status is 0 only if every file ran clean, 1 if
+any file errored (or a script file or the directory could not be read, or the run holds more
+than 10,000 files), and 2 for a usage error. An empty directory prints `[]` and exits 0.
+
+```bash
+donkey-cli batch ./samples --before before.json --after after.json
 ```
 
 ## In-app script runner (desktop, G31-T2)

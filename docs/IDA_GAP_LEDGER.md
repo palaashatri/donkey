@@ -189,7 +189,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2); the verified IR as versioned JSON over RPC (G31-T3) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 PARTIAL: the `ir` method and `donkey.ir.v1` schema (see the T3 status note); T4 TODO) |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2); the verified IR as versioned JSON over RPC (G31-T3); directory batch with before/after scripts (G31-T4) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 PARTIAL: the `ir` method and `donkey.ir.v1` schema (see the T3 status note); T4 PARTIAL: the directory batch (see the T4 status note)) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -4766,6 +4766,30 @@ arguments), `IrJson.EveryOpHasAStableName` (every op/kind/condition name non-emp
 in-app script file fetching `ir`). Remaining for T3 to close: coverage row 4 stays Partial for
 want of a pseudocode line/source map (the plan assigns no CLI `ir` subcommand; the surface is
 the library function and the RPC method), and T4 (directory batch) is untouched.
+
+**G31-T4 status (2026-12-10): PARTIAL, the directory batch done.** As planned, the surface is
+`donkey-cli batch <directory> --before <requests.json> --after <requests.json>
+[--project <db>] [--allow-write]` in `apps/donkey-cli/serve.cpp` (no new RPC method, no desktop
+surface): files are walked recursively (directory symlinks not followed, the scripts themselves
+excluded wherever they sit), capped at 10,000, visited in sorted path order, and a file over the
+loader's 2 GiB limit or not a regular file is skipped with a per-file diagnostic. Per file a fresh
+`CliBackend` session `open`s the file, runs the before script through the shared `donkey_rpc`
+dispatch, forces the analysis, then runs the after script; stdout is one JSON array of
+`{path, sha256, before, after, error}` objects, `error` being the first failure (`batch.*` for a
+skipped file, `rpc.open_failed`, `rpc.analysis_failed`, or the first script error's
+`donkey_code`). A bad file or a script error is recorded and the batch continues; exit is 0 only
+if every file ran clean, 1 if any errored, 2 on usage. The single-file form is unchanged (plus
+the shared, optional `--project`/`--allow-write`) and still exits 0 when requests fail. Writes
+follow the `serve` gate per fresh session: refused `rpc.write_disabled` without the project and
+flag, persisted to the project with them. Tests: `cli.batch_script` gains the directory cases —
+three fixture copies in sorted order with `hello`/`info` before and `functions`/`decompile`
+after (and a silent notification), an empty bad file recorded-and-continued with exit 1, a
+refused rename recorded per file with the following request and file still running, the same
+rename persisted with `--project --allow-write` and read back through `project annotations`,
+and the usage/empty-directory exits. Remaining for T4 to close: no per-file timeout (the
+sequential dispatch runs to completion; the bounds are the file count, the loader size limit
+and the 16 MiB script cap), and no in-app directory surface (the plan assigns the CLI batch form;
+the desktop Script Console is T2's).
 
 ### G32 Collaboration (P3) [owner decision]
 
