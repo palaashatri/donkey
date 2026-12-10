@@ -2078,11 +2078,18 @@ platform; do not write new, weaker ones.
     generated program whose previous result carries 1,498 gap starts and 1,500 jump tables
     (546,840 instructions, same machine and method): no edit re-walks the 1,498 gap functions
     in 1,407.2 ms against 4,259.5 ms full; a data edit over a jump-table target re-decodes the
-    section and re-walks 1,505 functions in 1,711.8 ms against 4,225.1 ms. Not done: the RPC
-    server (its writes do not change analysis options today), in-text jump tables, carrying a
-    surviving gap function's previous slice instead of re-walking it, data edits that avoid
-    re-decoding the touched section's pieces, and trimming the fixed linear work (seed
-    collection, xref/call-graph rebuilds) that bounds the saving.
+    section and re-walks 1,505 functions in 1,711.8 ms against 4,225.1 ms. The RPC server is
+    wired too: `IncrementalAnalysisCache` (`donkey/analysis/analysis_cache.h`) keeps the
+    current result with the options that produced it, and a boundary write (code start, data
+    range, function start) retains that pair as the incremental baseline instead of dropping
+    it, so `serve` re-analyses incrementally on the next read and in full on any doubt;
+    display-only writes keep the cache. `AnalysisCache.*` pins the wiring (full first run,
+    incremental after invalidation, baseline kept across repeated edits, reset forcing a
+    full run, a doubtful baseline falling back) beside `Incremental.*`'s field-for-field
+    contract. Not done: in-text jump tables, carrying a surviving gap function's previous
+    slice instead of re-walking it, data edits that avoid re-decoding the touched section's
+    pieces, and trimming the fixed linear work (seed collection, xref/call-graph rebuilds)
+    that bounds the saving.
 
 ### G17 UI breadth (P3)
 

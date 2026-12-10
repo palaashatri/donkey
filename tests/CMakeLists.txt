@@ -211,6 +211,7 @@ add_executable(donkey_unit_tests
   unit/decode_isa_test.cpp
   unit/user_ranges_test.cpp
   unit/incremental_test.cpp
+  unit/analysis_cache_test.cpp
   unit/foundation_test.cpp
   unit/json_test.cpp
   unit/typelib_test.cpp
