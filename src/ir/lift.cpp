@@ -752,6 +752,18 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "pcmpeqd",
       "pand",
       "por",
+      // Packed shifts and the SSSE3 byte shuffle (G08-T2 shifts slice).
+      "psrlw",
+      "psraw",
+      "psllw",
+      "psrld",
+      "psrad",
+      "pslld",
+      "psrlq",
+      "psllq",
+      "psrldq",
+      "pslldq",
+      "pshufb",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -777,6 +789,18 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vmovupd",
       "vmovdqa",
       "vmovdqu",
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice).
+      "vpsrlw",
+      "vpsraw",
+      "vpsllw",
+      "vpsrld",
+      "vpsrad",
+      "vpslld",
+      "vpsrlq",
+      "vpsllq",
+      "vpsrldq",
+      "vpslldq",
+      "vpshufb",
       "vzeroupper",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
@@ -2581,6 +2605,85 @@ struct Lifter {
         }
         return false;
       }
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice): the
+      // three-operand forms of the legacy shifts above, at width 32 for
+      // YMM operands (the byte shifts and the shuffle stay inside each
+      // 128-bit lane) and width 16 for XMM operands (the write zeroes
+      // bits 255:128, as VEX.128 requires). A variable count operand is
+      // a 128-bit XMM register or memory operand at either width, loaded
+      // at 16 bytes (its low 64 bits are the count); the byte shifts
+      // take an immediate byte count only.
+      {
+        struct VexShiftForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+          bool byte_shift;
+        };
+        static const VexShiftForm kVexShifts[] = {
+            {"vpsrlw", IrOp::PackedShiftRightLogical, 2, false},
+            {"vpsraw", IrOp::PackedShiftRightArithmetic, 2, false},
+            {"vpsllw", IrOp::PackedShiftLeft, 2, false},
+            {"vpsrld", IrOp::PackedShiftRightLogical, 4, false},
+            {"vpsrad", IrOp::PackedShiftRightArithmetic, 4, false},
+            {"vpslld", IrOp::PackedShiftLeft, 4, false},
+            {"vpsrlq", IrOp::PackedShiftRightLogical, 8, false},
+            {"vpsllq", IrOp::PackedShiftLeft, 8, false},
+            {"vpsrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+            {"vpslldq", IrOp::PackedByteShiftLeft, 16, true},
+        };
+        const VexShiftForm* vex_shift = nullptr;
+        for (const VexShiftForm& form : kVexShifts) {
+          if (m == form.mnemonic) {
+            vex_shift = &form;
+            break;
+          }
+        }
+        if (vex_shift != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          IrOperand count;
+          if (ops[2].kind == OperandKind::Immediate) {
+            count =
+                IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+          } else {
+            if (vex_shift->byte_shift || (is_vector_register(ops[2]) && !is_xmm(ops[2]))) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[2], 16);
+            if (!source) {
+              return false;
+            }
+            count = *source;
+          }
+          IrStatement statement =
+              statement_of(vex_shift->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), count, width, instruction);
+          statement.lane_width = vex_shift->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+        if (m == "vpshufb") {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(IrOp::PackedShuffleBytes, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = 1;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
       return false;  // every other VEX form stays Unsupported
     }
     const bool single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ss") == 0;
@@ -2747,6 +2850,84 @@ struct Lifter {
       IrStatement statement =
           statement_of(remainder_form->op, destination, destination, *source, 16, instruction);
       statement.lane_width = remainder_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    // Packed shifts and the pshufb byte shuffle (G08-T2 shifts slice):
+    // legacy SSE2/SSSE3 forms lift to one width-16 statement. The per-lane
+    // shifts take their count from an immediate operand or from the low
+    // 64 bits of a 128-bit XMM register or memory source operand (there
+    // is no GP-register count encoding for these forms); the interpreter
+    // applies the unmasked count per lane (zero or sign fill past the
+    // lane width). The byte shifts psrldq/pslldq take an immediate byte
+    // count only, at lane width 16. pshufb takes a register or memory
+    // index operand. There is no psraq encoding, so none is modelled;
+    // the MMX register forms (no 66 prefix) stay Unsupported, as every
+    // other MMX form does, because the destination is not an XMM register.
+    struct PackedShiftForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+      bool byte_shift;
+    };
+    static const PackedShiftForm kPackedShifts[] = {
+        {"psrlw", IrOp::PackedShiftRightLogical, 2, false},
+        {"psraw", IrOp::PackedShiftRightArithmetic, 2, false},
+        {"psllw", IrOp::PackedShiftLeft, 2, false},
+        {"psrld", IrOp::PackedShiftRightLogical, 4, false},
+        {"psrad", IrOp::PackedShiftRightArithmetic, 4, false},
+        {"pslld", IrOp::PackedShiftLeft, 4, false},
+        {"psrlq", IrOp::PackedShiftRightLogical, 8, false},
+        {"psllq", IrOp::PackedShiftLeft, 8, false},
+        {"psrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+        {"pslldq", IrOp::PackedByteShiftLeft, 16, true},
+    };
+    const PackedShiftForm* shift_form = nullptr;
+    for (const PackedShiftForm& form : kPackedShifts) {
+      if (m == form.mnemonic) {
+        shift_form = &form;
+        break;
+      }
+    }
+    if (shift_form != nullptr) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      IrOperand count;
+      if (ops[1].kind == OperandKind::Immediate) {
+        count = IrOperand::constant_value(static_cast<std::uint64_t>(ops[1].immediate) & 0xffU, 1);
+      } else {
+        if (shift_form->byte_shift) {
+          return false;
+        }
+        if (is_vector_register(ops[1]) && !is_xmm(ops[1])) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], 16);
+        if (!source) {
+          return false;
+        }
+        count = *source;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(shift_form->op, destination, destination, count, 16, instruction);
+      statement.lane_width = shift_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    if (m == "pshufb") {
+      if (!is_xmm(ops[0]) || (is_vector_register(ops[1]) && !is_xmm(ops[1]))) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement = statement_of(IrOp::PackedShuffleBytes, destination, destination,
+                                           *source, 16, instruction);
+      statement.lane_width = 1;
       push(block, std::move(statement));
       return true;
     }

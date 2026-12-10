@@ -4992,16 +4992,483 @@ TEST(Ir, PackedLogicalMemoryFormsMatchNativeBytes) {
   }
 }
 
-// G08-T2 boundary after the remainder slice: forms this slice does not
+// G08-T2 shifts slice: packed shift-by-immediate at 16/32/64-bit lanes and
+// the byte shifts. The expected bytes come from running the same
+// instructions natively (SSE2 intrinsics _mm_srli_epi16 and friends on this
+// host), re-derived independently in Python from the Intel per-lane rules
+// (a count at or past the lane width shifts a logical/left lane to zero and
+// an arithmetic lane to its sign fill), and the assembler confirms the
+// encodings (66 0f 71/72/73 with the /2 logical-right, /4 arithmetic-right
+// and /6 left groups, /3 and /7 for the byte shifts). The inputs put a
+// negative and a positive lane at every width, so the sign-fill boundary
+// (count 15/16, 31/32, 63/64) and the all-flags imm8 counts (255) are
+// observed, not assumed.
+TEST(Ir, PackedShiftImmediateFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> zeros(16, 0x00);
+  struct Case {
+    std::vector<std::uint8_t> opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {{0x66, 0x0f, 0x71, 0xd0, 0x01},
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f, 0xbf, 0x00, 0x2a, 0x55, 0x80,
+        0x7f},
+       "psrlw 1",
+       "v_srl_epi16("},
+      {{0x66, 0x0f, 0x71, 0xd0, 0x10}, zeros, "psrlw 16", "v_srl_epi16("},
+      {{0x66, 0x0f, 0x71, 0xe0, 0x01},
+       {0xbf, 0xff, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0xff, 0xbf, 0x00, 0x2a, 0xd5, 0x80,
+        0xff},
+       "psraw 1",
+       "v_sra_epi16("},
+      {{0x66, 0x0f, 0x71, 0xe0, 0x0f},
+       {0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff},
+       "psraw 15",
+       "v_sra_epi16("},
+      {{0x66, 0x0f, 0x71, 0xe0, 0x10},
+       {0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff},
+       "psraw 16",
+       "v_sra_epi16("},
+      {{0x66, 0x0f, 0x71, 0xe0, 0xff},
+       {0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff},
+       "psraw 255",
+       "v_sra_epi16("},
+      {{0x66, 0x0f, 0x71, 0xf0, 0x01},
+       {0xfe, 0xfe, 0x00, 0x03, 0x00, 0xfc, 0xfe, 0x05, 0x00, 0xff, 0xfe, 0x02, 0xaa, 0x54, 0x00,
+        0xfe},
+       "psllw 1",
+       "v_sll_epi16("},
+      {{0x66, 0x0f, 0x71, 0xf0, 0x10}, zeros, "psllw 16", "v_sll_epi16("},
+      {{0x66, 0x0f, 0x72, 0xd0, 0x01},
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0xbf, 0x7f, 0x01, 0xc0, 0xff, 0xbf, 0x00, 0x2a, 0x55, 0x80,
+        0x7f},
+       "psrld 1",
+       "v_srl_epi32("},
+      {{0x66, 0x0f, 0x72, 0xd0, 0x1f},
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00},
+       "psrld 31",
+       "v_srl_epi32("},
+      {{0x66, 0x0f, 0x72, 0xd0, 0x20}, zeros, "psrld 32", "v_srl_epi32("},
+      {{0x66, 0x0f, 0x72, 0xe0, 0x01},
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0xbf, 0x7f, 0x01, 0xc0, 0xff, 0xbf, 0x00, 0x2a, 0x55, 0x80,
+        0xff},
+       "psrad 1",
+       "v_sra_epi32("},
+      {{0x66, 0x0f, 0x72, 0xe0, 0x1f},
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff},
+       "psrad 31",
+       "v_sra_epi32("},
+      {{0x66, 0x0f, 0x72, 0xe0, 0x20},
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff},
+       "psrad 32",
+       "v_sra_epi32("},
+      {{0x66, 0x0f, 0x72, 0xf0, 0x01},
+       {0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05, 0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01,
+        0xfe},
+       "pslld 1",
+       "v_sll_epi32("},
+      {{0x66, 0x0f, 0x72, 0xf0, 0x20}, zeros, "pslld 32", "v_sll_epi32("},
+      {{0x66, 0x0f, 0x73, 0xd0, 0x01},
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0xbf, 0x7f, 0x01, 0xc0, 0xff, 0xbf, 0x80, 0x2a, 0x55, 0x80,
+        0x7f},
+       "psrlq 1",
+       "v_srl_epi64("},
+      {{0x66, 0x0f, 0x73, 0xd0, 0x20},
+       {0x00, 0x7e, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x55, 0xaa, 0x00, 0xff, 0x00, 0x00, 0x00,
+        0x00},
+       "psrlq 32",
+       "v_srl_epi64("},
+      {{0x66, 0x0f, 0x73, 0xd0, 0x3f},
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "psrlq 63",
+       "v_srl_epi64("},
+      {{0x66, 0x0f, 0x73, 0xd0, 0x40}, zeros, "psrlq 64", "v_srl_epi64("},
+      {{0x66, 0x0f, 0x73, 0xf0, 0x01},
+       {0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05, 0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01,
+        0xfe},
+       "psllq 1",
+       "v_sll_epi64("},
+      {{0x66, 0x0f, 0x73, 0xf0, 0x40}, zeros, "psllq 64", "v_sll_epi64("},
+      {{0x66, 0x0f, 0x73, 0xd8, 0x01},
+       {0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff,
+        0x00},
+       "psrldq 1",
+       "v_srl_si128("},
+      {{0x66, 0x0f, 0x73, 0xd8, 0x02},
+       {0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff, 0x00,
+        0x00},
+       "psrldq 2",
+       "v_srl_si128("},
+      {{0x66, 0x0f, 0x73, 0xd8, 0x08},
+       {0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "psrldq 8",
+       "v_srl_si128("},
+      {{0x66, 0x0f, 0x73, 0xd8, 0x10}, zeros, "psrldq 16", "v_srl_si128("},
+      {{0x66, 0x0f, 0x73, 0xd8, 0xff}, zeros, "psrldq 255", "v_srl_si128("},
+      {{0x66, 0x0f, 0x73, 0xf8, 0x01},
+       {0x00, 0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa,
+        0x00},
+       "pslldq 1",
+       "v_sll_si128("},
+      {{0x66, 0x0f, 0x73, 0xf8, 0x02},
+       {0x00, 0x00, 0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff, 0x7f, 0x01, 0x55,
+        0xaa},
+       "pslldq 2",
+       "v_sll_si128("},
+      {{0x66, 0x0f, 0x73, 0xf8, 0x10}, zeros, "pslldq 16", "v_sll_si128("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, imm; movdqu [rdx], xmm0; ret
+    std::vector<std::byte> code{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}};
+    for (const std::uint8_t byte : c.opcode) {
+      code.push_back(std::byte{byte});
+    }
+    code.insert(code.end(), {std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f}, std::byte{0x02},
+                             std::byte{0xc3}});
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": packed shifts are exact";
+    EXPECT_EQ(run_packed(code, a, a), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+}
+
+// G08-T2 shifts slice: packed shift by a variable count. The count is the
+// low 64 bits of the source operand (an XMM register or a 128-bit memory
+// operand; there is no GP-register encoding for these forms, and the
+// assembler rejects one), so the count vectors here put the count in the
+// low qword and 0xff garbage in the high qword, which the hardware ignores.
+// Counts at and past the lane width, 255, 2^63 and 2^64-1 all shift to zero
+// (logical and left) or the sign fill (arithmetic) on the native host
+// (_mm_srl_epi16 and friends, re-derived in Python); none is masked to the
+// lane width. Encodings: 66 0f d1/e1/f1 (word), d2/e2/f2 (dword), d3/f3
+// (qword; no psraq exists), ModRM 06 for [rsi] and c1 for xmm0, xmm1.
+TEST(Ir, PackedShiftVariableCountFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> zeros(16, 0x00);
+  const std::vector<std::uint8_t> signfill16{0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                             0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff};
+  const std::vector<std::uint8_t> signfill32{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                             0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff};
+  const auto count_bytes = [](std::uint64_t count) {
+    std::vector<std::uint8_t> bytes(16, 0xff);
+    for (unsigned part = 0; part < 8; ++part) {
+      bytes[part] = static_cast<std::uint8_t>((count >> (8 * part)) & 0xffU);
+    }
+    return bytes;
+  };
+  struct Case {
+    std::uint8_t opcode;
+    std::uint64_t count;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xd1,
+       1,
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f, 0xbf, 0x00, 0x2a, 0x55, 0x80,
+        0x7f},
+       "psrlw mem, 1"},
+      {0xd1,
+       15,
+       {0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01,
+        0x00},
+       "psrlw mem, 15"},
+      {0xd1, 16, zeros, "psrlw mem, 16"},
+      {0xd1, 255, zeros, "psrlw mem, 255"},
+      {0xd1, ~std::uint64_t{0}, zeros, "psrlw mem, 2^64-1"},
+      {0xf1,
+       1,
+       {0xfe, 0xfe, 0x00, 0x03, 0x00, 0xfc, 0xfe, 0x05, 0x00, 0xff, 0xfe, 0x02, 0xaa, 0x54, 0x00,
+        0xfe},
+       "psllw mem, 1"},
+      {0xf1, 16, zeros, "psllw mem, 16"},
+      {0xe1, 15, signfill16, "psraw mem, 15"},
+      {0xe1, 16, signfill16, "psraw mem, 16"},
+      {0xe1, ~std::uint64_t{0}, signfill16, "psraw mem, 2^64-1"},
+      {0xd2,
+       31,
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00},
+       "psrld mem, 31"},
+      {0xd2, 32, zeros, "psrld mem, 32"},
+      {0xf2,
+       31,
+       {0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x80},
+       "pslld mem, 31"},
+      {0xf2,
+       1,
+       {0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05, 0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01,
+        0xfe},
+       "pslld mem, 1"},
+      {0xe2,
+       1,
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0xbf, 0x7f, 0x01, 0xc0, 0xff, 0xbf, 0x00, 0x2a, 0x55, 0x80,
+        0xff},
+       "psrad mem, 1"},
+      {0xe2, 32, signfill32, "psrad mem, 32"},
+      {0xe2, std::uint64_t{1} << 63, signfill32, "psrad mem, 2^63"},
+      {0xd3,
+       32,
+       {0x00, 0x7e, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x55, 0xaa, 0x00, 0xff, 0x00, 0x00, 0x00,
+        0x00},
+       "psrlq mem, 32"},
+      {0xd3,
+       63,
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "psrlq mem, 63"},
+      {0xd3, 64, zeros, "psrlq mem, 64"},
+      {0xd3, ~std::uint64_t{0}, zeros, "psrlq mem, 2^64-1"},
+      {0xf3,
+       63,
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "psllq mem, 63"},
+      {0xf3, 64, zeros, "psllq mem, 64"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": packed shifts are exact";
+    EXPECT_EQ(run_packed(code, a, count_bytes(c.count)), c.expected) << c.name;
+  }
+  // Register-count forms: movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; <op> xmm0, xmm1; ret.
+  const std::vector<std::byte> reg_w{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xd1}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+      std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(reg_w))) << "psrlw xmm0, xmm1";
+  EXPECT_EQ(run_packed(reg_w, a, count_bytes(1)),
+            (std::vector<std::uint8_t>{0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f,
+                                       0xbf, 0x00, 0x2a, 0x55, 0x80, 0x7f}))
+      << "psrlw xmm0, xmm1, count 1";
+  const std::vector<std::byte> reg_d{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xd2}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+      std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(reg_d, a, count_bytes(32)), zeros) << "psrld xmm0, xmm1, count 32";
+  // Self-source: psraw xmm0, xmm0 takes its count from its own low qword
+  // (huge here), so every lane sign-fills; psrlq xmm0, xmm0 shifts to zero.
+  const std::vector<std::byte> self_sra{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xe1}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(self_sra, a, a), signfill16) << "psraw xmm0, xmm0";
+  const std::vector<std::byte> self_srl{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xd3}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(self_srl, a, a), zeros) << "psrlq xmm0, xmm0";
+}
+
+// G08-T2 shifts slice: pshufb (SSSE3) selects each result byte from the
+// corresponding 128-bit lane of the destination operand by the low four
+// bits of the index byte, or writes zero when the index byte's high bit is
+// set. Expected bytes from the native _mm_shuffle_epi8 on this host,
+// re-derived in Python; assembler: 66 0f 38 00, ModRM 06 for [rsi] and c1
+// for xmm0, xmm1. The edge indices cover 0x80/0xff (zero), 0x81 (zero, not
+// byte 1), 0x10 and 0x1f (wrap by & 0x0f) and 0x7f (byte 15).
+TEST(Ir, PackedShuffleBytesMatchNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> reversed{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
+  const std::vector<std::uint8_t> edge{0x80, 0xff, 0x81, 0x10, 0x1f, 0x7f, 0x00, 0x90,
+                                       0x08, 0x88, 0x0f, 0x70, 0x05, 0xa5, 0x03, 0x0e};
+  const std::vector<std::uint8_t> rev_expected{0xff, 0x00, 0xaa, 0x55, 0x01, 0x7f, 0xff, 0x80,
+                                               0x02, 0xff, 0x7e, 0x00, 0x01, 0x80, 0xff, 0x7f};
+  const std::vector<std::uint8_t> edge_expected{0x00, 0x00, 0x00, 0x7f, 0xff, 0xff, 0x7f, 0x00,
+                                                0x80, 0x00, 0xff, 0x7f, 0x7e, 0x00, 0x01, 0x00};
+  // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; pshufb xmm0, xmm1; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> reg_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x38}, std::byte{0x00}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction reg_function = lift_x86_64_code(reg_code);
+  EXPECT_FALSE(has_unsupported_statement(reg_function)) << "pshufb xmm0, xmm1";
+  EXPECT_FALSE(reg_function.partial) << "pshufb is exact";
+  EXPECT_EQ(run_packed(reg_code, a, reversed), rev_expected) << "pshufb reversed indices";
+  {
+    const auto text = donkey::format_pseudocode(reg_function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("v_shuffle_epi8("), std::string::npos)
+        << "pshufb must print as v_shuffle_epi8(:\n"
+        << text.value();
+  }
+  // movdqu xmm0, [rdi]; pshufb xmm0, [rsi]; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> mem_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x38}, std::byte{0x00}, std::byte{0x06}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(mem_code))) << "pshufb xmm0, [rsi]";
+  EXPECT_EQ(run_packed(mem_code, a, edge), edge_expected) << "pshufb edge indices";
+  // pshufb xmm0, xmm0: the indices are the destination's own bytes.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x38}, std::byte{0x00}, std::byte{0xc0}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0xff, 0x00, 0x00, 0xff, 0x7f, 0x00, 0x00, 0x80,
+                                                0x00, 0x00, 0xff, 0xff, 0x7e, 0x00, 0x7f, 0x00};
+  EXPECT_EQ(run_packed(self_code, a, a), self_expected) << "pshufb xmm0, xmm0";
+}
+
+// G08-T2 shifts slice, VEX forms: the three-operand vpsrlw/vpsraw/
+// vpsrldq/vpslldq/vpsrlq/vpsrld/vpshufb at 256 bits operate on two 128-bit
+// lanes (the byte shifts and the shuffle stay inside their own lane), and
+// a VEX.128 form writes a 128-bit result. Expected bytes from the native
+// AVX2 intrinsics on this host (_mm256_...), re-derived in Python per
+// 128-bit lane; encodings are the assembler's (see the sequences below).
+// The variable-count forms take the count from the low 64 bits of a
+// 128-bit XMM register or memory operand, as the legacy forms do.
+TEST(Ir, PackedShiftVexFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a256{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                       0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff,
+                                       0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                       0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  const auto count256 = [](std::uint64_t count) {
+    std::vector<std::uint8_t> bytes(32, 0xff);
+    for (unsigned part = 0; part < 8; ++part) {
+      bytes[part] = static_cast<std::uint8_t>((count >> (8 * part)) & 0xffU);
+    }
+    return bytes;
+  };
+  const std::vector<std::uint8_t> dummy256(32, 0);
+  struct Case256 {
+    std::vector<std::byte> code;
+    std::vector<std::uint8_t> b;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  // vmovups ymm1, [rdi]; <op> ymm0, ymm1, ...; vmovups [rdx], ymm0; ret
+  const Case256 cases[] = {
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xfd}, std::byte{0x71}, std::byte{0xd1}, std::byte{0x01}, std::byte{0xc5},
+        std::byte{0xfc}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       dummy256,
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f, 0xbf,
+        0x00, 0x2a, 0x55, 0x80, 0x7f, 0x80, 0x00, 0xc0, 0x7f, 0xc0, 0x01,
+        0x80, 0x00, 0xc0, 0x00, 0x81, 0x7f, 0x55, 0x2b, 0x80, 0x00},
+       "vpsrlw ymm0, ymm1, 1"},
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xfd}, std::byte{0x71}, std::byte{0xe1}, std::byte{0x10}, std::byte{0xc5},
+        std::byte{0xfc}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       dummy256,
+       {0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00,
+        0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00},
+       "vpsraw ymm0, ymm1, 16"},
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xfd}, std::byte{0x73}, std::byte{0xd9}, std::byte{0x02}, std::byte{0xc5},
+        std::byte{0xfc}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       dummy256,
+       {0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff, 0x7f, 0x01, 0x55,
+        0xaa, 0x00, 0xff, 0x00, 0x00, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+        0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01, 0x00, 0x00},
+       "vpsrldq ymm0, ymm1, 2"},
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xfd}, std::byte{0x73}, std::byte{0xf9}, std::byte{0x01}, std::byte{0xc5},
+        std::byte{0xfc}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       dummy256,
+       {0x00, 0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02, 0x80, 0xff,
+        0x7f, 0x01, 0x55, 0xaa, 0x00, 0x00, 0x01, 0x01, 0x80, 0xff, 0x81,
+        0x03, 0x01, 0x01, 0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00},
+       "vpslldq ymm0, ymm1, 1"},
+      // vmovups xmm2, [rsi]; vpsrlq ymm0, ymm1, xmm2 (count 63)
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xf8}, std::byte{0x10}, std::byte{0x16}, std::byte{0xc5}, std::byte{0xf5},
+        std::byte{0xd3}, std::byte{0xc2}, std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11},
+        std::byte{0x02}, std::byte{0xc3}},
+       count256(63),
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+       "vpsrlq ymm0, ymm1, xmm2 count 63"},
+      // vpsrlw ymm0, ymm1, [rsi] (count 1 from the low qword of memory)
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xf5}, std::byte{0xd1}, std::byte{0x06}, std::byte{0xc5}, std::byte{0xfc},
+        std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       count256(1),
+       {0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f, 0xbf,
+        0x00, 0x2a, 0x55, 0x80, 0x7f, 0x80, 0x00, 0xc0, 0x7f, 0xc0, 0x01,
+        0x80, 0x00, 0xc0, 0x00, 0x81, 0x7f, 0x55, 0x2b, 0x80, 0x00},
+       "vpsrlw ymm0, ymm1, [rsi] count 1"},
+      // vmovups xmm2, [rsi]; vpsrld ymm0, ymm1, xmm2 (count 31)
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xf8}, std::byte{0x10}, std::byte{0x16}, std::byte{0xc5}, std::byte{0xf5},
+        std::byte{0xd2}, std::byte{0xc2}, std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11},
+        std::byte{0x02}, std::byte{0xc3}},
+       count256(31),
+       {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
+       "vpsrld ymm0, ymm1, xmm2 count 31"},
+      // vmovups ymm2, [rsi]; vpshufb ymm0, ymm1, ymm2 (per-lane indices)
+      {{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+        std::byte{0xfc}, std::byte{0x10}, std::byte{0x16}, std::byte{0xc4}, std::byte{0xe2},
+        std::byte{0x75}, std::byte{0x00}, std::byte{0xc2}, std::byte{0xc5}, std::byte{0xfc},
+        std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}},
+       {0x0f, 0x0e, 0x0d, 0x0c, 0x0b, 0x0a, 0x09, 0x08, 0x07, 0x06, 0x05,
+        0x04, 0x03, 0x02, 0x01, 0x00, 0x80, 0xff, 0x81, 0x10, 0x1f, 0x7f,
+        0x00, 0x90, 0x08, 0x88, 0x0f, 0x70, 0x05, 0xa5, 0x03, 0x0e},
+       {0xff, 0x00, 0xaa, 0x55, 0x01, 0x7f, 0xff, 0x80, 0x02, 0xff, 0x7e,
+        0x00, 0x01, 0x80, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01,
+        0x01, 0x00, 0x80, 0x00, 0x01, 0x01, 0x03, 0x00, 0xff, 0x00},
+       "vpshufb ymm0, ymm1, ymm2"},
+  };
+  for (const Case256& c : cases) {
+    const donkey::IrFunction function = lift_x86_64_code(c.code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": VEX packed shifts are exact";
+    EXPECT_EQ(run_packed256(c.code, a256, c.b), c.expected) << c.name;
+  }
+  // VEX.128: vmovups xmm1, [rdi]; vpsrlw xmm0, xmm1, 1; vmovups [rdx], xmm0; ret
+  const std::vector<std::byte> vex128{
+      std::byte{0xc5}, std::byte{0xf8}, std::byte{0x10}, std::byte{0x0f}, std::byte{0xc5},
+      std::byte{0xf9}, std::byte{0x71}, std::byte{0xd1}, std::byte{0x01}, std::byte{0xc5},
+      std::byte{0xf8}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> a16(a256.begin(), a256.begin() + 16);
+  EXPECT_EQ(run_packed(vex128, a16, a16),
+            (std::vector<std::uint8_t>{0xbf, 0x7f, 0xc0, 0x00, 0x00, 0x3f, 0x7f, 0x01, 0xc0, 0x7f,
+                                       0xbf, 0x00, 0x2a, 0x55, 0x80, 0x7f}))
+      << "vpsrlw xmm0, xmm1, 1";
+}
+
+// G08-T2 boundary after the shifts slice: forms this slice does not
 // model stay Unsupported (with the function Partial) rather than being
-// lowered by guesswork: pshufb (SSSE3 byte shuffle with high-bit
-// zeroing), the high multiply forms pmulhw/pmulhuw, the widening paired
-// pmaddwd, and the 64-bit compare pcmpeqq.
+// lowered by guesswork: the high multiply forms pmulhw/pmulhuw, the
+// widening paired pmaddwd, and the 64-bit compare pcmpeqq. The MMX
+// register forms of the shifts (no 66 prefix) stay Unsupported too, like
+// every other MMX form: only the XMM forms are modelled.
 TEST(Ir, PackedRemainingIntegerFormsStayUnsupported) {
   const std::vector<std::byte> codes[] = {
-      // pshufb xmm0, xmm1; ret
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x00}, std::byte{0xc1},
-       std::byte{0xc3}},
+      // psrlw mm0, mm1; ret (the MMX form, no 66 prefix)
+      {std::byte{0x0f}, std::byte{0xd1}, std::byte{0xc1}, std::byte{0xc3}},
       // pmulhw xmm0, xmm1; ret
       {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe5}, std::byte{0xc1}, std::byte{0xc3}},
       // pmulhuw xmm0, xmm1; ret
@@ -5851,6 +6318,22 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
           "ir.bad_width");
   rejects(one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 8)),
           "ir.bad_width");
+  // Packed shifts (G08-T2 shifts slice) carry their instruction's lane
+  // widths only: per-lane shifts at 2, 4 and 8 (arithmetic right only at
+  // 2 and 4: no psraq exists), the byte shifts at lane width 16 (one
+  // 128-bit lane), and pshufb at lane width 1.
+  rejects(one_statement_function(packed16(IrOp::PackedShiftLeft, xmm0, xmm0, xmm1, 1)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedShiftRightLogical, xmm0, xmm0, xmm1, 16)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedShiftRightArithmetic, xmm0, xmm0, xmm1, 8)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedByteShiftLeft, xmm0, xmm0, xmm1, 8)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedByteShiftRightLogical, xmm0, xmm0, xmm1, 2)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedShuffleBytes, xmm0, xmm0, xmm1, 2)),
+          "ir.bad_width");
   // The remainder operations are wide-only: a scalar-width statement
   // naming one is rejected rather than run at 64 bits.
   {
@@ -5895,6 +6378,25 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
                   .has_value());
   EXPECT_TRUE(donkey::verify_ir(
                   one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  // The packed shift forms verify at their lane widths, with a register
+  // count at statement width and with an immediate count constant.
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(packed16(IrOp::PackedShiftLeft, xmm0, xmm0, xmm1, 2)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    packed16(IrOp::PackedShiftRightLogical, xmm0, xmm0, xmm1, 8)))
+                  .has_value());
+  EXPECT_TRUE(
+      donkey::verify_ir(one_statement_function(packed16(IrOp::PackedShiftRightArithmetic, xmm0,
+                                                        xmm0, IrOperand::constant_value(1, 1), 4)))
+          .has_value());
+  EXPECT_TRUE(
+      donkey::verify_ir(one_statement_function(packed16(IrOp::PackedByteShiftRightLogical, xmm0,
+                                                        xmm0, IrOperand::constant_value(2, 1), 16)))
+          .has_value());
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(packed16(IrOp::PackedShuffleBytes, xmm0, xmm0, xmm1, 1)))
                   .has_value());
 }
 
@@ -6169,6 +6671,20 @@ TEST(Ir, Wide32BoundariesStayRejected) {
                   .has_value());
   EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 4)))
                   .has_value());
+  // The packed shift forms verify at width 32 at their lane widths (the
+  // byte shifts at lane width 16, one lane per 128-bit half), and an
+  // arithmetic-right shift at lane width 8 stays rejected there too.
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    wide32(IrOp::PackedShiftRightLogical, ymm0, ymm0, ymm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::PackedByteShiftLeft, ymm0, ymm0,
+                                                              IrOperand::constant_value(1, 1), 16)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(wide32(IrOp::PackedShuffleBytes, ymm0, ymm0, ymm1, 1)))
+                  .has_value());
+  rejects(one_statement_function(wide32(IrOp::PackedShiftRightArithmetic, ymm0, ymm0, ymm1, 8)),
+          "ir.bad_width");
   // A 32-byte load whose last bytes leave the region fails as one access.
   {
     IrFunction function = one_statement_function(wide32(
