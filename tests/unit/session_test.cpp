@@ -1105,3 +1105,80 @@ TEST(Session, LocalNamesSaveAndReopenWithTheProject) {
   EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "arg:0")), "count");
   EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "frame:rbp:-8")), "total");
 }
+
+// G12-T3: a local type is resolved against the document's type store, stored as a declaration
+// template, and undoable. An unknown type or a malformed key is refused and changes nothing.
+TEST(Session, LocalTypesSetUndoRedoAndRefuseBadEdits) {
+  Session session;
+  session.open(fixture_path("tiny-elf-x86_64"));
+  ASSERT_TRUE(wait_idle(session));
+  const auto document_before = session.document();
+
+  ASSERT_TRUE(session.set_local_type(0x400100, "arg:0", "char *"));
+  EXPECT_TRUE(session.dirty());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "char *__donkey_local_type__");
+  // A type is display-only, so the analysis is not re-run and the document is the same object.
+  EXPECT_TRUE(session.document() == document_before);
+
+  EXPECT_FALSE(session.set_local_type(0x400100, "arg:0", "nosuchtype *"));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_FALSE(session.set_local_type(0x400100, "arg:0", "void"));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_FALSE(session.set_local_type(0x400100, "local:1", "int"));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "char *__donkey_local_type__");
+  EXPECT_EQ(session.annotations()->local_types.size(), 1U);
+
+  ASSERT_TRUE(session.undo());
+  EXPECT_EQ(session.annotations()->local_type_at(0x400100, "arg:0"), nullptr);
+  ASSERT_TRUE(session.redo());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "char *__donkey_local_type__");
+  EXPECT_FALSE(session.redo());
+
+  // An empty type clears it, and undo brings it back.
+  ASSERT_TRUE(session.set_local_type(0x400100, "arg:0", ""));
+  EXPECT_EQ(session.annotations()->local_type_at(0x400100, "arg:0"), nullptr);
+  ASSERT_TRUE(session.undo());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "char *__donkey_local_type__");
+}
+
+// G12-T3: local types are saved with the project and read back when it is opened.
+TEST(Session, LocalTypesSaveAndReopenWithTheProject) {
+  TempPath path("local-types");
+  create_project_with_annotations(path.str());
+
+  {
+    Session session;
+    session.open_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value());
+    ASSERT_TRUE(session.set_local_type(0x400100, "arg:0", "char *"));
+    ASSERT_TRUE(session.set_local_type(0x400100, "frame:rbp:-8", "int"));
+    session.save_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value()) << "project save failed";
+    EXPECT_FALSE(session.dirty());
+  }
+
+  auto reopened = Project::open(path.str());
+  ASSERT_TRUE(reopened.has_value()) << reopened.diagnostic().message;
+  auto images = reopened.value().images();
+  ASSERT_TRUE(images.has_value());
+  ASSERT_EQ(images.value().size(), 1U);
+  auto types = reopened.value().local_types(images.value().front().id);
+  ASSERT_TRUE(types.has_value());
+  EXPECT_EQ(types.value().size(), 2U);
+
+  Session session;
+  session.open_project(path.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "char *__donkey_local_type__");
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "frame:rbp:-8")),
+            "int __donkey_local_type__");
+}

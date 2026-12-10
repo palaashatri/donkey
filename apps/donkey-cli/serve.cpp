@@ -34,6 +34,7 @@
 #include "donkey/ir/lift.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/patch/patch.h"
+#include "donkey/project/local_types.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
 #include "json.h"
@@ -502,12 +503,15 @@ Reply hello_method(const Session& session) {
       "{\"protocol\": \"donkey.rpc.v1\", \"tool\": \"donkey-cli\", \"tool_version\": " +
       quote(version()) +
       ", \"methods\": [\"hello\", \"open\", \"info\", \"functions\", \"strings\", \"xrefs\", "
-      "\"disasm\", \"callgraph\", \"decompile\", \"annotations.list\", \"rename\", \"comment\", "
+      "\"disasm\", \"callgraph\", \"decompile\", \"annotations.list\", \"local_types.list\", "
+      "\"rename\", \"comment\", "
       "\"type.apply\", \"make_code\", \"make_data\", \"define_string\", \"define_string16\", "
       "\"undefine\", \"function_edit\", \"local_rename\", \"bookmark\", \"bytes\", "
       "\"patch.stage\", "
       "\"patch.list\", \"patch.export\", \"search.bytes\", \"search.immediate\", \"search.text\", "
-      "\"types.list\", \"type.applications\", \"analyze\"], \"not_implemented\": [], \"writes\": " +
+      "\"types.list\", \"type.applications\", \"local_type\", \"analyze\"], \"not_implemented\": "
+      "[], "
+      "\"writes\": " +
       std::string(writes ? "\"enabled\"" : "\"disabled\"") + "}");
 }
 
@@ -828,7 +832,8 @@ Reply decompile_method(const JsonValue& params, Session& session) {
   // The strings the project defines for this binary print as literals (G12-T2). Without a project
   // that holds this binary there are none. The project's renames name this function in the
   // pseudocode (G31-T1), and its local names are applied after the debug names, so a user name
-  // wins, as in `donkey-cli decompile`.
+  // wins, as in `donkey-cli decompile`; its local types are then applied after the names, so a
+  // typed declaration carries the final name (G12-T3).
   PseudocodeOptions pseudo_options;
   std::string display_name = function->name;
   ProjectAnnotations project_rows;
@@ -862,6 +867,24 @@ Reply decompile_method(const JsonValue& params, Session& session) {
     } else {
       return failure(kProjectFailed, "rpc.project_failed",
                      names.diagnostic().code + ": " + names.diagnostic().message);
+    }
+    if (auto types = session.project->local_types(project_rows.image_id); types.has_value()) {
+      std::vector<UserLocalType> user_types;
+      for (const LocalType& entry : types.value()) {
+        if (entry.function_address == function->address) {
+          user_types.push_back(UserLocalType{entry.variable, entry.type});
+        }
+      }
+      if (!user_types.empty()) {
+        auto applied = apply_user_local_types(lifted.value(), user_types);
+        if (!applied) {
+          return failure(kAnalysisFailed, "rpc.analysis_failed",
+                         applied.diagnostic().code + ": " + applied.diagnostic().message);
+        }
+      }
+    } else {
+      return failure(kProjectFailed, "rpc.project_failed",
+                     types.diagnostic().code + ": " + types.diagnostic().message);
     }
   }
   auto text = format_pseudocode(lifted.value(), pseudo_options);
@@ -1595,6 +1618,92 @@ Reply analyze_method(Session& session) {
                  ", \"diagnostics\": " + diagnostics_json(analysis.diagnostics) + "}");
 }
 
+// G12-T3: the user local types the project holds for the open binary, as stored templates.
+Reply local_types_list_method(const JsonValue&, Session& session) {
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  auto rows = session.project->local_types(image_id);
+  if (!rows) {
+    return failure(kProjectFailed, "rpc.project_failed",
+                   rows.diagnostic().code + ": " + rows.diagnostic().message);
+  }
+  std::vector<std::string> items;
+  for (const LocalType& row : rows.value()) {
+    items.push_back("{\"function\": " + quote(hex(row.function_address)) + ", \"variable\": " +
+                    quote_utf8(row.variable) + ", \"type\": " + quote_utf8(row.type) + "}");
+  }
+  return success("{\"count\": " + std::to_string(items.size()) +
+                 ", \"local_types\": " + join(items, "[", "]") + "}");
+}
+
+// G12-T3: set or clear one local's type. `type` is a type-store name or a declaration snippet,
+// resolved as `project local-type` resolves it; an empty type clears. Needs --allow-write.
+Reply local_type_method(const JsonValue& params, Session& session) {
+  if (!session.allow_write || !session.project.has_value()) {
+    return write_refused("local_type", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* address_member = params.find("address");
+  std::uint64_t address = 0;
+  if (address_member == nullptr || !read_address(*address_member, address)) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "address (the function's start) is required and must be a number or a string");
+  }
+  const JsonValue* variable_member = params.find("variable");
+  if (variable_member == nullptr || !variable_member->is_string() ||
+      variable_member->text.empty()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "variable must be a non-empty string");
+  }
+  const JsonValue* type_member = params.find("type");
+  if (type_member == nullptr || !type_member->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "type must be a string: a type-store name or a declaration snippet");
+  }
+  std::string stored_type;
+  if (!type_member->text.empty()) {
+    auto images = session.project->images();
+    if (!images) {
+      return failure(kProjectFailed, "rpc.project_failed",
+                     images.diagnostic().code + ": " + images.diagnostic().message);
+    }
+    const CDeclarationOptions parse_options = cdecl_options_for_images(images.value());
+    auto saved = session.project->update_types([&](const TypeTable& known) -> Result<TypeTable> {
+      auto resolved = resolve_local_type(type_member->text, known, parse_options);
+      if (!resolved) {
+        return resolved.diagnostic();
+      }
+      stored_type = resolved.value().declaration_template;
+      TypeTable table = known;
+      for (const TypeDefinition& definition : resolved.value().added) {
+        table.put(definition);
+      }
+      auto valid = table.validate();
+      if (!valid) {
+        return valid.diagnostic();
+      }
+      return table;
+    });
+    if (!saved) {
+      return failure(kProjectFailed, "rpc.project_failed",
+                     saved.diagnostic().code + ": " + saved.diagnostic().message);
+    }
+  }
+  auto written =
+      session.project->set_local_type(image_id, address, variable_member->text, stored_type);
+  if (!written) {
+    return failure(kProjectFailed, "rpc.project_failed",
+                   written.diagnostic().code + ": " + written.diagnostic().message);
+  }
+  return success("{\"method\": \"local_type\", \"address\": " + quote(hex(address)) +
+                 ", \"variable\": " + quote_utf8(variable_member->text) + ", \"type\": " +
+                 (stored_type.empty() ? std::string("null") : quote_utf8(stored_type)) + "}");
+}
+
 Reply dispatch(std::string_view method, const JsonValue& params, Session& session) {
   if (method == "hello") {
     return hello_method(session);
@@ -1688,6 +1797,12 @@ Reply dispatch(std::string_view method, const JsonValue& params, Session& sessio
   }
   if (method == "analyze") {
     return analyze_method(session);
+  }
+  if (method == "local_types.list") {
+    return local_types_list_method(params, session);
+  }
+  if (method == "local_type") {
+    return local_type_method(params, session);
   }
   return failure(kMethodNotFound, "rpc.method_not_found", "unknown method " + quote_utf8(method));
 }

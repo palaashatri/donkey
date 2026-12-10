@@ -1,6 +1,7 @@
 #include "donkey/ir/local_names.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <map>
 #include <set>
 #include <utility>
@@ -292,6 +293,272 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
         const auto found = frame_names.find(key);
         if (found != frame_names.end()) {
           operand->name = found->second;
+        }
+      }
+    }
+  }
+  return result;
+}
+
+namespace {
+
+constexpr std::size_t kMaxLocalTypeBytes = 65536;
+
+/// How often `needle` occurs in `text`, counting non-overlapping occurrences.
+std::size_t count_occurrences(const std::string& text, std::string_view needle) {
+  std::size_t count = 0;
+  for (std::size_t at = text.find(needle); at != std::string::npos;
+       at = text.find(needle, at + needle.size())) {
+    ++count;
+  }
+  return count;
+}
+
+/// The recover_stack_variables fallback name for a literal frame displacement, for a slot that
+/// neither a local nor an access names.
+std::string fallback_slot_name(std::int64_t offset) {
+  char buffer[48];
+  if (offset > 0) {
+    std::snprintf(buffer, sizeof(buffer), "arg_%llx", static_cast<unsigned long long>(offset));
+  } else if (offset < 0) {
+    std::snprintf(buffer, sizeof(buffer), "local_%llx", static_cast<unsigned long long>(-offset));
+  } else {
+    return "saved_fp";
+  }
+  return buffer;
+}
+
+/// `declaration` with kLocalTypeDeclarator replaced by `name` (the caller checked it occurs once).
+std::string substitute_declarator(const std::string& declaration, const std::string& name) {
+  std::string out = declaration;
+  const std::size_t at = out.find(kLocalTypeDeclarator);
+  out.replace(at, kLocalTypeDeclarator.size(), name);
+  return out;
+}
+
+}  // namespace
+
+bool user_local_type_usable(const std::string& declaration) noexcept {
+  if (declaration.empty() || declaration.size() > kMaxLocalTypeBytes) {
+    return false;
+  }
+  for (const char c : declaration) {
+    const auto byte = static_cast<unsigned char>(c);
+    if (byte < 0x20U || byte >= 0x7fU) {
+      return false;
+    }
+  }
+  const std::string needle(kLocalTypeDeclarator);
+  return count_occurrences(declaration, needle) == 1;
+}
+
+Result<LocalNameResult> apply_user_local_types(IrFunction& function,
+                                               const std::vector<UserLocalType>& types) {
+  // Pass 1: check every declaration and key before anything changes.
+  struct Plan {
+    Key key;
+    std::string declaration;
+    std::string variable;
+  };
+  std::vector<Plan> plans;
+  std::set<std::string> seen_keys;
+  for (const UserLocalType& entry : types) {
+    if (!user_local_type_usable(entry.declaration)) {
+      return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_type_invalid",
+                                         "local type '" + entry.declaration +
+                                             "' is not a declaration around " +
+                                             std::string(kLocalTypeDeclarator));
+    }
+    Key key;
+    if (!parse_key(entry.variable, key)) {
+      return make_error<LocalNameResult>(
+          Status::InvalidInput, "ir.local_key_invalid",
+          "local key '" + entry.variable + "' is not arg:<index> or frame:<base>:<offset>");
+    }
+    if (!seen_keys.insert(entry.variable).second) {
+      return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_type_duplicate",
+                                         "local key '" + entry.variable + "' is typed twice");
+    }
+    plans.push_back(Plan{key, entry.declaration, entry.variable});
+  }
+
+  // Pass 2: find the target of each key. A frame slot with no local yet becomes one (named below)
+  // when an access uses it; a key that names nothing is stale.
+  LocalNameResult result;
+  std::map<std::size_t, std::string> parameter_types;
+  std::map<std::size_t, std::string> local_types;
+  std::map<std::size_t, std::string> assigned_names;  // existing locals that had no name
+  std::vector<IrLocalVariable> created;
+  std::map<std::pair<std::string, std::int64_t>, std::string> created_names;
+  std::vector<std::string> stale_variables;
+  for (const Plan& plan : plans) {
+    if (plan.key.argument) {
+      if (plan.key.index >= function.parameters.size()) {
+        stale_variables.push_back(plan.variable);
+        ++result.stale;
+        continue;
+      }
+      parameter_types[plan.key.index] = plan.declaration;
+      ++result.applied;
+      continue;
+    }
+    std::size_t found = function.local_variables.size();
+    for (std::size_t j = 0; j < function.local_variables.size(); ++j) {
+      const IrLocalVariable& local = function.local_variables[j];
+      if (local.base_reg == plan.key.base && local.offset == plan.key.offset) {
+        found = j;
+        break;
+      }
+    }
+    std::uint8_t width = 0;
+    std::string access_name;
+    for (const IrBlock& block : function.blocks) {
+      for (const IrStatement& statement : block.statements) {
+        for (const IrOperand* operand :
+             {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+          if (operand->kind == IrOperandKind::Memory && operand->index.empty() &&
+              operand->reg == plan.key.base &&
+              static_cast<std::int64_t>(operand->constant) == plan.key.offset) {
+            if (width == 0) {
+              width = operand->width != 0 ? operand->width : 4;
+            }
+            if (access_name.empty()) {
+              access_name = operand->name;
+            }
+          }
+        }
+      }
+    }
+    if (found != function.local_variables.size()) {
+      if (function.local_variables[found].name.empty()) {
+        assigned_names[found] =
+            !access_name.empty() ? access_name : fallback_slot_name(plan.key.offset);
+        created_names[{plan.key.base, plan.key.offset}] = assigned_names[found];
+      }
+      local_types[found] = plan.declaration;
+      ++result.applied;
+      continue;
+    }
+    if (width == 0) {
+      stale_variables.push_back(plan.variable);
+      ++result.stale;
+      continue;
+    }
+    IrLocalVariable local;
+    local.name = !access_name.empty() ? access_name : fallback_slot_name(plan.key.offset);
+    local.width = width;
+    local.offset = plan.key.offset;
+    local.base_reg = plan.key.base;
+    // Every created slot is recorded so its accesses are excluded from the staying names in
+    // pass 3 and take the slot's name in pass 4, as a user name would leave them.
+    created_names[{plan.key.base, plan.key.offset}] = local.name;
+    created.push_back(std::move(local));
+    // The declaration is substituted in pass 4, once the name above is final.
+    local_types[function.local_variables.size() + created.size() - 1] = plan.declaration;
+    ++result.applied;
+  }
+  if (result.applied == 0) {
+    for (const std::string& name : stale_variables) {
+      function.notes.push_back("local key '" + name + "' names no local of this function");
+    }
+    return result;
+  }
+
+  // Pass 3: a fallback or assigned name must not equal any name that stays, or another new name.
+  // Types rename nothing that already has a name, so every existing parameter, local and operand
+  // name stays except the operands of slots pass 2 had to name.
+  std::multiset<std::string> new_names;
+  for (const auto& [index, name] : assigned_names) {
+    (void)index;
+    new_names.insert(name);
+  }
+  for (const IrLocalVariable& local : created) {
+    new_names.insert(local.name);
+  }
+  if (!new_names.empty()) {
+    std::set<std::string> staying;
+    for (const IrParameter& parameter : function.parameters) {
+      staying.insert(parameter.name);
+    }
+    for (const IrLocalVariable& local : function.local_variables) {
+      if (!local.name.empty()) {
+        staying.insert(local.name);
+      }
+    }
+    for (const IrBlock& block : function.blocks) {
+      for (const IrStatement& statement : block.statements) {
+        for (const IrOperand* operand :
+             {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+          if (operand->kind != IrOperandKind::Memory || operand->name.empty() ||
+              !operand->index.empty()) {
+            continue;
+          }
+          const auto key =
+              std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+          if (created_names.count(key) == 0) {
+            staying.insert(operand->name);
+          }
+        }
+      }
+    }
+    for (const auto& entry : function.call_names) {
+      staying.insert(entry.second);
+    }
+    const std::set<std::string> distinct(new_names.begin(), new_names.end());
+    for (const std::string& name : distinct) {
+      if (staying.count(name) != 0 || new_names.count(name) > 1) {
+        return make_error<LocalNameResult>(
+            Status::InvalidInput, "ir.local_type_collision",
+            "local type needs the name '" + name +
+                "', which another local or a called function already has");
+      }
+    }
+  }
+
+  // Pass 4: apply. A created or newly named slot's accesses take its name too.
+  for (const auto& [index, declaration] : parameter_types) {
+    function.parameters[index].user_declaration =
+        substitute_declarator(declaration, function.parameters[index].name);
+  }
+  const std::size_t existing_locals = function.local_variables.size();
+  for (const auto& [index, declaration] : local_types) {
+    if (index < existing_locals) {
+      const auto assigned = assigned_names.find(index);
+      const std::string& name = assigned != assigned_names.end()
+                                    ? assigned->second
+                                    : function.local_variables[index].name;
+      if (assigned != assigned_names.end()) {
+        function.local_variables[index].name = name;
+      }
+      function.local_variables[index].user_declaration = substitute_declarator(declaration, name);
+    }
+  }
+  for (IrLocalVariable& local : created) {
+    function.local_variables.push_back(local);
+  }
+  for (std::size_t i = existing_locals; i < function.local_variables.size(); ++i) {
+    IrLocalVariable& local = function.local_variables[i];
+    const auto typed = local_types.find(i);
+    if (typed != local_types.end()) {
+      local.user_declaration = substitute_declarator(typed->second, local.name);
+    }
+  }
+  for (const std::string& name : stale_variables) {
+    function.notes.push_back("local key '" + name + "' names no local of this function");
+  }
+  if (!created_names.empty()) {
+    for (IrBlock& block : function.blocks) {
+      for (IrStatement& statement : block.statements) {
+        for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+          if (operand->kind != IrOperandKind::Memory || !operand->index.empty()) {
+            continue;
+          }
+          const auto key =
+              std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+          const auto found = created_names.find(key);
+          if (found != created_names.end()) {
+            operand->name = found->second;
+          }
         }
       }
     }

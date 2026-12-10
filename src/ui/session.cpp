@@ -2,6 +2,7 @@
 
 #include "donkey/core/thread_priority.h"
 #include "donkey/ir/local_names.h"
+#include "donkey/project/local_types.h"
 
 #include <algorithm>
 #include <chrono>
@@ -26,10 +27,14 @@ AnalysisOptions analysis_options() {
 }
 
 std::shared_ptr<Annotations> annotations_from(const std::vector<Annotation>& rows,
-                                              const std::vector<LocalName>& local_names) {
+                                              const std::vector<LocalName>& local_names,
+                                              const std::vector<LocalType>& local_types = {}) {
   auto annotations = std::make_shared<Annotations>();
   for (const LocalName& local : local_names) {
     annotations->local_names[{local.function_address, local.variable}] = local.name;
+  }
+  for (const LocalType& local : local_types) {
+    annotations->local_types[{local.function_address, local.variable}] = local.type;
   }
   for (const Annotation& annotation : rows) {
     switch (annotation.kind) {
@@ -163,6 +168,15 @@ std::vector<LocalName> local_names_from(const Annotations& annotations) {
   rows.reserve(annotations.local_names.size());
   for (const auto& [key, name] : annotations.local_names) {
     rows.push_back(LocalName{key.first, key.second, name});
+  }
+  return rows;
+}
+
+std::vector<LocalType> local_types_from(const Annotations& annotations) {
+  std::vector<LocalType> rows;
+  rows.reserve(annotations.local_types.size());
+  for (const auto& [key, type] : annotations.local_types) {
+    rows.push_back(LocalType{key.first, key.second, type});
   }
   return rows;
 }
@@ -477,6 +491,8 @@ void Session::open_project(const std::string& path) {
     std::int64_t image_id = 0;
     std::vector<Annotation> stored;
     std::vector<LocalName> stored_local_names;
+    std::vector<LocalType> stored_local_types;
+    std::shared_ptr<const TypeTable> stored_types;
     std::string failure;
     std::string failure_status;
     {
@@ -515,6 +531,19 @@ void Session::open_project(const std::string& path) {
               failure_status = "Failed to read local names";
             } else {
               stored_local_names = std::move(local_names.value());
+              auto local_types = project.value().local_types(image_id);
+              auto types = project.value().types();
+              if (!local_types) {
+                failure =
+                    local_types.diagnostic().message + " [" + local_types.diagnostic().code + "]";
+                failure_status = "Failed to read local types";
+              } else if (!types) {
+                failure = types.diagnostic().message + " [" + types.diagnostic().code + "]";
+                failure_status = "Failed to read types";
+              } else {
+                stored_local_types = std::move(local_types.value());
+                stored_types = std::make_shared<const TypeTable>(std::move(types.value()));
+              }
             }
           }
         }
@@ -544,7 +573,7 @@ void Session::open_project(const std::string& path) {
            "Failed to load project image");
       return;
     }
-    auto annotations = annotations_from(stored, stored_local_names);
+    auto annotations = annotations_from(stored, stored_local_names, stored_local_types);
     AnalysisOptions options = analysis_options_for(*annotations);
     options.cancellation_token = token;
     auto analysis = analyze(loaded.value().image, loaded.value().data, options);
@@ -559,6 +588,7 @@ void Session::open_project(const std::string& path) {
     }
 
     auto document = std::make_shared<Document>();
+    document->types = stored_types;
     document->loaded = std::move(loaded.value());
     document->analysis = std::move(analysis.value());
     document->analysis_options = options;
@@ -636,9 +666,13 @@ void Session::save_project(const std::string& path) {
         } else {
           const std::vector<Annotation> rows = rows_from(*annotations);
           const std::vector<LocalName> names = local_names_from(*annotations);
+          const std::vector<LocalType> types = local_types_from(*annotations);
           auto replaced = project.value().replace_annotations(image_id.value(), rows);
           if (replaced) {
             replaced = project.value().replace_local_names(image_id.value(), names);
+          }
+          if (replaced) {
+            replaced = project.value().replace_local_types(image_id.value(), types);
           }
           if (!replaced) {
             failure = replaced.diagnostic().message + " [" + replaced.diagnostic().code + "]";
@@ -835,6 +869,8 @@ void Session::restore_project(const std::string& backup_path) {
     std::int64_t image_id = 0;
     std::vector<Annotation> stored;
     std::vector<LocalName> stored_local_names;
+    std::vector<LocalType> stored_local_types;
+    std::shared_ptr<const TypeTable> stored_types;
     std::string failure;
     {
       auto project = Project::open(target_path);
@@ -861,13 +897,24 @@ void Session::restore_project(const std::string& backup_path) {
                   local_names.diagnostic().message + " [" + local_names.diagnostic().code + "]";
             } else {
               stored_local_names = std::move(local_names.value());
+              auto local_types = project.value().local_types(image_id);
+              auto types = project.value().types();
+              if (!local_types) {
+                failure =
+                    local_types.diagnostic().message + " [" + local_types.diagnostic().code + "]";
+              } else if (!types) {
+                failure = types.diagnostic().message + " [" + types.diagnostic().code + "]";
+              } else {
+                stored_local_types = std::move(local_types.value());
+                stored_types = std::make_shared<const TypeTable>(std::move(types.value()));
+              }
             }
           }
         }
       }
     }
 
-    auto annotations = annotations_from(stored, stored_local_names);
+    auto annotations = annotations_from(stored, stored_local_names, stored_local_types);
 
     {
       // A newer operation started after the commit owns the workspace; it
@@ -925,6 +972,7 @@ void Session::restore_project(const std::string& backup_path) {
     std::shared_ptr<Document> document;
     if (analysis.has_value()) {
       document = std::make_shared<Document>();
+      document->types = stored_types;
       document->loaded = std::move(loaded.value());
       document->analysis = std::move(*analysis);
       document->analysis_options = document_options;
@@ -1146,6 +1194,72 @@ void Session::apply_local_name_edit_locked(std::uint64_t function_address,
   dirty_ = true;
 }
 
+void Session::apply_local_type_edit_locked(std::uint64_t function_address,
+                                           const std::string& variable, const std::string& text,
+                                           bool record_undo) {
+  const std::string* current = annotations_->local_type_at(function_address, variable);
+  const std::string old_text = current != nullptr ? *current : std::string();
+  if (old_text == text) {
+    return;
+  }
+
+  if (record_undo) {
+    AnnotationEdit edit;
+    edit.address = function_address;
+    edit.old_text = old_text;
+    edit.new_text = text;
+    edit.local_type = true;
+    edit.variable = variable;
+    undo_stack_.push_back(std::move(edit));
+    redo_stack_.clear();
+  }
+
+  auto next = std::make_shared<Annotations>(*annotations_);
+  const auto key = std::make_pair(function_address, variable);
+  if (text.empty()) {
+    next->local_types.erase(key);
+  } else {
+    next->local_types[key] = text;
+  }
+  annotations_ = std::move(next);
+  dirty_ = true;
+}
+
+bool Session::set_local_type(std::uint64_t function_address, const std::string& variable,
+                             const std::string& type) {
+  if (!local_variable_key_valid(variable)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
+    return false;
+  }
+  if (type.empty()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    apply_local_type_edit_locked(function_address, variable, "", true);
+    return true;
+  }
+  // Resolve against the document's type-store snapshot outside the lock: the snippet parse is
+  // bounded and the snapshot is immutable, so no lock is held while it runs.
+  const auto document_snapshot = document();
+  const TypeTable known = document_snapshot != nullptr && document_snapshot->types != nullptr
+                              ? *document_snapshot->types
+                              : TypeTable{};
+  const CDeclarationOptions options =
+      document_snapshot != nullptr
+          ? cdecl_options_for_image(format_name(document_snapshot->loaded.image.format),
+                                    architecture_name(document_snapshot->loaded.image.architecture),
+                                    document_snapshot->loaded.image.bits)
+          : CDeclarationOptions{};
+  auto resolved = resolve_local_type(type, known, options);
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!resolved) {
+    error_ = resolved.diagnostic().message + " [" + resolved.diagnostic().code + "]";
+    return false;
+  }
+  apply_local_type_edit_locked(function_address, variable, resolved.value().declaration_template,
+                               true);
+  return true;
+}
+
 void Session::set_local_name(std::uint64_t function_address, const std::string& variable,
                              const std::string& name) {
   const bool key_ok = local_variable_key_valid(variable);
@@ -1304,6 +1418,7 @@ void Session::reanalyze() {
     }
     // The loaded bytes are shared, not copied (ByteBuffer storage).
     auto document = std::make_shared<Document>();
+    document->types = current->types;
     document->loaded = current->loaded;
     document->analysis = std::move(*analysed);
     document->analysis_options = analysis_options_for(*annotations);
@@ -1338,6 +1453,11 @@ bool Session::undo() {
     redo_stack_.push_back(std::move(edit));
     return true;
   }
+  if (edit.local_type) {
+    apply_local_type_edit_locked(edit.address, edit.variable, edit.old_text, false);
+    redo_stack_.push_back(std::move(edit));
+    return true;
+  }
   apply_annotation_edit_locked(edit.kind, edit.address, edit.old_text, false);
   const AnnotationKind kind = edit.kind;
   redo_stack_.push_back(std::move(edit));
@@ -1355,6 +1475,11 @@ bool Session::redo() {
   redo_stack_.pop_back();
   if (edit.local) {
     apply_local_name_edit_locked(edit.address, edit.variable, edit.new_text, false);
+    undo_stack_.push_back(std::move(edit));
+    return true;
+  }
+  if (edit.local_type) {
+    apply_local_type_edit_locked(edit.address, edit.variable, edit.new_text, false);
     undo_stack_.push_back(std::move(edit));
     return true;
   }

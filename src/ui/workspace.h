@@ -26,10 +26,11 @@
 
 namespace donkey::ui {
 
-/// A function to lift, with the user's names for its locals (G12-T3).
+/// A function to lift, with the user's names and types for its locals (G12-T3).
 struct LiftRequest {
   Function function;
   std::vector<UserLocalName> locals;
+  std::vector<UserLocalType> local_types;
   /// The user-defined strings of the document, as the literals the pseudocode prints (G12-T2).
   std::map<std::uint64_t, std::string> string_literals;
 };
@@ -40,6 +41,8 @@ struct LiftRequest {
 struct LocalEntry {
   std::string variable;
   std::string name;
+  /// The user's type for this local as the pseudocode declares it (G12-T3); empty when untyped.
+  std::string type;
 };
 
 struct AsyncDecompileState {
@@ -244,7 +247,26 @@ struct UiState {
     std::snprintf(local_rename_buffer, sizeof(local_rename_buffer), "%s", name.c_str());
     local_rename_modal_requested = true;
   }
-  /// The local the rename gesture acts on: the selected row, or the first one.
+  // --- local type editor (G12-T3) --------------------------------------------
+  // The same gesture family as the rename editor: F2's row menu, the palette, here with no key
+  // of its own. Workspace forwards the typed text to Session::set_local_type, which resolves it
+  // against the type store; a refusal keeps the modal open with the session's error shown.
+  bool local_type_modal_requested = false;
+  std::uint64_t local_type_function = 0;
+  std::string local_type_variable;
+  char local_type_buffer[256] = {};
+  std::string local_type_error;
+  void request_local_type(std::uint64_t function, const std::string& variable,
+                          const std::string& snippet) {
+    local_type_function = function;
+    local_type_variable = variable;
+    local_type_error.clear();
+    std::snprintf(local_type_buffer, sizeof(local_type_buffer), "%s", snippet.c_str());
+    local_type_modal_requested = true;
+  }
+
+  /// The local the rename gesture acts on: the selected row, or the first one. The type
+  /// gesture acts on the same local.
   [[nodiscard]] const LocalEntry* local_to_rename() const {
     for (const LocalEntry& local : pseudocode_locals) {
       if (local.variable == selected_local) {

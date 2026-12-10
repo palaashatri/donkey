@@ -1295,7 +1295,7 @@ TEST(Ir, SignatureInferenceDistinguishesSystemVAndWindowsX64) {
 
 TEST(Ir, VerifierRejectsBadSignatureWidth) {
   IrFunction function = single_block_function();
-  function.parameters.push_back(IrParameter{"a0", 3, "rdi", false, std::string()});
+  function.parameters.push_back(IrParameter{"a0", 3, "rdi", false, std::string(), std::string()});
   auto verified = donkey::verify_ir(function);
   ASSERT_FALSE(verified.has_value());
   EXPECT_EQ(verified.diagnostic().code, "ir.bad_parameter");
@@ -2670,7 +2670,8 @@ TEST(Ir, PointerRecoveryCountsAMemoryDivisor) {
   // is inferred only if recovery visits the divisor as well as the other operands.
   donkey::IrFunction function;
   function.name = "divide_by_field";
-  function.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, std::string()});
+  function.parameters.push_back(
+      donkey::IrParameter{"a0", 8, "rdi", false, std::string(), std::string()});
   donkey::IrBlock block;
   donkey::IrStatement load;
   load.op = donkey::IrOp::Assign;

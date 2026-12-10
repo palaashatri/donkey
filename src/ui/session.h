@@ -40,6 +40,10 @@ struct Document {
   /// display-only.
   std::shared_ptr<const RttiInfo> rtti;
   std::string rtti_note;
+  /// The project's type store (G12-T3), read when a project is opened; types of locals are
+  /// resolved to stored templates against it. Null (no types) for a plain binary. Snapshot:
+  /// types added to the project afterwards are seen on the next open, not here.
+  std::shared_ptr<const TypeTable> types;
 };
 
 /// Address-keyed user annotations. Snapshots are immutable and swapped under
@@ -57,11 +61,19 @@ struct Annotations {
   std::unordered_map<std::uint64_t, std::string> data_ranges;
   /// User names of locals (G12-T3), keyed by (function entry, local key; see LocalName).
   std::map<std::pair<std::uint64_t, std::string>, std::string> local_names;
+  /// User types of locals (G12-T3), same key, values are stored declaration templates
+  /// (see donkey::LocalType).
+  std::map<std::pair<std::uint64_t, std::string>, std::string> local_types;
 
   [[nodiscard]] const std::string* local_name_at(std::uint64_t function_address,
                                                  const std::string& variable) const {
     const auto it = local_names.find({function_address, variable});
     return it == local_names.end() ? nullptr : &it->second;
+  }
+  [[nodiscard]] const std::string* local_type_at(std::uint64_t function_address,
+                                                 const std::string& variable) const {
+    const auto it = local_types.find({function_address, variable});
+    return it == local_types.end() ? nullptr : &it->second;
   }
   [[nodiscard]] const std::string* code_start_at(std::uint64_t address) const {
     const auto it = code_starts.find(address);
@@ -92,14 +104,15 @@ struct Annotations {
   }
 };
 
-/// One undoable edit. For a local name edit (`local` true) `address` is the function's entry and
-/// `variable` the local key; `kind` is then unused.
+/// One undoable edit. For a local name edit (`local` true) or a local type edit (`local_type`
+/// true) `address` is the function's entry and `variable` the local key; `kind` is then unused.
 struct AnnotationEdit {
   AnnotationKind kind = AnnotationKind::Rename;
   std::uint64_t address = 0;
   std::string old_text;
   std::string new_text;
   bool local = false;
+  bool local_type = false;
   std::string variable;
 };
 
@@ -198,6 +211,16 @@ class Session {
   void set_local_name(std::uint64_t function_address, const std::string& variable,
                       const std::string& name);
 
+  /// Type one local of the function at `function_address` (G12-T3). `type` is a type-store name
+  /// or a declaration snippet (`char *`), resolved against the open document's type store (an
+  /// empty store for a plain binary) through resolve_local_type; an empty `type` clears it.
+  /// Returns false, with the refusal in take_error(), when the key is malformed or the type is
+  /// unknown or not a usable local type, and then nothing changes; types a snippet defines are
+  /// not added to the store from here (the template is self-contained). Display-only, so no
+  /// analysis re-runs. One call is one undo step.
+  bool set_local_type(std::uint64_t function_address, const std::string& variable,
+                      const std::string& type);
+
   /// True when a function-boundary edit is waiting for the worker to be free.
   [[nodiscard]] bool reanalysis_pending() const;
   /// Re-analyse the open document with the current function edits. Deferred
@@ -229,6 +252,8 @@ class Session {
   void apply_annotation_edit_locked(AnnotationKind kind, std::uint64_t address,
                                     const std::string& text, bool record_undo);
   void apply_local_name_edit_locked(std::uint64_t function_address, const std::string& variable,
+                                    const std::string& text, bool record_undo);
+  void apply_local_type_edit_locked(std::uint64_t function_address, const std::string& variable,
                                     const std::string& text, bool record_undo);
 
   mutable std::mutex mutex_;

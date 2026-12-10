@@ -364,6 +364,21 @@ UPDATE types SET complete = 0 WHERE kind IN (5, 6) AND size = 0
 PRAGMA user_version=9;
 )sql";
 
+/// v10 adds the user types of locals (G12-T3), stored like the local names of v7: the type column
+/// holds the declaration template (see LocalType), never a type id, so no rows of other tables
+/// change. The table is new, so no rows are copied.
+constexpr const char* kMigrateV9ToV10 = R"sql(
+CREATE TABLE local_types (
+  image_id         INTEGER NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+  function_address INTEGER NOT NULL,
+  variable         TEXT    NOT NULL,
+  type             TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (image_id, function_address, variable)
+);
+PRAGMA user_version=10;
+)sql";
+
 /// The column of v9 that records the source of a type application. It is added only when missing.
 constexpr const char* kAddApplicationSource = R"sql(
 ALTER TABLE type_applications ADD COLUMN source INTEGER NOT NULL DEFAULT 0
@@ -941,6 +956,36 @@ Result<Project> Project::open(const std::string& path) {
         schema = 9;
       }
     }
+    if (schema == 9) {
+      migration_lock_hook(schema);
+      const int rc_begin = sqlite3_exec(db, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+      if (rc_begin != SQLITE_OK) {
+        return make_error<Project>(
+            Status::InternalError, "project.migration_failed",
+            "could not begin a schema migration: " + std::string(sqlite3_errmsg(db)));
+      }
+      // Another connection may have run this step while this one waited for the lock.
+      if (const int now = schema_version_now(db); now != 9) {
+        execute(db, "ROLLBACK");
+        if (now < 0) {
+          return make_error<Project>(Status::InternalError, "project.migration_failed",
+                                     "could not read the schema version under the migration lock");
+        }
+        schema = now;
+      } else {
+        const int rc_migrate = sqlite3_exec(db, kMigrateV9ToV10, nullptr, nullptr, nullptr);
+        const int rc_commit = rc_migrate == SQLITE_OK
+                                  ? sqlite3_exec(db, "COMMIT", nullptr, nullptr, nullptr)
+                                  : rc_migrate;
+        if (rc_begin != SQLITE_OK || rc_migrate != SQLITE_OK || rc_commit != SQLITE_OK) {
+          const std::string message = sqlite3_errmsg(db);
+          execute(db, "ROLLBACK");
+          return make_error<Project>(Status::InternalError, "project.migration_failed",
+                                     "migrate v9->v10: " + message);
+        }
+        schema = 10;
+      }
+    }
     if (schema > kProjectSchemaVersion) {
       // Another connection migrated the file past this version while this one waited.
       return make_error<Project>(Status::Unsupported, "project.schema_too_new",
@@ -1229,6 +1274,34 @@ bool local_name_valid(const std::string& name) noexcept {
   return true;
 }
 
+/// The declarator a stored local type is written around; the same text as kLocalTypeDeclarator
+/// in donkey/ir/local_names.h, repeated here as the local key rules above are: the project
+/// layer does not depend on the IR library to check a stored shape.
+constexpr std::string_view kLocalTypeDeclaratorText = "__donkey_local_type__";
+constexpr std::size_t kMaxLocalTypeBytes = 65536;
+
+/// A stored local type template (see LocalType): non-empty, at most kMaxLocalTypeBytes bytes,
+/// printable ASCII with no line break, and containing the declarator exactly once.
+bool local_type_valid(const std::string& type) noexcept {
+  if (type.empty() || type.size() > kMaxLocalTypeBytes) {
+    return false;
+  }
+  std::size_t declarators = 0;
+  for (std::size_t i = 0; i < type.size(); ++i) {
+    const auto byte = static_cast<unsigned char>(type[i]);
+    if (byte < 0x20U || byte >= 0x7fU) {
+      return false;
+    }
+    if (i + kLocalTypeDeclaratorText.size() <= type.size() &&
+        std::string_view(type).substr(i, kLocalTypeDeclaratorText.size()) ==
+            kLocalTypeDeclaratorText) {
+      ++declarators;
+      i += kLocalTypeDeclaratorText.size() - 1;
+    }
+  }
+  return declarators == 1;
+}
+
 }  // namespace
 
 bool local_variable_key_valid(const std::string& variable) noexcept {
@@ -1363,6 +1436,107 @@ Result<std::vector<LocalName>> Project::local_names(std::int64_t image_id) const
     return make_error<std::vector<LocalName>>(
         Status::InternalError, "project.query_failed",
         storage_error(impl_->db, "project.query_failed", "read local names").message);
+  }
+  return out;
+}
+
+Result<void> Project::set_local_type(std::int64_t image_id, std::uint64_t function_address,
+                                     const std::string& variable, const std::string& type) {
+  if (!is_open()) {
+    return make_void_error(Status::InvalidInput, "project.not_open", "no project database is open");
+  }
+  if (!fits_storage(function_address)) {
+    return make_void_error(Status::InvalidInput, "project.value_out_of_range",
+                           "local function address does not fit the storage integer range",
+                           function_address);
+  }
+  if (!local_variable_key_valid(variable)) {
+    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
+                           "local key must be arg:<index> or frame:<base register>:<offset>");
+  }
+  if (!type.empty() && !local_type_valid(type)) {
+    return make_void_error(
+        Status::InvalidInput, "project.local_type_invalid",
+        "local type must be a declaration around " + std::string(kLocalTypeDeclaratorText));
+  }
+
+  sqlite3* db = impl_->db;
+  if (type.empty()) {
+    Statement remove(db,
+                     "DELETE FROM local_types WHERE image_id = ?1 AND function_address = ?2 "
+                     "AND variable = ?3");
+    remove.bind(1, image_id);
+    remove.bind(2, static_cast<std::int64_t>(function_address));
+    remove.bind(3, variable);
+    if (!remove.execute_statement()) {
+      return make_void_error(
+          Status::InternalError, "project.local_type_delete_failed",
+          storage_error(db, "project.local_type_delete_failed", "delete local type").message);
+    }
+    return Result<void>();
+  }
+
+  {
+    Statement check(db, "SELECT 1 FROM images WHERE id = ?1");
+    check.bind(1, image_id);
+    if (!check.ok() || !check.step()) {
+      if (!check.done()) {
+        return make_void_error(
+            Status::InternalError, "project.query_failed",
+            storage_error(db, "project.query_failed", "lookup image for local type").message);
+      }
+      return make_void_error(Status::InvalidInput, "project.image_not_found",
+                             "no image with id " + std::to_string(image_id));
+    }
+  }
+
+  Statement upsert(db,
+                   "INSERT INTO local_types(image_id, function_address, variable, type) "
+                   "VALUES(?1, ?2, ?3, ?4) ON CONFLICT(image_id, function_address, variable) "
+                   "DO UPDATE SET type = excluded.type, updated_at = datetime('now')");
+  upsert.bind(1, image_id);
+  upsert.bind(2, static_cast<std::int64_t>(function_address));
+  upsert.bind(3, variable);
+  upsert.bind(4, type);
+  if (!upsert.execute_statement()) {
+    return make_void_error(
+        Status::InternalError, "project.local_type_write_failed",
+        storage_error(db, "project.local_type_write_failed", "write local type").message);
+  }
+  return Result<void>();
+}
+
+Result<std::vector<LocalType>> Project::local_types(std::int64_t image_id) const {
+  if (!is_open()) {
+    return make_error<std::vector<LocalType>>(Status::InvalidInput, "project.not_open",
+                                              "no project database is open");
+  }
+  Statement query(impl_->db,
+                  "SELECT function_address, variable, type FROM local_types WHERE image_id = ?1 "
+                  "ORDER BY function_address, variable");
+  query.bind(1, image_id);
+  if (!query.ok()) {
+    return make_error<std::vector<LocalType>>(
+        Status::InternalError, "project.query_failed",
+        storage_error(impl_->db, "project.query_failed", "list local types").message);
+  }
+  std::vector<LocalType> out;
+  while (query.step()) {
+    LocalType entry;
+    entry.function_address = static_cast<std::uint64_t>(query.integer(0));
+    entry.variable = query.text(1);
+    entry.type = query.text(2);
+    if (!local_variable_key_valid(entry.variable) || !local_type_valid(entry.type)) {
+      return make_error<std::vector<LocalType>>(Status::CorruptProject,
+                                                "project.local_type_invalid",
+                                                "local type row has an invalid key or type");
+    }
+    out.push_back(std::move(entry));
+  }
+  if (!query.done()) {
+    return make_error<std::vector<LocalType>>(
+        Status::InternalError, "project.query_failed",
+        storage_error(impl_->db, "project.query_failed", "read local types").message);
   }
   return out;
 }
@@ -1936,6 +2110,82 @@ Result<void> Project::replace_local_names(std::int64_t image_id,
   if (!execute(db, "COMMIT")) {
     const std::string message =
         storage_error(db, "project.commit_failed", "commit local names").message;
+    execute(db, "ROLLBACK");
+    return make_void_error(Status::InternalError, "project.commit_failed", message);
+  }
+  return Result<void>();
+}
+
+Result<void> Project::replace_local_types(std::int64_t image_id,
+                                          const std::vector<LocalType>& types) {
+  if (!is_open()) {
+    return make_void_error(Status::InvalidInput, "project.not_open", "no project database is open");
+  }
+  sqlite3* db = impl_->db;
+  for (const LocalType& entry : types) {
+    if (!fits_storage(entry.function_address)) {
+      return make_void_error(Status::InvalidInput, "project.value_out_of_range",
+                             "local function address does not fit the storage integer range",
+                             entry.function_address);
+    }
+    if (!local_variable_key_valid(entry.variable)) {
+      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
+                             "local key must be arg:<index> or frame:<base register>:<offset>");
+    }
+    if (!local_type_valid(entry.type)) {
+      return make_void_error(
+          Status::InvalidInput, "project.local_type_invalid",
+          "local type must be a declaration around " + std::string(kLocalTypeDeclaratorText));
+    }
+  }
+  {
+    Statement check(db, "SELECT 1 FROM images WHERE id = ?1");
+    check.bind(1, image_id);
+    if (!check.ok() || !check.step()) {
+      if (!check.done()) {
+        return make_void_error(
+            Status::InternalError, "project.query_failed",
+            storage_error(db, "project.query_failed", "lookup image for local types").message);
+      }
+      return make_void_error(Status::InvalidInput, "project.image_not_found",
+                             "no image with id " + std::to_string(image_id));
+    }
+  }
+
+  // The types are replaced in one transaction, as the local names are: a repeated
+  // (function, key) pair is refused by the primary key and the rollback keeps the previous set.
+  if (!execute(db, "BEGIN IMMEDIATE")) {
+    return make_void_error(
+        Status::InternalError, "project.transaction_failed",
+        storage_error(db, "project.transaction_failed", "begin local types").message);
+  }
+  auto fail = [&](std::string code, const std::string& context) {
+    execute(db, "ROLLBACK");
+    return make_void_error(Status::InternalError, std::move(code),
+                           storage_error(db, code, context).message);
+  };
+  {
+    Statement remove(db, "DELETE FROM local_types WHERE image_id = ?1");
+    remove.bind(1, image_id);
+    if (!remove.execute_statement()) {
+      return fail("project.local_type_delete_failed", "clear local types");
+    }
+  }
+  for (const LocalType& entry : types) {
+    Statement insert(db,
+                     "INSERT INTO local_types(image_id, function_address, variable, type) "
+                     "VALUES(?1, ?2, ?3, ?4)");
+    insert.bind(1, image_id);
+    insert.bind(2, static_cast<std::int64_t>(entry.function_address));
+    insert.bind(3, entry.variable);
+    insert.bind(4, entry.type);
+    if (!insert.execute_statement()) {
+      return fail("project.local_type_write_failed", "insert local type");
+    }
+  }
+  if (!execute(db, "COMMIT")) {
+    const std::string message =
+        storage_error(db, "project.commit_failed", "commit local types").message;
     execute(db, "ROLLBACK");
     return make_void_error(Status::InternalError, "project.commit_failed", message);
   }

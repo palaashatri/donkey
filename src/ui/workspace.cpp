@@ -423,6 +423,50 @@ void Workspace::draw(bool& quit) {
     ImGui::EndPopup();
   }
 
+  if (state_.local_type_modal_requested) {
+    ImGui::OpenPopup("Type local");
+    state_.local_type_modal_requested = false;
+  }
+  if (ImGui::BeginPopupModal("Type local", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::Text("Local %s of %s", state_.local_type_variable.c_str(),
+                components::format_address(state_.local_type_function).c_str());
+    ImGui::TextDisabled("A type-store name or a snippet such as char *; empty removes the type.");
+    ImGui::SetNextItemWidth(420.0f);
+    if (ImGui::IsWindowAppearing()) {
+      ImGui::SetKeyboardFocusHere();
+    }
+    const bool submitted =
+        ImGui::InputText("##localtype", state_.local_type_buffer, sizeof(state_.local_type_buffer),
+                         ImGuiInputTextFlags_EnterReturnsTrue);
+    if (!state_.local_type_error.empty()) {
+      ImGui::TextColored(components::status_color("Unsupported"), "%s",
+                         state_.local_type_error.c_str());
+    }
+    // The session resolves the text against the type store; a refusal keeps the modal open
+    // with its message, so a mistyped type is corrected rather than silently dropped.
+    const auto submit = [this] {
+      if (session_.set_local_type(state_.local_type_function, state_.local_type_variable,
+                                  state_.local_type_buffer)) {
+        ImGui::CloseCurrentPopup();
+      } else if (auto error = session_.take_error(); error.has_value()) {
+        state_.local_type_error = *error;
+      }
+    };
+    if (submitted || ImGui::Button("Save")) {
+      submit();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) {
+      session_.set_local_type(state_.local_type_function, state_.local_type_variable, "");
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
   draw_component_gallery(gallery_);
   draw_theme_editor(theme_editor_, [this](const theme::Theme& candidate, bool persist) {
     commit_theme(candidate, persist);
@@ -561,6 +605,27 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
         const LocalEntry* target = state_.local_to_rename();
         if (target != nullptr) {
           state_.request_local_rename(state_.pseudocode_address, target->variable, target->name);
+        }
+      }});
+  entries.push_back(PaletteEntry{
+      "Type Local…", "", selected && document && state_.local_to_rename() != nullptr, [this] {
+        const LocalEntry* target = state_.local_to_rename();
+        if (target != nullptr) {
+          std::string snippet;
+          if (const std::string* stored = state_.annotations != nullptr
+                                              ? state_.annotations->local_type_at(
+                                                    state_.pseudocode_address, target->variable)
+                                              : nullptr) {
+            snippet = *stored;
+            const std::string declarator(kLocalTypeDeclarator);
+            if (const std::size_t at = snippet.find(declarator); at != std::string::npos) {
+              snippet.replace(at, declarator.size(), "");
+            }
+            while (!snippet.empty() && snippet.back() == ' ') {
+              snippet.pop_back();
+            }
+          }
+          state_.request_local_type(state_.pseudocode_address, target->variable, snippet);
         }
       }});
   entries.push_back(PaletteEntry{"Comment…", ";", selected && document, [this] {

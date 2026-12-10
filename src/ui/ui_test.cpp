@@ -729,6 +729,58 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_local_type" || c.name == "assert_local_type_selected") {
+    // assert_local_type FUNCTION ROW TEXT...|- and assert_local_type_selected FUNCTION
+    // TEXT...|-: the stored type template the session holds for that local (G12-T3); "-"
+    // means absent. The text is the rest of the line, so a template with spaces is one text.
+    const std::uint64_t address = workspace.resolve_location(arg(0));
+    std::string key;
+    std::string want;
+    if (c.name == "assert_local_type") {
+      key = workspace.local_key_at(static_cast<std::size_t>(number(1, -1.0)));
+      // The text follows the row token.
+      std::size_t pos = 0;
+      for (int token = 0; token < 2; ++token) {
+        pos = c.rest.find(' ', pos);
+        if (pos == std::string::npos) {
+          break;
+        }
+        ++pos;
+      }
+      want = pos == std::string::npos || pos > c.rest.size() ? std::string() : c.rest.substr(pos);
+    } else {
+      key = workspace.state().selected_local;
+      const std::string& rest = c.rest;
+      const std::size_t space = rest.find(' ');
+      want = space == std::string::npos ? std::string() : rest.substr(space + 1);
+    }
+    const auto annotations = session.annotations();
+    const std::string* got = annotations != nullptr && !key.empty() && address != 0
+                                 ? annotations->local_type_at(address, key)
+                                 : nullptr;
+    if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
+      fail(c, "the local (" + key + ") is typed '" +
+                  (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_type_shown") {
+    // assert_local_type_shown ROW TEXT...|-: the Locals list shows TEXT, the declaration the
+    // pseudocode prints for that row (G12-T3); "-" means untyped.
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    const std::size_t space = c.rest.find(' ');
+    const std::string want = space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    std::string got;
+    const auto& locals = workspace.state().pseudocode_locals;
+    if (row < locals.size()) {
+      got = locals[row].type;
+    }
+    const std::string expected = want == "-" ? std::string() : want;
+    if (row >= locals.size() || got != expected) {
+      fail(c, "row " + arg(0) + " is typed '" + got + "', wanted '" + expected + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_rtti_class" || c.name == "assert_rtti_bases") {
     // assert_rtti_class NAME: the Classes panel lists the class. assert_rtti_bases NAME LIST:
     // its direct bases by name, in order, joined with commas; "-" when it has none (G10-T4).
