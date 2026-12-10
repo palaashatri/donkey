@@ -12,6 +12,7 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 
@@ -993,6 +994,101 @@ class Machine {
     return false;
   }
 
+  /// Offer one unresolved call to the import hook (G27-T2, M5), in the order
+  /// no-return, library model, callee IR, hook. Returns false when there is
+  /// no hook (or an earlier error already stands), so the caller stops with
+  /// `ir.eval_call` as it did before hooks existed. Returns true when the
+  /// hook answered or the attempt itself stopped the run; `error_code` then
+  /// says which. A declined hook (nullopt) returns false and has changed no
+  /// register: its memory writes, if any, stand in the shared memory exactly
+  /// as a library model's would, and are reported in the outcome diff.
+  bool run_import_hook(const IrStatement& s, std::uint8_t w,
+                       const std::optional<std::uint64_t>& target_value, std::size_t& steps) {
+    if (options_.import_hook == nullptr || !*options_.import_hook || error_code) {
+      return false;
+    }
+    std::uint64_t target = 0;
+    if (s.a.kind == IrOperandKind::Constant) {
+      target = s.a.constant;
+    } else if (s.a.kind == IrOperandKind::Memory && s.a.reg.empty() && s.a.index.empty()) {
+      target = s.a.constant;  // the slot a `call *slot` reads
+    } else if (target_value) {
+      target = *target_value;
+    }
+    std::string name;
+    if (const auto named = f_.call_names.find(target); named != f_.call_names.end()) {
+      name = named->second;
+    } else if (const auto named_slot = f_.call_names.find(s.a.constant);
+               named_slot != f_.call_names.end()) {
+      name = named_slot->second;
+    }
+    std::vector<std::uint64_t> arguments;
+    for (const IrOperand& argument : s.call_arguments) {
+      const auto v = value_of(argument);
+      if (!v) {
+        fail("ir.eval_call", "a call argument has no value");
+        return true;
+      }
+      arguments.push_back(*v);
+    }
+    bool heap_exhausted = false;
+    IrImportHookContext context(memory_);
+    context.target = target;
+    context.name = std::move(name);
+    context.arguments = std::move(arguments);
+    context.registers = register_snapshot();
+    context.steps = steps;
+    context.max_steps = options_.max_steps;
+    context.allocate = [&heap_exhausted, this](std::size_t size, std::size_t alignment) {
+      const bool valid_alignment = alignment != 0 && (alignment & (alignment - 1)) == 0;
+      std::optional<std::uint64_t> allocated = memory_.allocate_heap(size, alignment);
+      if (!allocated && valid_alignment) {
+        heap_exhausted = true;
+      }
+      return allocated;
+    };
+    std::optional<IrImportHookResult> result = (*options_.import_hook)(context);
+    if (heap_exhausted) {
+      fail("emulation.heap_exhausted",
+           "the import hook allocated past the end of the emulation heap");
+      return true;
+    }
+    if (!result) {
+      return false;
+    }
+    if (result->steps_used > options_.max_steps - steps) {
+      steps_ = options_.max_steps;
+      fail("ir.eval_step_limit", "step limit reached");
+      return true;
+    }
+    steps += result->steps_used;
+    steps_ = steps;
+    // The return value goes to the call's destination, or — for an
+    // unresolved call, whose lifter modelled no result register — to the
+    // ABI return register the compiled caller reads next (rax on x86-64,
+    // eax on x86-32, x0 on AArch64). The hook's explicit register writes
+    // apply after it, so they win where they name the same register.
+    bool assigned = true;
+    if (s.dest.kind == IrOperandKind::None) {
+      if (aarch64_) {
+        write_register("x0", 8, result->return_value);
+      } else if (options_.architecture == Architecture::X86) {
+        write_register("eax", 4, result->return_value);
+      } else {
+        write_register("rax", 8, result->return_value);
+      }
+    } else {
+      assigned = assign(s.dest, w, result->return_value);
+    }
+    if (!assigned) {
+      return true;
+    }
+    for (const IrRegisterValue& reg : result->registers) {
+      write_register(reg.name, reg.width == 0 ? 8 : reg.width, reg.value);
+    }
+    return true;
+  }
+
   std::optional<std::uint64_t> run() {
     std::size_t block = 0;
     std::size_t steps = 0;
@@ -1196,14 +1292,25 @@ class Machine {
                 options_.call_depth < kMaxCallDepth) {
               callee = (*options_.callees)(*target);
             }
-            if (callee == nullptr) {
-              fail("ir.eval_call", "the call has no callee IR to run");
-              return std::nullopt;
-            }
-            if (!s.signature_inferred) {
-              // Without a modelled signature the call has no argument or result mapping: running
-              // the callee would pass it no arguments and drop its result.
-              fail("ir.eval_call", "the call has no modelled signature");
+            if (callee == nullptr || !s.signature_inferred) {
+              // No callee IR to run, or (without a modelled signature) no
+              // argument or result mapping to run it with: the import hook
+              // (G27-T2) is the last mechanism before the stop that always
+              // stood. A hook that declines changes no register, and the
+              // original diagnostic below is preserved byte for byte.
+              const char* unavailable = callee == nullptr ? "the call has no callee IR to run"
+                                                          : "the call has no modelled signature";
+              if (run_import_hook(s, w, target, steps)) {
+                if (error_code) {
+                  return std::nullopt;
+                }
+                ok = true;
+                break;
+              }
+              if (error_code) {
+                return std::nullopt;
+              }
+              fail("ir.eval_call", unavailable);
               return std::nullopt;
             }
             std::vector<std::uint64_t> args;
@@ -1571,6 +1678,9 @@ IrEmulationStop stop_for_code(const std::string& code) {
   if (code == "ir.eval_operand") {
     return IrEmulationStop::Operand;
   }
+  if (code == "emulation.heap_exhausted") {
+    return IrEmulationStop::HeapExhausted;
+  }
   return IrEmulationStop::Other;
 }
 
@@ -1618,6 +1728,26 @@ Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
       !memory.add_region(stack_base, std::vector<std::uint8_t>(options.stack_size, 0xCC))) {
     return make_error<IrEmulationOutcome>(Status::InvalidInput, "ir.eval_stack",
                                           "the stack region overlaps another region");
+  }
+  // The stub heap (G27-T2, M4): added once, by the top-level run, before the
+  // snapshot the outcome diffs against. A heap the caller already added is
+  // kept as it is; nested calls share it through the one memory.
+  if (options.call_depth == 0) {
+    if (options.heap_size > kMaxEmulationHeapBytes) {
+      return make_error<IrEmulationOutcome>(Status::ResourceLimit, "emulation.heap_too_large",
+                                            "the emulation heap is " +
+                                                std::to_string(options.heap_size) +
+                                                " bytes, over the 64 MiB emulation cap");
+    }
+    if (options.heap_size > 0 && !memory.has_heap()) {
+      std::uint64_t heap_base = 0;
+      if (!memory.add_heap_region(options.heap_size, heap_base)) {
+        return make_error<IrEmulationOutcome>(Status::ResourceLimit, "emulation.no_heap_space",
+                                              "no placement fits a " +
+                                                  std::to_string(options.heap_size) +
+                                                  "-byte emulation heap above the mapped regions");
+      }
+    }
   }
   // How many arguments the argument registers hold (the placement below).
   const bool named_parameters =
@@ -1744,6 +1874,9 @@ Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
   outcome.statement = machine.current_statement_;
   outcome.source_address = machine.current_source_address_;
   outcome.memory_writes = diff_writable(before, memory, outcome.memory_writes_truncated);
+  outcome.heap_base = memory.heap_base();
+  outcome.heap_size = memory.heap_size();
+  outcome.heap_used = memory.heap_used();
   if (!value || machine.error_code) {
     outcome.code = machine.error_code.value_or("ir.eval_failed");
     outcome.message = machine.error_message;
@@ -1757,7 +1890,8 @@ Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
 
 }  // namespace
 
-IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file) {
+IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file,
+                           bool writable_image) {
   for (const Section& section : image.sections) {
     if (section.virtual_size == 0 || section.virtual_size > 256ULL * 1024ULL * 1024ULL) {
       continue;
@@ -1769,10 +1903,12 @@ IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> 
       std::memcpy(bytes.data(), file.data() + section.file_offset,
                   static_cast<std::size_t>(available));
     }
-    // Images are read-only for the oracle: a store to .data is reported, so
-    // tests of functions with global side effects say so instead of
-    // silently diverging from the real process.
-    add_region(section.address, std::move(bytes), false);
+    // Images are read-only for the oracle by default: a store to .data is
+    // reported, so tests of functions with global side effects say so instead
+    // of silently diverging from the real process. The opt-in writable image
+    // (G27-T2) makes this same flat copy writable; `file` is a const span and
+    // its bytes are copied above, never written either way.
+    add_region(section.address, std::move(bytes), writable_image);
   }
 }
 
@@ -1785,6 +1921,112 @@ bool IrEvalMemory::add_region(std::uint64_t base, std::vector<std::uint8_t> byte
   }
   regions_.push_back(Region{base, std::move(bytes), writable});
   return true;
+}
+
+bool IrEvalMemory::add_heap_region(std::size_t size, std::uint64_t& base) {
+  if (size == 0 || has_heap_) {
+    return false;
+  }
+  constexpr std::uint64_t kAlignment = 4096;
+  const auto saturating_end = [](std::uint64_t region_base, std::size_t region_size) {
+    return region_size > std::numeric_limits<std::uint64_t>::max() - region_base
+               ? std::numeric_limits<std::uint64_t>::max()
+               : region_base + region_size;
+  };
+  const auto align_up = [](std::uint64_t value) -> std::optional<std::uint64_t> {
+    if (value > std::numeric_limits<std::uint64_t>::max() - (kAlignment - 1)) {
+      return std::nullopt;
+    }
+    return (value + (kAlignment - 1)) & ~(kAlignment - 1);
+  };
+  // Lowest fit at or after the end of the highest existing region: every
+  // existing end is at or below `candidate`, so the search walks upward past
+  // any region that still overlaps the candidate range.
+  std::uint64_t highest = 0;
+  for (const Region& r : regions_) {
+    highest = std::max(highest, saturating_end(r.base, r.bytes.size()));
+  }
+  std::optional<std::uint64_t> candidate = align_up(highest);
+  while (candidate.has_value()) {
+    if (*candidate > std::numeric_limits<std::uint64_t>::max() - size) {
+      return false;
+    }
+    const std::uint64_t candidate_end = *candidate + size;
+    const Region* overlap = nullptr;
+    for (const Region& r : regions_) {
+      if (*candidate < saturating_end(r.base, r.bytes.size()) && r.base < candidate_end) {
+        overlap = &r;
+        break;
+      }
+    }
+    if (overlap == nullptr) {
+      if (!add_region(*candidate, std::vector<std::uint8_t>(size, 0), true)) {
+        return false;
+      }
+      heap_base_ = *candidate;
+      heap_size_ = size;
+      heap_used_ = 0;
+      heap_exhausted_ = false;
+      has_heap_ = true;
+      base = *candidate;
+      return true;
+    }
+    candidate = align_up(saturating_end(overlap->base, overlap->bytes.size()));
+  }
+  return false;
+}
+
+std::optional<std::uint64_t> IrEvalMemory::allocate_heap(std::size_t size, std::size_t alignment) {
+  if (!has_heap_) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    return std::nullopt;
+  }
+  std::uint64_t address = heap_base_ + heap_used_;
+  if (alignment > 1) {
+    const std::uint64_t rem = address % alignment;
+    if (rem != 0) {
+      const std::uint64_t padding = alignment - rem;
+      if (address > std::numeric_limits<std::uint64_t>::max() - padding) {
+        heap_exhausted_ = true;
+        return std::nullopt;
+      }
+      address += padding;
+    }
+  }
+  if (address < heap_base_) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  const std::uint64_t offset = address - heap_base_;
+  if (offset > heap_size_ || size > heap_size_ - static_cast<std::size_t>(offset)) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  heap_used_ = static_cast<std::size_t>(offset) + size;
+  return address;
+}
+
+bool IrEvalMemory::has_heap() const {
+  return has_heap_;
+}
+
+std::uint64_t IrEvalMemory::heap_base() const {
+  return heap_base_;
+}
+
+std::size_t IrEvalMemory::heap_size() const {
+  return heap_size_;
+}
+
+std::size_t IrEvalMemory::heap_used() const {
+  return heap_used_;
+}
+
+bool IrEvalMemory::heap_exhausted() const {
+  return heap_exhausted_;
 }
 
 const IrEvalMemory::Region* IrEvalMemory::find(std::uint64_t address, std::size_t size) const {
@@ -1872,10 +2114,21 @@ Result<IrEmulationOutcome> emulate_ir(const IrFunction& function,
 }
 
 VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_size,
-                                   std::size_t mapped_inputs) {
+                                   std::size_t mapped_inputs, std::size_t heap_size) {
   constexpr std::uint64_t kMaxSectionBytes = 256ULL * 1024ULL * 1024ULL;
   constexpr std::uint64_t kMaxMappedBytes = 512ULL * 1024ULL * 1024ULL;
-  std::uint64_t total = static_cast<std::uint64_t>(stack_size) + mapped_inputs;
+  if (heap_size > kMaxEmulationHeapBytes) {
+    return make_void_error(Status::ResourceLimit, "emulation.heap_too_large",
+                           "the emulation heap is " + std::to_string(heap_size) +
+                               " bytes, over the 64 MiB emulation cap");
+  }
+  const auto saturating_add = [](std::uint64_t a, std::uint64_t b) {
+    return b > std::numeric_limits<std::uint64_t>::max() - a
+               ? std::numeric_limits<std::uint64_t>::max()
+               : a + b;
+  };
+  std::uint64_t total = saturating_add(
+      saturating_add(static_cast<std::uint64_t>(stack_size), mapped_inputs), heap_size);
   for (const Section& section : image.sections) {
     if (section.virtual_size > kMaxSectionBytes) {
       return make_void_error(Status::ResourceLimit, "emulation.section_too_large",
@@ -1883,7 +2136,7 @@ VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_s
                                  std::to_string(section.virtual_size) +
                                  " bytes, over the 256 MiB emulation cap");
     }
-    total += section.virtual_size;
+    total = saturating_add(total, section.virtual_size);
     if (total > kMaxMappedBytes) {
       return make_void_error(Status::ResourceLimit, "emulation.memory_too_large",
                              "the mapped total exceeds the 512 MiB emulation cap");
@@ -1914,6 +2167,8 @@ const char* ir_emulation_stop_name(IrEmulationStop stop) noexcept {
       return "stack";
     case IrEmulationStop::Operand:
       return "operand";
+    case IrEmulationStop::HeapExhausted:
+      return "heap_exhausted";
     case IrEmulationStop::Other:
       return "other";
   }

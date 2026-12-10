@@ -144,6 +144,37 @@ donkey::IrEmulationOptions x86_options() {
   return options;
 }
 
+/// One unresolved import call to `target` with `arguments`, its result in
+/// `dest` (G27-T2): no signature is inferred, so only a library model, callee
+/// IR or an import hook can answer it — and the first two do not apply here.
+IrStatement call_imported(std::uint64_t target, std::uint64_t source_address,
+                          const std::vector<IrOperand>& arguments,
+                          const std::string& dest = "rax") {
+  IrStatement statement = make_statement(IrOp::Call, source_address);
+  statement.a = IrOperand::constant_value(target, 8);
+  statement.dest = IrOperand::register_ref(dest, 8);
+  statement.call_arguments = arguments;
+  statement.signature_inferred = false;
+  return statement;
+}
+
+IrStatement load_register_from(const std::string& dest, std::uint64_t address,
+                               std::uint64_t source_address) {
+  IrStatement statement = make_statement(IrOp::Load, source_address);
+  statement.dest = IrOperand::register_ref(dest, 8);
+  statement.a = IrOperand::memory_reference("", "", 1, address, 8);
+  return statement;
+}
+
+/// `rax = rax + reg;` as a hand-written Add statement.
+IrStatement add_register(const std::string& reg, std::uint64_t source_address) {
+  IrStatement statement = make_statement(IrOp::Add, source_address);
+  statement.dest = IrOperand::register_ref("rax", 8);
+  statement.a = IrOperand::register_ref("rax", 8);
+  statement.b = IrOperand::register_ref(reg, 8);
+  return statement;
+}
+
 }  // namespace
 
 TEST(Emulation, ReturnsTheSameValueAndMemoryAsEvaluateIr) {
@@ -451,4 +482,305 @@ TEST(Emulation, MemoryWritesAreCappedAndFlagged) {
   }
   EXPECT_EQ(reported, 64U * 1024U);
   EXPECT_TRUE(result.memory_writes_truncated);
+}
+
+TEST(Emulation, WritableImageWritesStayInTheCopy) {
+  // *(u64 *)0x2000 = 0x1122334455667788; rax = *(u64 *)0x2000; return rax;
+  constexpr std::uint64_t kData = 0x2000;
+  IrFunction function = hand_function();
+  IrStatement store = make_statement(IrOp::Store, 0x1000);
+  store.a = IrOperand::memory_reference("", "", 1, kData, 8);
+  store.b = IrOperand::constant_value(0x1122334455667788ULL, 8);
+  function.blocks[0].statements.push_back(store);
+  function.blocks[0].statements.push_back(load_register_from("rax", kData, 0x1004));
+  function.blocks[0].statements.push_back(return_rax(0x1008));
+
+  BinaryImage image = synthetic_image(0x100, Architecture::X86_64);
+  Section data;
+  data.id = donkey::SectionId{2};
+  data.name = ".data";
+  data.type = "synthetic";
+  data.file_offset = 0x100;
+  data.file_size = 16;
+  data.address = kData;
+  data.virtual_size = 16;
+  data.readable = true;
+  data.writable = true;
+  data.has_file_data = true;
+  image.sections.push_back(data);
+  std::vector<std::byte> file(0x110, std::byte{0});
+  file[0x100] = std::byte{0xAA};
+  const std::vector<std::byte> file_before = file;
+
+  {  // The default (the oracle's) image stays read-only: the store stops.
+    donkey::IrEvalMemory memory(image, file);
+    auto outcome = donkey::emulate_ir(function, {}, memory, x86_options());
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    EXPECT_EQ(outcome.value().stop, donkey::IrEmulationStop::Memory);
+    EXPECT_EQ(outcome.value().code, "ir.eval_memory");
+    EXPECT_FALSE(outcome.value().return_value.has_value());
+    const auto* bytes = memory.region(kData);
+    ASSERT_NE(bytes, nullptr);
+    EXPECT_EQ((*bytes)[0], 0xAA);
+  }
+  {  // Opt-in writable image: the store lands in the copy, loads back, and
+    // is reported; the caller's file bytes are exactly as they were.
+    donkey::IrEvalMemory memory(image, file, true);
+    auto outcome = donkey::emulate_ir(function, {}, memory, x86_options());
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    const donkey::IrEmulationOutcome& result = outcome.value();
+    EXPECT_EQ(result.stop, donkey::IrEmulationStop::Returned);
+    ASSERT_TRUE(result.return_value.has_value());
+    EXPECT_EQ(*result.return_value, 0x1122334455667788ULL);
+    const auto* bytes = memory.region(kData);
+    ASSERT_NE(bytes, nullptr);
+    EXPECT_EQ((*bytes)[0], 0x88);
+    EXPECT_EQ((*bytes)[7], 0x11);
+    ASSERT_EQ(result.memory_writes.size(), 1U);
+    EXPECT_EQ(result.memory_writes[0].address, kData);
+    EXPECT_EQ(result.memory_writes[0].bytes.size(), 8U);
+    EXPECT_EQ(result.memory_writes[0].bytes[0], 0x88);
+    EXPECT_EQ(file, file_before);
+  }
+}
+
+TEST(Emulation, ImportHookSuppliesResultAndMemory) {
+  // rax = imported_fn(rdi, rsi); rdx = *(u64 *)kBuffer; rax = rax + rdx; return rax;
+  constexpr std::uint64_t kTarget = 0x5000;
+  constexpr std::uint64_t kBuffer = 0x200000;
+  IrFunction function = hand_function();
+  function.blocks[0].statements.push_back(call_imported(
+      kTarget, 0x1000, {IrOperand::register_ref("rdi", 8), IrOperand::register_ref("rsi", 8)}));
+  function.blocks[0].statements.push_back(load_register_from("rdx", kBuffer, 0x1004));
+  function.blocks[0].statements.push_back(add_register("rdx", 0x1008));
+  function.blocks[0].statements.push_back(return_rax(0x100c));
+  function.call_names[kTarget] = "imported_fn";
+
+  std::uint64_t seen_target = 0;
+  std::string seen_name;
+  std::vector<std::uint64_t> seen_arguments;
+  std::size_t seen_steps = 0;
+  bool wrote = false;
+  bool unmapped_write_refused = false;
+  donkey::IrImportHook hook = [&](const donkey::IrImportHookContext& context) {
+    seen_target = context.target;
+    seen_name = context.name;
+    seen_arguments = context.arguments;
+    seen_steps = context.steps;
+    wrote = context.memory.write(kBuffer, 8, 42);
+    unmapped_write_refused = !context.memory.write(0x7f000000, 8, 1);
+    donkey::IrImportHookResult result;
+    result.return_value = context.arguments.at(0) + context.arguments.at(1);
+    result.registers = {{"rcx", 7, 8}};
+    result.steps_used = 3;
+    return std::optional<donkey::IrImportHookResult>(result);
+  };
+
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(kBuffer, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEmulationOptions options = x86_options();
+  options.eval.import_hook = &hook;
+  options.initial_registers = {{"rdi", 40, 8}, {"rsi", 2, 8}};
+  auto outcome = donkey::emulate_ir(function, {}, memory, options);
+  ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+  const donkey::IrEmulationOutcome& result = outcome.value();
+  EXPECT_EQ(result.stop, donkey::IrEmulationStop::Returned);
+  ASSERT_TRUE(result.return_value.has_value());
+  // The hook's return (42) and its memory write (42 at kBuffer) both flow on.
+  EXPECT_EQ(*result.return_value, 84U);
+  EXPECT_EQ(seen_target, kTarget);
+  EXPECT_EQ(seen_name, "imported_fn");
+  EXPECT_EQ(seen_arguments, std::vector<std::uint64_t>({40, 2}));
+  EXPECT_EQ(seen_steps, 1U);
+  EXPECT_TRUE(wrote);
+  EXPECT_TRUE(unmapped_write_refused);
+  EXPECT_EQ(register_value(result, "rcx"), std::optional<std::uint64_t>(7));
+
+  // An unresolved call as the lifter leaves it — no destination register —
+  // delivers the hook's value to the ABI return register instead.
+  IrFunction no_dest = hand_function();
+  IrStatement call = call_imported(
+      kTarget, 0x1000, {IrOperand::register_ref("rdi", 8), IrOperand::register_ref("rsi", 8)});
+  call.dest = IrOperand::none();
+  no_dest.blocks[0].statements.push_back(call);
+  no_dest.blocks[0].statements.push_back(return_rax(0x1004));
+  no_dest.call_names[kTarget] = "imported_fn";
+  donkey::IrEvalMemory second_memory;
+  ASSERT_TRUE(second_memory.add_region(kBuffer, std::vector<std::uint8_t>(16, 0)));
+  auto no_dest_outcome = donkey::emulate_ir(no_dest, {}, second_memory, options);
+  ASSERT_TRUE(no_dest_outcome.has_value()) << no_dest_outcome.diagnostic().code;
+  ASSERT_TRUE(no_dest_outcome.value().return_value.has_value());
+  EXPECT_EQ(*no_dest_outcome.value().return_value, 42U);
+  EXPECT_EQ(register_value(no_dest_outcome.value(), "rax"), std::optional<std::uint64_t>(42));
+}
+
+TEST(Emulation, DeclinedHookStopsAsIrEvalCall) {
+  constexpr std::uint64_t kTarget = 0x5000;
+  IrFunction function = hand_function();
+  function.blocks[0].statements.push_back(
+      call_imported(kTarget, 0x1000, {IrOperand::constant_value(40, 8)}));
+  function.blocks[0].statements.push_back(return_rax(0x1004));
+  function.call_names[kTarget] = "imported_fn";
+
+  donkey::IrImportHook declining =
+      [](const donkey::IrImportHookContext&) -> std::optional<donkey::IrImportHookResult> {
+    return std::nullopt;
+  };
+  {  // A hook that declines: the stop is the one from before hooks existed.
+    donkey::IrEvalMemory memory;
+    donkey::IrEmulationOptions options = x86_options();
+    options.eval.import_hook = &declining;
+    auto outcome = donkey::emulate_ir(function, {}, memory, options);
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    EXPECT_EQ(outcome.value().stop, donkey::IrEmulationStop::Call);
+    EXPECT_EQ(outcome.value().code, "ir.eval_call");
+    EXPECT_EQ(outcome.value().message, "the call has no callee IR to run");
+    EXPECT_FALSE(outcome.value().return_value.has_value());
+  }
+  {  // No hook at all: the same stop, and no invented return value.
+    donkey::IrEvalMemory memory;
+    auto outcome = donkey::emulate_ir(function, {}, memory, x86_options());
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    EXPECT_EQ(outcome.value().stop, donkey::IrEmulationStop::Call);
+    EXPECT_EQ(outcome.value().code, "ir.eval_call");
+    EXPECT_FALSE(outcome.value().return_value.has_value());
+  }
+}
+
+TEST(Emulation, HeapAllocatesInsideItsRegionAndStopsPastIt) {
+  constexpr std::uint64_t kTarget = 0x5000;
+  uint64_t heap_base_first = 0;
+  std::vector<std::uint64_t> first_run;
+  // The same run twice, on fresh memories: bump addresses are deterministic.
+  for (int run = 0; run < 2; ++run) {
+    IrFunction function = hand_function();
+    function.blocks[0].statements.push_back(call_imported(kTarget, 0x1000, {}, "rax"));
+    function.blocks[0].statements.push_back(call_imported(kTarget, 0x1004, {}, "rbx"));
+    function.blocks[0].statements.push_back(call_imported(kTarget, 0x1008, {}, "rcx"));
+    function.blocks[0].statements.push_back(call_imported(kTarget, 0x100c, {}, "rdx"));
+    function.blocks[0].statements.push_back(return_rax(0x1010));
+    function.call_names[kTarget] = "allocating_import";
+
+    const std::size_t sizes[] = {13, 13, 13, 64};
+    const std::size_t aligns[] = {8, 8, 16, 8};
+    std::vector<std::uint64_t> allocated;
+    std::size_t calls = 0;
+    donkey::IrImportHook hook = [&](const donkey::IrImportHookContext& context) {
+      const std::size_t index = calls++;
+      std::optional<std::uint64_t> ptr = context.allocate(sizes[index], aligns[index]);
+      allocated.push_back(ptr.value_or(0));
+      donkey::IrImportHookResult result;
+      result.return_value = ptr.value_or(0);
+      return std::optional<donkey::IrImportHookResult>(result);
+    };
+
+    donkey::IrEvalMemory memory;
+    donkey::IrEmulationOptions options = x86_options();
+    options.eval.heap_size = 64;
+    options.eval.import_hook = &hook;
+    auto outcome = donkey::emulate_ir(function, {}, memory, options);
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    const donkey::IrEmulationOutcome& result = outcome.value();
+    // The fourth allocation (64 bytes past offset 45 of 64) stops the run.
+    EXPECT_EQ(result.stop, donkey::IrEmulationStop::HeapExhausted);
+    EXPECT_EQ(result.code, "emulation.heap_exhausted");
+    EXPECT_FALSE(result.return_value.has_value());
+    EXPECT_EQ(calls, 4U);
+    ASSERT_EQ(allocated.size(), 4U);
+    EXPECT_EQ(result.heap_size, 64U);
+    EXPECT_NE(result.heap_base, 0U);
+    EXPECT_EQ(allocated[0], result.heap_base);
+    EXPECT_EQ(allocated[1], result.heap_base + 16);
+    EXPECT_EQ(allocated[2], result.heap_base + 32);
+    EXPECT_EQ(allocated[3], 0U);
+    EXPECT_EQ(result.heap_used, 45U);
+    // The heap is a mapped writable region of exactly the requested size.
+    bool saw_heap = false;
+    for (const auto& info : memory.regions()) {
+      if (info.base == result.heap_base) {
+        saw_heap = true;
+        EXPECT_TRUE(info.writable);
+        EXPECT_EQ(info.size, 64U);
+      }
+    }
+    EXPECT_TRUE(saw_heap);
+    if (run == 0) {
+      heap_base_first = result.heap_base;
+      first_run = allocated;
+    } else {
+      EXPECT_EQ(result.heap_base, heap_base_first);
+      EXPECT_EQ(allocated, first_run);
+    }
+  }
+
+  // The heap caps are refusals before anything runs.
+  BinaryImage small;
+  Section tiny;
+  tiny.name = ".text";
+  tiny.virtual_size = 1024;
+  small.sections.push_back(tiny);
+  auto bounds = donkey::emulation_memory_bounds(small, 64 * 1024, 0, 65 * 1024 * 1024);
+  ASSERT_FALSE(bounds);
+  EXPECT_EQ(bounds.diagnostic().code, "emulation.heap_too_large");
+
+  IrFunction function = hand_function();
+  function.blocks[0].statements.push_back(return_rax(0x1000));
+  donkey::IrEmulationOptions options = x86_options();
+  options.eval.heap_size = 65 * 1024 * 1024;
+  donkey::IrEvalMemory memory;
+  auto outcome = donkey::emulate_ir(function, {}, memory, options);
+  ASSERT_FALSE(outcome.has_value());
+  EXPECT_EQ(outcome.diagnostic().code, "emulation.heap_too_large");
+
+  // No placement above the mapped regions: a region ending at the top of the
+  // address space leaves no room, refused by name before running.
+  donkey::IrEvalMemory top;
+  ASSERT_TRUE(top.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4096, 0)));
+  std::uint64_t placed = 0;
+  EXPECT_FALSE(top.add_heap_region(16, placed));
+  options.eval.heap_size = 64;
+  donkey::IrEvalMemory placed_memory;
+  ASSERT_TRUE(placed_memory.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4096, 0)));
+  auto refused = donkey::emulate_ir(function, {}, placed_memory, options);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "emulation.no_heap_space");
+}
+
+TEST(Emulation, HookStepsAreChargedToTheBudget) {
+  constexpr std::uint64_t kTarget = 0x5000;
+  IrFunction function = hand_function();
+  function.blocks[0].statements.push_back(call_imported(kTarget, 0x1000, {}));
+  function.blocks[0].statements.push_back(return_rax(0x1004));
+  function.call_names[kTarget] = "slow_import";
+
+  const auto run_with = [&](std::size_t hook_steps, std::size_t max_steps) {
+    donkey::IrImportHook hook = [hook_steps](const donkey::IrImportHookContext&) {
+      donkey::IrImportHookResult result;
+      result.return_value = 42;
+      result.steps_used = hook_steps;
+      return std::optional<donkey::IrImportHookResult>(result);
+    };
+    donkey::IrEvalMemory memory;
+    donkey::IrEmulationOptions options = x86_options();
+    options.eval.max_steps = max_steps;
+    options.eval.import_hook = &hook;
+    return donkey::emulate_ir(function, {}, memory, options);
+  };
+
+  {  // Within budget: the call's own step plus the hook's three, then return.
+    auto outcome = run_with(3, 10);
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    EXPECT_EQ(outcome.value().stop, donkey::IrEmulationStop::Returned);
+    ASSERT_TRUE(outcome.value().return_value.has_value());
+    EXPECT_EQ(*outcome.value().return_value, 42U);
+    EXPECT_EQ(outcome.value().steps, 5U);
+  }
+  {  // Burning past the cap stops the run at the cap, with no return value.
+    auto outcome = run_with(100, 10);
+    ASSERT_TRUE(outcome.has_value()) << outcome.diagnostic().code;
+    EXPECT_EQ(outcome.value().stop, donkey::IrEmulationStop::StepLimit);
+    EXPECT_EQ(outcome.value().code, "ir.eval_step_limit");
+    EXPECT_EQ(outcome.value().steps, 10U);
+    EXPECT_FALSE(outcome.value().return_value.has_value());
+  }
 }
