@@ -38,6 +38,7 @@
 #include "donkey/binary/core.h"
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/demangle.h"
+#include "donkey/binary/gobuildinfo.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/link.h"
 #include "donkey/binary/minidump.h"
@@ -294,7 +295,8 @@ std::string demangled_name(const std::string& name) {
   return demangled.has_value() ? demangled.value() : std::string();
 }
 
-void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
+void print_human_info(const BinaryImage& image, std::size_t max_symbols,
+                      const GoBuildInfo* go_buildinfo) {
   std::printf("File:      %s\n", image.path.c_str());
   std::printf("Size:      %" PRIu64 " bytes\n", image.file_size);
   std::printf("SHA-256:   %s\n", image.sha256.c_str());
@@ -307,6 +309,19 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
       std::printf("%s%s", i == 0 ? "" : ", ", architecture_name(image.fat_architectures[i]));
     }
     std::printf("\n");
+  }
+  if (go_buildinfo != nullptr && go_buildinfo->present) {
+    std::printf("Go:        %s\n", go_buildinfo->go_version.c_str());
+    if (!go_buildinfo->path.empty()) {
+      std::printf("Go path:   %s\n", go_buildinfo->path.c_str());
+    }
+    if (!go_buildinfo->main_module_path.empty()) {
+      std::printf("Go module: %s", go_buildinfo->main_module_path.c_str());
+      if (!go_buildinfo->main_module_version.empty()) {
+        std::printf(" %s", go_buildinfo->main_module_version.c_str());
+      }
+      std::printf("\n");
+    }
   }
   std::printf("Base:      %s\n", hex(image.image_base).c_str());
   if (image.has_entry_point()) {
@@ -368,7 +383,8 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
   }
 }
 
-std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
+std::string json_info(const BinaryImage& image, std::size_t max_symbols,
+                      const GoBuildInfo* go_buildinfo) {
   std::string out;
   out.reserve(4096);
   out += "{\n";
@@ -398,6 +414,27 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
   out += "    \"entry_point\": " +
          (image.has_entry_point() ? quote(hex(image.entry_point)) : std::string("null")) + "\n";
   out += "  },\n";
+
+  // G25-T1 step 5: the Go build information parsed from the image's named
+  // build-info section, or null when the image has none (a refused read adds a
+  // gobuildinfo.* diagnostic below and leaves the status Partial).
+  if (go_buildinfo == nullptr || !go_buildinfo->present) {
+    out += "  \"go_buildinfo\": null,\n";
+  } else {
+    out += "  \"go_buildinfo\": {\"go_version\": " + quote(go_buildinfo->go_version) +
+           ", \"path\": " + quote(go_buildinfo->path) +
+           ", \"main_module_path\": " + quote(go_buildinfo->main_module_path) +
+           ", \"main_module_version\": " + quote(go_buildinfo->main_module_version) +
+           ", \"main_module_sum\": " + quote(go_buildinfo->main_module_sum) + ", \"settings\": [";
+    for (std::size_t i = 0; i < go_buildinfo->settings.size(); ++i) {
+      const GoBuildSetting& setting = go_buildinfo->settings[i];
+      out +=
+          i == 0
+              ? "{\"key\": " + quote(setting.key) + ", \"value\": " + quote(setting.value) + "}"
+              : ", {\"key\": " + quote(setting.key) + ", \"value\": " + quote(setting.value) + "}";
+    }
+    out += "]},\n";
+  }
 
   out += "  \"segments\": [";
   for (std::size_t i = 0; i < image.segments.size(); ++i) {
@@ -1038,11 +1075,20 @@ int command_info(const std::vector<std::string_view>& arguments) {
   if (!load(options.path, loaded, options.load_options)) {
     return kExitFailure;
   }
+  GoBuildInfo go_buildinfo;
+  if (auto info = read_gobuildinfo_of_image(loaded.image, loaded.data); info) {
+    go_buildinfo = std::move(info.value());
+  } else {
+    // A named build-info section that does not parse is reported, never
+    // guessed at; the rest of the image still describes the file.
+    loaded.image.diagnostics.push_back(info.diagnostic());
+    loaded.image.partial = true;
+  }
   if (options.json) {
-    const std::string output = json_info(loaded.image, options.max_symbols);
+    const std::string output = json_info(loaded.image, options.max_symbols, &go_buildinfo);
     std::fwrite(output.data(), 1, output.size(), stdout);
   } else {
-    print_human_info(loaded.image, options.max_symbols);
+    print_human_info(loaded.image, options.max_symbols, &go_buildinfo);
   }
   return kExitOk;
 }

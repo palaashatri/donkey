@@ -18,14 +18,23 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `gopclntab.unknown_version`), as do a bad header and a table running past its section
   (`gopclntab.bad_header`/`.truncated`); malformed entries are skipped and counted, and any
   of these leaves the analysis Partial (`analysis.gopclntab_incomplete`) with the other seeds
-  standing. A PE image yields nothing (no named section; the file is never magic-scanned),
-  and build information is not parsed. Tested on hand-built synthetic tables of all four
+  standing. A PE image yields nothing (no named section; the file is never magic-scanned).
+  Build information is parsed from the named `.go.buildinfo` (ELF) and `__go_buildinfo`
+  (Mach-O) sections at offset 0, in both the Go 1.18+ inline form and the pre-1.18 pointer
+  form (pointers resolved only inside file-backed sections): Go version, main-package path,
+  main module path/version/sum and build settings (Go-quoted keys and values unquoted;
+  `dep`/`=>` dependency lines are not surfaced). An image without the section yields an
+  empty result with no diagnostic; a refused section (bad magic, unknown flags, truncated
+  or malformed module lines) carries a `gobuildinfo.*` code. `donkey-cli info` reports the
+  result as its `go_buildinfo` JSON field (null when absent; a refused section adds the
+  diagnostic and makes that output Partial). Tested on hand-built synthetic tables of all four
   layouts and on stripped Go 1.23.0 fixtures (linux/amd64, darwin/arm64) whose starts match
-  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`;
-  `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
+  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `GoBuildInfo.*`, `Analysis.Go*`,
+  `cli.functions_go_json`, `cli.info_go_buildinfo*`; `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
   pclntab name and loses its name (start kept), which alone makes those analyses Partial.
   Fuzzed (`fuzz_gopclntab`: the harness body ran 200,000 mutated inputs clean;
-  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`).
+  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`;
+  `fuzz_gobuildinfo` likewise, 200,000 mutated inputs clean, `tests/fuzz/corpus/gobuildinfo`).
 - Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 18 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
