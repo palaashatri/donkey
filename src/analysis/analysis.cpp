@@ -1555,10 +1555,12 @@ bool options_match_apart_from_annotations(const AnalysisOptions& left,
 }
 
 /// One function's slice of a CFG: its blocks, the edges its walk and blocks produced in the
-/// order the full build appends them, and its CFG function entry.
+/// order the full build appends them, the jump tables its walk recovered (in the order the
+/// build encounters them), and its CFG function entry.
 struct FunctionSlice {
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
+  std::vector<JumpTable> jump_tables;
   Function cfg_function;
 };
 
@@ -1597,14 +1599,13 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   if (!options_match_apart_from_annotations(previous_options, new_options)) {
     return fallback();
   }
-  if (!previous.cfg.jump_tables.empty()) {
-    return fallback();
-  }
-  for (const Function& function : previous.functions) {
-    if (function.from_gap) {
-      return fallback();
-    }
-  }
+  // Previous gap starts and jump tables are supported, with two recorded remainders checked
+  // below: a jump table whose proven bytes lie in decoded code (the full pass excludes such
+  // a table's bytes and re-decodes, which this slice does not model) still falls back, as
+  // does a re-walk that recovers one. Gap seeds need no guard of their own: below they are
+  // changed seeds (collected seeds never include them), so their dependents are re-walked
+  // for the pre-gap graph, and the gaps are then recomputed on it exactly as a full pass
+  // computes them.
   // Propagated no-return marks from the previous run: allowed only at the propagation
   // fixed point (a further round on the previous graph marks nothing new, so the 8-round
   // cap did not bind) and only outside the affected closure computed below, where their
@@ -1677,6 +1678,29 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   }
   if (cursor != previous.instructions.size()) {
     return fallback();
+  }
+  // A previous jump table whose proven bytes overlap a decoded piece cannot be carried: in a
+  // full pass those bytes are excluded as data and the piece is decoded again without them
+  // (an in-text table; the tiling check above already rejects the hole that exclusion
+  // leaves). A table in non-executable data, or one the old user data already excluded,
+  // overlaps no old piece and is carried per function below.
+  for (const JumpTable& table : previous.cfg.jump_tables) {
+    if (table.entry_size == 0 || table.targets.empty()) {
+      continue;
+    }
+    const std::uint64_t length =
+        static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
+    if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
+      return fallback();
+    }
+    const std::uint64_t end = table.table_address + length;
+    for (const Strip& strip : strips) {
+      for (const CodePiece& piece : strip.old_pieces) {
+        if (table.table_address < piece.address + piece.size && piece.address < end) {
+          return fallback();
+        }
+      }
+    }
   }
 
   // Decode again only the pieces an edit moved. A piece is decoded from its own address, so
@@ -1833,6 +1857,19 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     slices[owner->second].edges.push_back(edge);
   }
+  // Previous jump tables ride with the slice of the function whose walk recovered them (the
+  // owner of the indirect jump), in the order the previous build appended them. A jump two
+  // walks share cannot be attributed, exactly as for an edge from it above.
+  for (const JumpTable& table : previous.cfg.jump_tables) {
+    if (shared_instructions.contains(table.jump_address)) {
+      return fallback();
+    }
+    const auto owner = owner_of.find(table.jump_address);
+    if (owner == owner_of.end()) {
+      return fallback();
+    }
+    slices[owner->second].jump_tables.push_back(table);
+  }
 
   // Import bindings, as a full pass computes them from the new seed functions. A changed
   // binding set changes walks everywhere a bound import is called, so it falls back.
@@ -1911,6 +1948,57 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       affected.insert(seed);
     }
   }
+  // A previous gap start the edit turned into a collected seed is in neither set's
+  // difference, but its slice carries the gap record (from_gap and the synthetic name): a
+  // full pass's CFG function for it is built from the collected seed, so re-walk it.
+  for (const Function& function : previous.functions) {
+    if (function.from_gap && new_seed_addresses.contains(function.address)) {
+      affected.insert(function.address);
+    }
+  }
+  // An indirect jump (or table call) the previous walk left unresolved may resolve now:
+  // recovery validates every table entry against the instruction stream, so an instruction
+  // the edit adds at an entry address changes this walk even though no previous block or
+  // edge names that address (the unresolved jump's only edge goes to 0). Re-walk those
+  // owners whenever any instruction changed. A walk of fewer than three instructions
+  // cannot resolve either way (both resolvers need a compare, its branch and the transfer),
+  // which keeps one-instruction PLT stubs out of the set.
+  if (!changed_instructions.empty()) {
+    for (const auto& [seed, slice] : slices) {
+      std::size_t reached = 0;
+      for (const BasicBlock& block : slice.blocks) {
+        reached += block.instruction_count;
+      }
+      if (reached < 3) {
+        continue;
+      }
+      for (const BasicBlock& block : slice.blocks) {
+        for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+          const Instruction& instruction =
+              previous.instructions[static_cast<std::size_t>(block.first_instruction) + i];
+          const bool indirect_jump = instruction.classification == InstructionClass::Jump &&
+                                     !instruction.direct_target.has_value();
+          bool table_call = false;
+          if (instruction.classification == InstructionClass::Call &&
+              !instruction.direct_target.has_value() &&
+              instruction.structured_operands.size() == 1 &&
+              instruction.structured_operands[0].kind == OperandKind::Memory) {
+            const MemoryOperand& memory = instruction.structured_operands[0].memory;
+            table_call =
+                memory.segment.empty() && !memory.base.empty() && !memory.index.empty() &&
+                (memory.scale == 1 || memory.scale == 2 || memory.scale == 4 || memory.scale == 8);
+          }
+          if (indirect_jump || table_call) {
+            affected.insert(seed);
+            break;
+          }
+        }
+        if (affected.contains(seed)) {
+          break;
+        }
+      }
+    }
+  }
   if (new_options.no_return_analysis && !initial_targets.empty()) {
     std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> reverse_edges;
     const auto link = [&](std::uint64_t from_seed, std::uint64_t to_address) {
@@ -1947,9 +2035,13 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
 
   std::unordered_set<std::uint64_t> reanalysed;
   // Re-walking `traverse` seeds of `seed_records` and replacing their slices. Returns 0 on
-  // success, 1 to fall back, 2 when cancelled. A restricted build that recovers a jump table,
-  // reaches a resource limit, or puts an edge on an instruction two walks share cannot be
-  // merged as the full build would produce it, so it falls back.
+  // success, 1 to fall back, 2 when cancelled. A restricted build that reaches a resource
+  // limit, recovers a jump table whose proven bytes lie in the new decoded pieces (a full
+  // pass would exclude those bytes and decode again without them), or puts an edge or a
+  // jump table on an instruction two walks share cannot be merged as the full build would
+  // produce it, so it falls back. Other recovered jump tables replace the owner's carried
+  // ones: recovery is deterministic from the walk, the new instructions and the file bytes
+  // (the same file the previous run read), all of which the restricted build sees.
   const auto rebuild =
       [&](const std::vector<Function>& seed_records, const std::set<std::uint64_t>& targets,
           const std::unordered_set<std::uint64_t>& traverse, ControlFlowGraph& graph) -> int {
@@ -1960,7 +2052,7 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       return new_options.cancellation_token.is_cancelled() ? 2 : 1;
     }
     ControlFlowGraph& restricted = built.value();
-    if (!restricted.jump_tables.empty() || has_limit_diagnostic(restricted)) {
+    if (has_limit_diagnostic(restricted)) {
       return 1;
     }
     std::vector<std::uint64_t> traversed;
@@ -2008,6 +2100,31 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       }
       fresh[owner->second].edges.push_back(edge);
     }
+    for (const JumpTable& table : restricted.jump_tables) {
+      if (restricted_shared.contains(table.jump_address)) {
+        return 1;
+      }
+      const auto owner = restricted_owner.find(table.jump_address);
+      if (owner == restricted_owner.end()) {
+        return 1;
+      }
+      if (table.entry_size != 0 && !table.targets.empty()) {
+        const std::uint64_t length =
+            static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
+        if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
+          return 1;
+        }
+        const std::uint64_t end = table.table_address + length;
+        for (const Strip& strip : strips) {
+          for (const CodePiece& piece : strip.new_pieces) {
+            if (table.table_address < piece.address + piece.size && piece.address < end) {
+              return 1;
+            }
+          }
+        }
+      }
+      fresh[owner->second].jump_tables.push_back(table);
+    }
     for (auto& [seed, slice] : fresh) {
       slices[seed] = std::move(slice);
       reanalysed.insert(seed);
@@ -2034,6 +2151,11 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         graph.blocks.push_back(block);
       }
       graph.edges.insert(graph.edges.end(), found->second.edges.begin(), found->second.edges.end());
+      // A full build appends jump tables seed by seed in seed order, each function's in
+      // encounter order; per-slice tables concatenated in seed order reproduce that order
+      // whether a slice was carried or re-walked.
+      graph.jump_tables.insert(graph.jump_tables.end(), found->second.jump_tables.begin(),
+                               found->second.jump_tables.end());
     }
     cfg = std::move(graph);
     return cfg;
@@ -2060,7 +2182,11 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   std::unordered_set<std::uint64_t> final_traverse = traverse;
 
   // Gap starts, computed from the pre-gap graph exactly as a full pass computes them. The
-  // previous result had none (guard above), so this graph is the one the full pass scans.
+  // pre-gap graph is the assembled merged slices: a previous gap seed is a changed seed, so
+  // every owner whose previous blocks or edges touch one was re-walked above with no gap
+  // boundaries, which is the walk the full pass's first graph makes of it. Previous gaps
+  // that survive this scan are re-walked below as final seeds; those that do not are simply
+  // absent from the final records.
   std::vector<std::uint64_t> gaps;
   if (new_options.gap_function_starts && image.format != BinaryFormat::MachO &&
       (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {

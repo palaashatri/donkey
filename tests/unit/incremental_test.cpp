@@ -4,8 +4,10 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -83,6 +85,104 @@ donkey::AnalysisResult clean_previous(const donkey::BinaryImage& image,
     }
   }
   return previous;
+}
+
+/// A previous result that may carry gap starts: clean apart from them.
+donkey::AnalysisResult gap_previous(const donkey::BinaryImage& image,
+                                    const std::vector<std::byte>& data,
+                                    const donkey::AnalysisOptions& options) {
+  donkey::AnalysisResult previous = analyze_or_die(image, data, options);
+  if (previous.partial || !previous.diagnostics.empty() || !previous.cfg.diagnostics.empty()) {
+    ADD_FAILURE() << "the fixture previous result must be clean apart from gap starts";
+  }
+  return previous;
+}
+
+/// The gap fixture: 0x1000 push rbp; pop rbp; ret (the entry seed), then padding,
+/// 0x1010 push rbp; jmp 0x1030 (a gap start: after the entry's ret, opening like a
+/// function, ending in a jump, and targeted by nothing), and 0x1030 push rbx; pop rbx;
+/// ret, which only the gap function's jump reaches.
+std::vector<std::byte> gap_layout() {
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});
+  put(data, 0x10, {0x55, 0xeb, 0x1d});
+  put(data, 0x30, {0x53, 0x5b, 0xc3});
+  return data;
+}
+
+bool has_gap_at(const donkey::AnalysisResult& result, std::uint64_t address) {
+  return std::any_of(result.functions.begin(), result.functions.end(),
+                     [&](const donkey::Function& function) {
+                       return function.from_gap && function.address == address;
+                     });
+}
+
+bool has_function_at(const donkey::AnalysisResult& result, std::uint64_t address) {
+  return std::any_of(result.functions.begin(), result.functions.end(),
+                     [&](const donkey::Function& function) { return function.address == address; });
+}
+
+/// An x86-64 two-case switch at 0x1000 whose 8-byte-entry table is in `.rodata` at
+/// 0x2000 (so the full pass decodes `.text` in one piece and the table leaves no hole).
+/// Cases at 0x1013 and 0x1019, default at 0x1020, then two filler functions at 0x1040
+/// and 0x1050 that nothing calls.
+struct RodataDispatch {
+  donkey::BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+/// An ELF image with `.text` at 0x1000 (`text_size` bytes from the file start) and a
+/// 16-byte `.rodata` at 0x2000 (file offset 0x1000) for jump-table entries.
+donkey::BinaryImage rodata_table_image(std::size_t text_size, std::size_t rodata_size = 0x10) {
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.entry_point = 0x1000;
+  image.file_size = 0x1000 + rodata_size;
+  donkey::Section text;
+  text.name = ".text";
+  text.address = 0x1000;
+  text.file_offset = 0;
+  text.file_size = text_size;
+  text.virtual_size = text_size;
+  text.executable = true;
+  text.readable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  donkey::Section rodata;
+  rodata.name = ".rodata";
+  rodata.address = 0x2000;
+  rodata.file_offset = 0x1000;
+  rodata.file_size = rodata_size;
+  rodata.virtual_size = rodata_size;
+  rodata.readable = true;
+  rodata.has_file_data = true;
+  image.sections.push_back(rodata);
+  return image;
+}
+
+RodataDispatch rodata_dispatch() {
+  RodataDispatch out;
+  out.data.assign(0x1010, std::byte{0x90});
+  put(out.data, 0x00, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  put(out.data, 0x03, {0x77, 0x1b});                                // ja 0x1020
+  put(out.data, 0x05, {0x90});                                      // nop
+  put(out.data, 0x06, {0x48, 0x8d, 0x15, 0xf3, 0x0f, 0x00, 0x00});  // lea rdx, [rip+0xff3]
+  put(out.data, 0x0d, {0xff, 0x24, 0xfa});                          // jmp [rdx+rdi*8]
+  put(out.data, 0x13, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1013: mov eax, 1; ret
+  put(out.data, 0x19, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // 0x1019: mov eax, 2; ret
+  put(out.data, 0x20, {0x31, 0xc0, 0xc3});                          // 0x1020: xor eax, eax; ret
+  put(out.data, 0x40, {0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3});        // 0x1040 filler
+  put(out.data, 0x50, {0xb8, 0x06, 0x00, 0x00, 0x00, 0xc3});        // 0x1050 filler
+  for (std::size_t i = 0; i < 2; ++i) {
+    const std::uint64_t entry = i == 0 ? 0x1013 : 0x1019;
+    for (std::size_t b = 0; b < 8; ++b) {
+      out.data[0x1000 + i * 8 + b] = static_cast<std::byte>((entry >> (8 * b)) & 0xffU);
+    }
+  }
+  out.image = rodata_table_image(0x60);
+  return out;
 }
 
 void expect_operand_equal(const donkey::Operand& left, const donkey::Operand& right) {
@@ -418,19 +518,280 @@ TEST(Incremental, PartialPreviousFallsBack) {
   EXPECT_FALSE(incremental.has_value());
 }
 
-TEST(Incremental, PreviousWithGapStartsFallsBack) {
-  std::vector<std::byte> data(0x60, std::byte{0x90});
-  put(data, 0x00, {0x55, 0x5d, 0xc3});
-  put(data, 0x10, {0x55, 0xeb, 0x1d});
-  put(data, 0x30, {0x53, 0x5b, 0xc3});
+TEST(Incremental, PreviousGapNoEditMatchesFull) {
+  auto data = gap_layout();
   const auto image = text_image(data);
   const donkey::AnalysisOptions previous_options;
-  const auto previous = analyze_or_die(image, data, previous_options);
-  ASSERT_TRUE(std::any_of(previous.functions.begin(), previous.functions.end(),
-                          [](const donkey::Function& function) { return function.from_gap; }));
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010)) << "the fixture previous result must carry the gap";
+
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, previous_options, &captured);
+  // Only the gap function is re-walked (as a final seed); the entry slice is carried.
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+}
+
+TEST(Incremental, PreviousGapInvalidatedByDataRangeMatchesFull) {
+  // Declaring the gap function's bytes data removes the gap function itself, so the full
+  // result has no gap start and the incremental one must drop it too.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1010, 0, 3});
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_FALSE(std::any_of(full.functions.begin(), full.functions.end(),
+                           [](const donkey::Function& function) { return function.from_gap; }))
+      << "the fixture edit must remove every gap start in a full analysis";
+  ASSERT_FALSE(has_function_at(full, 0x1010));
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, PreviousGapCoveredByNewStartMatchesFull) {
+  // A start at 0x1003 (the padding after the entry's ret) walks through the old gap
+  // address in the full pass's first graph, so the gap is covered and disappears; the
+  // incremental pre-gap graph must cover it the same way.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.user_function_starts.push_back(0x1003);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1003));
+  ASSERT_FALSE(has_function_at(full, 0x1010)) << "0x1010 must not be a seed in a full analysis";
+  ASSERT_FALSE(std::any_of(full.functions.begin(), full.functions.end(),
+                           [](const donkey::Function& function) { return function.from_gap; }));
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, PreviousGapTurnedUserStartMatchesFull) {
+  // Defining the old gap address as a code start makes it a collected seed: its record
+  // provenance (from_gap) changes, so its slice must be re-walked for the CFG entry to
+  // match the full pass field for field.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts.push_back(0x1010);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1010));
+  for (const donkey::Function& function : full.functions) {
+    if (function.address == 0x1010) {
+      EXPECT_FALSE(function.from_gap);
+    }
+  }
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+}
+
+TEST(Incremental, PreviousGapTargetBecomesStartMatchesFull) {
+  // In the previous result the gap function's jump reaches 0x1030, so its slice includes
+  // that code. Defining a start at 0x1030 makes the jump a tail call out of the gap
+  // function in the full pass; the gap slice must be refreshed, not carried.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
 
   donkey::AnalysisOptions options;
   options.user_code_starts.push_back(0x1030);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_gap_at(full, 0x1010));
+  ASSERT_TRUE(has_function_at(full, 0x1030));
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 2u);
+}
+
+TEST(Incremental, JumpTableUnrelatedEditMatchesFull) {
+  // The dispatch slice and its `.rodata` jump table are untouched by removing the second
+  // filler's start, so the table record is carried with the slice.
+  const RodataDispatch fixture = rodata_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts = {0x1040, 0x1050};
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+  ASSERT_EQ(previous.cfg.jump_tables.front().targets, (std::vector<std::uint64_t>{0x1013, 0x1019}));
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts = {0x1040};
+  options.removed_function_starts = {0x1050};
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 0u);
+}
+
+TEST(Incremental, JumpTableTargetMadeDataMatchesFull) {
+  // Declaring the second case's bytes data removes its instruction, so the table is
+  // unproven in a full pass (one entry lands on no instruction) and the dispatch falls
+  // back to an unresolved indirect jump. The re-walked dispatch slice must drop the
+  // carried table record.
+  const RodataDispatch fixture = rodata_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts = {0x1040, 0x1050};
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+
+  donkey::AnalysisOptions options = previous_options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1019, 0, 6});
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_TRUE(full.cfg.jump_tables.empty())
+      << "the fixture edit must make the table unproven in a full analysis";
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, JumpTableRecoveredByUndoMatchesFull) {
+  // The reverse: the previous result has no table (the second case is data), undoing the
+  // data range recovers it, and the re-walked dispatch slice must capture the new record.
+  const RodataDispatch fixture = rodata_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts = {0x1040, 0x1050};
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1019, 0, 6});
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_TRUE(previous.cfg.jump_tables.empty());
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts = {0x1040, 0x1050};
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, JumpTableCaseBecomesStartMatchesFull) {
+  // Defining a start at a case target makes the target a seed of its own while the
+  // dispatch walk still reaches it through the table (shared instructions between the
+  // two slices); the table record must survive the dispatch re-walk.
+  const RodataDispatch fixture = rodata_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts = {0x1040, 0x1050};
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+
+  donkey::AnalysisOptions options = previous_options;
+  options.user_code_starts.push_back(0x1019);
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1019));
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, IndirectCallTableRecoveredByUndoMatchesFull) {
+  // A call through a bounded table (no JumpTable record): with the second target's bytes
+  // data, the previous call resolves only the proven entries. Undoing the data range adds
+  // an instruction no previous block or edge names, so the caller must still be re-walked.
+  std::vector<std::byte> data(0x1020, std::byte{0x90});
+  put(data, 0x00, {0x83, 0xff, 0x03});                          // cmp edi, 3
+  put(data, 0x03, {0x77, 0x3b});                                // ja 0x1040
+  put(data, 0x05, {0x48, 0x8d, 0x05, 0xf4, 0x0f, 0x00, 0x00});  // lea rax, [rip+0xff4]
+  put(data, 0x0c, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  put(data, 0x0f, {0xc3});                                      // ret
+  put(data, 0x20, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1020
+  put(data, 0x30, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // 0x1030
+  put(data, 0x40, {0x31, 0xc0, 0xc3});                          // 0x1040
+  const std::uint64_t entries[] = {0x1020, 0x1030, 0x1040, 0x1040};
+  for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t b = 0; b < 8; ++b) {
+      data[0x1000 + i * 8 + b] = static_cast<std::byte>((entries[i] >> (8 * b)) & 0xffU);
+    }
+  }
+  const donkey::BinaryImage image = rodata_table_image(0x60, 0x20);
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1030, 0, 6});
+  const auto previous = clean_previous(image, data, previous_options);
+
+  const donkey::AnalysisResult full = analyze_or_die(image, data, {});
+  std::vector<std::uint64_t> full_targets;
+  for (const donkey::CfgEdge& edge : full.cfg.edges) {
+    if (edge.from == 0x100c && edge.kind == donkey::CfgEdgeKind::Call) {
+      full_targets.push_back(edge.to);
+    }
+  }
+  ASSERT_EQ(full_targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}))
+      << "the fixture must resolve every indirect-call entry in a full analysis";
+  expect_matches_full(image, data, previous, previous_options, {});
+}
+
+TEST(Incremental, GapDispatchWithJumpTableMatchesFull) {
+  // The dispatch itself is a gap start (past the entry's ret, opening with push, targeted
+  // by nothing): its slice carries both the gap provenance and the jump table, and an
+  // unrelated edit must reproduce both after the gap re-walk.
+  std::vector<std::byte> data(0x1010, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});                          // entry: push rbp; pop rbp; ret
+  put(data, 0x10, {0x55});                                      // 0x1010: push rbp
+  put(data, 0x11, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  put(data, 0x14, {0x77, 0x1a});                                // ja 0x1030
+  put(data, 0x16, {0x48, 0x8d, 0x15, 0xe3, 0x0f, 0x00, 0x00});  // lea rdx, [rip+0xfe3]
+  put(data, 0x1d, {0xff, 0x24, 0xfa});                          // jmp [rdx+rdi*8]
+  put(data, 0x20, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1020 case 0
+  put(data, 0x26, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // 0x1026 case 1
+  put(data, 0x30, {0x31, 0xc0, 0xc3});                          // 0x1030 default
+  put(data, 0x40, {0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3});        // 0x1040 filler
+  const std::uint64_t entries[] = {0x1020, 0x1026};
+  for (std::size_t i = 0; i < 2; ++i) {
+    for (std::size_t b = 0; b < 8; ++b) {
+      data[0x1000 + i * 8 + b] = static_cast<std::byte>((entries[i] >> (8 * b)) & 0xffU);
+    }
+  }
+  const donkey::BinaryImage image = rodata_table_image(0x60);
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts = {0x1040};
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+  ASSERT_EQ(previous.cfg.jump_tables.front().targets, (std::vector<std::uint64_t>{0x1020, 0x1026}));
+
+  donkey::AnalysisOptions options;
+  options.removed_function_starts = {0x1040};
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_gap_at(full, 0x1010));
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, PreviousJumpTableInTextFallsBack) {
+  // The recorded remainder: a table whose bytes sit in `.text` after its function. A full
+  // pass excludes those bytes and re-decodes, leaving a hole in the instruction stream
+  // that the incremental tiling cannot carry, so it falls back.
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put(data, 0x00, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  put(data, 0x03, {0x77, 0x6b});                                // ja 0x1070
+  put(data, 0x05, {0x48, 0x8d, 0x15, 0x74, 0x00, 0x00, 0x00});  // lea rdx, [rip+0x74]
+  put(data, 0x0c, {0xff, 0x24, 0xfa});                          // jmp [rdx+rdi*8]
+  put(data, 0x55, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1055: mov eax, 1; ret
+  put(data, 0x70, {0x31, 0xc0, 0xc3});                          // 0x1070: xor eax, eax; ret
+  for (std::size_t i = 0; i < 2; ++i) {
+    const std::uint64_t entry = i == 0 ? 0x1055 : 0x10b0;
+    for (std::size_t b = 0; b < 8; ++b) {
+      data[0x80 + i * 8 + b] = static_cast<std::byte>((entry >> (8 * b)) & 0xffU);
+    }
+  }
+  put(data, 0x90, {0x55, 0x48, 0x89, 0xe5, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3});
+  put(data, 0xb0, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x10b0: mov eax, 2; ret
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+  ASSERT_EQ(previous.cfg.jump_tables.front().table_address, 0x1080u);
+  for (const donkey::Instruction& instruction : previous.instructions) {
+    ASSERT_TRUE(instruction.address >= 0x1090 || instruction.address + instruction.length <= 0x1080)
+        << "the fixture table bytes must be excluded in the previous result";
+  }
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts.push_back(0x1090);
   auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
   EXPECT_FALSE(incremental.has_value());
 }

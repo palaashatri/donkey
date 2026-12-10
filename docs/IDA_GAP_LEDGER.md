@@ -2041,25 +2041,48 @@ platform; do not write new, weaker ones.
     `libxul` (MPL-2.0; do not commit it, download it).
 - **G16-T2 Incremental re-analysis.** After an edit, re-analyse only the
   affected functions. Measure on the benchmark.
-  - **Status:** PARTIAL (first bounded slice). `analyze_incremental` reuses the previous
-    result, decodes again only the pieces an edit moved, re-walks the affected functions
-    (owners of changed instructions or seeds, no-return ancestors, gap-start dependents)
-    and merges the rest, returning the full result field for field (`Incremental.*` on
-    synthetic and tiny-ELF fixtures: define/remove starts, interior starts, data ranges
-    and their undo). The desktop `Session` re-analysis path calls it with fallback to the
-    full analysis on any doubt: a previous result Partial other than the exception-data
-    diagnostics (recomputed on the merged graph), gap starts or jump tables in the previous
-    result, propagated no-return marks the edit touches or a capped previous propagation,
-    non-tiling instructions, other option changes, undecodable changed pieces, changed
-    import bindings, or a resource limit the new run would reach. Measured on the generated
-    20,000-function program (Release, median of 5, machine in `docs/BENCHMARKS.md`):
-    removing a function start re-walks 0 of 20,084 functions in 262.1 ms against 378.5 ms
-    full; defining a start inside a function re-walks 2 in 256.4 ms against 373.5 ms; a
-    data-range edit re-decodes the touched section (221,309 instructions) and saves
-    nothing (380.5 ms against 372.7 ms). Not done: the RPC server (its writes do not change
-    analysis options today), previous results with gap starts or jump tables, data edits
-    that avoid re-decoding the touched section's pieces, and trimming the fixed linear
-    work (seed collection, xref/call-graph rebuilds) that bounds the saving.
+  - **Status:** PARTIAL (second bounded slice, stacked on the first). `analyze_incremental`
+    reuses the previous result, decodes again only the pieces an edit moved, re-walks the
+    affected functions (owners of changed instructions or seeds, no-return ancestors,
+    gap-start dependents) and merges the rest, returning the full result field for field
+    (`Incremental.*`, 24 tests on synthetic and tiny-ELF fixtures: define/remove starts,
+    interior starts, data ranges and their undo, previous gap starts — no edit, invalidated
+    by a data range, covered by a new start, turned into a user start, target made a start —
+    and previous jump tables — unrelated edit, target made data, recovered by undoing data,
+    case made a start, indirect-call table recovered by undo, a gap dispatch carrying a
+    table, and the in-text fallback below). Previous gap starts are supported: old gap seeds
+    are changed seeds for the pre-gap re-walk, the gaps are recomputed on the merged pre-gap
+    graph exactly as a full pass computes them, a previous gap the edit turns into a collected
+    seed is re-walked so its CFG record takes the new provenance, and every surviving gap is
+    re-walked as a final seed (its previous slice is not carried). Previous jump tables whose
+    proven bytes lie outside decoded code (in `.rdata`, or already excluded by user data) are
+    supported: each table rides with its owning function's slice, carried when the slice is
+    carried and recaptured when it is re-walked (recovery is deterministic from the walk, the
+    new instructions and the same file bytes), and the merged graph lists them in seed order.
+    One affected-set rule was added with them: when any instruction changed, owners of a
+    previously unresolved indirect jump or table call are re-walked, because recovery
+    validates table entries against the instruction stream and an added instruction at an
+    entry address (named by no previous block or edge) can resolve it. The desktop `Session`
+    re-analysis path calls it with fallback to the full analysis on any doubt: a previous
+    result Partial other than the exception-data diagnostics (recomputed on the merged graph),
+    a jump table whose proven bytes lie in decoded code — in the previous result, or recovered
+    by a re-walk, where a full pass would exclude those bytes and decode again without them
+    (an in-text table, pinned by `PreviousJumpTableInTextFallsBack`) — propagated no-return
+    marks the edit touches or a capped previous propagation, non-tiling instructions, other
+    option changes, undecodable changed pieces, changed import bindings, or a resource limit
+    the new run would reach. Measured on the generated 20,000-function program (Release,
+    median of 5, machine in `docs/BENCHMARKS.md`): removing a function start re-walks 0 of
+    20,084 functions in 262.1 ms against 378.5 ms full; defining a start inside a function
+    re-walks 2 in 256.4 ms against 373.5 ms; a data-range edit re-decodes the touched section
+    (221,309 instructions) and saves nothing (380.5 ms against 372.7 ms). Measured on a second
+    generated program whose previous result carries 1,498 gap starts and 1,500 jump tables
+    (546,840 instructions, same machine and method): no edit re-walks the 1,498 gap functions
+    in 1,407.2 ms against 4,259.5 ms full; a data edit over a jump-table target re-decodes the
+    section and re-walks 1,505 functions in 1,711.8 ms against 4,225.1 ms. Not done: the RPC
+    server (its writes do not change analysis options today), in-text jump tables, carrying a
+    surviving gap function's previous slice instead of re-walking it, data edits that avoid
+    re-decoding the touched section's pieces, and trimming the fixed linear work (seed
+    collection, xref/call-graph rebuilds) that bounds the saving.
 
 ### G17 UI breadth (P3)
 
