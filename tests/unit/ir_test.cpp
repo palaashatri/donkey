@@ -4893,6 +4893,145 @@ TEST(Ir, PackedMovlpsMovhpsKeepTheOtherLane) {
   EXPECT_EQ(run_packed(hl_code, a, b), joined(b_last8, a_last8)) << "movhlps";
 }
 
+// G08-T2 (continued): the SSE2 unpack interleaves on a memory source. Each
+// result lane alternates a destination lane and a source lane, low forms from
+// bytes/words/dwords 0.. and high forms from the second half. The expected
+// bytes come from running the same intrinsics natively (SSE2 _mm_unpacklo/hi
+// epi8/epi16/epi32): with a = 0x10..0x1f and b = 0x20..0x2f every byte names
+// its origin, so a low/high or lane-order mistake shows in the bytes. These
+// are permutations of existing lanes, exact in the IR's integer ops, so the
+// functions are Complete.
+TEST(Ir, PackedUnpackInterleavesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x60,
+       {0x10, 0x20, 0x11, 0x21, 0x12, 0x22, 0x13, 0x23, 0x14, 0x24, 0x15, 0x25, 0x16, 0x26, 0x17,
+        0x27},
+       "punpcklbw"},
+      {0x68,
+       {0x18, 0x28, 0x19, 0x29, 0x1a, 0x2a, 0x1b, 0x2b, 0x1c, 0x2c, 0x1d, 0x2d, 0x1e, 0x2e, 0x1f,
+        0x2f},
+       "punpckhbw"},
+      {0x61,
+       {0x10, 0x11, 0x20, 0x21, 0x12, 0x13, 0x22, 0x23, 0x14, 0x15, 0x24, 0x25, 0x16, 0x17, 0x26,
+        0x27},
+       "punpcklwd"},
+      {0x69,
+       {0x18, 0x19, 0x28, 0x29, 0x1a, 0x1b, 0x2a, 0x2b, 0x1c, 0x1d, 0x2c, 0x2d, 0x1e, 0x1f, 0x2e,
+        0x2f},
+       "punpckhwd"},
+      {0x62,
+       {0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23, 0x14, 0x15, 0x16, 0x17, 0x24, 0x25, 0x26,
+        0x27},
+       "punpckldq"},
+      {0x6a,
+       {0x18, 0x19, 0x1a, 0x1b, 0x28, 0x29, 0x2a, 0x2b, 0x1c, 0x1d, 0x1e, 0x1f, 0x2c, 0x2d, 0x2e,
+        0x2f},
+       "punpckhdq"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name;
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name;
+  }
+
+  // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; punpckhbw xmm0, xmm1;
+  // movdqu [rdx], xmm0; ret: the register-source form interleaves the same way.
+  const std::vector<std::byte> register_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x68}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+      std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(register_code)));
+  EXPECT_EQ(run_packed(register_code, a, b), cases[1].expected) << "punpckhbw xmm0, xmm1";
+
+  // movdqu xmm0, [rdi]; punpcklbw xmm0, xmm0; movdqu [rdx], xmm0; ret: the
+  // destination is also the source, so every input lane must be read before
+  // any result lane overwrites it (an in-order in-place pass would repeat
+  // byte 0 instead of interleaving the original bytes).
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x60}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x10, 0x10, 0x11, 0x11, 0x12, 0x12, 0x13, 0x13,
+                                                0x14, 0x14, 0x15, 0x15, 0x16, 0x16, 0x17, 0x17};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(self_code)));
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "punpcklbw xmm0, xmm0";
+
+  // punpcklqdq xmm0, xmm1; ret is SSE4.1, not this slice: it stays Unsupported.
+  const donkey::IrFunction beyond = lift_x86_64_code(
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x6c}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(beyond.partial);
+  EXPECT_TRUE(has_unsupported_statement(beyond));
+}
+
+// G08-T2 (continued): pshufd selects each result dword by two immediate bits
+// (result dword j takes source dword (imm >> 2j) & 3), from a register or a
+// 128-bit memory source. The expected bytes come from running the same
+// instruction natively (_mm_shuffle_epi32): imm 0x1b reverses the dwords and
+// imm 0x39 rotates them, on the same origin-naming inputs as above.
+TEST(Ir, PackedShuffleDwordsMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const std::vector<std::uint8_t> reversed_b{0x2c, 0x2d, 0x2e, 0x2f, 0x28, 0x29, 0x2a, 0x2b,
+                                             0x24, 0x25, 0x26, 0x27, 0x20, 0x21, 0x22, 0x23};
+
+  // movdqu xmm0, [rdi]; pshufd xmm0, [rsi], 0x1b; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> memory_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x70}, std::byte{0x06}, std::byte{0x1b}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction memory_function = lift_x86_64_code(memory_code);
+  EXPECT_FALSE(has_unsupported_statement(memory_function));
+  EXPECT_FALSE(memory_function.partial);
+  EXPECT_EQ(run_packed(memory_code, a, b), reversed_b) << "pshufd xmm0, [rsi], 0x1b";
+
+  // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; pshufd xmm0, xmm1, 0x1b;
+  // movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> register_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x70}, std::byte{0xc1}, std::byte{0x1b}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(register_code)));
+  EXPECT_EQ(run_packed(register_code, a, b), reversed_b) << "pshufd xmm0, xmm1, 0x1b";
+
+  // movdqu xmm0, [rdi]; pshufd xmm0, xmm0, 0x39; movdqu [rdx], xmm0; ret: the
+  // destination is the source, so all four dwords are read before any result
+  // dword overwrites one (imm 0x39 selects dwords 1, 2, 3, 0).
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0}, std::byte{0x39}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+                                                0x1c, 0x1d, 0x1e, 0x1f, 0x10, 0x11, 0x12, 0x13};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(self_code)));
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "pshufd xmm0, xmm0, 0x39";
+
+  // pshufw mm0, mm1, 0; ret is the MMX word shuffle, not the XMM dword one:
+  // it stays Unsupported.
+  const donkey::IrFunction mmx = lift_x86_64_code(
+      {std::byte{0x0f}, std::byte{0x70}, std::byte{0xc1}, std::byte{0x00}, std::byte{0xc3}});
+  EXPECT_TRUE(mmx.partial);
+  EXPECT_TRUE(has_unsupported_statement(mmx));
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());

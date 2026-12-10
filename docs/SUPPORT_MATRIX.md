@@ -624,13 +624,25 @@ compare, because GCC's table code overwrites `x0`.
   checked by hand-encoded unit tests (`Ir.PackedMovqLaneMovesMatchNativeBytes`,
   `Ir.PackedMovdLaneMovesMatchNativeBytes`, `Ir.PackedMovlpsMovhpsKeepTheOtherLane`);
   the MSVC corpus run in CI is the final proof for those functions (the MinGW host
-  cannot reproduce that codegen). Measured on the
+  cannot reproduce that codegen). The `pshufd` dword shuffle and the
+  `punpckl/h{bw,wd,dq}` unpack interleaves (`punpcklbw`/`punpckhbw`,
+  `punpcklwd`/`punpckhwd`, `punpckldq`/`punpckhdq`) also lift lane-wise on
+  x86-64 (G08-T2 continued) and are Complete: every result lane is one input
+  lane, snapshotted into temporaries before any destination lane is written,
+  so a destination that is also the source interleaves the original lanes
+  (`Ir.PackedUnpackInterleavesMatchNativeBytes`,
+  `Ir.PackedShuffleDwordsMatchNativeBytes`, and seven more `simd_*` functions
+  in `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`, 26 packed
+  corpus functions in all; the MMX `pshufw` and SSE4.1 `punpcklqdq` forms stay
+  Unsupported). Measured on the
   Windows x86-64 GCC host, the -O3 integer corpus build contains no packed FP arithmetic,
   42 packed moves (29 of them `movdqa`), 36 packed integer arithmetic instructions and
   28 shuffle/unpack/compare instructions; G08-T2 lifts 35 of the moves and 32 of the
-  integer arithmetic instructions (`paddd`/`psubd`), so the vectorised loops there stay
-  Partial on `pmuludq`, shuffles, unpacks and horizontal operations
-  (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
+  integer arithmetic instructions (`paddd`/`psubd`), and this slice lifts all
+  12 `pshufd` and 14 `punpck*` instructions, so the vectorised loops there stay
+  Partial on `pmuludq`, compares-to-mask and horizontal operations
+  (the rest of G08-T2 and T5), not on FP, on wrap-around integer arithmetic or
+  on shuffles/unpacks.
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
   `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated

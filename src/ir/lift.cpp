@@ -719,19 +719,21 @@ std::string high_lane(const std::string& xmm) {
 
 /// Scalar single and double SSE instructions that the lifter models, the packed
 /// logical operations that combine both lanes of two registers, and the packed
-/// single/double arithmetic and moves of G08-T1 and the packed integer moves and
-/// wrap-around add/subtract of G08-T2, which are lowered lane by lane.
+/// single/double arithmetic and moves of G08-T1 and the packed integer moves,
+/// wrap-around add/subtract and shuffle/unpack interleaves of G08-T2, which are
+/// lowered lane by lane.
 bool is_scalar_sse(const std::string& mnemonic) {
   static const char* const kNames[] = {
-      "addss",    "addsd",    "subss",     "subsd",     "mulss",    "mulsd",    "divss",
-      "divsd",    "sqrtss",   "sqrtsd",    "movss",     "movsd",    "movaps",   "movapd",
-      "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "ucomiss",
-      "ucomisd",  "comiss",   "comisd",    "xorps",     "xorpd",    "pxor",     "andps",
-      "andpd",    "andnps",   "andnpd",    "orps",      "orpd",     "cmpltsd",  "addps",
-      "addpd",    "subps",    "subpd",     "mulps",     "mulpd",    "divps",    "divpd",
-      "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
-      "paddq",    "psubb",    "psubw",     "psubd",     "psubq",    "movq",     "movd",
-      "movlps",   "movhps",   "movlpd",    "movhpd",    "movlhps",  "movhlps",
+      "addss",     "addsd",     "subss",     "subsd",     "mulss",     "mulsd",     "divss",
+      "divsd",     "sqrtss",    "sqrtsd",    "movss",     "movsd",     "movaps",    "movapd",
+      "cvtsi2ss",  "cvtsi2sd",  "cvttss2si", "cvttsd2si", "cvtss2sd",  "cvtsd2ss",  "ucomiss",
+      "ucomisd",   "comiss",    "comisd",    "xorps",     "xorpd",     "pxor",      "andps",
+      "andpd",     "andnps",    "andnpd",    "orps",      "orpd",      "cmpltsd",   "addps",
+      "addpd",     "subps",     "subpd",     "mulps",     "mulpd",     "divps",     "divpd",
+      "movups",    "movupd",    "movdqa",    "movdqu",    "paddb",     "paddw",     "paddd",
+      "paddq",     "psubb",     "psubw",     "psubd",     "psubq",     "movq",      "movd",
+      "movlps",    "movhps",    "movlpd",    "movhpd",    "movlhps",   "movhlps",   "pshufd",
+      "punpcklbw", "punpckhbw", "punpcklwd", "punpckhwd", "punpckldq", "punpckhdq",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
 }
@@ -2340,9 +2342,10 @@ struct Lifter {
 
   /// One integer lane of `lane_width` bytes (1, 2 or 4) from an 8-byte value, at
   /// lane index `lane` within the half (G08-T2): the lane's bits in a temporary
-  /// read at the lane width. Lane 0 is masked, the others are shifted down.
-  IrOperand integer_lane(IrBlock& block, const Instruction& instruction, const IrOperand& source,
-                         std::uint8_t lane_width, unsigned lane) {
+  /// read at the lane width, returned by that temporary's id. Lane 0 is masked,
+  /// the others are shifted down.
+  std::uint32_t integer_lane_id(IrBlock& block, const Instruction& instruction,
+                                const IrOperand& source, std::uint8_t lane_width, unsigned lane) {
     const std::uint32_t id = temporary_id();
     const unsigned offset = lane * static_cast<unsigned>(lane_width) * 8U;
     if (offset == 0) {
@@ -2353,7 +2356,13 @@ struct Lifter {
       push(block, statement_of(IrOp::Shr, temp_operand(id, 8), source,
                                IrOperand::constant_value(offset, 8), 8, instruction));
     }
-    return temp_operand(id, lane_width);
+    return id;
+  }
+
+  /// The same lane as an operand, for a lane an operation reads and consumes.
+  IrOperand integer_lane(IrBlock& block, const Instruction& instruction, const IrOperand& source,
+                         std::uint8_t lane_width, unsigned lane) {
+    return temp_operand(integer_lane_id(block, instruction, source, lane_width, lane), lane_width);
   }
 
   /// Writes the temporary `value` (of `lane_width` bytes) into lane `lane` of the
@@ -2441,7 +2450,8 @@ struct Lifter {
   bool lift_scalar_sse(IrBlock& block, const Instruction& instruction) {
     const std::string& m = instruction.mnemonic;
     const std::vector<Operand>& ops = instruction.structured_operands;
-    if (ops.size() != 2) {
+    // pshufd is the one modelled form with a third (immediate) operand.
+    if (ops.size() != 2 && !(m == "pshufd" && ops.size() == 3)) {
       return false;
     }
     const bool single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ss") == 0;
@@ -2541,8 +2551,8 @@ struct Lifter {
     // in lane order, with a memory source read by packed_halves before any
     // destination lane is written and a register source that is the
     // destination itself read lane by lane before that lane is overwritten.
-    // Saturating forms (paddsb and friends), pmuludq/pmullw and shuffles are
-    // not this lowering: they stay Unsupported.
+    // Saturating forms (paddsb and friends) and pmuludq/pmullw are not this
+    // lowering: they stay Unsupported. The shuffles lower below.
     static const char* const kPackedIntBinary[] = {"paddb", "paddw", "paddd", "paddq",
                                                    "psubb", "psubw", "psubd", "psubq"};
     if (std::find(std::begin(kPackedIntBinary), std::end(kPackedIntBinary), m) !=
@@ -2578,6 +2588,78 @@ struct Lifter {
                                    instruction));
           insert_integer_lane(block, instruction, destination, result, lane_width, lane);
         }
+      }
+      return true;
+    }
+
+    // Packed shuffle and unpack interleaves (G08-T2 continued): pshufd, which
+    // selects each result dword by two immediate bits, and punpcklbw/punpckhbw,
+    // punpcklwd/punpckhwd and punpckldq/punpckhdq, which alternate a
+    // destination lane with a source lane (the low forms from the first half
+    // of each operand, the high forms from the second). Every result lane is
+    // one input lane taken whole, so extracting it with integer_lane_id and
+    // inserting it with insert_integer_lane is exact, with no rounding
+    // assumption and no cross-lane arithmetic. The destination is also an
+    // input of punpck, and either form may name the destination register as
+    // its source, so both operands' lanes are snapshotted into temporaries
+    // before any destination lane is written; a memory source is read by
+    // packed_halves first, as above. pshufw (the MMX word shuffle) and
+    // punpcklqdq (SSE4.1) are not these forms and stay Unsupported.
+    static const char* const kPackedUnpack[] = {"punpcklbw", "punpckhbw", "punpcklwd",
+                                                "punpckhwd", "punpckldq", "punpckhdq"};
+    const bool shuffle = m == "pshufd";
+    if (shuffle || std::find(std::begin(kPackedUnpack), std::end(kPackedUnpack), m) !=
+                       std::end(kPackedUnpack)) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      if (shuffle ? (ops.size() != 3 || ops[2].kind != OperandKind::Immediate) : ops.size() != 2) {
+        return false;
+      }
+      const auto halves = packed_halves(block, instruction, ops[1]);
+      if (!halves) {
+        return false;
+      }
+      const std::uint8_t lane_width = shuffle || m.compare(m.size() - 2, 2, "dq") == 0 ? 4
+                                      : m.compare(m.size() - 2, 2, "wd") == 0          ? 2
+                                                                                       : 1;
+      const unsigned lanes_per_half = 8U / lane_width;
+      const auto destination_name = [&ops, lanes_per_half](unsigned lane) {
+        return lane < lanes_per_half ? ops[0].reg : high_lane(ops[0].reg);
+      };
+      const auto snapshot_lane = [&, lanes_per_half](const std::pair<IrOperand, IrOperand>& pair,
+                                                     unsigned lane) {
+        const IrOperand& half = lane < lanes_per_half ? pair.first : pair.second;
+        return integer_lane_id(block, instruction, half, lane_width, lane % lanes_per_half);
+      };
+      if (shuffle) {
+        std::array<std::uint32_t, 4> source{};
+        for (unsigned lane = 0; lane < 4; ++lane) {
+          source[lane] = snapshot_lane(*halves, lane);
+        }
+        const unsigned immediate = static_cast<unsigned>(ops[2].immediate) & 0xffU;
+        for (unsigned lane = 0; lane < 4; ++lane) {
+          insert_integer_lane(block, instruction, destination_name(lane),
+                              source[(immediate >> (2U * lane)) & 3U], lane_width,
+                              lane % lanes_per_half);
+        }
+        return true;
+      }
+      const unsigned base = m[6] == 'h' ? lanes_per_half : 0U;
+      const std::pair<IrOperand, IrOperand> destination_halves{
+          IrOperand::register_ref(ops[0].reg, 8),
+          IrOperand::register_ref(high_lane(ops[0].reg), 8)};
+      std::array<std::uint32_t, 8> from_destination{};
+      std::array<std::uint32_t, 8> from_source{};
+      for (unsigned index = 0; index < lanes_per_half; ++index) {
+        from_destination[index] = snapshot_lane(destination_halves, base + index);
+        from_source[index] = snapshot_lane(*halves, base + index);
+      }
+      for (unsigned index = 0; index < lanes_per_half; ++index) {
+        insert_integer_lane(block, instruction, destination_name(2U * index),
+                            from_destination[index], lane_width, (2U * index) % lanes_per_half);
+        insert_integer_lane(block, instruction, destination_name(2U * index + 1U),
+                            from_source[index], lane_width, (2U * index + 1U) % lanes_per_half);
       }
       return true;
     }

@@ -1616,16 +1616,32 @@ struct PackedFunction {
 };
 
 constexpr PackedFunction kPackedFunctions[] = {
-    {"simd_copy_ps", true, false},       {"simd_add_ps", true, true},
-    {"simd_sub_ps", true, true},         {"simd_mul_ps", true, true},
-    {"simd_div_ps", true, true},         {"simd_copy_pd", false, false},
-    {"simd_add_pd", false, true},        {"simd_sub_pd", false, true},
-    {"simd_mul_pd", false, true},        {"simd_div_pd", false, true},
-    {"simd_copy_i", false, false, true}, {"simd_add_i8", false, true, true},
-    {"simd_sub_i8", false, true, true},  {"simd_add_i16", false, true, true},
-    {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
-    {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
+    {"simd_copy_ps", true, false},
+    {"simd_add_ps", true, true},
+    {"simd_sub_ps", true, true},
+    {"simd_mul_ps", true, true},
+    {"simd_div_ps", true, true},
+    {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},
+    {"simd_sub_pd", false, true},
+    {"simd_mul_pd", false, true},
+    {"simd_div_pd", false, true},
+    {"simd_copy_i", false, false, true},
+    {"simd_add_i8", false, true, true},
+    {"simd_sub_i8", false, true, true},
+    {"simd_add_i16", false, true, true},
+    {"simd_sub_i16", false, true, true},
+    {"simd_add_i32", false, true, true},
+    {"simd_sub_i32", false, true, true},
+    {"simd_add_i64", false, true, true},
     {"simd_sub_i64", false, true, true},
+    {"simd_shuffle_i32", false, false, true},
+    {"simd_unpacklo_i8", false, false, true},
+    {"simd_unpackhi_i8", false, false, true},
+    {"simd_unpacklo_i16", false, false, true},
+    {"simd_unpackhi_i16", false, false, true},
+    {"simd_unpacklo_i32", false, false, true},
+    {"simd_unpackhi_i32", false, false, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
@@ -1844,7 +1860,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 19);
+  EXPECT_EQ(total, 26);
 #endif
 }
 #else
