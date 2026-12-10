@@ -228,6 +228,21 @@ IrWideValue packed_int_wide(bool add, const IrWideValue& x, const IrWideValue& y
   return out;
 }
 
+/// A bitwise operation on a whole 16- or 32-byte value (G08-T2 remainder,
+/// VEX logicals): And, Or or Xor applied 64 bits at a time -- the same
+/// per-bit rule the scalar operation has, at every lane width.
+IrWideValue packed_bitwise_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
+                                unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned quarter = 0; quarter < total_bytes / 8U; ++quarter) {
+    const std::uint64_t a = wide_quarter(x, quarter);
+    const std::uint64_t b = wide_quarter(y, quarter);
+    wide_quarter_mut(out, quarter) =
+        op == IrOp::And ? (a & b) : (op == IrOp::Or ? (a | b) : (a ^ b));
+  }
+  return out;
+}
+
 /// One saturating lane (G08-T2 remainder): padds*/psubs* clamp each lane to
 /// its range instead of wrapping -- the signed range of the lane width, or
 /// [0, 2^(8*width) - 1] unsigned, where a subtraction below zero clamps to
@@ -1255,8 +1270,13 @@ class Machine {
                ((s.op == IrOp::PackedByteShiftLeft || s.op == IrOp::PackedByteShiftRightLogical) &&
                 s.lane_width == 16) ||
                (s.op == IrOp::PackedShuffleBytes && s.lane_width == 1));
+          // The VEX integer logicals (G08-T2 remainder): a bitwise And/Or/Xor
+          // over the whole value, which the cases below apply quarter by
+          // quarter.
+          const bool packed_logical =
+              (s.op == IrOp::And || s.op == IrOp::Or || s.op == IrOp::Xor) && s.lane_width == 0;
           const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
-          if (!packed_fp && !packed_int && !packed_remainder && !vector_return) {
+          if (!packed_fp && !packed_int && !packed_remainder && !packed_logical && !vector_return) {
             fail("ir.eval_unsupported",
                  "a wide statement other than a move, packed arithmetic with a lane width or "
                  "a vector return is not modelled");
@@ -1417,13 +1437,37 @@ class Machine {
             break;
           }
           case IrOp::And:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
+            // A width-16/32 bitwise operation (G08-T2 remainder, VEX
+            // logicals) applies the same per-bit rule over the whole value;
+            // both operands are read whole before the write.
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
+            }
             break;
           case IrOp::Or:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x | y; });
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x | y; });
+            }
             break;
           case IrOp::Xor:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x ^ y; });
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x ^ y; });
+            }
             break;
           case IrOp::Shl:
             ok = binary([&](std::uint64_t x, std::uint64_t y) { return x << (y & shift_mask); });

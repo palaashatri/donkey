@@ -801,6 +801,26 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vpsrldq",
       "vpslldq",
       "vpshufb",
+      // VEX forms of the remainder slice (G08-T2): saturating add/subtract,
+      // the low/widening multiplies, compare-to-mask and the integer
+      // logicals.
+      "vpaddsb",
+      "vpaddsw",
+      "vpaddusb",
+      "vpaddusw",
+      "vpsubsb",
+      "vpsubsw",
+      "vpsubusb",
+      "vpsubusw",
+      "vpmullw",
+      "vpmulld",
+      "vpmuludq",
+      "vpcmpeqb",
+      "vpcmpeqw",
+      "vpcmpeqd",
+      "vpand",
+      "vpor",
+      "vpxor",
       "vzeroupper",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
@@ -2683,6 +2703,82 @@ struct Lifter {
           push(block, std::move(statement));
           return true;
         }
+      }
+      // The VEX forms of the G08-T2 remainder slice: the three-operand
+      // saturating add/subtract, the low multiplies (pmullw, pmulld), the
+      // widening unsigned dword multiply and the compare-to-mask forms,
+      // modelled by the same wide statement as their legacy forms, at
+      // width 16 (XMM) or 32 (YMM): a YMM destination covers both 128-bit
+      // lanes, an XMM one the low lane, whose write zeroes bits 255:128 as
+      // VEX.128 requires. The per-lane rules are the legacy ones, widened
+      // over the whole value by the interpreter (the packed_*_wide helpers
+      // take the total byte count).
+      {
+        struct VexRemainderForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+        };
+        static const VexRemainderForm kVexRemainder[] = {
+            {"vpaddsb", IrOp::SaturatingAddSigned, 1},
+            {"vpaddsw", IrOp::SaturatingAddSigned, 2},
+            {"vpaddusb", IrOp::SaturatingAddUnsigned, 1},
+            {"vpaddusw", IrOp::SaturatingAddUnsigned, 2},
+            {"vpsubsb", IrOp::SaturatingSubSigned, 1},
+            {"vpsubsw", IrOp::SaturatingSubSigned, 2},
+            {"vpsubusb", IrOp::SaturatingSubUnsigned, 1},
+            {"vpsubusw", IrOp::SaturatingSubUnsigned, 2},
+            {"vpmullw", IrOp::Mul, 2},
+            {"vpmulld", IrOp::Mul, 4},
+            {"vpmuludq", IrOp::MultiplyUnsignedDwords, 4},
+            {"vpcmpeqb", IrOp::CompareEqualMask, 1},
+            {"vpcmpeqw", IrOp::CompareEqualMask, 2},
+            {"vpcmpeqd", IrOp::CompareEqualMask, 4},
+        };
+        const VexRemainderForm* vex_remainder = nullptr;
+        for (const VexRemainderForm& form : kVexRemainder) {
+          if (m == form.mnemonic) {
+            vex_remainder = &form;
+            break;
+          }
+        }
+        if (vex_remainder != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(vex_remainder->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = vex_remainder->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
+      // The VEX integer logicals: dest = src1 OP src2 on the whole value, one
+      // wide statement at width 16 or 32. The bitwise rule is its own per-bit
+      // rule at every width; the wide And/Or/Xor cases of the interpreter
+      // apply it quarter by quarter.
+      if (m == "vpand" || m == "vpor" || m == "vpxor") {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        const IrOp op = m == "vpand" ? IrOp::And : (m == "vpor" ? IrOp::Or : IrOp::Xor);
+        push(block,
+             statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                          IrOperand::register_ref(ops[1].reg, width), *source, width, instruction));
+        return true;
       }
       return false;  // every other VEX form stays Unsupported
     }

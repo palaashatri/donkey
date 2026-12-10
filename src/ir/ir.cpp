@@ -1187,6 +1187,12 @@ Result<bool> verify_ir(const IrFunction& function) {
                                      statement.lane_width == 16;
       const bool packed_shuffle_bytes =
           wide && statement.op == IrOp::PackedShuffleBytes && statement.lane_width == 1;
+      // The VEX integer logicals (G08-T2 remainder, VEX forms): a bitwise
+      // And/Or/Xor over the whole 16- or 32-byte value, with no lane width.
+      const bool packed_logical =
+          wide &&
+          (statement.op == IrOp::And || statement.op == IrOp::Or || statement.op == IrOp::Xor) &&
+          statement.lane_width == 0;
       const bool packed_remainder = packed_saturating || packed_mul_low || packed_mul_wide_dwords ||
                                     packed_compare_mask || packed_shift || packed_byte_shift ||
                                     packed_shuffle_bytes;
@@ -1198,7 +1204,7 @@ Result<bool> verify_ir(const IrFunction& function) {
                                 statement.b.width == 16 || statement.b.width == 32 ||
                                 statement.c.width == 16 || statement.c.width == 32;
       if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !packed_remainder &&
-          !vector_return) {
+          !packed_logical && !vector_return) {
         return fail("ir.bad_width",
                     "16- and 32-byte widths are only modelled for assign, load and store, for "
                     "packed arithmetic with a lane width, and for a vector return");
