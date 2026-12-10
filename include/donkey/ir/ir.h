@@ -138,7 +138,8 @@ struct IrOperand {
   std::int32_t scale = 1;
   /// Target block index for Block operands.
   std::uint32_t block = 0;
-  /// Access/operation width in bytes.
+  /// Access/operation width in bytes. Width 16 exists only for assign, load
+  /// and store moves (G08-T3 stage 1; `verify_ir` rejects every other use).
   std::uint8_t width = 0;
   /// Display name for a memory operand that is a named frame slot (G04-T4). The access is
   /// unchanged; only the text of the operand is replaced. Empty when the slot is unnamed.

@@ -21,7 +21,9 @@ namespace donkey {
 namespace {
 
 bool valid_width(std::uint8_t width) {
-  return width == 1 || width == 2 || width == 4 || width == 8;
+  // Width 16 is a valid width (G08-T3 stage 1) but only assign, load and
+  // store may use it; verify_ir rejects it for every other statement kind.
+  return width == 1 || width == 2 || width == 4 || width == 8 || width == 16;
 }
 
 bool is_terminator(IrOp op) {
@@ -63,6 +65,8 @@ const char* width_type(std::uint8_t width) {
       return "u32";
     case 8:
       return "u64";
+    case 16:
+      return "u128";
     default:
       return "u64";
   }
@@ -914,10 +918,22 @@ Result<bool> verify_ir(const IrFunction& function) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
                               "inferred parameter has an invalid width", function.address);
     }
+    if (parameter.width == 16) {
+      return make_error<bool>(Status::InternalError, "ir.bad_parameter",
+                              "inferred parameter has a 16-byte width, which is not modelled "
+                              "yet (vector arguments are a later G08-T3 stage)",
+                              function.address);
+    }
   }
   if (function.return_width != 0 && !valid_width(function.return_width)) {
     return make_error<bool>(Status::InternalError, "ir.bad_return_width",
                             "inferred return width is invalid", function.address);
+  }
+  if (function.return_width == 16) {
+    return make_error<bool>(Status::InternalError, "ir.bad_return_width",
+                            "inferred return width is 16 bytes, which is not modelled yet "
+                            "(vector results are a later G08-T3 stage)",
+                            function.address);
   }
   for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
     const IrBlock& block = function.blocks[block_index];
@@ -984,6 +1000,13 @@ Result<bool> verify_ir(const IrFunction& function) {
           return Diagnostic::make(Status::InternalError, "ir.bad_width",
                                   std::string(role) + " has an invalid width", block.address);
         }
+        if (operand.kind == IrOperandKind::Constant && operand.width == 16) {
+          return Diagnostic::make(Status::InternalError, "ir.bad_width",
+                                  std::string(role) +
+                                      " is a 16-byte constant, which a 64-bit "
+                                      "constant cannot carry",
+                                  block.address);
+        }
         return std::nullopt;
       };
 
@@ -997,6 +1020,16 @@ Result<bool> verify_ir(const IrFunction& function) {
       }
       if (!valid_width(statement.width)) {
         return fail("ir.bad_width", "statement width is invalid");
+      }
+      // G08-T3 stage 1: width 16 is a move width only. The interpreter carries
+      // 16-byte values only through assign, load and store; every other
+      // statement kind at width 16 would truncate to 64 bits there.
+      const bool wide_move =
+          statement.op == IrOp::Assign || statement.op == IrOp::Load || statement.op == IrOp::Store;
+      const bool wide_operand = statement.dest.width == 16 || statement.a.width == 16 ||
+                                statement.b.width == 16 || statement.c.width == 16;
+      if ((statement.width == 16 || wide_operand) && !wide_move) {
+        return fail("ir.bad_width", "16-byte width is only modelled for assign, load and store");
       }
 
       switch (statement.op) {
@@ -1020,6 +1053,12 @@ Result<bool> verify_ir(const IrFunction& function) {
               statement.a.width > statement.dest.width) {
             return fail("ir.type_width_mismatch",
                         "assign constant source width cannot exceed destination");
+          }
+          if (statement.width == 16 && ((statement.a.kind != IrOperandKind::Register &&
+                                         statement.a.kind != IrOperandKind::Memory) ||
+                                        statement.a.width != 16)) {
+            return fail("ir.type_width_mismatch",
+                        "16-byte assign needs a 16-byte register or memory source");
           }
           break;
         case IrOp::CondAssign:
@@ -1270,6 +1309,10 @@ Result<bool> verify_ir(const IrFunction& function) {
             return fail("ir.type_width_mismatch",
                         "load destination width must be at least statement memory access width");
           }
+          if (statement.width == 16 && (statement.dest.width != 16 || statement.a.width != 16)) {
+            return fail("ir.type_width_mismatch",
+                        "16-byte load needs a 16-byte destination and memory operand");
+          }
           break;
         case IrOp::Store:
           if (statement.a.kind != IrOperandKind::Memory ||
@@ -1278,6 +1321,9 @@ Result<bool> verify_ir(const IrFunction& function) {
           }
           if (statement.b.width != statement.width) {
             return fail("ir.type_width_mismatch", "store value width must match statement width");
+          }
+          if (statement.width == 16 && statement.a.width != 16) {
+            return fail("ir.type_width_mismatch", "16-byte store needs a 16-byte memory operand");
           }
           break;
         case IrOp::Call:

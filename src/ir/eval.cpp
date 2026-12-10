@@ -517,6 +517,11 @@ class Machine {
   }
 
   std::uint64_t read_register(const std::string& name, std::uint8_t width) {
+    if (width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte register read is only modelled by a wide load, assign or store");
+      return 0;
+    }
     if (name == "__stack_chk_guard") {
       // The stack-protector canary (G21-T8): the value the compiled code reads from its thread
       // block, given by the caller. With none, the read has no value; zero is never invented.
@@ -535,6 +540,11 @@ class Machine {
   }
 
   void write_register(const std::string& name, std::uint8_t width, std::uint64_t value) {
+    if (width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte register write is only modelled by a wide load, assign or store");
+      return;
+    }
     const Slot s = slot(name);
     if (s.zero) {
       return;
@@ -568,7 +578,81 @@ class Machine {
     return address;
   }
 
+  /// The 16-byte value a wide move reads or writes (G08-T3 stage 1), held as
+  /// two halves. A register's halves are its canonical slot and the sibling
+  /// slot named `<canonical>_hi` -- the slots the packed lifter already uses
+  /// for an XMM register's low and high lanes (`xmm0` and `xmm0_hi`) -- so an
+  /// 8-byte read of either name sees the matching half. A memory operand is
+  /// one 16-byte access. Anything else (a constant, a width other than 16)
+  /// has no 16-byte value here.
+  IrWideValue read_wide_register(const std::string& name) {
+    const Slot s = slot(name);
+    if (s.zero) {
+      return {};
+    }
+    return IrWideValue{registers_[s.canonical], registers_[s.canonical + "_hi"]};
+  }
+
+  void write_wide_register(const std::string& name, IrWideValue value) {
+    const Slot s = slot(name);
+    if (s.zero) {
+      return;
+    }
+    registers_[s.canonical] = value.low;
+    registers_[s.canonical + "_hi"] = value.high;
+  }
+
+  std::optional<IrWideValue> value_of_wide(const IrOperand& operand) {
+    if (operand.width != 16) {
+      fail("ir.eval_unsupported", "a wide move reads a 16-byte operand");
+      return std::nullopt;
+    }
+    if (operand.kind == IrOperandKind::Register) {
+      if (operand.reg == "__stack_chk_guard") {
+        fail("ir.eval_unsupported", "the stack-protector canary has no 16-byte value");
+        return std::nullopt;
+      }
+      return read_wide_register(operand.reg);
+    }
+    if (operand.kind == IrOperandKind::Memory) {
+      const auto address = address_of(operand);
+      IrWideValue value;
+      if (!address || !memory_.read_wide(*address, value)) {
+        fail("ir.eval_memory", "read outside mapped memory");
+        return std::nullopt;
+      }
+      return value;
+    }
+    fail("ir.eval_operand", "operand has no 16-byte value");
+    return std::nullopt;
+  }
+
+  bool assign_wide(const IrOperand& dest, IrWideValue value) {
+    if (dest.width != 16) {
+      fail("ir.eval_unsupported", "a wide move writes a 16-byte operand");
+      return false;
+    }
+    if (dest.kind == IrOperandKind::Register) {
+      write_wide_register(dest.reg, value);
+      return true;
+    }
+    if (dest.kind == IrOperandKind::Memory) {
+      const auto address = address_of(dest);
+      if (!address || !memory_.write_wide(*address, value)) {
+        fail("ir.eval_memory", "write outside writable memory");
+        return false;
+      }
+      return true;
+    }
+    fail("ir.eval_operand", "assignment to a non-location");
+    return false;
+  }
+
   std::optional<std::uint64_t> value_of(const IrOperand& operand) {
+    if (operand.width > 8) {
+      fail("ir.eval_unsupported", "a 16-byte operand is only read by a wide load, assign or store");
+      return std::nullopt;
+    }
     switch (operand.kind) {
       case IrOperandKind::Constant:
         return operand.constant & mask(operand.width == 0 ? 8 : operand.width);
@@ -597,6 +681,11 @@ class Machine {
   }
 
   bool assign(const IrOperand& dest, std::uint8_t width, std::uint64_t value) {
+    if (width > 8 || dest.width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte assignment is only modelled by a wide load, assign or store");
+      return false;
+    }
     if (dest.kind == IrOperandKind::Register) {
       write_register(dest.reg, dest.width == 0 ? width : dest.width, value);
       return true;
@@ -843,6 +932,14 @@ class Machine {
         }
         steps_ = steps;
         const std::uint8_t w = s.width == 0 ? 8 : s.width;
+        // G08-T3 stage 1: a 16-byte statement other than a move has no
+        // interpreter semantics yet, and computing it at 64 bits would be a
+        // wrong result rather than an honest failure.
+        if (w == 16 && s.op != IrOp::Assign && s.op != IrOp::Load && s.op != IrOp::Store) {
+          fail("ir.eval_unsupported",
+               "a 16-byte statement other than assign, load or store is not modelled");
+          return std::nullopt;
+        }
         auto binary = [&](auto op) -> bool {
           const auto x = value_of(s.a);
           const auto y = value_of(s.b);
@@ -858,16 +955,31 @@ class Machine {
           case IrOp::Nop:
             break;
           case IrOp::Assign: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.a);
+              ok = v.has_value() && assign_wide(s.dest, *v);
+              break;
+            }
             const auto v = value_of(s.a);
             ok = v.has_value() && assign(s.dest, w, *v);
             break;
           }
           case IrOp::Load: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.a);
+              ok = v.has_value() && assign_wide(s.dest, *v);
+              break;
+            }
             const auto v = value_of(s.a);
             ok = v.has_value() && assign(s.dest, w, *v);
             break;
           }
           case IrOp::Store: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.b);
+              ok = v.has_value() && assign_wide(s.a, *v);
+              break;
+            }
             const auto v = value_of(s.b);
             ok = v.has_value() && assign(s.a, w, *v);
             break;
@@ -1360,6 +1472,36 @@ bool IrEvalMemory::write(std::uint64_t address, std::size_t size, std::uint64_t 
   for (std::size_t i = 0; i < size; ++i) {
     r->bytes[static_cast<std::size_t>(address - r->base) + i] =
         static_cast<std::uint8_t>(value >> (8U * i));
+  }
+  return true;
+}
+
+bool IrEvalMemory::read_wide(std::uint64_t address, IrWideValue& value) const {
+  const Region* r = find(address, 16);
+  if (r == nullptr) {
+    return false;
+  }
+  value = {};
+  for (std::size_t i = 0; i < 16; ++i) {
+    const std::uint64_t byte = r->bytes[static_cast<std::size_t>(address - r->base) + i];
+    if (i < 8) {
+      value.low |= byte << (8U * i);
+    } else {
+      value.high |= byte << (8U * (i - 8));
+    }
+  }
+  return true;
+}
+
+bool IrEvalMemory::write_wide(std::uint64_t address, IrWideValue value) {
+  Region* r = const_cast<Region*>(find(address, 16));
+  if (r == nullptr || !r->writable) {
+    return false;
+  }
+  for (std::size_t i = 0; i < 16; ++i) {
+    const std::uint64_t half = i < 8 ? value.low : value.high;
+    r->bytes[static_cast<std::size_t>(address - r->base) + i] =
+        static_cast<std::uint8_t>(half >> (8U * (i % 8)));
   }
   return true;
 }
