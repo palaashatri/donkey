@@ -6,6 +6,7 @@
 #include "donkey/binary/gopclntab.h"
 #include "donkey/binary/init_fini.h"
 #include "donkey/binary/lsda.h"
+#include "donkey/binary/objc.h"
 #include "donkey/binary/pdata.h"
 #include "donkey/binary/plt.h"
 #include "donkey/binary/unwind_info.h"
@@ -888,6 +889,7 @@ namespace {
 struct SeedCollection {
   std::vector<Function> functions;
   std::map<std::uint64_t, std::string> import_slots;
+  std::map<std::uint64_t, std::string> selector_refs;
   ByteRanges unwind_ranges;
   bool partial = false;
   std::vector<Diagnostic> diagnostics;
@@ -1082,6 +1084,40 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     collection.partial = true;
     collection.diagnostics.push_back(compact.diagnostic());
   }
+  // Mach-O Objective-C metadata (G25-T3): each method list's `imp` in an executable section
+  // starts a function, named `-[Class selector]` or `+[Class selector]` when no symbol or
+  // stub names it (below), the first class in class-list order winning a shared imp. A reader
+  // refusal (chained fixups, an object file, a section outside the file) leaves the analysis
+  // Partial with that diagnostic and seeds nothing from Objective-C; unreadable entries make
+  // it Partial while the rest stand.
+  std::set<std::uint64_t> objc_starts;
+  std::map<std::uint64_t, std::string> objc_names;
+  if (auto objc = read_objc_of_image(image, file); objc) {
+    collection.selector_refs = objc.value().selector_refs;
+    for (const ObjcClass& cls : objc.value().classes) {
+      for (const ObjcMethod& method : cls.methods) {
+        if (method.imp != 0 && executable_contains(image, method.imp)) {
+          seeds.insert(method.imp);
+          objc_starts.insert(method.imp);
+          objc_names.emplace(method.imp, std::string(method.is_class_method ? "+[" : "-[") +
+                                             cls.name + " " + method.selector + "]");
+        }
+      }
+    }
+    if (objc.value().malformed > 0 || objc.value().truncated) {
+      collection.partial = true;
+      collection.diagnostics.push_back(
+          Diagnostic::make(Status::Partial, "analysis.objc_incomplete",
+                           "the Objective-C metadata was not read in full (" +
+                               std::to_string(objc.value().malformed) + " unreadable entries" +
+                               (objc.value().truncated ? ", method limit reached" : "") +
+                               "); method starts it names may be missing",
+                           std::nullopt));
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(objc.diagnostic());
+  }
   // ELF initialisation and termination functions (G24): called by the loader or the C runtime,
   // so no call in the image reaches them (`_init`, `_fini`, `frame_dummy`, ...). An entry that
   // cannot be read may leave one out, so the result is then Partial.
@@ -1181,6 +1217,7 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     seed.from_function_starts = table_starts.count(address) != 0;
     seed.from_gopclntab = go_starts.count(address) != 0;
     seed.from_init_fini = init_fini_starts.count(address) != 0;
+    seed.from_objc = objc_starts.count(address) != 0;
     if (const auto ranges = exception_ranges.find(address); ranges != exception_ranges.end()) {
       seed.exception_ranges = ranges->second;
     }
@@ -1202,6 +1239,13 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
       }
       if (seed.name.empty()) {
         seed.name = stub->second + "@plt";
+      }
+    }
+    // An Objective-C method name loses to a symbol and stub name above and wins over the
+    // synthetic one below.
+    if (seed.name.empty()) {
+      if (const auto objc_name = objc_names.find(address); objc_name != objc_names.end()) {
+        seed.name = objc_name->second;
       }
     }
     if (seed.name.empty()) {
@@ -1368,6 +1412,7 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
     result.diagnostics.push_back(std::move(diagnostic));
   }
   result.import_slots = std::move(collected.import_slots);
+  result.selector_refs = std::move(collected.selector_refs);
   ByteRanges unwind_ranges = std::move(collected.unwind_ranges);
   result.functions = std::move(collected.functions);
   name_import_thunks(result.functions, result.instructions, result.import_slots, image.format);

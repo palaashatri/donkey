@@ -52,6 +52,10 @@ struct Function {
   /// or padding, that no jump targets and that decodes to a terminator. No table or symbol names
   /// it, so it is a guess checked only by the measurement in docs/IDA_GAP_LEDGER.md.
   bool from_gap = false;
+  /// The start is a method `imp` of the Mach-O Objective-C metadata (G25-T3): a class-list
+  /// method list names it. `name` is then `-[Class selector]` or `+[Class selector]`, unless
+  /// a symbol or stub name at the same address wins.
+  bool from_objc = false;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds

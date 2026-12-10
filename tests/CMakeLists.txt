@@ -208,6 +208,7 @@ add_executable(donkey_unit_tests
   unit/function_starts_test.cpp
   unit/unwind_info_test.cpp
   unit/init_fini_test.cpp
+  unit/objc_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
   unit/debug_test.cpp
@@ -482,6 +483,17 @@ add_test(NAME cli.info_demangles_swift_exports
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/swift/swift-exports-x86_64.o --json)
 set_tests_properties(cli.info_demangles_swift_exports PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"\\$s4main3fooyySiF\", \"demangled\": \"main\\.foo\\(Swift\\.Int\\) -> \\(\\)\"")
+
+# Objective-C methods seed and name functions in a stripped Mach-O (G25-T3); the fixtures are
+# synthetic (no llvm-objdump on the generating host; tests/fixtures/objc/PROVENANCE.md).
+add_test(NAME cli.functions_objc_json
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_x86_64 --json)
+set_tests_properties(cli.functions_objc_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"-\\[Foo bar:\\]\".*\"from_objc\": true.*\"name\": \"\\+\\[Foo make\\]\"")
+add_test(NAME cli.xrefs_objc_selref_json
+         COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_x86_64 --json)
+set_tests_properties(cli.xrefs_objc_selref_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"to\": \"0x100001260\", \"to_name\": \"bar:\", \"kind\": \"data\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
