@@ -1,7 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <cstring>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -146,6 +148,10 @@ TEST(DecodeIsa, BigEndianArmAndRiscVAreRefusedByName) {
   auto riscv = donkey::Decoder::create(donkey::Architecture::RiscV64, donkey::Endian::Big);
   ASSERT_FALSE(riscv.has_value());
   EXPECT_EQ(riscv.diagnostic().code, "decode.big_endian_riscv");
+  auto thumb = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Big,
+                                       donkey::ArmMode::Thumb);
+  ASSERT_FALSE(thumb.has_value());
+  EXPECT_EQ(thumb.diagnostic().code, "decode.big_endian_arm");
 }
 
 // MIPS32 in both byte orders. The branch delay slots are decoded as ordinary instructions, because
@@ -330,4 +336,332 @@ TEST(DecodeIsa, MipsSixteenAndMicroMipsImagesAreRefusedWithTheirReason) {
     }
     EXPECT_TRUE(recorded) << name;
   }
+}
+
+// Thumb (G13): 16-bit and 32-bit encodings are decoded by the ARM backend in Thumb mode.
+TEST(DecodeIsa, ThumbSixteenAndThirtyTwoBitFormsDecode) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                         donkey::ArmMode::Thumb);
+  ASSERT_TRUE(decoder.has_value()) << decoder.diagnostic().code;
+  EXPECT_EQ(decoder.value().architecture(), donkey::Architecture::Arm);
+  EXPECT_EQ(decoder.value().arm_mode(), donkey::ArmMode::Thumb);
+  const std::vector<std::uint8_t> code = {
+      0x00, 0xBF,              // nop (16-bit)
+      0x01, 0x20,              // movs r0, #1 (16-bit)
+      0x70, 0x47,              // bx lr (16-bit)
+      0x2D, 0xE9, 0xF0, 0x4F,  // push.w {r4-r11, lr} (32-bit)
+  };
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t byte : code) {
+    bytes.push_back(static_cast<std::byte>(byte));
+  }
+  auto stream = decoder.value().decode(bytes, 0x1000, 100);
+  ASSERT_TRUE(stream.has_value()) << stream.diagnostic().code;
+  ASSERT_EQ(stream.value().instructions.size(), 4U);
+  EXPECT_EQ(stream.value().invalid_bytes, 0U);
+  EXPECT_EQ(stream.value().instructions[0].mnemonic, "nop");
+  EXPECT_EQ(stream.value().instructions[0].length, 2U);
+  EXPECT_EQ(stream.value().instructions[1].mnemonic, "movs");
+  EXPECT_EQ(stream.value().instructions[1].length, 2U);
+  EXPECT_EQ(stream.value().instructions[2].mnemonic, "bx");
+  EXPECT_EQ(stream.value().instructions[2].length, 2U);
+  EXPECT_EQ(stream.value().instructions[2].classification, donkey::InstructionClass::Return);
+  EXPECT_EQ(stream.value().instructions[3].mnemonic, "push.w");
+  EXPECT_EQ(stream.value().instructions[3].length, 4U);
+  EXPECT_EQ(stream.value().instructions[3].address, 0x1006U);
+}
+
+// Thumb branches: `b` and `beq` to their absolute targets, `bl` is a call, and `cbz` is a
+// conditional jump.
+TEST(DecodeIsa, ThumbBranchesHaveTheirClassesAndTargets) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                         donkey::ArmMode::Thumb);
+  ASSERT_TRUE(decoder.has_value());
+  const std::vector<std::uint8_t> code = {
+      0xFE, 0xE7,              // b . (self)
+      0xFE, 0xD0,              // beq . (conditional, self)
+      0x00, 0xF0, 0x00, 0xF8,  // bl to the next instruction
+      0x00, 0xB1,              // cbz r0 to the next instruction
+      0x10, 0xBD,              // pop {r4, pc}
+      0x00, 0xF0, 0x00, 0x80,  // beq.w to the next instruction
+  };
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t byte : code) {
+    bytes.push_back(static_cast<std::byte>(byte));
+  }
+  auto stream = decoder.value().decode(bytes, 0x2000, 100);
+  ASSERT_TRUE(stream.has_value());
+  ASSERT_EQ(stream.value().instructions.size(), 6U);
+  const donkey::Instruction& self = stream.value().instructions[0];
+  EXPECT_EQ(self.classification, donkey::InstructionClass::Jump);
+  EXPECT_EQ(self.direct_target, std::optional<std::uint64_t>(0x2000));
+  const donkey::Instruction& conditional = stream.value().instructions[1];
+  EXPECT_EQ(conditional.classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(conditional.direct_target, std::optional<std::uint64_t>(0x2002));
+  const donkey::Instruction& call = stream.value().instructions[2];
+  EXPECT_EQ(call.classification, donkey::InstructionClass::Call);
+  EXPECT_EQ(call.direct_target, std::optional<std::uint64_t>(0x2008));
+  const donkey::Instruction& compare = stream.value().instructions[3];
+  EXPECT_EQ(compare.classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(compare.direct_target, std::optional<std::uint64_t>(0x200C));
+  const donkey::Instruction& pop = stream.value().instructions[4];
+  EXPECT_EQ(pop.mnemonic, "pop");
+  EXPECT_EQ(pop.classification, donkey::InstructionClass::Return);
+  const donkey::Instruction& wide = stream.value().instructions[5];
+  EXPECT_EQ(wide.mnemonic, "beq.w");
+  EXPECT_EQ(wide.length, 4U);
+  EXPECT_EQ(wide.classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(wide.direct_target, std::optional<std::uint64_t>(0x2010));
+}
+
+namespace {
+
+void put16(std::vector<std::byte>& bytes, std::size_t at, std::uint16_t value) {
+  for (int i = 0; i < 2; ++i) {
+    bytes[at + static_cast<std::size_t>(i)] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+  }
+}
+
+void put32(std::vector<std::byte>& bytes, std::size_t at, std::uint32_t value) {
+  for (int i = 0; i < 4; ++i) {
+    bytes[at + static_cast<std::size_t>(i)] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+  }
+}
+
+struct CraftedSymbol {
+  std::string name;
+  std::uint32_t value = 0;
+  std::uint32_t size = 0;
+  std::uint8_t type = 0;     // STT_*
+  std::uint8_t binding = 0;  // STB_*
+  std::uint16_t section = 0;
+};
+
+/// A minimal little-endian ELF32 ARM executable with one executable .text and a symbol table.
+/// There are no program headers: the sections are the mapping, which is enough for the loader
+/// and the analysis.
+std::vector<std::byte> arm_elf(const std::vector<std::uint8_t>& text, std::uint32_t text_address,
+                               std::uint32_t entry, const std::vector<CraftedSymbol>& symbols) {
+  constexpr std::uint32_t kTextOffset = 0x100;
+  std::vector<std::byte> bytes(kTextOffset, std::byte{0});
+  for (const std::uint8_t byte : text) {
+    bytes.push_back(static_cast<std::byte>(byte));
+  }
+  while (bytes.size() % 4 != 0) {
+    bytes.push_back(std::byte{0});
+  }
+
+  const std::uint32_t symtab_offset = static_cast<std::uint32_t>(bytes.size());
+  std::string strtab(1, '\0');
+  std::vector<std::uint32_t> name_offsets;
+  for (const CraftedSymbol& symbol : symbols) {
+    name_offsets.push_back(static_cast<std::uint32_t>(strtab.size()));
+    strtab += symbol.name;
+    strtab.push_back('\0');
+  }
+  const std::uint32_t symtab_size = static_cast<std::uint32_t>((symbols.size() + 1) * 16);
+  bytes.resize(bytes.size() + symtab_size, std::byte{0});
+  std::uint32_t local_count = 1;  // the null symbol
+  for (std::size_t i = 0; i < symbols.size(); ++i) {
+    const std::size_t at = symtab_offset + (i + 1) * 16;
+    put32(bytes, at, name_offsets[i]);
+    put32(bytes, at + 4, symbols[i].value);
+    put32(bytes, at + 8, symbols[i].size);
+    bytes[at + 12] = static_cast<std::byte>((symbols[i].binding << 4U) | symbols[i].type);
+    bytes[at + 13] = std::byte{0};
+    put16(bytes, at + 14, symbols[i].section);
+    if (symbols[i].binding == 0) {
+      ++local_count;
+    }
+  }
+
+  const std::uint32_t strtab_offset = static_cast<std::uint32_t>(bytes.size());
+  for (const char c : strtab) {
+    bytes.push_back(static_cast<std::byte>(c));
+  }
+  const std::string shstr("\0.text\0.symtab\0.strtab\0.shstrtab", 33);
+  const std::uint32_t shstrtab_offset = static_cast<std::uint32_t>(bytes.size());
+  for (const char c : shstr) {
+    bytes.push_back(static_cast<std::byte>(c));
+  }
+
+  const std::uint32_t shoff = (static_cast<std::uint32_t>(bytes.size()) + 3U) & ~3U;
+  bytes.resize(shoff, std::byte{0});
+  const auto append_shdr = [&bytes](std::uint32_t name, std::uint32_t type, std::uint32_t flags,
+                                    std::uint32_t address, std::uint32_t offset, std::uint32_t size,
+                                    std::uint32_t link, std::uint32_t info, std::uint32_t alignment,
+                                    std::uint32_t entry_size) {
+    const std::size_t at = bytes.size();
+    bytes.resize(at + 40, std::byte{0});
+    put32(bytes, at + 0, name);
+    put32(bytes, at + 4, type);
+    put32(bytes, at + 8, flags);
+    put32(bytes, at + 12, address);
+    put32(bytes, at + 16, offset);
+    put32(bytes, at + 20, size);
+    put32(bytes, at + 24, link);
+    put32(bytes, at + 28, info);
+    put32(bytes, at + 32, alignment);
+    put32(bytes, at + 36, entry_size);
+  };
+  append_shdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);  // null
+  append_shdr(1, 1, 6, text_address, kTextOffset, static_cast<std::uint32_t>(text.size()), 0, 0, 4,
+              0);  // .text, SHF_ALLOC | SHF_EXECINSTR
+  append_shdr(7, 2, 0, 0, symtab_offset, symtab_size, 3, local_count, 4,
+              16);  // .symtab, linked to .strtab
+  append_shdr(15, 3, 0, 0, strtab_offset, static_cast<std::uint32_t>(strtab.size()), 0, 0, 1, 0);
+  append_shdr(23, 3, 0, 0, shstrtab_offset, static_cast<std::uint32_t>(shstr.size()), 0, 0, 1, 0);
+
+  bytes[0] = std::byte{0x7F};
+  bytes[1] = std::byte{'E'};
+  bytes[2] = std::byte{'L'};
+  bytes[3] = std::byte{'F'};
+  bytes[4] = std::byte{1};  // ELFCLASS32
+  bytes[5] = std::byte{1};  // ELFDATA2LSB
+  bytes[6] = std::byte{1};  // EV_CURRENT
+  put16(bytes, 16, 2);      // ET_EXEC
+  put16(bytes, 18, 40);     // EM_ARM
+  put32(bytes, 20, 1);      // e_version
+  put32(bytes, 24, entry);
+  put32(bytes, 28, 0);      // e_phoff
+  put32(bytes, 32, shoff);  // e_shoff
+  put32(bytes, 36, 0);      // e_flags
+  put16(bytes, 40, 52);     // e_ehsize
+  put16(bytes, 42, 0);      // e_phentsize
+  put16(bytes, 44, 0);      // e_phnum
+  put16(bytes, 46, 40);     // e_shentsize
+  put16(bytes, 48, 5);      // e_shnum
+  put16(bytes, 50, 4);      // e_shstrndx
+  return bytes;
+}
+
+const donkey::Instruction* instruction_at(const std::vector<donkey::Instruction>& instructions,
+                                          std::uint64_t address) {
+  for (const donkey::Instruction& instruction : instructions) {
+    if (instruction.address == address) {
+      return &instruction;
+    }
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+// Thumb detection from ELF mapping symbols (G13): $t selects Thumb, $a goes back to A32, and
+// the analysis decodes each range in its own state.
+TEST(DecodeIsa, ElfMappingSymbolsSelectTheArmStatePerRange) {
+  constexpr std::uint32_t kBase = 0x1000;
+  const std::vector<std::uint8_t> text = {
+      0x00, 0xBF,              // nop (Thumb)
+      0x00, 0x00, 0xA0, 0xE1,  // mov r0, r0 (A32)
+      0x70, 0x47,              // bx lr (Thumb)
+  };
+  const std::vector<std::byte> elf = arm_elf(
+      text, kBase, 0,
+      {{"$t", kBase, 0, 0, 0, 1}, {"$a", kBase + 2, 0, 0, 0, 1}, {"$t", kBase + 6, 0, 0, 0, 1}});
+  auto parsed = donkey::parse_binary(elf, "arm-thumb-mapping");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().architecture, donkey::Architecture::Arm);
+  ASSERT_EQ(parsed.value().thumb_ranges.size(), 2U);
+  EXPECT_TRUE(parsed.value().is_thumb_address(kBase));
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 2));
+  EXPECT_TRUE(parsed.value().is_thumb_address(kBase + 6));
+
+  auto result = donkey::analyze(parsed.value(), elf);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Instruction* first = instruction_at(result.value().instructions, kBase);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->mnemonic, "nop");
+  EXPECT_EQ(first->length, 2U);
+  const donkey::Instruction* a32 = instruction_at(result.value().instructions, kBase + 2);
+  ASSERT_NE(a32, nullptr);
+  EXPECT_EQ(a32->mnemonic, "mov");
+  EXPECT_EQ(a32->length, 4U);
+  const donkey::Instruction* second = instruction_at(result.value().instructions, kBase + 6);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->mnemonic, "bx");
+  EXPECT_EQ(second->length, 2U);
+}
+
+// The entry point's low bit is the Thumb state, not part of the address: it is cleared and the
+// entry section decodes as Thumb when no mapping symbol says otherwise.
+TEST(DecodeIsa, ElfEntryPointLowBitSelectsThumb) {
+  constexpr std::uint32_t kBase = 0x2000;
+  const std::vector<std::uint8_t> text = {0x01, 0x20,   // movs r0, #1
+                                          0x70, 0x47};  // bx lr
+  const std::vector<std::byte> elf = arm_elf(text, kBase, kBase + 1, {});
+  auto parsed = donkey::parse_binary(elf, "arm-thumb-entry");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().entry_point, kBase);
+  ASSERT_EQ(parsed.value().thumb_ranges.size(), 1U);
+  EXPECT_EQ(parsed.value().thumb_ranges[0].address, kBase);
+  EXPECT_EQ(parsed.value().thumb_ranges[0].size, text.size());
+
+  auto result = donkey::analyze(parsed.value(), elf);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Instruction* first = instruction_at(result.value().instructions, kBase);
+  ASSERT_NE(first, nullptr);
+  EXPECT_EQ(first->mnemonic, "movs");
+  EXPECT_EQ(first->length, 2U);
+  const donkey::Instruction* second = instruction_at(result.value().instructions, kBase + 2);
+  ASSERT_NE(second, nullptr);
+  EXPECT_EQ(second->mnemonic, "bx");
+}
+
+// A Thumb function symbol: its low bit is cleared from the address and its size bounds the
+// Thumb range, so the A32 code after it is not read as Thumb.
+TEST(DecodeIsa, ElfThumbFunctionSymbolKeepsItsRealAddress) {
+  constexpr std::uint32_t kBase = 0x3000;
+  const std::vector<std::uint8_t> text = {0x01, 0x20, 0x70, 0x47, 0x00, 0x00, 0xA0, 0xE1};
+  const std::vector<std::byte> elf = arm_elf(text, kBase, 0, {{"thumb_fn", kBase + 1, 2, 2, 1, 1}});
+  auto parsed = donkey::parse_binary(elf, "arm-thumb-symbol");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().symbols.size(), 1U);
+  EXPECT_EQ(parsed.value().symbols[0].name, "thumb_fn");
+  EXPECT_EQ(parsed.value().symbols[0].address, kBase);
+  EXPECT_EQ(parsed.value().symbols[0].kind, donkey::SymbolKind::Function);
+  ASSERT_EQ(parsed.value().thumb_ranges.size(), 1U);
+  EXPECT_TRUE(parsed.value().is_thumb_address(kBase));
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 2));
+}
+
+// The CLI fixture (tests/fixtures/isa/arm-thumb-mixed.elf) is the same crafted image the
+// tests above build in memory: this keeps the committed bytes and the builder in step.
+TEST(DecodeIsa, ThumbMixedFixtureMatchesTheCraftedImage) {
+  const std::vector<std::uint8_t> text = {0x00, 0xBF, 0x00, 0x00, 0xA0, 0xE1, 0x70, 0x47};
+  const std::vector<std::byte> expected =
+      arm_elf(text, 0x1000, 0,
+              {{"$t", 0x1000, 0, 0, 0, 1}, {"$a", 0x1002, 0, 0, 0, 1}, {"$t", 0x1006, 0, 0, 0, 1}});
+  std::ifstream file(fixture("arm-thumb-mixed.elf"), std::ios::binary);
+  ASSERT_TRUE(file.good());
+  const std::vector<char> chars((std::istreambuf_iterator<char>(file)),
+                                std::istreambuf_iterator<char>());
+  std::vector<std::byte> actual(chars.size());
+  std::memcpy(actual.data(), chars.data(), chars.size());
+  EXPECT_EQ(actual, expected);
+}
+
+// A Thumb state that has no size of its own (the entry point's low bit, a size-0 function
+// symbol) stops at the next known function start, not at the end of the section: A32 code
+// after a Thumb entry is not painted Thumb.
+TEST(DecodeIsa, ElfThumbHintsStopAtTheNextFunctionStart) {
+  constexpr std::uint32_t kBase = 0x4000;
+  const std::vector<std::uint8_t> text(16, 0x00);
+  const std::vector<std::byte> elf = arm_elf(text, kBase, kBase + 1,
+                                             {{"a32_fn", kBase + 4, 0, 2, 1, 1},
+                                              {"thumb_fn", kBase + 9, 0, 2, 1, 1},
+                                              {"last_fn", kBase + 12, 0, 2, 1, 1}});
+  auto parsed = donkey::parse_binary(elf, "arm-thumb-bounded");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().entry_point, kBase);
+  ASSERT_EQ(parsed.value().thumb_ranges.size(), 2U);
+  // The entry's Thumb range ends at a32_fn.
+  EXPECT_EQ(parsed.value().thumb_ranges[0].address, kBase);
+  EXPECT_EQ(parsed.value().thumb_ranges[0].size, 4U);
+  // The size-0 Thumb symbol at kBase + 8 ends at last_fn.
+  EXPECT_EQ(parsed.value().thumb_ranges[1].address, kBase + 8);
+  EXPECT_EQ(parsed.value().thumb_ranges[1].size, 4U);
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 4));
+  EXPECT_TRUE(parsed.value().is_thumb_address(kBase + 8));
+  EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 12));
 }

@@ -171,7 +171,7 @@ P0 is the most important, P3 the least.
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler, and renamed there by F2 with a scripted test; no local types) |
-| G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
+| G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian) decodes, checked against llvm-objdump; Thumb (16- and 32-bit) decodes and is selected per address from ELF mapping symbols, the entry point's low bit and Thumb function symbols. RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. No ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, Thumb, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; lifting, CFG checks and branch-likely forms TODO) |
 | G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
 | G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
@@ -221,9 +221,9 @@ Still open, in ledger order:
 - G12-T2 inline listing rows; G12-T3 local types: not done. G12-T3 local names exist headless,
   in the CLI and through the session API (with undo), and the Decompiler renames them with F2
   (scripted test `rename.donkeyui`).
-- G13: Thumb, lifting for A32, RV64, MIPS and PowerPC, CFG checks, the MIPS branch-likely forms,
-  and VLE detection. Not done. MIPS16 and microMIPS images are refused, and 64-bit MIPS and PowerPC
-  decode, both with evidence in the decoder tests.
+- G13: lifting for A32, Thumb, RV64, MIPS and PowerPC, CFG checks, the MIPS branch-likely forms,
+  and VLE detection. Not done. Thumb decodes and is detected per address, MIPS16 and microMIPS
+  images are refused, and 64-bit MIPS and PowerPC decode, all with evidence in the decoder tests.
 - G14-T1 to T4: remote debugging, FreeBSD, macOS, Windows on Arm, GUI watchpoints and AArch64
   DBGWVR. The lldb-server oracle is available for T1.
 - G15-T1 remaining TLS forms (`-mtls-dialect=trad`: the AArch64 GD and LD sequences, whose
@@ -1537,11 +1537,28 @@ Each ISA, in order: decoder → CFG → lifter → corpus under qemu-user (secti
     skipped in `src/binary/elf.cpp`; keep them as mode hints instead).
   - Lift the integer subset, conditional execution, and IT blocks in Thumb.
   - Corpus: `arm-linux-gnueabihf-gcc` plus qemu-arm.
-  - **Status:** IN PROGRESS (claude/funny-meitner-cpc7oc). A32 is decoded,
-    little-endian only (`DecodeIsa.ArmA32MatchesTheListingOfEveryInstruction`,
+  - **Status:** IN PROGRESS (agent/decode/G13-Thumb-decoding). A32 and Thumb
+    are decoded, little-endian only
+    (`DecodeIsa.ArmA32MatchesTheListingOfEveryInstruction`,
     `DecodeIsa.ArmA32ConditionalBranchesAreConditionalWithTheirTargets`,
-    `DecodeIsa.BigEndianArmAndRiscVAreRefusedByName`). Not done: Thumb mode and
-    mapping symbols, lifting, the CFG check and the qemu-arm corpus.
+    `DecodeIsa.BigEndianArmAndRiscVAreRefusedByName`,
+    `DecodeIsa.ThumbSixteenAndThirtyTwoBitFormsDecode`,
+    `DecodeIsa.ThumbBranchesHaveTheirClassesAndTargets`). The ARM state is
+    chosen per address: `BinaryImage::thumb_ranges` is filled from the ELF
+    `$t`/`$a` mapping symbols (`$x`/`$d` end a Thumb range), the entry point's
+    low bit and Thumb function symbols (bit 0 of `st_value`, also cleared from
+    the stored address), and both the analysis and `donkey-cli disasm` decode
+    each range with its own decoder
+    (`DecodeIsa.ElfMappingSymbolsSelectTheArmStatePerRange`,
+    `DecodeIsa.ElfEntryPointLowBitSelectsThumb`,
+    `DecodeIsa.ElfThumbFunctionSymbolKeepsItsRealAddress`,
+    `cli.disasm_reads_thumb_ranges`). A Thumb state that has no size of its own
+    (the entry bit, a size-0 function symbol) stops at the next known function
+    start rather than the section end
+    (`DecodeIsa.ElfThumbHintsStopAtTheNextFunctionStart`). `.ARM.attributes`
+    is not parsed, so `Tag_THUMB_ISA_use` is not used; a Mach-O, PE or raw
+    32-bit ARM image still decodes as A32. Not done: lifting, the CFG check
+    and the qemu-arm corpus.
 - **G13-T2 RISC-V 64.** Requires Capstone 6 or a pinned newer Capstone:
   **[owner decision]** on upgrading Capstone. RV64GC integer subset, with
   the compressed instructions.

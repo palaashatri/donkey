@@ -487,6 +487,15 @@ add_test(NAME cli.disasm_elf_json
 set_tests_properties(cli.disasm_elf_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"mnemonic\": \"push\".*\"mnemonic\": \"call\".*\"target\": \"0x400109\"")
 
+# Thumb code is decoded as Thumb and A32 as A32, per mapping-symbol range (G13): the CLI agrees
+# with the analysis, where it used to read the whole listing as A32.
+add_test(NAME cli.disasm_reads_thumb_ranges
+         COMMAND donkey-cli disasm ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/isa/arm-thumb-mixed.elf
+                 --address 0x1000 --count 8 --json)
+set_tests_properties(cli.disasm_reads_thumb_ranges PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"instruction_count\": 3.*\"address\": \"0x1000\", \"bytes\": \"00bf\", \"length\": 2, \"mnemonic\": \"nop\".*\"address\": \"0x1002\", \"bytes\": \"0000a0e1\", \"length\": 4, \"mnemonic\": \"mov\".*\"address\": \"0x1006\", \"bytes\": \"7047\", \"length\": 2, \"mnemonic\": \"bx\"")
+
 add_test(NAME cli.disasm_macho_human
          COMMAND donkey-cli disasm ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64)
 set_tests_properties(cli.disasm_macho_human PROPERTIES

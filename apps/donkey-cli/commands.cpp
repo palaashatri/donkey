@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -556,9 +557,58 @@ int command_disasm_run(const DisasmOptions& options) {
   if (!decoder) {
     return fail(decoder.diagnostic());
   }
-  auto stream = decoder.value().decode(bytes, start, options.count);
-  if (!stream) {
-    return fail(stream.diagnostic());
+  std::optional<Decoder> thumb_decoder;
+  if (image.architecture == Architecture::Arm && !image.thumb_ranges.empty()) {
+    auto thumb = Decoder::create(Architecture::Arm, image.endian, ArmMode::Thumb);
+    if (!thumb) {
+      return fail(thumb.diagnostic());
+    }
+    thumb_decoder.emplace(std::move(thumb.value()));
+  }
+
+  // Split the bytes at ARM code-state boundaries, as the analysis does, so that Thumb code is
+  // decoded as Thumb and A32 as A32.
+  DecodeStream stream;
+  std::uint64_t offset = 0;
+  while (offset < bytes.size() && stream.instructions.size() < options.count) {
+    const std::uint64_t address = start + offset;
+    const bool thumb = thumb_decoder.has_value() && image.is_thumb_address(address);
+    std::uint64_t piece_end = bytes.size();
+    for (const ThumbRange& range : image.thumb_ranges) {
+      if (range.address > address) {
+        piece_end = std::min(piece_end, range.address - start);
+        break;
+      }
+      if (address < range.end()) {
+        piece_end = std::min(piece_end, range.end() - start);
+        break;
+      }
+    }
+    auto piece = (thumb ? thumb_decoder.value() : decoder.value())
+                     .decode(bytes.subspan(static_cast<std::size_t>(offset),
+                                           static_cast<std::size_t>(piece_end - offset)),
+                             address, options.count - stream.instructions.size());
+    if (!piece) {
+      return fail(piece.diagnostic());
+    }
+    if (stream.invalid_bytes == 0 && piece.value().invalid_bytes != 0) {
+      stream.first_invalid_address = piece.value().first_invalid_address;
+    }
+    stream.invalid_bytes += piece.value().invalid_bytes;
+    if (piece.value().truncated) {
+      stream.truncated = true;
+      stream.stop_reason = piece.value().stop_reason;
+    }
+    stream.instructions.insert(stream.instructions.end(),
+                               std::make_move_iterator(piece.value().instructions.begin()),
+                               std::make_move_iterator(piece.value().instructions.end()));
+    offset = piece_end;
+  }
+  if (offset < bytes.size() && stream.instructions.size() >= options.count) {
+    stream.truncated = true;
+    if (stream.stop_reason.empty()) {
+      stream.stop_reason = "decode.instruction_limit";
+    }
   }
 
   if (options.json) {
@@ -568,20 +618,20 @@ int command_disasm_run(const DisasmOptions& options) {
     out += "  \"tool_version\": " + quote(version()) + ",\n";
     out += "  \"architecture\": " + quote(architecture_name(image.architecture)) + ",\n";
     out += "  \"start\": " + quote(hex(start)) + ",\n";
-    out += "  \"instruction_count\": " + std::to_string(stream.value().instructions.size()) + ",\n";
+    out += "  \"instruction_count\": " + std::to_string(stream.instructions.size()) + ",\n";
     out += "  \"truncated\": ";
-    out += stream.value().truncated ? "true" : "false";
-    out += ",\n  \"stop_reason\": " + quote(stream.value().stop_reason) + ",\n";
+    out += stream.truncated ? "true" : "false";
+    out += ",\n  \"stop_reason\": " + quote(stream.stop_reason) + ",\n";
     out += "  \"instructions\": [";
-    for (std::size_t i = 0; i < stream.value().instructions.size(); ++i) {
+    for (std::size_t i = 0; i < stream.instructions.size(); ++i) {
       out += i == 0 ? "\n" : ",\n";
-      out += "    " + instruction_json(stream.value().instructions[i]);
+      out += "    " + instruction_json(stream.instructions[i]);
     }
-    out += stream.value().instructions.empty() ? "]\n" : "\n  ]\n";
+    out += stream.instructions.empty() ? "]\n" : "\n  ]\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
   } else {
-    for (const auto& instruction : stream.value().instructions) {
+    for (const auto& instruction : stream.instructions) {
       std::printf("  %-18s  %-32s  %s", hex(instruction.address).c_str(),
                   instruction_bytes_hex(instruction).c_str(), instruction.mnemonic.c_str());
       if (!instruction.operands.empty()) {
@@ -592,8 +642,8 @@ int command_disasm_run(const DisasmOptions& options) {
       }
       std::printf("\n");
     }
-    if (stream.value().truncated) {
-      std::printf("... stopped: %s\n", stream.value().stop_reason.c_str());
+    if (stream.truncated) {
+      std::printf("... stopped: %s\n", stream.stop_reason.c_str());
     }
   }
   return kExitOk;
