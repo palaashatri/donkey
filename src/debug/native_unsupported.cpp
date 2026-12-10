@@ -2,8 +2,9 @@
 // Every operation fails with `debug.unsupported_platform`; nothing is
 // simulated.
 
-#if !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) && \
-    !(defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))) &&         \
+#if !(defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) &&                   \
+    !(defined(_WIN32) &&                                                                        \
+      (defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__))) && \
     !(defined(__APPLE__) && (defined(__x86_64__) || defined(__arm64__) || defined(__aarch64__)))
 
 #include "debug_internal.h"
@@ -14,7 +15,7 @@ namespace {
 
 constexpr const char* kMessage =
     "native process debugging is not implemented on this host; it is available on Linux "
-    "(x86-64, AArch64), macOS (x86-64, AArch64) and Windows (x64)";
+    "(x86-64, AArch64), macOS (x86-64, AArch64) and Windows (x64, ARM64)";
 
 template <typename T>
 Result<T> unsupported() {

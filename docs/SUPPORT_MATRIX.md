@@ -207,7 +207,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 | Linux arm64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
 | macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — the `NativeDebug` suite runs on macos-15 in CI under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root; evidence pending that run) |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
-| Windows arm64 | setup .exe, .zip | yes | yes | no |
+| Windows arm64 | setup .exe, .zip | yes | yes | partial (Win32 debug API, ARM64 `CONTEXT`; G14-T4 — the `package.yml` windows arm64 job on windows-11-arm builds and runs the `NativeDebug` suite; evidence pending that run) |
 
 Package installation, running and removal are checked by
 `.github/workflows/package.yml`: Ubuntu 22.04/24.04, Debian 12, Fedora 41 and
@@ -634,15 +634,15 @@ compare, because GCC's table code overwrites `x0`.
 
 ## Debugger
 
-| Capability | Linux x86-64 | Linux AArch64 | Windows x64 | Other |
-|---|---|---|---|---|
-| Software breakpoints, stepping, memory and registers | yes (ptrace) | yes (ptrace) | yes (Win32 debug API) | Unsupported |
-| Hardware watchpoints (`set_watchpoint`, library API) | yes: up to four write or read-or-write watches of 1, 2, 4 or 8 bytes (DR0-DR3, DR7), set while stopped | not implemented (DBGWVR) | not implemented | Unsupported |
-| Hardware watchpoints in the CLI (`donkey-cli debug launch --watch`) | yes (`cli.debug_native_watch_json`) | not implemented | not implemented | Unsupported |
-| Conditional hardware watchpoints (`set_conditional_watchpoint`, `--watch-if`) | yes: a hit stops only where `<operand> <op> <value>` holds, evaluated after the access; a passed-over hit is not counted (`NativeDebug.ConditionalWatchpoint*`, `cli.debug_native_watch_if_json`). Not done: more than one comparison, a condition on a register of another thread | not implemented | not implemented | Unsupported |
-| Conditional software breakpoints (`set_conditional_breakpoint`, `--break-if`) | yes (`NativeDebug.Conditional*`) | yes (`NativeDebug.Conditional*` ran on `ubuntu-24.04-arm` in CI, run 42468469673) | not implemented | Unsupported |
-| GDB remote targets (`GdbRemoteAdapter`: gdbserver, qemu -g or lldb-server over TCP; library API only, not in the CLI or GUI) | not run | not run | yes: mock-server tests (including `p`/`G` register packets and acknowledgement/output flood deadlines) and `GdbRemote.RealGdbserverSession` against the Mingw gdbserver (`GdbRemote.*`); the socket code has POSIX and Windows paths | not run |
-| Hardware watchpoints in the GUI | not yet | not yet | not yet | not yet |
+| Capability | Linux x86-64 | Linux AArch64 | Windows x64 | Windows ARM64 | Other |
+|---|---|---|---|---|---|
+| Software breakpoints, stepping, memory and registers | yes (ptrace) | yes (ptrace) | yes (Win32 debug API) | partial (Win32 debug API, ARM64 `CONTEXT`; G14-T4, evidence pending the `package.yml` windows arm64 CI run) | Unsupported |
+| Hardware watchpoints (`set_watchpoint`, library API) | yes: up to four write or read-or-write watches of 1, 2, 4 or 8 bytes (DR0-DR3, DR7), set while stopped | not implemented (DBGWVR) | not implemented | not implemented | Unsupported |
+| Hardware watchpoints in the CLI (`donkey-cli debug launch --watch`) | yes (`cli.debug_native_watch_json`) | not implemented | not implemented | not implemented | Unsupported |
+| Conditional hardware watchpoints (`set_conditional_watchpoint`, `--watch-if`) | yes: a hit stops only where `<operand> <op> <value>` holds, evaluated after the access; a passed-over hit is not counted (`NativeDebug.ConditionalWatchpoint*`, `cli.debug_native_watch_if_json`). Not done: more than one comparison, a condition on a register of another thread | not implemented | not implemented | not implemented | Unsupported |
+| Conditional software breakpoints (`set_conditional_breakpoint`, `--break-if`) | yes (`NativeDebug.Conditional*`) | yes (`NativeDebug.Conditional*` ran on `ubuntu-24.04-arm` in CI, run 42468469673) | not implemented | not implemented | Unsupported |
+| GDB remote targets (`GdbRemoteAdapter`: gdbserver, qemu -g or lldb-server over TCP; library API only, not in the CLI or GUI) | not run | not run | yes: mock-server tests (including `p`/`G` register packets and acknowledgement/output flood deadlines) and `GdbRemote.RealGdbserverSession` against the Mingw gdbserver (`GdbRemote.*`); the socket code has POSIX and Windows paths | not run | not run |
+| Hardware watchpoints in the GUI | not yet | not yet | not yet | not yet | not yet |
 
 ## Library function signatures (G09)
 

@@ -172,7 +172,7 @@ P0 is the most important, P3 the least.
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler, and renamed there by F2 with a scripted test; no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian) decodes, checked against llvm-objdump; Thumb (16- and 32-bit) decodes and is selected per address from ELF mapping symbols, the entry point's low bit and Thumb function symbols. RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. No ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, Thumb, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; lifting, CFG checks and branch-likely forms TODO) |
-| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise, plus a partial macOS backend (T3, partial: Mach task ports plus BSD ptrace, macos-15 CI evidence pending) | P2 | IN PROGRESS (T1 PARTIAL; T3 PARTIAL; T5 PARTIAL; T2 and T4 TODO) |
+| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise, plus a partial macOS backend (T3, partial: Mach task ports plus BSD ptrace, macos-15 CI evidence pending) and a partial Windows on Arm backend (T4, partial: ARM64 CONTEXT, windows-11-arm CI evidence pending) | P2 | IN PROGRESS (T1 PARTIAL; T3 PARTIAL; T4 PARTIAL; T5 PARTIAL; T2 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
 | G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
 | G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`); synchronised disassembly, hex, decompiler and graph views on one shared selection, with Follow Selection (G17-T5, `ui.script_sync`); a Theme window editing the built-in theme's colour tokens and font scale, applied live and saved to `theme.ini` beside the dock layout, with reset-to-default (G17 theme editor, `ui.script_theme_save`/`_restore`) | P3 | DONE (T1 to T5 and the theme editor) |
@@ -1690,6 +1690,47 @@ platform; do not write new, weaker ones.
     not reported as modules (they have no standalone file image to resolve
     against).
 - **G14-T4 Windows on Arm.** ARM64 `CONTEXT` in `native_windows.cpp`.
+  - **Status:** PARTIAL. Done: `native_windows.cpp` now also builds for
+    `_M_ARM64`/`__aarch64__` (and `native_unsupported.cpp` no longer claims that
+    host), implementing the same `DebugAdapter` contract as the x64 backend
+    over the Win32 debug API: launch to the real PE entry point and attach,
+    software breakpoints (BRK #0, 4 bytes; an unaligned address is refused
+    with `debug.breakpoint_not_aligned` instead of being patched over part of
+    an instruction), continue/step-into/step-over/step-out, pause and
+    terminate, memory read/write, threads and modules, and registers get/set
+    through `CONTEXT_FULL` (`CONTEXT_ARM64_FULL` in the headers)
+    (`GetThreadContext`/`SetThreadContext`). Register names follow the Linux
+    and macOS AArch64 backends: `x0`-`x28` (`CONTEXT.X0`-`X28`), `x29`
+    (`Fp`), `x30` (`Lr`), `sp` (`Sp`), `pc` (`Pc`) and `pstate` (`Cpsr`, as
+    reported by the other AArch64 backends). Single-step sets PSTATE.SS
+    (`Cpsr` bit 21), the AArch64 software-step enable, where x64 sets
+    EFlags.TF; on a breakpoint hit PC is rewound to the trap on x64 (an int3
+    has advanced RIP past it) and named unchanged on ARM64 (a BRK leaves PC
+    on it). Stack walks pass `IMAGE_FILE_MACHINE_ARM64` to `StackWalk64` with
+    Pc/Sp/Fp as the initial frame. Launch refuses a non-native PE, so an
+    emulated x86/x64 process under Windows on Arm (Wow64) is not debugged:
+    its guest registers are not the host ARM64 `CONTEXT`.
+    Evidence: the existing `NativeDebug.*`/`DebugController.*` suite is
+    unchanged and runs on Windows x64 here (16 passed, 1 skipped as expected
+    on a native host); CI's `package.yml` windows arm64 job (Windows 11 ARM,
+    llvm-mingw) builds and runs the same suite, and its evidence is pending
+    this PR's run. The ARM64 register table was also checked against the
+    installed MinGW `ARM64_NT_CONTEXT` definition (the type `CONTEXT` aliases
+    under `_ARM64_` in those headers): all 33 member pointers compile, and
+    `X[29]`/`X[30]` alias `Fp`/`Lr`. Not done: any local ARM64 compile or run
+    (the authoring host is Windows x86-64 with MinGW GCC and has no
+    `aarch64-w64-mingw32` compiler or clang, so the ARM64 branch is excluded
+    by the preprocessor there; the windows-11-arm CI job is the compile-and-
+    test proof); hardware breakpoints and watchpoints on Windows on Arm (the
+    `CONTEXT` debug registers `Bvr`/`Bcr`/`Wvr`/`Wcr` are not programmed and
+    `capabilities()` keeps reporting false, as on Windows x64); the 128-bit
+    V/Q registers (not exposed, as XMM/YMM are not on x64: `RegisterValue`
+    holds one 64-bit word); conditional breakpoints on Windows (either
+    architecture); emulated (Wow64) x86/x64 targets; and X18 round-trip
+    verification — `x18` is exposed like the other X registers through
+    `CONTEXT_FULL`, but the separate `CONTEXT_ARM64_X18` flag is not
+    requested, so whether a given Windows build returns and accepts X18 in a
+    `CONTEXT_FULL` context is unverified until the CI run.
 - **G14-T5 Hardware watchpoints and conditional breakpoints.** Use the debug
   registers (x86 DR0-DR7, AArch64 DBGWVR through ptrace) where the OS allows.
   - **Status:** PARTIAL. Done on Linux x86-64: hardware watchpoints in DR0-DR3 and DR7
