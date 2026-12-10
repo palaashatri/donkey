@@ -1770,6 +1770,39 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
       }
       EXPECT_TRUE(saw_mxcsr_note) << entry.name << " must record the MXCSR assumption";
     }
+    // G08-T3 stage 3: the packed arithmetic instructions lift to whole
+    // 16-byte values and print in intrinsic form (the shuffle/unpack and
+    // copy entries keep their existing forms; a copy compiled to lane moves
+    // is not asserted here). The FP entries print no per-lane float lines.
+    {
+      static const std::pair<const char*, const char*> kIntrinsics[] = {
+          {"simd_add_ps", "v_add_ps("},     {"simd_sub_ps", "v_sub_ps("},
+          {"simd_mul_ps", "v_mul_ps("},     {"simd_div_ps", "v_div_ps("},
+          {"simd_add_pd", "v_add_pd("},     {"simd_sub_pd", "v_sub_pd("},
+          {"simd_mul_pd", "v_mul_pd("},     {"simd_div_pd", "v_div_pd("},
+          {"simd_add_i8", "v_add_epi8("},   {"simd_sub_i8", "v_sub_epi8("},
+          {"simd_add_i16", "v_add_epi16("}, {"simd_sub_i16", "v_sub_epi16("},
+          {"simd_add_i32", "v_add_epi32("}, {"simd_sub_i32", "v_sub_epi32("},
+          {"simd_add_i64", "v_add_epi64("}, {"simd_sub_i64", "v_sub_epi64("},
+      };
+      const auto pseudocode = donkey::format_pseudocode(ir_function);
+      ASSERT_TRUE(pseudocode.has_value()) << entry.name << ": " << pseudocode.diagnostic().message;
+      for (const auto& [function_name, intrinsic] : kIntrinsics) {
+        if (entry.name == std::string(function_name)) {
+          EXPECT_NE(pseudocode.value().find(intrinsic), std::string::npos)
+              << entry.name << " must print its packed arithmetic as " << intrinsic << ":\n"
+              << pseudocode.value();
+        }
+      }
+      if (entry.arithmetic && !entry.integer) {
+        EXPECT_EQ(pseudocode.value().find("/* float */"), std::string::npos)
+            << entry.name << " must not print per-lane float lines:\n"
+            << pseudocode.value();
+        EXPECT_EQ(pseudocode.value().find("/* double */"), std::string::npos)
+            << entry.name << " must not print per-lane double lines:\n"
+            << pseudocode.value();
+      }
+    }
     std::printf("packed corpus: %s is %s\n", entry.name,
                 ir_function.partial ? "Partial" : "Complete");
 

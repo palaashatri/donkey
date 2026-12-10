@@ -1299,7 +1299,8 @@ must not be tidied into pretending a scalar loop or a fabricated intrinsic
 call: it shows exactly the lane operations the IR contains. When G08-T3
 adds vector values, the printer gains the intrinsic form
 (`v_add_ps(a, b)`) instead, and the lane lines go away with the
-decomposition.
+decomposition. Stage 3 does this for the packed arithmetic and moves;
+the shuffle/unpack lane lines remain (see the stage 3 status below).
 
 **G08-T1 packed FP arithmetic and moves, x86-64** (depends: G01-T1, G01-T2)
 
@@ -1321,8 +1322,9 @@ decomposition.
 - **Tests:** `Ir.PackedSingleArithmeticMatchesNativeLanes`,
   `Ir.PackedDoubleArithmeticMatchesNativeLanes`,
   `Ir.PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported` (the
-  MXCSR Partial reason, no `Unsupported` left, pseudocode verifies and shows
-  the float lanes, and `haddps` stays `Unsupported`), and
+  MXCSR Partial reason, no `Unsupported` left, pseudocode verifies — showing
+  the float lanes until G08-T3 stage 3 replaced them with `v_add_ps` — and
+  `haddps` stays `Unsupported`), and
   `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` (every lane bit
   for bit against the compiled function, NaN payloads included; arithmetic
   functions evaluated although Partial, for the reason given there).
@@ -1464,6 +1466,62 @@ moves and wrap-around add/subtract done; the rest below stays open.
   check (`src/ir/frame_check.cpp`) still assumes 64-bit register values;
   width 16 reaches it only from hand-built IR, and it must be revisited
   before any lifter adoption, as stage 1 recorded.
+
+- **Stage 3 status:** PARTIAL — intrinsic printing for whole 16-byte packed
+  arithmetic, stacked on stage 2. The stage as defined prints
+  `v_add_ps(a, b)`-style forms (decision (1)'s printer type for a vector;
+  the Printer paragraph above), and since no lifter emitted width 16 the
+  forms are reached from real code only by also lifting the packed
+  arithmetic whole — the separable slice this stage takes. VEX/256 (stage
+  4's, with vector arguments) is not entangled: nothing here needs a third
+  operand, an upper lane or a seeded `__m128` argument. A width-16 packed
+  statement carries its lane width (`IrStatement::lane_width`: 4 = four
+  float lanes, 8 = two double lanes for FP; 1/2/4/8 for integer
+  add/subtract). `verify_ir` admits width 16 for the moves and for those
+  packed forms only (register operands for packed FP, as scalar FP;
+  register or memory for packed integer, never a 64-bit constant); the
+  interpreter applies the existing per-lane scalar rules inside the one
+  statement (`packed_fp_wide`/`packed_int_wide` in `src/ir/eval.cpp` over
+  `fp_binary`), reading both operands whole before the write. The x86-64
+  lifter emits one width-16 statement each for `addps`..`divpd`,
+  `paddb`..`psubq` and the packed moves (a memory source is one 16-byte
+  load into a temporary); signature inference and return resolution keep
+  the 8-byte low-half return they inferred from the width-8 halves (vector
+  results are stage 4's), and a width-16 read of a vector argument stays
+  the stage-2 8-byte Partial parameter. The printer's vector type is
+  `__m128`; packed FP prints `v_add_ps`/`v_add_pd` (sub/mul/div likewise)
+  and packed integer prints `v_add_epi8`..`v_add_epi64`, with no per-lane
+  float/double lines for those forms. Still lane-wise, unchanged:
+  `pshufd`/`punpck` shuffles and unpacks, packed logicals, the
+  `movq`/`movd`/`movlps`/`movhps`/`movlhps` lane moves and the scalar
+  forms — their printed lane lines remain, and no shuffle intrinsic is
+  claimed. No corpus result changes status: packed FP stays Partial
+  (MXCSR), integer packed stays Complete (26 packed corpus functions,
+  statuses identical to stage 2 on the Windows GCC host), and
+  `DecompilerCorpus.EveryPassPreservesSemantics` passes (the stage-2
+  passes already tracked both halves at width 16). Fail-before evidence
+  on stage 2 (`0dfd14d`): `Ir.Wide16PackedArithmeticPrintsIntrinsicForms`
+  and the intrinsic assertions added to
+  `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` failed (lane
+  lines, no intrinsics) and pass now, with execution still checked
+  lane-for-lane against native bits. Boundary evidence:
+  `Ir.Wide16PackedArithmeticBoundariesStayRejected` (`sqrtps` at width 16,
+  lane widths 2 and 3, packed multiply, a lane width at width 8, a
+  packed-FP memory operand and a packed-integer constant all stay
+  rejected, by the verifier and the interpreter). Frame check revisited
+  before this lifter adoption, as stage 2 recorded: its 64-bit
+  foreign-byte following is conservative at width 16 with no change
+  needed — a width-16 pointer copy callee passes and an entry-XMM
+  width-16 result stored to memory is rejected
+  (`Ir.Wide16FrameCheckFollowsTheLowHalfConservatively`). One unit
+  expectation narrows honestly: a bare `movaps xmm0, xmm1; ret` from an
+  unwritten XMM argument is now Partial (the stage-2 wide-argument rule
+  fires on its width-16 read; the high lane is not seeded whole, and a
+  following store would previously have claimed the seeded zero bytes),
+  where the two width-8 assigns left it Complete
+  (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`). No corpus function
+  reads a vector argument that way (they load from pointers first), so
+  corpus statuses are unchanged.
 
 **G08-T4 AArch64 NEON subset** (depends: G08-T3's value model, or a
 lane decomposition of the `v` register's two 64-bit halves if that proves

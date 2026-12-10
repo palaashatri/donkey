@@ -637,15 +637,18 @@ compare, because GCC's table code overwrites `x0`.
   comparisons are lifted on x86-64 (G01-T2) and the scalar `s`/`d` forms on AArch64
   (G01-T3), including the fused `fmadd`/`fmsub`. Packed single/double arithmetic
   (`addps`/`addpd`/`subps`/`subpd`/`mulps`/`mulpd`/`divps`/`divpd`) and packed moves
-  (`movaps`/`movapd`/`movups`/`movupd`, register and memory forms) are lifted lane-wise
-  on x86-64 (G08-T1): each lane is the scalar operation of that lane, checked bit for
+  (`movaps`/`movapd`/`movups`/`movupd`, register and memory forms) lift as whole
+  16-byte values on x86-64 since G08-T3 stage 3 (lane-wise before it, G08-T1): the
+  interpreter applies the scalar operation of each lane inside the one statement,
+  checked bit for
   bit against the compiled code (`DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`;
   `Ir.PackedSingleArithmeticMatchesNativeLanes`, `Ir.PackedDoubleArithmeticMatchesNativeLanes`),
   NaN payloads included. Packed arithmetic functions are Partial for the MXCSR rounding
   reason, as scalar FP is; the packed-IR moves alone can be Complete. Packed integer
   moves (`movdqa`/`movdqu`) and wrap-around add/subtract at 8/16/32/64-bit lanes
-  (`paddb`/`paddw`/`paddd`/`paddq`, `psubb`/`psubw`/`psubd`/`psubq`) are also lifted
-  lane-wise on x86-64 (G08-T2) and are Complete: wrap-around is exact in the IR's
+  (`paddb`/`paddw`/`paddd`/`paddq`, `psubb`/`psubw`/`psubd`/`psubq`) also lift as whole
+  16-byte values at their lane width on x86-64 since G08-T3 stage 3 (lane-wise
+  before it, G08-T2) and are Complete: wrap-around is exact in the IR's
   integer ops (`Ir.PackedIntegerArithmeticMatchesNativeLanes`,
   `Ir.PackedIntegerMovesCopyAllBytes`). The `movq`/`movd` lane moves between an XMM
   register and a 64/32-bit memory operand or GP register (a `movq` load zeroes the high
@@ -668,7 +671,8 @@ compare, because GCC's table code overwrites `x0`.
   load/assign/store copies all 16 bytes, checked against the native `movdqu`
   copy (`Ir.Wide16LoadAssignStoreCopiesSixteenBytes`,
   `Ir.WideMemoryAccess16RoundTripsAndChecksBounds`), while every other
-  width-16 statement and a 16-byte constant, parameter or return stays
+  width-16 statement then (stage 3 below admits packed arithmetic with a lane
+  width) and a 16-byte constant, parameter or return stays
   rejected or unsupported (`Ir.Wide16OutsideLoadAssignStoreStaysRejected`).
   Stage 2 of G08-T3 (the register file) holds a 16-byte register whole in the
   interpreter: one 128-bit cell whose 8-byte views are its halves (`xmm0`
@@ -676,15 +680,36 @@ compare, because GCC's table code overwrites `x0`.
   signature inference keeping a width-16-read register an 8-byte `Partial`
   parameter until vector arguments are seeded whole
   (`Ir.Wide16RegisterFile*`, `Ir.Wide16ArgumentReadStaysAnEightBytePartialParameter`).
-  No lifter emits width 16 yet, so no corpus result changes.
+  At stage 2 no lifter emitted width 16, so no corpus result changed then.
+  Stage 3 of G08-T3 (printing) lifts the packed FP arithmetic, the packed
+  integer wrap-around add/subtract and the packed moves as whole width-16
+  statements (a `lane_width` on the statement: 4 or 8 for FP, 1/2/4/8 for
+  integer lanes), the interpreter applies each lane's scalar rule inside the
+  one statement, and the printer shows intrinsic forms over a `__m128`
+  vector type (`xmm0 = v_add_ps(xmm0, xmm1);`, `v_add_epi32(...)`), with no
+  per-lane lines for those forms
+  (`Ir.Wide16PackedArithmeticPrintsIntrinsicForms`,
+  `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`); every other
+  width-16 arithmetic form, a lane width on any other statement, a 16-byte
+  constant operand and a memory operand in packed FP arithmetic stay
+  rejected (`Ir.Wide16PackedArithmeticBoundariesStayRejected`), and the
+  shuffled/unpacked/logical forms still lift lane-wise. No corpus
+  Complete/Partial result changes: FP arithmetic stays Partial (MXCSR),
+  integer forms stay Complete, and the frame check's conservative 64-bit
+  following accepts a width-16 pointer copy callee and rejects an entry-XMM
+  result stored to memory (`Ir.Wide16FrameCheckFollowsTheLowHalfConservatively`).
+  One narrowing: a bare packed copy from an unwritten XMM argument (no load
+  first) is Partial under the stage-2 wide-argument rule, its high lane not
+  being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
   `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
   fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
-  operations, the zeroing idioms and the memory loads write both lanes (a
-  width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument
+  operations, the zeroing idioms and the memory loads write both lanes (the packed
+  moves and arithmetic write the whole cell as one width-16 statement since G08-T3
+  stage 3; a width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument
   by value is not seeded above its low lane by the evaluator, so a packed store of an
   unwritten high lane is Partial. The scalar view of a
   SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against

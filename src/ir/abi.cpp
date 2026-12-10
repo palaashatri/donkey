@@ -376,6 +376,14 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
           if (width_of(model.return_aliases, statement.a.reg).has_value()) {
             width = result.current_return_width != 0 ? result.current_return_width : width;
           }
+          // A 16-byte return operand is a vector result, not a wider scalar
+          // one: vector results are a later G08-T3 stage, and the verifier
+          // rejects a 16-byte return width. The inferred return stays the
+          // seeded low half's 8 bytes, as it was when the packed halves were
+          // written at width 8 (G08-T3 stage 3).
+          if (width > 8) {
+            width = 8;
+          }
           if (width > result.widest_return_width) {
             result.widest_return_width = width;
           }
@@ -389,10 +397,16 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
           width_of(model.return_aliases, statement.dest.reg).has_value()) {
         // A merge leaves the family at full width, but the value it carries is narrower:
         // the return is as wide as that value (al, ax, or a single-precision xmm0).
-        const std::uint8_t width =
+        std::uint8_t width =
             statement.merged_width != 0
                 ? statement.merged_width
                 : (statement.dest.width != 0 ? statement.dest.width : statement.width);
+        // A width-16 write to the return register (a packed move or packed
+        // arithmetic, G08-T3 stage 3) does not make a 16-byte scalar return:
+        // the inferred width stays 8, as the width-8 half writes left it.
+        if (width > 8) {
+          width = 8;
+        }
         if (width != 0) {
           result.current_return_width = width;
         }

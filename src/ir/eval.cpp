@@ -153,6 +153,52 @@ std::uint64_t fp_binary(IrOp op, std::uint64_t x, std::uint64_t y, std::uint8_t 
   return std::isnan(r) ? fp_default_nan(model, 8) : std::bit_cast<std::uint64_t>(r);
 }
 
+/// One lane of a 16-byte value (G08-T3 stage 3): lane `lane` of `lane_width`
+/// bytes, counted from the low byte. A lane never straddles the halves,
+/// because every lane width divides 8.
+std::uint64_t wide_lane(const IrWideValue& value, unsigned lane, std::uint8_t lane_width) {
+  const unsigned bit = lane * static_cast<unsigned>(lane_width) * 8U;
+  const std::uint64_t half = bit < 64U ? value.low : value.high;
+  return (half >> (bit % 64U)) & mask(lane_width);
+}
+
+void put_wide_lane(IrWideValue& value, unsigned lane, std::uint8_t lane_width, std::uint64_t bits) {
+  const unsigned bit = lane * static_cast<unsigned>(lane_width) * 8U;
+  std::uint64_t& half = bit < 64U ? value.low : value.high;
+  const unsigned shift = bit % 64U;
+  const std::uint64_t field = mask(lane_width) << shift;
+  half = (half & ~field) | ((bits & mask(lane_width)) << shift);
+}
+
+/// A packed floating-point operation on whole 16-byte values (G08-T3 stage 3):
+/// each lane is the scalar operation of the lane width, with the scalar
+/// operation's per-lane NaN and rounding rules — exactly the G08-T1 lane
+/// decomposition, evaluated inside one statement.
+IrWideValue packed_fp_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
+                           std::uint8_t lane_width, IrFloatModel model) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < 16U / lane_width; ++lane) {
+    put_wide_lane(out, lane, lane_width,
+                  fp_binary(op, wide_lane(x, lane, lane_width), wide_lane(y, lane, lane_width),
+                            lane_width, model));
+  }
+  return out;
+}
+
+/// A packed integer add or subtract on whole 16-byte values (G08-T3 stage 3):
+/// each lane wraps at the lane width, with no carry into the next lane —
+/// exactly the G08-T2 lane decomposition, evaluated inside one statement.
+IrWideValue packed_int_wide(bool add, const IrWideValue& x, const IrWideValue& y,
+                            std::uint8_t lane_width) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < 16U / lane_width; ++lane) {
+    const std::uint64_t a = wide_lane(x, lane, lane_width);
+    const std::uint64_t b = wide_lane(y, lane, lane_width);
+    put_wide_lane(out, lane, lane_width, (add ? a + b : a - b) & mask(lane_width));
+  }
+  return out;
+}
+
 /// a * b + c with one rounding (FMulAdd), or c - a * b (FMulSub). The rules were
 /// checked against AArch64 hardware (qemu-aarch64). An inf times zero is invalid
 /// whatever the addend is. Otherwise a NaN addend propagates first, then the NaN
@@ -967,13 +1013,23 @@ class Machine {
         }
         steps_ = steps;
         const std::uint8_t w = s.width == 0 ? 8 : s.width;
-        // G08-T3 stage 1: a 16-byte statement other than a move has no
-        // interpreter semantics yet, and computing it at 64 bits would be a
-        // wrong result rather than an honest failure.
+        // G08-T3 stages 1 and 3: a 16-byte statement is modelled only as a
+        // move (assign, load, store) or as packed arithmetic with a lane
+        // width. Computing anything else at 64 bits would be a wrong result
+        // rather than an honest failure.
         if (w == 16 && s.op != IrOp::Assign && s.op != IrOp::Load && s.op != IrOp::Store) {
-          fail("ir.eval_unsupported",
-               "a 16-byte statement other than assign, load or store is not modelled");
-          return std::nullopt;
+          const bool packed_fp = (s.op == IrOp::FAdd || s.op == IrOp::FSub || s.op == IrOp::FMul ||
+                                  s.op == IrOp::FDiv) &&
+                                 (s.lane_width == 4 || s.lane_width == 8);
+          const bool packed_int =
+              (s.op == IrOp::Add || s.op == IrOp::Sub) &&
+              (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 || s.lane_width == 8);
+          if (!packed_fp && !packed_int) {
+            fail("ir.eval_unsupported",
+                 "a 16-byte statement other than a move or packed arithmetic with a lane width "
+                 "is not modelled");
+            return std::nullopt;
+          }
         }
         auto binary = [&](auto op) -> bool {
           const auto x = value_of(s.a);
@@ -1025,11 +1081,22 @@ class Machine {
             break;
           }
           case IrOp::Add:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x + y; });
+          case IrOp::Sub: {
+            // A width-16 packed integer add/subtract (G08-T3 stage 3) wraps
+            // per lane; both operands are read whole before the write, so a
+            // destination that is also a source is snapshotted correctly.
+            if (w == 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_int_wide(s.op == IrOp::Add, *x, *y, s.lane_width));
+            } else {
+              ok = binary([add = s.op == IrOp::Add](std::uint64_t x, std::uint64_t y) {
+                return add ? x + y : x - y;
+              });
+            }
             break;
-          case IrOp::Sub:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x - y; });
-            break;
+          }
           case IrOp::Mul:
             ok = binary([](std::uint64_t x, std::uint64_t y) { return x * y; });
             break;
@@ -1283,6 +1350,16 @@ class Machine {
           case IrOp::FSub:
           case IrOp::FMul:
           case IrOp::FDiv: {
+            // A width-16 packed FP operation (G08-T3 stage 3) applies the
+            // scalar operation lane by lane; both operands are read whole
+            // before the write.
+            if (w == 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_fp_wide(s.op, *x, *y, s.lane_width, s.float_model));
+              break;
+            }
             const auto x = value_of(s.a);
             const auto y = value_of(s.b);
             ok = x.has_value() && y.has_value() &&
