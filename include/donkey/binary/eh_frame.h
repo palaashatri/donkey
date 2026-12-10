@@ -15,6 +15,10 @@ namespace donkey {
 struct EhFrameFunction {
   std::uint64_t start = 0;
   std::uint64_t size = 0;
+  /// The language-specific data area the FDE names (G23-T4), from the CIE augmentation `L`;
+  /// 0 when it has none. Its address is where `.gcc_except_table` holds the call-site table
+  /// (`donkey/binary/lsda.h` reads it).
+  std::uint64_t lsda = 0;
 };
 
 struct EhFrameReadResult {
@@ -26,6 +30,9 @@ struct EhFrameReadResult {
   /// Records that could not be read (a bad CIE pointer, an encoding this reader does not follow,
   /// an operand past the record). Each is skipped and counted; none stops the walk.
   std::size_t malformed_records = 0;
+  /// FDEs whose LSDA pointer used an encoding this reader does not follow (G23-T4). Their ranges
+  /// are kept, since the augmentation length skips the pointer, but no LSDA is reported.
+  std::size_t unreadable_lsdas = 0;
   /// The walk stopped early: a record length ran past the section, or the record limit was
   /// reached. Everything before that point is in `functions`.
   bool truncated = false;

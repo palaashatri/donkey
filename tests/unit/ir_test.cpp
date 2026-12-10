@@ -9897,3 +9897,60 @@ TEST(Ir, AFunctionThatOnlyReachesNoReturnCallsStaysPartial) {
   EXPECT_TRUE(has_note_containing(function, "no path returns"));
   EXPECT_TRUE(function.unresolved_calls.empty());
 }
+
+// G23-T4: a function with an LSDA protected range is never Complete. Its calls are marked with
+// the landing pad they may unwind to, and the landing pad is a function of its own (the handler
+// code is lifted separately, since the IR does not model exception edges).
+TEST(Ir, LsdaLandingPadFunctionStaysPartial) {
+  const std::string path = std::string(DONKEY_FIXTURE_DIR) + "/rtti/hierarchy-aarch64-nopie";
+  auto loaded = donkey::load_binary(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analyzed = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* owner = function_at(analyzed.value(), 0x400a84);
+  ASSERT_NE(owner, nullptr) << "use_hierarchy";
+  ASSERT_EQ(owner->exception_ranges.size(), 1U);
+  EXPECT_EQ(owner->exception_ranges[0].start, 0x400b30U);
+  EXPECT_EQ(owner->exception_ranges[0].end, 0x400b50U);
+  EXPECT_EQ(owner->exception_ranges[0].landing_pad, 0x400b90U);
+
+  auto lifted = donkey::lift_function(loaded.value().image, analyzed.value(), *owner);
+  ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  ASSERT_TRUE(donkey::verify_ir(lifted.value()).has_value());
+  EXPECT_TRUE(lifted.value().partial);
+  bool noted = false;
+  for (const std::string& note : lifted.value().notes) {
+    if (note.find("exception handling is not modelled") != std::string::npos) {
+      noted = true;
+    }
+  }
+  EXPECT_TRUE(noted);
+  std::size_t marked = 0;
+  for (const donkey::IrBlock& block : lifted.value().blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call && statement.exception_handler == 0x400b90) {
+        ++marked;
+      }
+    }
+  }
+  EXPECT_EQ(marked, 2U) << "the two blr calls in the protected range";
+
+  auto text = donkey::format_pseudocode(lifted.value());
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("may throw: landing pad 0x400b90"), std::string::npos);
+
+  // The handler is its own function, entered from the exception table, and it is Partial too.
+  const donkey::Function* handler = function_at(analyzed.value(), 0x400b90);
+  ASSERT_NE(handler, nullptr);
+  EXPECT_TRUE(handler->from_exception_handler);
+  auto lifted_handler = donkey::lift_function(loaded.value().image, analyzed.value(), *handler);
+  ASSERT_TRUE(lifted_handler.has_value()) << lifted_handler.diagnostic().message;
+  EXPECT_TRUE(lifted_handler.value().partial);
+  bool handler_noted = false;
+  for (const std::string& note : lifted_handler.value().notes) {
+    if (note.find("entered as an exception landing pad") != std::string::npos) {
+      handler_noted = true;
+    }
+  }
+  EXPECT_TRUE(handler_noted);
+}

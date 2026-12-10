@@ -1148,6 +1148,8 @@ const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept {
       return "tail_call";
     case CfgEdgeKind::ExceptionHandler:
       return "exception_handler";
+    case CfgEdgeKind::LandingPad:
+      return "landing_pad";
   }
   return "unknown";
 }
@@ -1260,6 +1262,9 @@ Result<ControlFlowGraph> build_control_flow_graph(
     bool truncated = false;
     // Jump tables recovered in this function: jump address -> jump_tables index.
     std::unordered_map<std::uint64_t, std::size_t> tables_here;
+    // Calls that already got their landing-pad edge (G23-T4): one per call, however many paths
+    // reach it.
+    std::unordered_set<std::uint64_t> landing_calls;
 
     while (!worklist.empty()) {
       if (options.cancellation_token.is_cancelled()) {
@@ -1349,6 +1354,31 @@ Result<ControlFlowGraph> build_control_flow_graph(
               }
               if (resolved->partial) {
                 indirect = true;  // some entries were not proven
+              }
+            }
+            // An Itanium LSDA call-site range (G23-T4): the call may unwind to its landing pad.
+            // The pad is recorded as an edge; it is followed only when it is not already another
+            // function's start (a landing pad is seeded as a function of its own, so the handler
+            // code is disassembled and lifted there). A function's ranges are sorted by start and
+            // disjoint (they come from one call-site table per FDE), so the lookup is a binary
+            // search: a hostile LSDA cannot make the walk quadratic.
+            const std::vector<ExceptionRange>& ranges = function.exception_ranges;
+            const auto after =
+                std::upper_bound(ranges.begin(), ranges.end(), address,
+                                 [](std::uint64_t value, const ExceptionRange& range) {
+                                   return value < range.start;
+                                 });
+            if (after != ranges.begin()) {
+              const ExceptionRange& range = *(after - 1);
+              if (address < range.end && range.landing_pad != 0) {
+                if (landing_calls.insert(address).second) {
+                  graph.edges.push_back(
+                      CfgEdge{address, range.landing_pad, CfgEdgeKind::LandingPad});
+                }
+                if (!function_starts.contains(range.landing_pad) &&
+                    index_by_address.contains(range.landing_pad)) {
+                  worklist.push_back(range.landing_pad);
+                }
               }
             }
             // Falling through into another function's start ends this function (G24). A call to the

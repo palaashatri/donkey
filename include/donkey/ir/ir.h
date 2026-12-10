@@ -207,6 +207,10 @@ struct IrStatement {
   /// Only for a Call (G24-T3): the callee does not return (a bound no-return import, or a function
   /// propagated from one). The call is followed, in its block, by a Return marked `unreachable`.
   bool no_return = false;
+  /// Only for a Call (G23-T4): the landing pad of the Itanium LSDA call-site range that holds it,
+  /// or 0. Exception handling is not modelled: the handler is not reached from this statement in
+  /// the IR, and the function stays Partial. The printer marks the call with it.
+  std::uint64_t exception_handler = 0;
   /// Only for a Return (G24-T3): the block's last statement after a `no_return` call. It is never
   /// reached: it prints nothing, and the evaluator stops at the call before it.
   bool unreachable = false;

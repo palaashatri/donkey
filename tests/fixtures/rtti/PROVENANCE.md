@@ -29,3 +29,8 @@ expectations as the x86-64 builds; the pure-virtual slot is named `__cxa_pure_vi
 the PLT stub `adrp x16; ldr x17, [x16, #0x30]; add x16, x16, #0x30; br x17`, whose JUMP_SLOT
 relocation `aarch64-linux-gnu-readelf -r` shows.
 
+The Itanium LSDA tests (G23-T4) also read `hierarchy-aarch64-nopie`: its one FDE with `zPLR`
+augmentation data is `use_hierarchy` at 0x400a84, whose LSDA pointer is 0x401324 (the start of
+`.gcc_except_table`; `readelf --debug-dump=frames` prints the raw pcrel sdata4 value 0x3b). The
+15 bytes of that table were hand-decoded in `tests/unit/lsda_test.cpp`.
+

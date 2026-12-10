@@ -10,7 +10,7 @@ machines the author could not run are left for CI and marked as such.
 
 What these tests prove, beyond the state of `main` at `1a92abf`.
 
-- Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 13 tests, the fixture matches `readelf`) and PE
+- Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 18 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
   `tests/fuzz/corpus/pdata`). Chained `.pdata` entries are still not function starts; the
@@ -46,6 +46,19 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   interpreted; an entry with UNWIND_IS_NOT_FUNCTION_START (a range inside a function) is not a
   start. The personality array is bounds-checked and not read; the index's LSDA offsets are not
   read or checked.
+- Itanium LSDA, `.gcc_except_table` (G23-T4, PARTIAL): the FDE's LSDA pointer and the call-site
+  table (start, length, landing pad, action) are read, bounded by the section and the table
+  length (`Lsda.*`, 11 tests). The committed C++ fixture `tests/fixtures/rtti/hierarchy-aarch64-nopie`
+  has 1 landing pad and 2 call-site entries with code, hand-decoded from its 15
+  `.gcc_except_table` bytes and checked against `readelf --debug-dump=frames` and Donkey's own
+  AArch64 disassembly. Landing pads seed functions marked `from_exception_handler`, and each
+  protected call gets a `LandingPad` CFG edge (`Cfg.LsdaCallSitesGiveLandingPadEdges`). A function
+  with a protected range is never Complete: the note and each call's marker say "exception
+  handling is not modelled" (`Ir.LsdaLandingPadFunctionStaysPartial`,
+  `cli.decompile_marks_the_landing_pad`). Fuzzed (`fuzz_lsda`; not run on this host, which has no
+  Clang; seeds in `tests/fuzz/corpus/lsda`). Not done: handlers lifted inside their protecting
+  function (they are functions of their own), catch types (the action and type tables), 32-bit
+  and big-endian real fixtures.
 - Gap starts (G24, x86 and x86-64 ELF and PE only, `from_gap`; not Mach-O, whose compact-unwind non-start marks the heuristic does not see): code in `.text` that no function reaches,
   after a return, trap or padding (or, 16-aligned, an unconditional jump), opening with `endbr64`,
   `push` or `sub rsp`, outside every unwind range and not a jump target, is a function start. Without

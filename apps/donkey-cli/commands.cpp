@@ -776,6 +776,8 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                ", \"exported\": " + (function.exported ? "true" : "false") +
                ", \"from_symbol\": " + (function.from_symbol ? "true" : "false") +
                ", \"from_unwind\": " + (function.from_unwind ? "true" : "false") +
+               ", \"from_exception_handler\": " +
+               (function.from_exception_handler ? "true" : "false") +
                ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
                ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
                ", \"from_gap\": " + (function.from_gap ? "true" : "false") + ", \"import\": " +
