@@ -2,7 +2,8 @@
 
 Status: **first real-binary series recorded** (G16-T1, partly). Two inputs are measured: generated
 programs and one real large binary (the LLVM 18 shared library). There is still one real binary and no
-UI frame-time measurement. A first bounded incremental re-analysis (G16-T2) is measured below.
+UI frame-time measurement. A first bounded incremental re-analysis (G16-T2) is measured below, with a
+second slice (previous results carrying gap starts and jump tables) measured after it.
 
 ## What is measured
 
@@ -121,11 +122,18 @@ on any doubt (below). The RPC server does not: its write methods (`rename`, `com
 do not change the analysis options, and `ensure_analysis` caches one default analysis.
 
 Fallback (full analysis) guards: a previous result that is Partial for any reason other than the
-exception-data diagnostics (which are recomputed on the merged graph); gap starts or recovered jump
-tables in the previous result; propagated no-return marks the edit touches, or a previous propagation
-that stopped at its round cap; instructions that do not tile the executable sections; any option
-change other than the annotation-derived ones; an undecodable or truncated changed piece; a changed
-import binding; a resource limit the new run would reach.
+exception-data diagnostics (which are recomputed on the merged graph); a jump table whose proven
+bytes lie in decoded code, in the previous result or recovered by a re-walk (a full pass excludes
+those bytes and decodes again without them, which incremental re-analysis does not model — such an
+in-text table also leaves a hole the tiling check rejects); propagated no-return marks the edit
+touches, or a previous propagation that stopped at its round cap; instructions that do not tile the
+executable sections; any option change other than the annotation-derived ones; an undecodable or
+truncated changed piece; a changed import binding; a resource limit the new run would reach.
+Previous gap starts are not a guard: they enter the pre-gap re-walk as changed seeds, the gaps are
+recomputed on the merged pre-gap graph, and every surviving gap is re-walked as a final seed.
+Recovered jump tables outside decoded code (for example in `.rdata`) ride with their owning
+function's slice — carried when the slice is carried, recaptured when it is re-walked — and are
+assembled in seed order.
 
 Measured at library level (not through `donkey-cli analyze`) on the generated 20,000-function program
 from `tools/bench/scale_benchmark.py`, compiled on this machine with MinGW-W64 GCC 16.2.0 `-O2`
@@ -150,8 +158,38 @@ Seed edits avoid the decode and every walk but keep the fixed linear work (seed 
 the table reads, xref and call-graph rebuilds, merging, the exception-data re-read), so 0–2 walks
 against 20,084 functions is about 1.4× of wall time here, not orders of magnitude. A data-range edit
 re-decodes every piece of the touched section (here the whole `.text`), so it saves nothing on this
-binary. Both numbers will move with the guards above: binaries with gap starts or jump tables, and
-edits that touch propagated no-return functions, take the full path.
+binary.
+
+### Incremental re-analysis over gap starts and jump tables (G16-T2, second slice)
+
+Measured the same way (library level, median of 5 runs in one process, previous analysis reused,
+temporary harness not committed, field-for-field equality with a full analysis checked for every
+edit) on a second generated program built to carry both remainders: the scale benchmark's
+20,000-function base plus 1,500 switch functions (32 cases each) and 1,500 uncalled leaf functions,
+all `noinline`, compiled with MinGW-W64 GCC 16.2.0 `-O2 -fno-unwind-tables
+-fno-asynchronous-unwind-tables` and stripped (PE, 2,654,222 bytes, SHA-256
+`9e78a4b2960e894ae74d4e40e481d33d88d16da9dc965e2381113767f3560ad9`), Donkey built Release
+(`headless-windows` options), instruction cap 4,000,000, on the same machine as the first slice
+(Windows 11 Home (10.0.26300), Intel Core i7-14700F, 34,117,873,664 bytes of RAM). The previous
+analysis reported 4,621 functions of which **1,498 are gap starts**, **1,500 recovered jump tables**
+(4-byte entries in `.rdata`, 32 targets each), 546,840 instructions and 73,135 blocks, Partial only
+for `analysis.exception_handling_not_modelled` (2 functions).
+
+| Edit | Full (ms) | Incremental (ms) | Walks re-run | Instructions decoded again |
+|---|---:|---:|---:|---:|
+| No edit (previous gaps + tables stand) | 4,259.5 | 1,407.2 | 1,498 of 4,621 | 0 |
+| Remove a pre-gap function start | 4,298.6 | 1,452.5 | 1,498 of 4,621 | 0 |
+| Define the first gap start as a code start | 4,241.5 | 1,431.3 | 1,498 of 4,621 | 0 |
+| Declare a jump-table target's bytes data | 4,225.1 | 1,711.8 | 1,505 of 4,621 | 546,839 |
+
+Every surviving gap start is re-walked as a final seed (the first slice's design for new gaps), so
+a seed edit on this program re-walks all 1,498 gap functions rather than the 0–2 of the first
+slice; carrying a surviving gap's previous slice when provably unaffected is not done. Even so
+the incremental run is about 3× the full run's speed here, because the full run's repeated CFG
+builds each recover all 1,500 tables. The data edit re-decodes the whole `.text` piece
+(546,839 instructions, as in the first slice) and re-walks the one dispatch whose table the edit
+makes unproven (1,499 tables remain). These times are not comparable with the first slice's table:
+this program has 546,840 instructions against 221,310, and 1,500 tables to recover per full build.
 
 ## What the numbers say
 
@@ -169,7 +207,9 @@ edits that touch propagated no-return functions, take the full path.
 - Incremental re-analysis (G16-T2, first slice) re-walks 0–2 of 20,084 functions after a seed edit on
   the generated program, but the fixed linear work it keeps makes that about 1.4× of wall time, and a
   data-range edit re-decodes the touched section and saves nothing there. It does not remove the
-  growth above by itself.
+  growth above by itself. On a program whose previous result carries 1,498 gap starts and 1,500 jump
+  tables (second slice), a seed edit re-walks all 1,498 gap functions and still runs about 3× faster
+  than the full analysis (1.4 s against 4.3 s, median of 5).
 
 ## Corrections
 
@@ -199,6 +239,6 @@ fixed code.
   have more indirect control flow, more data and debug information, so the cost per instruction differs.
 - **One run per size and budget** on a shared virtual machine. Treat the times as indicative.
 - **The UI frame-time measurement** of G16-T1 (with the UI scripts) is not part of this benchmark.
-- **The incremental measurement is library-level, on one generated PE program and one machine**, with
-  a temporary harness that is not committed. It does not measure the desktop session end to end, and
-  its data-edit row re-decodes the whole section because the touched pieces are the whole `.text`.
+- **The incremental measurements are library-level, on generated PE programs and one machine**, with
+  a temporary harness that is not committed. They do not measure the desktop session end to end, and
+  their data-edit rows re-decode the whole section because the touched pieces are the whole `.text`.
