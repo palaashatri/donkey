@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "donkey/analysis/cfg.h"
@@ -160,10 +161,14 @@ struct AnalysisResult {
 /// code. x86 jump tables are recovered when their bounds check and table load
 /// can be evaluated exactly (`file` holds the table bytes); every other
 /// indirect jump ends a path and marks the result partial/estimated.
+/// When `traverse_only` is given, only the seeds it names are walked and emitted; every seed
+/// still forms the boundary set a walk stops at (G16-T2), which is what an incremental rebuild
+/// of a few functions needs. Null (the default) walks every seed, as before.
 [[nodiscard]] Result<ControlFlowGraph> build_control_flow_graph(
     const BinaryImage& image, std::span<const Instruction> instructions,
     std::span<const Function> seeds, const AnalysisOptions& options = {},
-    std::span<const std::byte> file = {});
+    std::span<const std::byte> file = {},
+    const std::unordered_set<std::uint64_t>* traverse_only = nullptr);
 
 /// Call graph from the CFG's blocks and the decoded call instructions.
 [[nodiscard]] CallGraph build_call_graph(const ControlFlowGraph& cfg,
@@ -175,5 +180,38 @@ struct AnalysisResult {
 [[nodiscard]] Result<AnalysisResult> analyze(const BinaryImage& image,
                                              std::span<const std::byte> file,
                                              const AnalysisOptions& options = {});
+
+/// What an incremental re-analysis spent (G16-T2): the distinct functions whose walks were
+/// re-run, and the instructions decoded again for the sections an edit touched.
+struct IncrementalAnalysisStats {
+  std::size_t functions_reanalysed = 0;
+  std::size_t instructions_decoded_again = 0;
+};
+
+struct IncrementalAnalysis {
+  AnalysisResult result;
+  IncrementalAnalysisStats stats;
+};
+
+/// Re-analyse after an edit (G16-T2), reusing `previous` — the result `analyze` produced for
+/// this same image and file bytes under `previous_options` — and returning the result a full
+/// `analyze` under `new_options` would produce. Only the annotation-derived options may
+/// differ (`user_function_starts`, `removed_function_starts`, `user_code_starts`,
+/// `user_data_ranges`); the sections whose pieces move are decoded again and only the
+/// affected functions (the owners of changed instructions or seeds, their no-return and
+/// thunk dependents, and any gap-start dependents) are re-walked.
+///
+/// Any doubt returns `std::nullopt` and the caller runs the full `analyze`: a partial
+/// previous result (other than one whose only diagnostics are the exception-data ones,
+/// which are recomputed on the merged graph), a previous result with gap starts or
+/// recovered jump tables, propagated no-return marks the edit touches (or a previous
+/// propagation that stopped at its round cap rather than a fixed point), instructions
+/// that do not tile the executable sections under `previous_options`, a change to any
+/// other option, an undecodable or truncated changed piece, a changed import binding, or
+/// a resource limit the new run would reach. An engaged error is a real failure
+/// (cancellation), never a guess.
+[[nodiscard]] std::optional<Result<IncrementalAnalysis>> analyze_incremental(
+    const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
+    const AnalysisOptions& previous_options, const AnalysisOptions& new_options);
 
 }  // namespace donkey
