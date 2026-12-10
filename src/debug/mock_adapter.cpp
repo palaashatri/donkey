@@ -31,6 +31,13 @@ MockDebugAdapter::MockDebugAdapter(std::uint64_t simulated_aslr_base) {
   for (std::size_t i = 0; i < 256; ++i) {
     memory_[i] = static_cast<std::byte>(i & 0xff);
   }
+
+  // The stack range at `rsp` (G27-T4), with the same identifiable pattern at
+  // its base, so a captured stack's first bytes are known exactly.
+  stack_.resize(0x10000, std::byte{0});
+  for (std::size_t i = 0; i < 256; ++i) {
+    stack_[i] = static_cast<std::byte>(i & 0xff);
+  }
 }
 
 DebugCapabilities MockDebugAdapter::capabilities() const noexcept {
@@ -195,6 +202,12 @@ Result<bool> MockDebugAdapter::remove_breakpoint(std::uint64_t id_or_address) {
 
 Result<std::vector<std::byte>> MockDebugAdapter::read_memory(std::uint64_t address,
                                                              std::size_t size) {
+  // The simulated stack range first (G27-T4), then the flat simulated range.
+  if (address >= stack_base_ && address - stack_base_ <= stack_.size() &&
+      size <= stack_.size() - static_cast<std::size_t>(address - stack_base_)) {
+    const std::size_t offset = static_cast<std::size_t>(address - stack_base_);
+    return std::vector<std::byte>(stack_.begin() + offset, stack_.begin() + offset + size);
+  }
   if (address < memory_base_ || (address - memory_base_ + size) > memory_.size()) {
     return make_error<std::vector<std::byte>>(Status::InvalidInput, "debug.invalid_address",
                                               "memory read out of simulated bounds", address);
@@ -206,6 +219,12 @@ Result<std::vector<std::byte>> MockDebugAdapter::read_memory(std::uint64_t addre
 
 Result<std::size_t> MockDebugAdapter::write_memory(std::uint64_t address,
                                                    std::span<const std::byte> data) {
+  if (address >= stack_base_ && address - stack_base_ <= stack_.size() &&
+      data.size() <= stack_.size() - static_cast<std::size_t>(address - stack_base_)) {
+    const std::size_t offset = static_cast<std::size_t>(address - stack_base_);
+    std::memcpy(stack_.data() + offset, data.data(), data.size());
+    return data.size();
+  }
   if (address < memory_base_ || (address - memory_base_ + data.size()) > memory_.size()) {
     return make_error<std::size_t>(Status::InvalidInput, "debug.invalid_address",
                                    "memory write out of simulated bounds", address);

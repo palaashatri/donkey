@@ -49,6 +49,12 @@ class MockDebugAdapter : public DebugAdapter {
   std::unordered_map<std::string, std::uint64_t> registers_;
   std::vector<std::byte> memory_;
   std::uint64_t memory_base_ = 0x10000;
+  // The simulated stack at the `rsp` register's value (G27-T4): a second
+  // readable/writable range, so a stop's stack can be captured from the mock
+  // exactly as from a native adapter. Outside this range and `memory_` a
+  // read still fails.
+  std::vector<std::byte> stack_;
+  std::uint64_t stack_base_ = 0x7ffe0000;
   std::uint64_t current_pc_ = 0;
   std::uint64_t entry_pc_ = 0;
   std::uint64_t next_bp_id_ = 1;

@@ -206,6 +206,7 @@ add_library(donkey_debug STATIC
   src/debug/condition.cpp
   src/debug/controller.cpp
   src/debug/debug.cpp
+  src/debug/emulate_start.cpp
   src/debug/gdb_remote.cpp
   src/debug/gdb_remote_protocol.cpp
   src/debug/mock_adapter.cpp
@@ -220,6 +221,9 @@ target_include_directories(donkey_debug
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/debug>
 )
 target_link_libraries(donkey_debug PUBLIC donkey::foundation donkey::analysis)
+# G27-T4: the stop conversion presets and runs the IR evaluator; `ir` links
+# `analysis` only, so this private link adds no cycle.
+target_link_libraries(donkey_debug PRIVATE donkey::ir)
 if(WIN32)
   target_link_libraries(donkey_debug PRIVATE dbghelp psapi ws2_32)
 endif()

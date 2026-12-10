@@ -11,10 +11,12 @@
 #include <bit>
 #include <cfenv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace donkey {
 namespace {
@@ -881,7 +883,148 @@ class Machine {
     return false;
   }
 
+  /// Conditions over the preset flag bits (G27-T4): a run that starts
+  /// mid-function reads the live target's flags until its first flag-setting
+  /// statement. The unsigned conditions follow the architecture, as the
+  /// compare path below does: x86 `jb` is CF set, AArch64 `lo` is C clear.
+  bool preset_condition_holds(IrCondition condition) const {
+    const bool n = preset_.sf;
+    const bool z = preset_.zf;
+    const bool c = preset_.cf;
+    const bool v = preset_.of;
+    switch (condition) {
+      case IrCondition::Equal:
+      case IrCondition::Zero:
+        return z;
+      case IrCondition::NotEqual:
+      case IrCondition::NonZero:
+        return !z;
+      case IrCondition::UnsignedLess:
+        return aarch64_ ? !c : c;
+      case IrCondition::UnsignedGreaterEqual:
+        return aarch64_ ? c : !c;
+      case IrCondition::UnsignedGreater:
+        return aarch64_ ? (c && !z) : (!c && !z);
+      case IrCondition::UnsignedLessEqual:
+        return aarch64_ ? (!c || z) : (c || z);
+      case IrCondition::SignedLess:
+        return n != v;
+      case IrCondition::SignedGreaterEqual:
+        return n == v;
+      case IrCondition::SignedGreater:
+        return !z && n == v;
+      case IrCondition::SignedLessEqual:
+        return z || n != v;
+      case IrCondition::Negative:
+        return n;
+      case IrCondition::Positive:
+        return !n;
+      case IrCondition::Overflow:
+        return v;
+      case IrCondition::NoOverflow:
+        return !v;
+      case IrCondition::Carry:
+        return c;
+      case IrCondition::NoCarry:
+        return !c;
+      case IrCondition::Parity:
+        return !aarch64_ && preset_.pf;
+      case IrCondition::NoParity:
+        return !aarch64_ && !preset_.pf;
+      case IrCondition::None:
+        return false;
+    }
+    return false;
+  }
+
+  /// The flag bits the machine currently holds (G27-T4): the preset until a
+  /// flag-setting statement replaces it, then that statement's bits in both
+  /// representations (`cf` is x86 CF on x86 and the C bit of `nzcv` on
+  /// AArch64, as each architecture's own compare sets it).
+  IrFlagBits flag_bits() const {
+    if (preset_flags_) {
+      return preset_;
+    }
+    IrFlagBits out;
+    if (fp_flags_) {
+      out.cf = fp_cf_;
+      out.zf = fp_zf_;
+      out.pf = fp_pf_;
+    } else if (explicit_flags_) {
+      out.sf = (nzcv_ & 8U) != 0;
+      out.zf = (nzcv_ & 4U) != 0;
+      out.cf = (nzcv_ & 2U) != 0;
+      out.of = (nzcv_ & 1U) != 0;
+    } else {
+      const std::uint8_t w = flags_width_ == 0 ? 8 : flags_width_;
+      const std::uint64_t a = flags_a_ & mask(w);
+      const std::uint64_t b = flags_b_ & mask(w);
+      if (flags_test_) {
+        const std::uint64_t r = a & b;
+        out.zf = r == 0;
+        out.sf = sign_extend(r, w) < 0;
+        out.cf = false;
+        out.of = false;
+        out.pf = !aarch64_ && std::popcount(static_cast<unsigned>(r & 0xFFU)) % 2 == 0;
+      } else {
+        const std::uint64_t diff = (a - b) & mask(w);
+        const std::int64_t sa = sign_extend(a, w);
+        const std::int64_t sb = sign_extend(b, w);
+        out.zf = a == b;
+        out.sf = sign_extend(diff, w) < 0;
+        out.of = ((sa < 0) != (sb < 0)) && ((sign_extend(diff, w) < 0) != (sa < 0));
+        out.cf = aarch64_ ? a >= b : a < b;
+        out.pf = !aarch64_ && std::popcount(static_cast<unsigned>(diff & 0xFFU)) % 2 == 0;
+      }
+    }
+    out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                         (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+    return out;
+  }
+
+  /// Preset the flag bits a mid-function start consults (G27-T4), deriving
+  /// the representation the caller did not supply: on AArch64 a supplied
+  /// `nzcv` wins, on x86 the named bits do.
+  void set_preset_flags(const IrFlagBits& preset) {
+    preset_ = preset;
+    if (aarch64_) {
+      if (preset_.nzcv == 0) {
+        preset_.nzcv = static_cast<std::uint8_t>((preset_.sf ? 8U : 0U) | (preset_.zf ? 4U : 0U) |
+                                                 (preset_.cf ? 2U : 0U) | (preset_.of ? 1U : 0U));
+      }
+      preset_.sf = (preset_.nzcv & 8U) != 0;
+      preset_.zf = (preset_.nzcv & 4U) != 0;
+      preset_.cf = (preset_.nzcv & 2U) != 0;
+      preset_.of = (preset_.nzcv & 1U) != 0;
+    } else {
+      const bool any_bits = preset_.cf || preset_.zf || preset_.sf || preset_.of || preset_.pf;
+      if (!any_bits && preset_.nzcv != 0) {
+        preset_.sf = (preset_.nzcv & 8U) != 0;
+        preset_.zf = (preset_.nzcv & 4U) != 0;
+        preset_.cf = (preset_.nzcv & 2U) != 0;
+        preset_.of = (preset_.nzcv & 1U) != 0;
+      }
+      preset_.nzcv = static_cast<std::uint8_t>((preset_.sf ? 8U : 0U) | (preset_.zf ? 4U : 0U) |
+                                               (preset_.cf ? 2U : 0U) | (preset_.of ? 1U : 0U));
+    }
+    preset_flags_ = true;
+  }
+
+  /// Start execution at a resolved statement boundary (G27-T4), not block 0.
+  void set_start(std::size_t block, std::size_t statement) {
+    start_block_ = block;
+    start_statement_ = statement;
+    current_block_ = block;
+    current_statement_ = statement;
+    if (block < f_.blocks.size() && statement < f_.blocks[block].statements.size()) {
+      current_source_address_ = f_.blocks[block].statements[statement].source_address;
+    }
+  }
+
   bool condition_holds(IrCondition condition) const {
+    if (preset_flags_) {
+      return preset_condition_holds(condition);
+    }
     if (fp_flags_) {
       return fp_condition_holds(condition);
     }
@@ -1090,13 +1233,14 @@ class Machine {
   }
 
   std::optional<std::uint64_t> run() {
-    std::size_t block = 0;
+    std::size_t block = start_block_;
     std::size_t steps = 0;
+    bool at_start = true;  // the first block entered begins at start_statement_
     while (block < f_.blocks.size()) {
       const IrBlock& b = f_.blocks[block];
       std::optional<std::size_t> next_block = block + 1;  // fallthrough
-      for (std::size_t statement_index = 0; statement_index < b.statements.size();
-           ++statement_index) {
+      for (std::size_t statement_index = at_start ? start_statement_ : 0;
+           statement_index < b.statements.size(); ++statement_index) {
         const IrStatement& s = b.statements[statement_index];
         current_block_ = block;
         current_statement_ = statement_index;
@@ -1199,6 +1343,7 @@ class Machine {
               flags_test_ = s.op == IrOp::Test;
               explicit_flags_ = false;
               fp_flags_ = false;
+              preset_flags_ = false;
             }
             break;
           }
@@ -1216,6 +1361,7 @@ class Machine {
                             : static_cast<std::uint8_t>(s.c.constant & 0xFU);
               explicit_flags_ = true;
               fp_flags_ = false;
+              preset_flags_ = false;
             }
             break;
           }
@@ -1403,6 +1549,7 @@ class Machine {
               nzcv_ = sum.nzcv;
               explicit_flags_ = true;
               fp_flags_ = false;
+              preset_flags_ = false;
               ok = assign(s.dest, w, sum.result);
             }
             break;
@@ -1447,6 +1594,7 @@ class Machine {
             ok = x.has_value() && y.has_value();
             if (ok) {
               const FpOrder order = fp_order(*x, *y, w);
+              preset_flags_ = false;
               if (s.float_model == IrFloatModel::X86) {
                 fp_flags_ = true;
                 explicit_flags_ = false;
@@ -1540,6 +1688,7 @@ class Machine {
           break;
         }
       }
+      at_start = false;
       if (!next_block || *next_block >= f_.blocks.size()) {
         fail("ir.eval_fell_off", "control left the function without a return");
         return std::nullopt;
@@ -1576,6 +1725,12 @@ class Machine {
   bool fp_pf_ = false;
   bool fp_cf_ = false;
   std::uint8_t nzcv_ = 0;
+  // The preset flag bits (G27-T4) consulted until the first flag-setting
+  // statement executes, and the resolved start boundary (block, statement).
+  bool preset_flags_ = false;
+  IrFlagBits preset_;
+  std::size_t start_block_ = 0;
+  std::size_t start_statement_ = 0;
 };
 
 /// At most this many changed bytes are reported for one run (G27-T1 bounds);
@@ -1706,18 +1861,98 @@ class NearestRounding {
   int saved_;
 };
 
+std::string hex_address(std::uint64_t value) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
+  return buffer;
+}
+
+/// Resolve a mid-function start (G27-T4, M3) to its (block, statement):
+/// accepted only at a statement boundary. An address no statement starts at
+/// is `emulation.start_not_at_statement_boundary`; one several statements
+/// share is `emulation.ambiguous_start`, unless `start_block` names the one
+/// block holding the start. `start_block` alone is its block's first
+/// statement. Neither given is the function's entry, as before.
+Result<std::pair<std::size_t, std::size_t>> resolve_start(
+    const IrFunction& function, std::optional<std::uint64_t> source_address,
+    std::optional<std::size_t> start_block) {
+  using Located = std::pair<std::size_t, std::size_t>;
+  const auto not_boundary = [](const std::string& message) {
+    return make_error<Located>(Status::InvalidInput, "emulation.start_not_at_statement_boundary",
+                               message);
+  };
+  if (source_address.has_value() && start_block.has_value()) {
+    if (*start_block >= function.blocks.size()) {
+      return not_boundary("block " + std::to_string(*start_block) + " is not in the function");
+    }
+    std::vector<std::size_t> in_block;
+    const IrBlock& block = function.blocks[*start_block];
+    for (std::size_t i = 0; i < block.statements.size(); ++i) {
+      if (block.statements[i].source_address == *source_address && *source_address != 0) {
+        in_block.push_back(i);
+      }
+    }
+    if (in_block.size() == 1) {
+      return Located{*start_block, in_block.front()};
+    }
+    if (in_block.size() > 1) {
+      return make_error<Located>(Status::InvalidInput, "emulation.ambiguous_start",
+                                 "address " + hex_address(*source_address) + " starts " +
+                                     std::to_string(in_block.size()) + " statements in block " +
+                                     std::to_string(*start_block));
+    }
+    return not_boundary("no statement in block " + std::to_string(*start_block) + " starts at " +
+                        hex_address(*source_address));
+  }
+  if (source_address.has_value()) {
+    std::vector<Located> matches;
+    for (std::size_t b = 0; b < function.blocks.size(); ++b) {
+      for (std::size_t s = 0; s < function.blocks[b].statements.size(); ++s) {
+        if (*source_address != 0 &&
+            function.blocks[b].statements[s].source_address == *source_address) {
+          matches.emplace_back(b, s);
+        }
+      }
+    }
+    if (matches.empty()) {
+      return not_boundary("no statement starts at " + hex_address(*source_address) +
+                          "; a mid-function start must be at a statement boundary");
+    }
+    if (matches.size() > 1) {
+      return make_error<Located>(Status::InvalidInput, "emulation.ambiguous_start",
+                                 "address " + hex_address(*source_address) + " starts " +
+                                     std::to_string(matches.size()) +
+                                     " statements; name the block to start in one of them");
+    }
+    return matches.front();
+  }
+  if (start_block.has_value()) {
+    if (*start_block >= function.blocks.size() ||
+        function.blocks[*start_block].statements.empty()) {
+      return not_boundary("block " + std::to_string(*start_block) +
+                          " has no first statement to start at");
+    }
+    return Located{*start_block, 0};
+  }
+  return Located{0, 0};
+}
+
 /// The one machine both entry points share (G27-T1, M1): `evaluate_ir` is
 /// this core with no presets and an evaluator-owned stack, mapping every stop
 /// other than `Returned` back to its original error code, so the corpus
 /// oracle cannot drift from the user-facing emulation.
-Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
-                                         std::span<const std::uint64_t> arguments,
-                                         IrEvalMemory& memory, const IrEvalOptions& options,
-                                         std::span<const IrRegisterValue> presets,
-                                         bool caller_provided_stack) {
+Result<IrEmulationOutcome> run_emulation(
+    const IrFunction& function, std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
+    const IrEvalOptions& options, std::span<const IrRegisterValue> presets,
+    bool caller_provided_stack, std::optional<IrFlagBits> initial_flags,
+    std::optional<std::uint64_t> start_source_address, std::optional<std::size_t> start_block) {
   std::vector<std::string> canonicals;
   if (const auto invalid = validate_presets(presets, options.architecture, canonicals)) {
     return Result<IrEmulationOutcome>(*invalid);
+  }
+  const auto start = resolve_start(function, start_source_address, start_block);
+  if (!start) {
+    return Result<IrEmulationOutcome>(start.diagnostic());
   }
   const bool caller_stack = caller_provided_stack && options.call_depth == 0;
   const NearestRounding nearest;
@@ -1865,6 +2100,10 @@ Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
   for (const IrRegisterValue& preset : presets) {
     machine.write_register(preset.name, preset.width, preset.value);
   }
+  machine.set_start(start.value().first, start.value().second);
+  if (initial_flags.has_value()) {
+    machine.set_preset_flags(*initial_flags);
+  }
   const std::vector<WritableSnapshot> before = snapshot_writable(memory);
   const auto value = machine.run();
   IrEmulationOutcome outcome;
@@ -1874,6 +2113,7 @@ Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
   outcome.statement = machine.current_statement_;
   outcome.source_address = machine.current_source_address_;
   outcome.memory_writes = diff_writable(before, memory, outcome.memory_writes_truncated);
+  outcome.flags = machine.flag_bits();
   outcome.heap_base = memory.heap_base();
   outcome.heap_size = memory.heap_size();
   outcome.heap_used = memory.heap_used();
@@ -2092,7 +2332,8 @@ std::size_t IrEvalMemory::mapped_bytes() const {
 Result<IrEvalResult> evaluate_ir(const IrFunction& function,
                                  std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
                                  const IrEvalOptions& options) {
-  auto outcome = run_emulation(function, arguments, memory, options, {}, false);
+  auto outcome = run_emulation(function, arguments, memory, options, {}, false, std::nullopt,
+                               std::nullopt, std::nullopt);
   if (!outcome) {
     const Diagnostic& diagnostic = outcome.diagnostic();
     return make_error<IrEvalResult>(diagnostic.status, diagnostic.code, diagnostic.message,
@@ -2110,7 +2351,25 @@ Result<IrEmulationOutcome> emulate_ir(const IrFunction& function,
                                       std::span<const std::uint64_t> arguments,
                                       IrEvalMemory& memory, const IrEmulationOptions& options) {
   return run_emulation(function, arguments, memory, options.eval, options.initial_registers,
-                       options.caller_provided_stack);
+                       options.caller_provided_stack, options.initial_flags,
+                       options.start_source_address, options.start_block);
+}
+
+std::optional<std::string> canonical_emulation_register(Architecture architecture,
+                                                        std::string_view name) {
+  const std::string text(name);
+  std::string canonical;
+  bool zero_register = false;
+  bool known = false;
+  if (architecture == Architecture::AArch64) {
+    known = aarch64_preset_canonical(text, canonical, zero_register);
+  } else if (architecture == Architecture::X86_64 || architecture == Architecture::X86) {
+    known = x86_preset_canonical(text, canonical);
+  }
+  if (!known || zero_register) {
+    return std::nullopt;
+  }
+  return canonical;
 }
 
 VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_size,

@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "donkey/binary/image.h"
@@ -213,6 +214,33 @@ enum class IrEmulationStop : std::uint8_t {
 /// "heap_exhausted", "other".
 [[nodiscard]] const char* ir_emulation_stop_name(IrEmulationStop stop) noexcept;
 
+/// The condition-code bits of the machine (G27-T4, M3): the x86-64
+/// `cf`/`zf`/`sf`/`of`/`pf` of an `rflags` value and the AArch64 NZCV bits,
+/// carried together so a debugger stop's flag state can preset a run that
+/// starts mid-function, before any compare in the IR executes. `nzcv` is the
+/// four bits N=8, Z=4, C=2, V=1; on AArch64 a supplied `nzcv` is authoritative,
+/// on x86 the named bits are (the machine derives the other representation,
+/// so a value built either way reads the same). The outcome exports the bits
+/// the machine holds at the stop, in both representations at once.
+struct IrFlagBits {
+  bool cf = false;
+  bool zf = false;
+  bool sf = false;
+  bool of = false;
+  bool pf = false;
+  std::uint8_t nzcv = 0;
+};
+
+/// The canonical name the evaluator's own preset tables give `name` on this
+/// architecture (`eax` -> `rax`, `w3` -> `x3`, `fp` -> `x29`), or nullopt when
+/// the name is no presettable register there: an unknown name, a segment or
+/// control register, `rip`/`pc`, and the always-zero `xzr`/`wzr`. G27-T4's
+/// stop conversion (`debug/emulate_start.h`) canonicalizes a live target's
+/// registers through this, so the conversion and the machine cannot disagree
+/// about what a register's name means.
+[[nodiscard]] std::optional<std::string> canonical_emulation_register(Architecture architecture,
+                                                                      std::string_view name);
+
 /// One contiguous run of changed bytes in a writable region.
 struct IrMemoryWrite {
   std::uint64_t address = 0;
@@ -223,10 +251,25 @@ struct IrMemoryWrite {
 /// presets applied after the ABI arguments (an explicit register wins), and
 /// the caller-provided-stack mode in which no stack region is created, no
 /// fake return address is written and no stack argument is placed.
+///
+/// G27-T4 (M3) adds a mid-function start and a flag preset, for emulation
+/// from a debugger stop: `start_source_address` names the statement to start
+/// at (a debugger stop's PC translated to this image), and `initial_flags`
+/// is consulted by every condition until the first flag-setting statement
+/// executes. The start is accepted only at a statement boundary of the
+/// function: an address no statement starts at is refused
+/// (`emulation.start_not_at_statement_boundary`), and so is one several
+/// statements share (`emulation.ambiguous_start`), unless `start_block`
+/// picks the one block that holds the start. `start_block` alone starts at
+/// that block's first statement. Nested callee runs always start at their
+/// own entry, whatever the top-level run's start was.
 struct IrEmulationOptions {
   IrEvalOptions eval;
   std::vector<IrRegisterValue> initial_registers;
   bool caller_provided_stack = false;
+  std::optional<IrFlagBits> initial_flags;
+  std::optional<std::uint64_t> start_source_address;
+  std::optional<std::size_t> start_block;
 };
 
 /// The outcome of one emulation run, returned or stopped. A stop during the
@@ -254,6 +297,11 @@ struct IrEmulationOutcome {
   std::uint64_t heap_base = 0;
   std::size_t heap_size = 0;
   std::size_t heap_used = 0;
+  /// The machine's flag bits at the stop (G27-T4): the preset bits until a
+  /// flag-setting statement runs, then that statement's bits. A run that
+  /// never set flags and had no preset reads the machine's initial
+  /// zero-compare state, exactly as its conditions would have read.
+  IrFlagBits flags;
 };
 
 /// Emulate one lifted function over a copy of the image's bytes (G27-T1):
