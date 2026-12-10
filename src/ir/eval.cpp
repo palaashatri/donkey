@@ -228,6 +228,91 @@ IrWideValue packed_int_wide(bool add, const IrWideValue& x, const IrWideValue& y
   return out;
 }
 
+/// One saturating lane (G08-T2 remainder): padds*/psubs* clamp each lane to
+/// its range instead of wrapping -- the signed range of the lane width, or
+/// [0, 2^(8*width) - 1] unsigned, where a subtraction below zero clamps to
+/// zero. Lane widths here are 1 and 2 bytes, so the signed arithmetic in
+/// int64 cannot overflow before the clamp.
+std::uint64_t saturating_lane(bool add, bool is_signed, std::uint64_t a, std::uint64_t b,
+                              std::uint8_t lane_width) {
+  if (is_signed) {
+    const std::int64_t x = sign_extend(a, lane_width);
+    const std::int64_t y = sign_extend(b, lane_width);
+    const std::int64_t result = add ? x + y : x - y;
+    const std::int64_t low = -(std::int64_t{1} << (lane_width * 8U - 1U));
+    const std::int64_t high = (std::int64_t{1} << (lane_width * 8U - 1U)) - 1;
+    const std::int64_t clamped = result < low ? low : (result > high ? high : result);
+    return static_cast<std::uint64_t>(clamped) & mask(lane_width);
+  }
+  const std::uint64_t high = mask(lane_width);
+  if (add) {
+    const std::uint64_t result = a + b;
+    return result > high ? high : result;
+  }
+  return a >= b ? a - b : 0;
+}
+
+/// A packed saturating add or subtract on a whole 16- or 32-byte value
+/// (G08-T2 remainder): each lane clamps independently, with no carry into
+/// the next lane.
+IrWideValue packed_saturating_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
+                                   std::uint8_t lane_width, unsigned total_bytes) {
+  const bool add = op == IrOp::SaturatingAddSigned || op == IrOp::SaturatingAddUnsigned;
+  const bool is_signed = op == IrOp::SaturatingAddSigned || op == IrOp::SaturatingSubSigned;
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
+    put_wide_lane(out, lane, lane_width,
+                  saturating_lane(add, is_signed, wide_lane(x, lane, lane_width),
+                                  wide_lane(y, lane, lane_width), lane_width));
+  }
+  return out;
+}
+
+/// A packed low multiply on a whole 16- or 32-byte value (pmullw/pmulld,
+/// G08-T2 remainder): each lane keeps the low bits of its product, which
+/// are the same bits signed or unsigned multiplication gives, at lane
+/// widths 2 and 4. No lane product crosses into the next lane.
+IrWideValue packed_mul_low_wide(const IrWideValue& x, const IrWideValue& y, std::uint8_t lane_width,
+                                unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
+    const std::uint64_t a = wide_lane(x, lane, lane_width);
+    const std::uint64_t b = wide_lane(y, lane, lane_width);
+    put_wide_lane(out, lane, lane_width, (a * b) & mask(lane_width));
+  }
+  return out;
+}
+
+/// A packed widening unsigned dword multiply on a whole 16- or 32-byte
+/// value (pmuludq, G08-T2 remainder): within each 128-bit lane, the two
+/// 64-bit results are the zero-extended products of the even 32-bit input
+/// lanes; the odd input lanes are ignored. `lane_width` is the 4-byte
+/// input lane width of the statement.
+IrWideValue packed_muludq_wide(const IrWideValue& x, const IrWideValue& y, unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned result_lane = 0; result_lane < total_bytes / 8U; ++result_lane) {
+    const std::uint64_t a = wide_lane(x, 2U * result_lane, 4);
+    const std::uint64_t b = wide_lane(y, 2U * result_lane, 4);
+    put_wide_lane(out, result_lane, 8, a * b);
+  }
+  return out;
+}
+
+/// A packed compare to an all-ones mask on a whole 16- or 32-byte value
+/// (pcmpeqb/w/d, G08-T2 remainder): each lane is all ones when the input
+/// lanes are equal and zero otherwise. Equality of the lane bits is the
+/// whole rule, signedness aside (the forms are equality only).
+IrWideValue packed_compare_equal_wide(const IrWideValue& x, const IrWideValue& y,
+                                      std::uint8_t lane_width, unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
+    put_wide_lane(
+        out, lane, lane_width,
+        wide_lane(x, lane, lane_width) == wide_lane(y, lane, lane_width) ? mask(lane_width) : 0);
+  }
+  return out;
+}
+
 /// a * b + c with one rounding (FMulAdd), or c - a * b (FMulSub). The rules were
 /// checked against AArch64 hardware (qemu-aarch64). An inf times zero is invalid
 /// whatever the addend is. Otherwise a NaN addend propagates first, then the NaN
@@ -1077,8 +1162,19 @@ class Machine {
           const bool packed_int =
               (s.op == IrOp::Add || s.op == IrOp::Sub) &&
               (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 || s.lane_width == 8);
+          // The G08-T2 remainder slice's packed forms, at the lane widths
+          // the verifier admits for them (mirrored here so an unverified
+          // wide statement fails rather than truncating to 64 bits).
+          const bool packed_remainder =
+              ((s.op == IrOp::SaturatingAddSigned || s.op == IrOp::SaturatingAddUnsigned ||
+                s.op == IrOp::SaturatingSubSigned || s.op == IrOp::SaturatingSubUnsigned) &&
+               (s.lane_width == 1 || s.lane_width == 2)) ||
+              (s.op == IrOp::Mul && (s.lane_width == 2 || s.lane_width == 4)) ||
+              (s.op == IrOp::MultiplyUnsignedDwords && s.lane_width == 4) ||
+              (s.op == IrOp::CompareEqualMask &&
+               (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4));
           const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
-          if (!packed_fp && !packed_int && !vector_return) {
+          if (!packed_fp && !packed_int && !packed_remainder && !vector_return) {
             fail("ir.eval_unsupported",
                  "a wide statement other than a move, packed arithmetic with a lane width or "
                  "a vector return is not modelled");
@@ -1151,9 +1247,51 @@ class Machine {
             }
             break;
           }
-          case IrOp::Mul:
+          case IrOp::Mul: {
+            // A width-16/32 packed low multiply (pmullw/pmulld, G08-T2
+            // remainder) keeps the low bits of each lane product; both
+            // operands are read whole before the write.
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_mul_low_wide(*x, *y, s.lane_width, w));
+              break;
+            }
             ok = binary([](std::uint64_t x, std::uint64_t y) { return x * y; });
             break;
+          }
+          case IrOp::SaturatingAddSigned:
+          case IrOp::SaturatingAddUnsigned:
+          case IrOp::SaturatingSubSigned:
+          case IrOp::SaturatingSubUnsigned: {
+            // Packed saturating arithmetic (G08-T2 remainder) exists only
+            // at a wide width (the gate above has refused it elsewhere);
+            // both operands are read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_saturating_wide(s.op, *x, *y, s.lane_width, w));
+            break;
+          }
+          case IrOp::MultiplyUnsignedDwords: {
+            // pmuludq (G08-T2 remainder): widening products of the even
+            // 32-bit lanes, read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_muludq_wide(*x, *y, w));
+            break;
+          }
+          case IrOp::CompareEqualMask: {
+            // pcmpeqb/w/d (G08-T2 remainder): an all-ones lane per equal
+            // lane, read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_compare_equal_wide(*x, *y, s.lane_width, w));
+            break;
+          }
           case IrOp::And:
             ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
             break;

@@ -736,6 +736,22 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
       "paddq",    "psubb",    "psubw",     "psubd",     "psubq",    "movq",     "movd",
       "movlps",   "movhps",   "movlpd",    "movhpd",    "movlhps",  "movhlps",
+      "paddsb",
+      "paddsw",
+      "paddusb",
+      "paddusw",
+      "psubsb",
+      "psubsw",
+      "psubusb",
+      "psubusw",
+      "pmullw",
+      "pmulld",
+      "pmuludq",
+      "pcmpeqb",
+      "pcmpeqw",
+      "pcmpeqd",
+      "pand",
+      "por",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -2645,9 +2661,10 @@ struct Lifter {
     // unlike the FP forms above, the function can be Complete. A memory
     // source is loaded whole (one 16-byte load into a temporary) before the
     // destination is written, and a register source that is the destination
-    // itself is read whole before it is overwritten. Saturating forms
-    // (paddsb and friends) and pmuludq/pmullw are not this lowering: they
-    // stay Unsupported. The shuffles lower below, lane by lane as before.
+    // itself is read whole before it is overwritten. The saturating,
+    // multiply and compare-to-mask forms are not this lowering: they lift
+    // to their own wide operations in the next block. The shuffles lower
+    // below, lane by lane as before.
     static const char* const kPackedIntBinary[] = {"paddb", "paddw", "paddd", "paddq",
                                                    "psubb", "psubw", "psubd", "psubq"};
     if (std::find(std::begin(kPackedIntBinary), std::end(kPackedIntBinary), m) !=
@@ -2671,6 +2688,68 @@ struct Lifter {
       return true;
     }
 
+    // Packed saturating arithmetic, multiplies and compare-to-mask
+    // (G08-T2 remainder slice): legacy SSE2 forms (pmulld is SSE4.1) lift
+    // to one width-16 statement at the lane width their own semantics
+    // state, like the wrap-around forms above but with their own IR
+    // operations where the lane operation is not the scalar one:
+    // paddsb/paddsw and psubsb/psubsw clamp each signed lane, the
+    // paddusb/paddusw and psubusb/psubusw forms clamp unsigned; pmullw
+    // and pmulld keep the low bits of each lane product (the scalar `Mul`
+    // of the lane width, masked per lane, is exactly that, signedness
+    // aside); pmuludq widens the even 32-bit lanes' unsigned products to
+    // 64 bits; pcmpeqb/pcmpeqw/pcmpeqd write an all-ones mask lane per
+    // equal lane. None of these is the wrap-around lowering, and none
+    // needs a rounding assumption, so the functions can be Complete. A
+    // memory source is loaded whole (one 16-byte load into a temporary)
+    // before the destination is written, and a register source that is
+    // the destination itself is read whole before it is overwritten.
+    // The VEX forms of these instructions and the high multiplies
+    // (pmulhw/pmulhuw), pmaddwd and pcmpeqq are not modelled here and
+    // stay Unsupported.
+    struct PackedRemainderForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+    };
+    static const PackedRemainderForm kPackedRemainder[] = {
+        {"paddsb", IrOp::SaturatingAddSigned, 1},
+        {"paddsw", IrOp::SaturatingAddSigned, 2},
+        {"paddusb", IrOp::SaturatingAddUnsigned, 1},
+        {"paddusw", IrOp::SaturatingAddUnsigned, 2},
+        {"psubsb", IrOp::SaturatingSubSigned, 1},
+        {"psubsw", IrOp::SaturatingSubSigned, 2},
+        {"psubusb", IrOp::SaturatingSubUnsigned, 1},
+        {"psubusw", IrOp::SaturatingSubUnsigned, 2},
+        {"pmullw", IrOp::Mul, 2},
+        {"pmulld", IrOp::Mul, 4},
+        {"pmuludq", IrOp::MultiplyUnsignedDwords, 4},
+        {"pcmpeqb", IrOp::CompareEqualMask, 1},
+        {"pcmpeqw", IrOp::CompareEqualMask, 2},
+        {"pcmpeqd", IrOp::CompareEqualMask, 4},
+    };
+    const PackedRemainderForm* remainder_form = nullptr;
+    for (const PackedRemainderForm& form : kPackedRemainder) {
+      if (m == form.mnemonic) {
+        remainder_form = &form;
+        break;
+      }
+    }
+    if (remainder_form != nullptr) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(remainder_form->op, destination, destination, *source, 16, instruction);
+      statement.lane_width = remainder_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
     // Scalar moves. The register form keeps the bits the instruction does not write.
     if (m == "movss" || m == "movsd") {
       const std::uint8_t width = single ? 4 : 8;
@@ -2955,16 +3034,32 @@ struct Lifter {
       return true;
     }
 
-    // Packed logical operations on two registers. Each lane is combined with the same lane of
-    // the source, so both lanes are modelled. andn is ~dest & source.
+    // Packed logical operations. Each 64-bit half is combined with the
+    // same half of the source, so both halves are modelled (the bitwise
+    // operation is its own per-lane rule at any width). andn is
+    // ~dest & source. The FP forms keep their register-only modelling;
+    // the integer forms pand/por/pxor also take a 128-bit memory source
+    // (G08-T2 remainder), read by packed_halves into temporaries before
+    // either destination half is written, exactly as the packed
+    // arithmetic above reads a memory source whole.
     const bool logical = m == "andps" || m == "andpd" || m == "andnps" || m == "andnpd" ||
-                         m == "orps" || m == "orpd" || m == "xorps" || m == "xorpd" || m == "pxor";
-    if (logical && is_xmm(ops[0]) && is_xmm(ops[1])) {
+                         m == "orps" || m == "orpd" || m == "xorps" || m == "xorpd" ||
+                         m == "pxor" || m == "pand" || m == "por";
+    const bool integer_logical = m == "pand" || m == "por" || m == "pxor";
+    if (logical && is_xmm(ops[0]) &&
+        (is_xmm(ops[1]) || (integer_logical && ops[1].kind == OperandKind::Memory))) {
+      const auto halves = packed_halves(block, instruction, ops[1]);
+      if (!halves) {
+        return false;
+      }
       const bool negate = m == "andnps" || m == "andnpd";
-      const IrOp op = m[0] == 'a' ? IrOp::And : (m[0] == 'o' ? IrOp::Or : IrOp::Xor);
+      // pand/por start with 'p', so the first letter alone does not name
+      // the operation (pxor is the fallthrough xor).
+      const IrOp op = (m.rfind("and", 0) == 0 || m == "pand")
+                          ? IrOp::And
+                          : ((m.rfind("or", 0) == 0 || m == "por") ? IrOp::Or : IrOp::Xor);
       for (const bool high : {false, true}) {
         const std::string destination = high ? high_lane(ops[0].reg) : ops[0].reg;
-        const std::string source = high ? high_lane(ops[1].reg) : ops[1].reg;
         IrOperand left = IrOperand::register_ref(destination, 8);
         if (negate) {
           const std::uint32_t id = temporary_id();
@@ -2973,7 +3068,7 @@ struct Lifter {
           left = temp_operand(id, 8);
         }
         push(block, statement_of(op, IrOperand::register_ref(destination, 8), left,
-                                 IrOperand::register_ref(source, 8), 8, instruction));
+                                 high ? halves->second : halves->first, 8, instruction));
       }
       return true;
     }

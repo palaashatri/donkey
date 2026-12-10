@@ -85,6 +85,28 @@ enum class IrOp : std::uint8_t {
   // dest = a * b + c; FMulSub is dest = c - a * b. Both follow the AArch64 rules.
   FMulAdd,
   FMulSub,
+  // Packed saturating arithmetic (x86 padds*/psubs*): each lane's result is
+  // clamped to the lane range instead of wrapping. The signed forms clamp
+  // to the signed range of the lane width and the unsigned forms to
+  // [0, 2^(8*width) - 1]. These operations exist only as whole 16- or
+  // 32-byte packed statements with a lane width of 1 or 2 bytes (the lane
+  // width of the saturating forms SSE defines); `verify_ir` rejects every
+  // other width, and the interpreter refuses them elsewhere rather than
+  // saturating at 64 bits.
+  SaturatingAddSigned,
+  SaturatingAddUnsigned,
+  SaturatingSubSigned,
+  SaturatingSubUnsigned,
+  /// Packed widening unsigned dword multiply (pmuludq): each 64-bit result
+  /// lane is the product of the corresponding even 32-bit input lanes,
+  /// zero-extended; the odd input lanes are ignored. Whole 16- or 32-byte
+  /// statements only, with lane width 4 naming the input lane width.
+  MultiplyUnsignedDwords,
+  /// Packed compare to an all-ones mask (pcmpeqb/w/d): each result lane is
+  /// all ones when the corresponding input lanes are equal and zero
+  /// otherwise. Whole 16- or 32-byte statements only, with a lane width of
+  /// 1, 2 or 4 bytes.
+  CompareEqualMask,
 };
 
 const char* ir_op_name(IrOp op) noexcept;
@@ -195,8 +217,11 @@ struct IrStatement {
   /// Only for a width-16 or width-32 packed arithmetic statement (G08-T3
   /// stages 3 and 4): the lane width in bytes the operation applies per lane
   /// (4 or 8 for packed floating point, four float lanes or two double lanes
-  /// per 128-bit lane; 1, 2, 4 or 8 for packed integer add/subtract). Zero
-  /// for every other statement.
+  /// per 128-bit lane; 1, 2, 4 or 8 for packed integer add/subtract; 1 or 2
+  /// for saturating add/subtract; 2 or 4 for a packed low multiply, whose
+  /// `Mul` operation it shares; 4 for the widening unsigned dword multiply
+  /// (the input lane width; result lanes are 8 bytes); 1, 2 or 4 for a
+  /// compare-to-mask). Zero for every other statement.
   std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).

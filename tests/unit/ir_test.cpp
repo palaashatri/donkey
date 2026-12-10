@@ -4729,20 +4729,294 @@ TEST(Ir, PackedIntegerMovesCopyAllBytes) {
   EXPECT_EQ(run_packed(unaligned, a, b), a) << "movdqu";
 }
 
-// G08-T2 boundary: saturating and widening packed integer forms are not the
-// wrap-around lane operations, so they stay Unsupported (with the function
-// Partial) rather than being lowered by guesswork.
-TEST(Ir, PackedIntegerSaturatingAndWideningFormsStayUnsupported) {
-  // paddsb xmm0, xmm1; ret
-  const donkey::IrFunction saturated = lift_x86_64_code(
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xec}, std::byte{0xc1}, std::byte{0xc3}});
-  EXPECT_TRUE(saturated.partial);
-  EXPECT_TRUE(has_unsupported_statement(saturated));
-  // pmuludq xmm0, xmm1; ret
-  const donkey::IrFunction widened = lift_x86_64_code(
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf4}, std::byte{0xc1}, std::byte{0xc3}});
-  EXPECT_TRUE(widened.partial);
-  EXPECT_TRUE(has_unsupported_statement(widened));
+// G08-T2 remainder: saturating packed add/subtract at 8/16-bit lanes. The
+// expected bytes are the native ones: they were produced by running the
+// SSE intrinsics natively on this host (a MinGW x86-64 program using
+// _mm_adds_epi8 and friends on the a/b inputs below), re-derived
+// independently lane by lane in Python from the Intel saturation rules
+// (clamp to [-128,127] / [0,255] for bytes, [-32768,32767] / [0,65535] for
+// words), and the three agree byte for byte. The assembler confirms the
+// encodings (66 0f ec/ed/dc/dd for adds, e8/e9/d8/d9 for subs).
+TEST(Ir, PackedSaturatingArithmeticMatchesNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {0xec,
+       {0x7f, 0x00, 0x80, 0x00, 0x81, 0x7f, 0x00, 0x03, 0x80, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "paddsb",
+       "v_adds_epi8("},
+      {0xed,
+       {0x80, 0x00, 0x00, 0x01, 0xff, 0x7f, 0x00, 0x04, 0x00, 0x01, 0x81, 0x00, 0x00, 0x01, 0x00,
+        0x00},
+       "paddsw",
+       "v_adds_epi16("},
+      {0xdc,
+       {0x80, 0xff, 0xff, 0xff, 0x81, 0x81, 0xff, 0x03, 0xff, 0xff, 0x81, 0xff, 0xff, 0xff, 0x00,
+        0xff},
+       "paddusb",
+       "v_adds_epu8("},
+      {0xdd,
+       {0xff, 0xff, 0xff, 0xff, 0x81, 0x81, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff},
+       "paddusw",
+       "v_adds_epu16("},
+      {0xe8,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0x7f, 0x80, 0x00,
+        0xfe},
+       "psubsb",
+       "v_subs_epi8("},
+      {0xe9,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0x00, 0x80, 0x00,
+        0xfe},
+       "psubsw",
+       "v_subs_epi16("},
+      {0xd8,
+       {0x7e, 0xfe, 0x00, 0x00, 0x00, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x00, 0x00, 0x54, 0x00,
+        0xfe},
+       "psubusb",
+       "v_subs_epu8("},
+      {0xd9,
+       {0x7e, 0xfe, 0x00, 0x00, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x00, 0x00, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubusw",
+       "v_subs_epu16("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": saturating integer forms are exact";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // paddsb xmm0, xmm0: the source is the destination register itself.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xec}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x7f, 0xfe, 0x80, 0x02, 0x00, 0x7f, 0xfe, 0x04,
+                                                0x80, 0xfe, 0x7f, 0x02, 0x7f, 0x80, 0x00, 0xfe};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "paddsb xmm0, xmm0";
+}
+
+// G08-T2 remainder: packed multiplies. pmullw returns the low 16 bits of
+// each 16-bit product and pmulld the low 32 bits of each 32-bit product
+// (the low bits are the same signed or unsigned); pmuludq multiplies only
+// the even (low) 32-bit lanes of each operand as unsigned and widens each
+// product into a 64-bit lane, ignoring the odd lanes. Expected bytes from
+// the native intrinsics program (_mm_mullo_epi16, _mm_mullo_epi32,
+// _mm_mul_epu32) on this host, re-derived independently in Python; the
+// assembler confirms 66 0f d5 (pmullw), 66 0f 38 40 (pmulld) and
+// 66 0f f4 (pmuludq). pmulld has no corpus function: the packed corpus
+// builds at -msse2, and this hand-encoded native-lane proof carries it.
+TEST(Ir, PackedMultiplyFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::vector<std::uint8_t> opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {{0xd5},
+       {0x7f, 0x7e, 0x00, 0x40, 0x00, 0x7e, 0xff, 0x01, 0x00, 0x40, 0xfe, 0x83, 0xc7, 0x54, 0x00,
+        0x00},
+       "pmullw",
+       "v_mullo_epi16("},
+      {{0x38, 0x40},
+       {0x7f, 0x7e, 0x00, 0xc3, 0x00, 0x7e, 0x38, 0xff, 0x00, 0x40, 0xff, 0xbe, 0xc7, 0x54, 0xaa,
+        0xe3},
+       "pmulld",
+       "v_mullo_epi32("},
+      {{0xf4},
+       {0x7f, 0x7e, 0x00, 0xc3, 0x00, 0x3f, 0x80, 0x01, 0x00, 0x40, 0xff, 0xbe, 0x82, 0x82, 0x7e,
+        0x01},
+       "pmuludq",
+       "v_mul_epu32("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    std::vector<std::byte> code{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                std::byte{0x07}, std::byte{0x66}, std::byte{0x0f}};
+    for (const std::uint8_t byte : c.opcode) {
+      code.push_back(std::byte{byte});
+    }
+    code.insert(code.end(), {std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+                             std::byte{0x02}, std::byte{0xc3}});
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": packed multiplies are exact";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // pmuludq xmm0, xmm0: widening with the destination as its own source.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xf4}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x01, 0x41, 0xfe, 0x7b, 0xff, 0x42, 0x02, 0x00,
+                                                0x00, 0x40, 0x00, 0x80, 0xfe, 0x3f, 0x02, 0x00};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "pmuludq xmm0, xmm0";
+}
+
+// G08-T2 remainder: pcmpeqb/pcmpeqw/pcmpeqd write an all-ones mask lane
+// where the lanes are equal and zero where they are not (no flags). The
+// c/d inputs put equal and unequal lanes at every width (native
+// _mm_cmpeq_epi8/16/32 on this host, re-derived in Python; assembler:
+// 66 0f 74/75/76).
+TEST(Ir, PackedCompareEqualMasksMatchNativeLanes) {
+  const std::vector<std::uint8_t> left{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                       0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+  const std::vector<std::uint8_t> right{0x01, 0xff, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                        0x09, 0x0a, 0x0b, 0x0c, 0xdd, 0xee, 0x0f, 0x10};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {0x74,
+       {0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff,
+        0xff},
+       "pcmpeqb",
+       "v_cmpeq_epi8("},
+      {0x75,
+       {0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff,
+        0xff},
+       "pcmpeqw",
+       "v_cmpeq_epi16("},
+      {0x76,
+       {0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x00},
+       "pcmpeqd",
+       "v_cmpeq_epi32("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": compare-to-mask is exact";
+    EXPECT_EQ(run_packed(code, left, right), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // pcmpeqd xmm0, xmm0: every lane equals itself, so every mask lane is ones.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x76}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(self_code, left, right), std::vector<std::uint8_t>(16, 0xff))
+      << "pcmpeqd xmm0, xmm0";
+}
+
+// G08-T2 remainder: pand/por/pxor with a 128-bit memory source (the
+// register forms of pxor existed; pand/por register forms lift through
+// the same per-half logic). Expected bytes from native
+// _mm_and_si128/_mm_or_si128/_mm_xor_si128 on this host, re-derived in
+// Python (plain bitwise per byte); assembler: 66 0f db/eb/ef, ModRM 06
+// for [rsi] and c1 for xmm0, xmm1.
+TEST(Ir, PackedLogicalMemoryFormsMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xdb,
+       {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f},
+       "pand"},
+      {0xeb,
+       {0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+        0x3f},
+       "por"},
+      {0xef,
+       {0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x30},
+       "pxor"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name << " (memory form)";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name << " (memory form)";
+    // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; <op> xmm0, xmm1; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> reg_code{
+        std::byte{0xf3},     std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+        std::byte{0x0f},     std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+        std::byte{c.opcode}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+        std::byte{0x02},     std::byte{0xc3}};
+    EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(reg_code)))
+        << c.name << " (register form)";
+    EXPECT_EQ(run_packed(reg_code, a, b), c.expected) << c.name << " (register form)";
+  }
+}
+
+// G08-T2 boundary after the remainder slice: forms this slice does not
+// model stay Unsupported (with the function Partial) rather than being
+// lowered by guesswork: pshufb (SSSE3 byte shuffle with high-bit
+// zeroing), the high multiply forms pmulhw/pmulhuw, the widening paired
+// pmaddwd, and the 64-bit compare pcmpeqq.
+TEST(Ir, PackedRemainingIntegerFormsStayUnsupported) {
+  const std::vector<std::byte> codes[] = {
+      // pshufb xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x00}, std::byte{0xc1},
+       std::byte{0xc3}},
+      // pmulhw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe5}, std::byte{0xc1}, std::byte{0xc3}},
+      // pmulhuw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe4}, std::byte{0xc1}, std::byte{0xc3}},
+      // pmaddwd xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf5}, std::byte{0xc1}, std::byte{0xc3}},
+      // pcmpeqq xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x29}, std::byte{0xc1},
+       std::byte{0xc3}},
+  };
+  for (const auto& code : codes) {
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_TRUE(function.partial);
+    EXPECT_TRUE(has_unsupported_statement(function));
+  }
 }
 
 // G08 follow-up (MSVC CI): MSVC splits a 128-bit intrinsics copy into 64-bit
@@ -5563,10 +5837,32 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
   rejects(one_statement_function(packed16(IrOp::FAdd, xmm0, xmm0,
                                           IrOperand::memory_reference("rsi", "", 1, 0, 16), 4)),
           "ir.malformed_float");
-  // Packed integer lane widths are 1, 2, 4 and 8 only, and only add/subtract
-  // have a packed form here.
+  // Packed integer lane widths are 1, 2, 4 and 8 only for add/subtract.
+  // A packed low multiply has forms at lane widths 2 and 4 only
+  // (pmullw/pmulld, G08-T2 remainder): lanes 1 and 8 stay rejected, as do
+  // lane widths outside each remainder form's own set (saturating at 4,
+  // the widening multiply at 2, compare-to-mask at 8).
   rejects(one_statement_function(packed16(IrOp::Add, xmm0, xmm0, xmm1, 3)), "ir.bad_width");
-  rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 4)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 1)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 8)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::SaturatingAddSigned, xmm0, xmm0, xmm1, 4)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::MultiplyUnsignedDwords, xmm0, xmm0, xmm1, 2)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 8)),
+          "ir.bad_width");
+  // The remainder operations are wide-only: a scalar-width statement
+  // naming one is rejected rather than run at 64 bits.
+  {
+    IrStatement scalar_sat;
+    scalar_sat.op = IrOp::SaturatingAddSigned;
+    scalar_sat.dest = IrOperand::register_ref("xmm0", 8);
+    scalar_sat.a = IrOperand::register_ref("xmm0", 8);
+    scalar_sat.b = IrOperand::register_ref("xmm1", 8);
+    scalar_sat.width = 8;
+    scalar_sat.lane_width = 1;
+    rejects(one_statement_function(scalar_sat), "ir.bad_width");
+  }
   // A 16-byte constant cannot carry a packed operand (it is 64 bits).
   rejects(
       one_statement_function(packed16(IrOp::Add, xmm0, xmm0, IrOperand::constant_value(1, 8), 4)),
@@ -5582,8 +5878,23 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
     scalar.lane_width = 4;
     rejects(one_statement_function(scalar), "ir.bad_width");
   }
-  // The modelled form verifies: packed integer add at lane width 4.
+  // The modelled forms verify: packed integer add at lane width 4, a
+  // packed low multiply at lane widths 2 and 4, saturating add at 1 and
+  // 2, the widening dword multiply at 4 and compare-to-mask at 1, 2, 4.
   EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Add, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 2)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    packed16(IrOp::SaturatingAddUnsigned, xmm0, xmm0, xmm1, 1)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    packed16(IrOp::MultiplyUnsignedDwords, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 4)))
                   .has_value());
 }
 
@@ -5836,7 +6147,9 @@ TEST(Ir, Wide32BoundariesStayRejected) {
   rejects(one_statement_function(wide32(IrOp::FSqrt, ymm0, ymm0, IrOperand::none(), 4)),
           "ir.bad_width");
   rejects(one_statement_function(wide32(IrOp::FAdd, ymm0, ymm0, ymm1, 2)), "ir.bad_width");
-  rejects(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 4)), "ir.bad_width");
+  // A packed low multiply at width 32 carries lane widths 2 and 4 only
+  // (G08-T2 remainder, like packed add/subtract); lane 1 stays rejected.
+  rejects(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 1)), "ir.bad_width");
   rejects(one_statement_function(wide32(IrOp::And, ymm0, ymm0, ymm1, 0)), "ir.bad_width");
   rejects(one_statement_function(wide32(IrOp::Add, ymm0, ymm0, IrOperand::constant_value(1, 8), 4)),
           "ir.type_width_mismatch");
@@ -5850,8 +6163,11 @@ TEST(Ir, Wide32BoundariesStayRejected) {
     function.parameters.push_back(donkey::IrParameter{"a0", 32, "rax", false, "", ""});
     rejects(function, "ir.bad_parameter");
   }
-  // The modelled form verifies: packed FP add at lane width 4 over 32 bytes.
+  // The modelled forms verify: packed FP add at lane width 4 over 32
+  // bytes, and a packed low multiply at lane width 4 (pmulld's lane).
   EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::FAdd, ymm0, ymm0, ymm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 4)))
                   .has_value());
   // A 32-byte load whose last bytes leave the region fails as one access.
   {
