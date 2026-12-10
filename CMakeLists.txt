@@ -184,6 +184,7 @@ target_compile_features(donkey_ir PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_ir)
 
 add_library(donkey_project STATIC
+  src/project/carry.cpp
   src/project/cdecl.cpp
   src/project/project.cpp
   src/project/string_literals.cpp

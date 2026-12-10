@@ -175,6 +175,7 @@ add_executable(donkey_unit_tests
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/diff_test.cpp
+  unit/diff_carry_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
   unit/rtti_msvc_test.cpp
@@ -1362,6 +1363,36 @@ add_test(NAME cli.diff_refuses_an_architecture_mismatch
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/gen/sig_static)
 set_tests_properties(cli.diff_refuses_an_architecture_mismatch PROPERTIES
   WILL_FAIL TRUE)
+
+# Carrying annotations to a new build (G28-T2): dry run writes nothing, apply carries in one
+# transaction and never overwrites existing work, and a changed file is refused.
+add_test(NAME cli.project_carry_dry_run_json
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=dry
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+add_test(NAME cli.project_carry_applies_and_reports
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=apply
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+add_test(NAME cli.project_carry_refuses_a_changed_file
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=changed
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed
