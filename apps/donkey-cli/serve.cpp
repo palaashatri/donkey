@@ -5,7 +5,11 @@
 // an unprivileged server refuses them and says why. Writes go through the project API (the same
 // validation the desktop session persists through); a boundary write (code start, data range or
 // function start) drops the cached analysis, and the next read re-analyses with options derived
-// from the project's annotations, so a write is observable in the same session.
+// from the project's annotations, so a write is observable in the same session. Display-only
+// writes (rename, comment, type.apply, ...) do not change those options and keep the cache.
+// Re-analysis after a boundary write goes through `ServeAnalysisCache` (G16-T2), which retains
+// the previous result and its producing options across the invalidation and re-analyses
+// incrementally, falling back to the full analysis on any doubt.
 
 #include <algorithm>
 #include <cmath>
@@ -102,7 +106,9 @@ Reply failure(int code, std::string donkey_code, std::string message) {
 struct Session {
   bool open = false;
   LoadedBinary loaded;
-  std::optional<AnalysisResult> analysis;
+  // The cached analysis and the options that produced it, plus the previous pair retained
+  // across a boundary-write invalidation for incremental re-analysis (G16-T2, serve.h).
+  ServeAnalysisCache analysis_cache;
   // G10-T3: the image's C++ RTTI, read when it is opened; null when it has none or the image's
   // format is not read for it. It names virtual calls in `decompile`.
   std::shared_ptr<const RttiInfo> rtti;
@@ -442,21 +448,22 @@ std::optional<RpcError> project_annotations(Session& session, ProjectAnnotations
 }
 
 // Runs the analysis once per opened binary and keeps it for the following requests. A boundary
-// write drops the cache, so the next read lands here and re-analyses with the project's edits.
+// write invalidates the cache (keeping the previous result and its options, G16-T2), so the
+// next read lands here and re-analyses with the project's edits: incrementally from the
+// retained previous result when `analyze_incremental` allows it, in full on any doubt.
 std::optional<RpcError> ensure_analysis(Session& session) {
-  if (session.analysis.has_value()) {
+  if (session.analysis_cache.current()) {
     return std::nullopt;
   }
   AnalysisOptions options;
   if (auto error = analysis_options_for(session, options)) {
     return error;
   }
-  auto result = analyze(session.loaded.image, session.loaded.data, options);
-  if (!result) {
+  if (auto diagnostic = session.analysis_cache.ensure(session.loaded.image,
+                                                      session.loaded.data.span(), options)) {
     return RpcError{kAnalysisFailed, "rpc.analysis_failed",
-                    result.diagnostic().code + ": " + result.diagnostic().message};
+                    diagnostic->code + ": " + diagnostic->message};
   }
-  session.analysis = std::move(result.value());
   return std::nullopt;
 }
 
@@ -526,7 +533,8 @@ Reply open_method(const JsonValue& params, Session& session) {
                    loaded.diagnostic().code + ": " + loaded.diagnostic().message);
   }
   session.loaded = std::move(loaded.value());
-  session.analysis.reset();
+  // A new binary: neither the cached result nor the previous pair carries over.
+  session.analysis_cache.reset();
   session.rtti.reset();
   if (auto rtti = read_rtti(session.loaded.image, session.loaded.data); rtti.has_value()) {
     session.rtti = std::make_shared<const RttiInfo>(std::move(rtti.value()));
@@ -617,7 +625,7 @@ Reply functions_method(const JsonValue& params, Session& session) {
       }
     }
   }
-  const AnalysisResult& analysis = *session.analysis;
+  const AnalysisResult& analysis = *session.analysis_cache.result;
   std::vector<std::string> items;
   for (const Function& function : analysis.functions) {
     if (items.size() >= limit) {
@@ -649,7 +657,7 @@ Reply strings_method(const JsonValue& params, Session& session) {
   if (auto error = ensure_analysis(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  const AnalysisResult& analysis = *session.analysis;
+  const AnalysisResult& analysis = *session.analysis_cache.result;
   std::vector<std::string> items;
   for (const StringLiteral& literal : analysis.strings) {
     if (items.size() >= limit) {
@@ -685,7 +693,7 @@ Reply xrefs_method(const JsonValue& params, Session& session) {
   }
   std::vector<std::string> items;
   std::size_t matching = 0;
-  for (const Xref& xref : session.analysis->xrefs) {
+  for (const Xref& xref : session.analysis_cache.result->xrefs) {
     if (target.has_value() && xref.to != *target) {
       continue;
     }
@@ -717,7 +725,7 @@ Reply disasm_method(const JsonValue& params, Session& session) {
   if (auto error = ensure_analysis(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  const std::vector<Instruction>& instructions = session.analysis->instructions;
+  const std::vector<Instruction>& instructions = session.analysis_cache.result->instructions;
   const auto first = std::find_if(
       instructions.begin(), instructions.end(),
       [address](const Instruction& instruction) { return instruction.address == address; });
@@ -749,7 +757,7 @@ Reply callgraph_method(const JsonValue& params, Session& session) {
   if (auto error = ensure_analysis(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  const CallGraph& graph = session.analysis->call_graph;
+  const CallGraph& graph = session.analysis_cache.result->call_graph;
   std::vector<std::string> items;
   for (const CallGraphEdge& edge : graph.edges) {
     if (items.size() >= limit) {
@@ -804,7 +812,7 @@ Reply decompile_method(const JsonValue& params, Session& session) {
     return failure(error->code, error->donkey_code, error->message);
   }
   const Function* function = nullptr;
-  for (const Function& candidate : session.analysis->functions) {
+  for (const Function& candidate : session.analysis_cache.result->functions) {
     if (candidate.address == address) {
       function = &candidate;
       break;
@@ -817,7 +825,8 @@ Reply decompile_method(const JsonValue& params, Session& session) {
   LiftOptions lift_options;
   lift_options.file_bytes = session.loaded.data;
   lift_options.rtti = session.rtti;  // names vtable call sites when the image has RTTI (G10-T3)
-  auto lifted = lift_function(session.loaded.image, *session.analysis, *function, lift_options);
+  auto lifted =
+      lift_function(session.loaded.image, *session.analysis_cache.result, *function, lift_options);
   if (!lifted) {
     return failure(kAnalysisFailed, "rpc.lift_failed",
                    lifted.diagnostic().code + ": " + lifted.diagnostic().message);
@@ -936,9 +945,11 @@ bool writes_enabled(const Session& session) {
 }
 
 // Stores one annotation through the project API (empty text clears it). A boundary edit (function
-// start, code start or data range) changes the analysis, so the cached one is dropped here, the
-// same rule as the desktop session's `after_annotation_change`; the next read re-analyses with
-// the project's annotations applied. Every other kind is display-only and keeps the cache.
+// start, code start or data range) changes the analysis options, so the cached result is
+// invalidated here, the same rule as the desktop session's `after_annotation_change`; the next
+// read re-analyses with the project's annotations applied, incrementally from the retained
+// previous result when that is sound (G16-T2). Every other kind is display-only, does not
+// change the options, and keeps the cache.
 std::optional<RpcError> store_annotation(Session& session, std::int64_t image_id,
                                          AnnotationKind kind, std::uint64_t address,
                                          const std::string& text) {
@@ -949,7 +960,7 @@ std::optional<RpcError> store_annotation(Session& session, std::int64_t image_id
   }
   if (kind == AnnotationKind::FunctionStart || kind == AnnotationKind::CodeStart ||
       kind == AnnotationKind::DataRange) {
-    session.analysis.reset();
+    session.analysis_cache.invalidate();
   }
   return std::nullopt;
 }
@@ -1112,7 +1123,7 @@ Reply undefine_method(const JsonValue& params, Session& session) {
       return failure(error->code, error->donkey_code, error->message);
     }
     std::uint64_t length = 1;
-    for (const Instruction& instruction : session.analysis->instructions) {
+    for (const Instruction& instruction : session.analysis_cache.result->instructions) {
       if (instruction.address == address) {
         length = std::max<std::uint64_t>(1, instruction.length);
         break;
@@ -1486,7 +1497,7 @@ Reply search_immediate_method(const JsonValue& params, Session& session) {
   }
   SearchOptions options;
   options.max_hits = static_cast<std::size_t>(limit);
-  auto hits = search_immediate(session.analysis->instructions, value, options);
+  auto hits = search_immediate(session.analysis_cache.result->instructions, value, options);
   if (!hits) {
     return failure(kInvalidParams, "rpc.invalid_params",
                    hits.diagnostic().code + ": " + hits.diagnostic().message);
@@ -1511,7 +1522,7 @@ Reply search_text_method(const JsonValue& params, Session& session) {
   }
   SearchOptions options;
   options.max_hits = static_cast<std::size_t>(limit);
-  auto hits = search_text(session.analysis->instructions, pattern->text, options);
+  auto hits = search_text(session.analysis_cache.result->instructions, pattern->text, options);
   if (!hits) {
     return failure(kInvalidParams, "rpc.invalid_params",
                    hits.diagnostic().code + ": " + hits.diagnostic().message);
@@ -1606,11 +1617,11 @@ Reply analyze_method(Session& session) {
   if (auto error = require_image(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  session.analysis.reset();
+  session.analysis_cache.reset();
   if (auto error = ensure_analysis(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  const AnalysisResult& analysis = *session.analysis;
+  const AnalysisResult& analysis = *session.analysis_cache.result;
   return success("{\"status\": " + quote(analysis.partial ? "Partial" : "Complete") +
                  ", \"partial\": " + (analysis.partial ? "true" : "false") +
                  ", \"functions\": " + std::to_string(analysis.functions.size()) +
