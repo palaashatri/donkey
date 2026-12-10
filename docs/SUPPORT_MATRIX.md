@@ -662,13 +662,23 @@ compare, because GCC's table code overwrites `x0`.
   integer arithmetic instructions (`paddd`/`psubd`), so the vectorised loops there stay
   Partial on `pmuludq`, shuffles, unpacks and horizontal operations
   (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
+  Stage 1 of G08-T3 also lets the verifier and the
+  interpreter carry a true 16-byte move (`assign`/`load`/`store` at width 16,
+  through `IrEvalMemory::read_wide`/`write_wide`): a hand-built 16-byte
+  load/assign/store copies all 16 bytes, checked against the native `movdqu`
+  copy (`Ir.Wide16LoadAssignStoreCopiesSixteenBytes`,
+  `Ir.WideMemoryAccess16RoundTripsAndChecksBounds`), while every other
+  width-16 statement and a 16-byte constant, parameter or return stays
+  rejected or unsupported (`Ir.Wide16OutsideLoadAssignStoreStaysRejected`).
+  No lifter emits width 16 yet, so no corpus result changes.
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
   `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
   fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
-  operations, the zeroing idioms and the memory loads write both lanes. A vector argument
+  operations, the zeroing idioms and the memory loads write both lanes (a
+  width-16 move reads and writes both slots as one value). A vector argument
   by value is not seeded above its low lane by the evaluator, so a packed store of an
   unwritten high lane is Partial. The scalar view of a
   SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against

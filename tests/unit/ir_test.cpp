@@ -4894,6 +4894,229 @@ TEST(Ir, PackedMovlpsMovhpsKeepTheOtherLane) {
   EXPECT_EQ(run_packed(hl_code, a, b), joined(b_last8, a_last8)) << "movhlps";
 }
 
+// G08-T3 stage 1: a true 16-byte IR move. A width-16 Load into xmm0, a
+// width-16 Assign xmm1 = xmm0 and a width-16 Store to [rsi] copy all 16 bytes
+// as single statements (the lifter still splits packed moves into two 8-byte
+// halves; stage 1 adds only the verifier width and the interpreter's 16-byte
+// memory accesses, with the high half held in the existing xmm0_hi slot).
+// The bytes copied are the same origin-naming pattern the native movdqu copy
+// is checked against below, so the 16-byte form is proved against executing
+// the packed instruction, not against itself.
+TEST(Ir, Wide16LoadAssignStoreCopiesSixteenBytes) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  auto wide_statement = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 16;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_copy";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(wide_statement(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                                            IrOperand::memory_reference("rdi", "", 1, 0, 16),
+                                            IrOperand::none()));
+  block.statements.push_back(wide_statement(IrOp::Assign, IrOperand::register_ref("xmm1", 16),
+                                            IrOperand::register_ref("xmm0", 16),
+                                            IrOperand::none()));
+  block.statements.push_back(wide_statement(IrOp::Store, IrOperand::none(),
+                                            IrOperand::memory_reference("rsi", "", 1, 0, 16),
+                                            IrOperand::register_ref("xmm1", 16)));
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+
+  const auto verified = donkey::verify_ir(function);
+  ASSERT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  const auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("u128"), std::string::npos) << text.value();
+
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto result =
+      donkey::evaluate_ir(function, std::vector<std::uint64_t>{0x10000, 0x20000}, memory, options);
+  ASSERT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x20000);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(*out, pattern);
+
+  // The same copy as the native packed instruction (movdqu xmm0, [rdi];
+  // movdqu [rdx], xmm0; ret) over the same bytes.
+  const std::vector<std::byte> copy_code{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                         std::byte{0x07}, std::byte{0xf3}, std::byte{0x0f},
+                                         std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(copy_code, pattern, std::vector<std::uint8_t>(16, 0)), pattern);
+
+  // The passes after lifting must leave the 16-byte moves executing the same
+  // copy (run_ir_passes is what the pipeline runs before the corpus oracle).
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  donkey::IrEvalMemory passed_memory;
+  ASSERT_TRUE(passed_memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(passed_memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  const auto passed_result = donkey::evaluate_ir(
+      passed, std::vector<std::uint64_t>{0x10000, 0x20000}, passed_memory, options);
+  ASSERT_TRUE(passed_result.has_value())
+      << (passed_result.has_value() ? "" : passed_result.diagnostic().code);
+  const std::vector<std::uint8_t>* passed_out = passed_memory.region(0x20000);
+  ASSERT_NE(passed_out, nullptr);
+  EXPECT_EQ(*passed_out, pattern);
+
+  // Half coherence: after a 16-byte load into xmm0, the existing 8-byte views
+  // read its halves (xmm0 the low half, xmm0_hi the high half), so storing
+  // xmm0 at [rsi] and xmm0_hi at [rsi + 8] reassembles the same 16 bytes.
+  IrFunction halves;
+  halves.address = 0x1000;
+  halves.name = "wide_halves";
+  IrBlock halves_block;
+  halves_block.address = 0x1000;
+  halves_block.statements.push_back(wide_statement(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                                                   IrOperand::memory_reference("rdi", "", 1, 0, 16),
+                                                   IrOperand::none()));
+  auto store8 = [](std::int64_t displacement, const char* reg) {
+    IrStatement statement;
+    statement.op = IrOp::Store;
+    statement.a = IrOperand::memory_reference("rsi", "", 1, displacement, 8);
+    statement.b = IrOperand::register_ref(reg, 8);
+    statement.width = 8;
+    return statement;
+  };
+  halves_block.statements.push_back(store8(0, "xmm0"));
+  halves_block.statements.push_back(store8(8, "xmm0_hi"));
+  halves_block.statements.push_back(ret);
+  halves.blocks.push_back(std::move(halves_block));
+  ASSERT_TRUE(donkey::verify_ir(halves).has_value());
+  donkey::IrEvalMemory halves_memory;
+  ASSERT_TRUE(halves_memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(halves_memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  const auto halves_result = donkey::evaluate_ir(
+      halves, std::vector<std::uint64_t>{0x10000, 0x20000}, halves_memory, options);
+  ASSERT_TRUE(halves_result.has_value())
+      << (halves_result.has_value() ? "" : halves_result.diagnostic().code);
+  const std::vector<std::uint8_t>* halves_out = halves_memory.region(0x20000);
+  ASSERT_NE(halves_out, nullptr);
+  EXPECT_EQ(*halves_out, pattern);
+}
+
+// G08-T3 stage 1 boundary: width 16 is modelled only for the moves above.
+// Arithmetic at width 16, a 16-byte constant (an IrOperand constant is 64
+// bits), a 16-byte parameter and a 16-byte return operand stay rejected by
+// the verifier, and the interpreter refuses them even without the verifier
+// instead of truncating them to 64 bits.
+TEST(Ir, Wide16OutsideLoadAssignStoreStaysRejected) {
+  auto one_statement_function = [](IrStatement body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide_bad";
+    IrBlock block;
+    block.address = 0x1000;
+    block.statements.push_back(std::move(body));
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  auto statement16 = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 16;
+    return statement;
+  };
+
+  const IrFunction add16 = one_statement_function(
+      statement16(IrOp::Add, IrOperand::register_ref("xmm0", 16),
+                  IrOperand::register_ref("xmm0", 16), IrOperand::register_ref("xmm1", 16)));
+  const auto add_verified = donkey::verify_ir(add16);
+  ASSERT_FALSE(add_verified.has_value());
+  EXPECT_EQ(add_verified.diagnostic().code, "ir.bad_width");
+  donkey::IrEvalMemory add_memory;
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto add_result = donkey::evaluate_ir(add16, {}, add_memory, options);
+  ASSERT_FALSE(add_result.has_value())
+      << "a 16-byte add must fail in the interpreter, not truncate to 64 bits";
+
+  const IrFunction constant16 =
+      one_statement_function(statement16(IrOp::Assign, IrOperand::register_ref("xmm0", 16),
+                                         IrOperand::constant_value(0, 16), IrOperand::none()));
+  const auto constant_verified = donkey::verify_ir(constant16);
+  ASSERT_FALSE(constant_verified.has_value());
+  EXPECT_EQ(constant_verified.diagnostic().code, "ir.bad_width");
+
+  IrFunction parameter16 =
+      one_statement_function(statement16(IrOp::Assign, IrOperand::register_ref("xmm0", 16),
+                                         IrOperand::register_ref("xmm1", 16), IrOperand::none()));
+  parameter16.parameters.push_back(donkey::IrParameter{"a0", 16, "xmm0", true, ""});
+  const auto parameter_verified = donkey::verify_ir(parameter16);
+  ASSERT_FALSE(parameter_verified.has_value());
+  EXPECT_EQ(parameter_verified.diagnostic().code, "ir.bad_parameter");
+
+  IrFunction return16 = one_statement_function(
+      statement16(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                  IrOperand::memory_reference("rdi", "", 1, 0, 16), IrOperand::none()));
+  return16.blocks[0].statements.back().a = IrOperand::register_ref("xmm0", 16);
+  const auto return_verified = donkey::verify_ir(return16);
+  ASSERT_FALSE(return_verified.has_value());
+  EXPECT_EQ(return_verified.diagnostic().code, "ir.bad_width");
+
+  // A 16-byte load whose second half is outside mapped memory fails instead
+  // of copying the first half and inventing the rest.
+  IrFunction truncated = return16;
+  truncated.blocks[0].statements.back().a = IrOperand::none();
+  donkey::IrEvalMemory truncated_memory;
+  ASSERT_TRUE(truncated_memory.add_region(0x10000, std::vector<std::uint8_t>(8, 0x5a)));
+  const auto truncated_result = donkey::evaluate_ir(truncated, std::vector<std::uint64_t>{0x10000},
+                                                    truncated_memory, options);
+  EXPECT_FALSE(truncated_result.has_value());
+}
+
+// G08-T3 stage 1: the interpreter memory's 16-byte accessors round-trip a
+// whole 16-byte value (low half in the first eight bytes) and check bounds
+// as one access: an address whose second half leaves the region, and a
+// write to a read-only region, both fail.
+TEST(Ir, WideMemoryAccess16RoundTripsAndChecksBounds) {
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x10000, std::vector<std::uint8_t>(16, 0)));
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0), false));
+  const donkey::IrWideValue value{0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+  EXPECT_TRUE(memory.write_wide(0x10000, value));
+  donkey::IrWideValue read_back;
+  ASSERT_TRUE(memory.read_wide(0x10000, read_back));
+  EXPECT_EQ(read_back.low, value.low);
+  EXPECT_EQ(read_back.high, value.high);
+  const std::vector<std::uint8_t>* bytes = memory.region(0x10000);
+  ASSERT_NE(bytes, nullptr);
+  EXPECT_EQ(*bytes, (std::vector<std::uint8_t>{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                               0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}));
+  EXPECT_FALSE(memory.read_wide(0x10008, read_back));  // second half outside the region
+  EXPECT_FALSE(memory.write_wide(0x10008, value));     // ditto, and nothing is written halfway
+  EXPECT_FALSE(memory.write_wide(0x20000, value));     // read-only region
+  EXPECT_FALSE(memory.read_wide(0x30000, read_back));  // unmapped
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());

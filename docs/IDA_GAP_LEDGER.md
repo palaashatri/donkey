@@ -1400,6 +1400,32 @@ moves and wrap-around add/subtract done; the rest below stays open.
   not attempted: it would need the same register-file change for less gain.
 - **Files:** `include/donkey/ir/ir.h`, `src/ir/ir.cpp`, `src/ir/eval.cpp`,
   `src/ir/abi.cpp`, `src/ir/lift.cpp`, `src/ir/optimize.cpp`, the corpus.
+- **Stage 1 status:** PARTIAL — the first stage only (verifier and
+  interpreter widths and memory accesses), stacked on G08-T2. `valid_width`
+  accepts 16, but only `assign`, `load` and `store` may use it: every other
+  statement kind at width 16, a 16-byte constant (an `IrOperand` constant is
+  64 bits), a 16-byte parameter and a 16-byte return width are rejected by
+  `verify_ir`. The interpreter executes a width-16 move as one value
+  (`IrWideValue`, two 64-bit halves) through `IrEvalMemory::read_wide` /
+  `write_wide`, one region-checked 16-byte access, and fails every other
+  width-16 statement with `ir.eval_unsupported` instead of truncating it to
+  64 bits (the fail-before run showed the old interpreter silently returning
+  a result for a 16-byte add). A wide register's halves are its canonical
+  slot and the existing `<canonical>_hi` slot (`xmm0` / `xmm0_hi`), so the
+  8-byte views keep seeing the matching half; the general register file is
+  stage 2, as are the printer's intrinsic forms (stage 1 prints a wide
+  access as `u128`), VEX/AVX and vector arguments. No lifter emits width 16
+  yet — packed forms still lower to two 8-byte halves — so no corpus result
+  changes: evidence is `Ir.Wide16LoadAssignStoreCopiesSixteenBytes` (a
+  hand-built wide load/assign/store, and its survival of `run_ir_passes`,
+  copying the same bytes as the native `movdqu` copy, plus the half-view
+  coherence above), `Ir.Wide16OutsideLoadAssignStoreStaysRejected` and
+  `Ir.WideMemoryAccess16RoundTripsAndChecksBounds`, with
+  `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` (26 packed
+  functions) and the rest of `DecompilerCorpus.*` unchanged on the Windows
+  x86-64 GCC host. `src/ir/abi.cpp` and the frame check still assume at most
+  8 bytes; width 16 reaches neither from the lifter, and stage 2/3 must
+  revisit them before any lifter adoption.
 
 **G08-T4 AArch64 NEON subset** (depends: G08-T3's value model, or a
 lane decomposition of the `v` register's two 64-bit halves if that proves

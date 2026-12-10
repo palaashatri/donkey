@@ -135,8 +135,9 @@ void forget(Copies& copies, const std::string& written) {
 }
 
 void substitute(IrOperand& operand, const Copies& copies, bool allow_constant) {
-  if (operand.kind != IrOperandKind::Register || operand.reg.empty() || operand.width == 0) {
-    return;
+  if (operand.kind != IrOperandKind::Register || operand.reg.empty() || operand.width == 0 ||
+      operand.width > 8) {
+    return;  // copy facts are 8-byte facts; a 16-byte operand is never rewritten by them
   }
   const auto found = copies.find(family(operand.reg));
   if (found == copies.end()) {
