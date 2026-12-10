@@ -186,7 +186,7 @@ P0 is the most important, P3 the least.
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | TODO |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | TODO |
-| G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
+| G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | `donkey-cli diff <old> <new> [--json]` matches two images' functions (masked byte hash, then instruction fingerprint, then call-graph/CFG structure; thunks follow paired targets), reporting identical/matched/changed/ambiguous/added/removed; import stubs are excluded and ambiguity is terminal at every stage. No project carry or desktop view yet | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: measured on Windows x86-64 (MinGW GCC 16.2) over the designed corpus pair (`tests/corpus/diff_v1.c`/`diff_v2.c`, -O0): 62/62 functions in each image, 40 identical, 4 matched (thunks by target), 1 changed (the designed change, `call_graph_cfg`), 1 ambiguous group (the identical twins, never paired), 1 added, 1 removed, 28 excluded stubs counted across both images, and no pairing contradicting a symbol name (`Diff.CorpusPairMatchesTheKnownChanges`, `cli.diff_*`); Linux/macOS/AArch64 corpus runs are CI's and not measured here. T2, T3 TODO) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
@@ -4358,15 +4358,331 @@ of a program to the next.
 **Tasks.**
 
 - **T0.** Task-level plan.
-- **T1 [ground truth].** Match the functions of two images: masked byte
+- **T1 [ground truth]. PARTIAL (2026-12-10).** Match the functions of two images: masked byte
   hashes first (the masking G09 defines), then call-graph and CFG structure.
   Report matched, changed, added and removed, as JSON from the CLI. The
-  oracle is two builds of one source with known changes.
+  oracle is two builds of one source with known changes. Implemented as
+  `diff_images` (`src/analysis/diff.cpp`) behind `donkey-cli diff <old> <new> [--json]`;
+  on the Windows/MinGW corpus pair every designed outcome is found (40 identical,
+  4 matched, 1 changed, twins ambiguous, 1 added, 1 removed; see the G28 row). Two
+  plan readings were resolved toward never guessing: a trailing `mov` immediate is masked
+  (a `push` of a mapped-range constant is not, and differing constants do not pair), and a
+  zero-operand instruction (`ret`) counts as having structured detail (its operand list is
+  genuinely empty). Branch immediate widths are proven from the encoded bytes, since
+  Capstone reports a branch operand's size as 8 on x86-64.
 - **T2.** Carry names, comments and types from a project to a new build, with
   provenance and a list for review.
 - **T3.** A side-by-side view in the desktop app.
 
 **Depends on.** G09.
+
+#### G28-T0 task-level plan (written 2026-12-09, before any G28 code)
+
+Checked against: the G09 masking definitions (`docs/SIGNATURES.md` lines 15-72, "the format" and "how
+a function matches"; `include/donkey/analysis/signatures.h` lines 26-55;
+`src/analysis/signatures.cpp` lines 33-69 (`wildcard_at`, `tail_crc`, `matches`) and 187-216
+(`make_signature`)); the G09 mask *generator*
+(`src/analysis/signature_gen.cpp` lines 84-185 (relocation widths) and 238-274 (`function_wildcards`));
+the CFG and call graph (`include/donkey/analysis/cfg.h` lines 16-130;
+`include/donkey/analysis/analysis.h` lines 39-60 and 115-138); decoded instructions
+(`include/donkey/decode/decode.h` lines 38-87); the IR (`include/donkey/ir/ir.h` lines 175-236 and
+313-339; `lift_function` at `include/donkey/ir/lift.h` lines 74-81); how two images load today
+(`donkey-cli link`, `apps/donkey-cli/commands.cpp` lines 3070-3223; `project link`, lines 3307-3344);
+project storage (`src/project/project.cpp` lines 169-371, schema `PRAGMA user_version` 9;
+`include/donkey/project/project.h` lines 20-100); and the corpus build
+(`tests/CMakeLists.txt` lines 88-145 and 245-255; `tests/corpus/corpus.c` lines 1-18).
+
+Findings that shape T1 to T3:
+
+1. **G09 masks come from relocations, and two linked images have none to read.** A signature's
+   wildcards are the byte ranges a relocation patches in a relocatable object or shared object
+   (`docs/SIGNATURES.md` lines 106-109; `function_wildcards`, `src/analysis/signature_gen.cpp`
+   lines 238-274). A linked executable or library keeps no relocation list to derive them from:
+   `BinaryImage` carries segments, sections and symbols only (`include/donkey/binary/image.h`
+   lines 100-140). So T1 reuses G09's *comparison* (zero the wildcard bytes in a prefix of
+   `min(32, length)` bytes and in the CRC-32 of the tail, `make_signature`,
+   `src/analysis/signatures.cpp` lines 187-216, and its 16 MiB function cap at line 20), but derives
+   its masks from the decoded instructions of each function, and only for forms whose address-field
+   bytes are provable (stage A below). A function containing an address-valued operand in a form
+   that is not provable is skipped in stage A entirely, never partially masked by guessing.
+2. **On AArch64 no address field is byte-aligned.** Branch, `adr`/`adrp` and literal-load immediates
+   share instruction bytes with the opcode (for example `b` and `bl` differ in bit 31 of the same
+   word), and `movz`/`movk` immediates occupy bits 20:5. `SignatureWildcard` is byte-granular
+   (`signatures.h` lines 28-31), so masking a whole word would equate instructions that differ.
+   Stage A on AArch64 therefore uses an empty mask (exact bytes); a function that moved but did not
+   change pairs at stage B instead. This is stated, not worked around.
+3. **Two files in one CLI invocation already work; two images in the desktop app do not.**
+   `donkey-cli link <executable> <library>...` loads every input with `load_binary` and analyses
+   each independently (`commands.cpp` lines 3206-3222 and 3080-3099), so T1 needs no project and
+   no multi-image support. The project database does store several images (the `images` table,
+   keyed by SHA-256, `project.cpp` lines 170-182; annotations, local names and type applications
+   are per image, below), and `project link` refuses fewer than two (`commands.cpp` lines
+   3320-3322). The desktop workspace shows one image at a time and rejects a project whose image
+   count is not exactly one (`src/ui/session.h` lines 118-121; `src/ui/session.cpp` lines 490-499
+   and 840-845, diagnosed `project.multi_image_unsupported`). `docs/DESIGN.md` §17.2 makes no
+   diffing claim (its introduction, line 1092, lists cross-image import resolution among the v1.0
+   non-claims), `AGENTS.md` line 7 and `README.md` line 14 ("One image per project in the desktop
+   app") list several-images-in-one-desktop-project and binary diffing as not implemented, and
+   `docs/PARITY.md` row 19 (line 104) records diffing as level None. T2 therefore targets the
+   project-database and CLI path, which already holds two images; T3 needs a companion-image
+   design in the session, not a general multi-image workspace (see T3).
+4. **Function extents are estimates.** `Function::end_address` is "only meaningful when
+   `has_extent`", and extents are lower bounds when the analysis is partial
+   (`cfg.h` lines 13-24 and 120-129). Every stage that compares bytes or instruction streams
+   inside an extent inherits that estimate, so the JSON reports it (below) instead of hiding it.
+
+**T1 [ground truth] — match the functions of two images.** Report identical, matched, changed,
+ambiguous, added and removed functions. Depends on G09's format definitions only (its CLI match
+command is not done, `docs/SIGNATURES.md` line 11; T1 calls the library directly).
+
+- **Files:**
+  - `include/donkey/analysis/diff.h`, `src/analysis/diff.cpp` (new; added to the explicit
+    `donkey_analysis` source list, `CMakeLists.txt` lines 137-146).
+  - `apps/donkey-cli/commands.cpp` (`command_diff` beside `command_link`, line 3185;
+    `report_diff` beside `report_link`, line 3070), declared in `apps/donkey-cli/commands.h`
+    (line 26) and dispatched in `apps/donkey-cli/main.cpp` (line 85).
+  - `tests/unit/diff_test.cpp` (new, in `donkey_unit_tests`), `tests/corpus/diff_v1.c` and
+    `tests/corpus/diff_v2.c` (new), `tests/CMakeLists.txt` (the two libraries, built as in lines
+    88-120, with `DONKEY_DIFF_V1_PATH`/`DONKEY_DIFF_V2_PATH` defines as in lines 245-255).
+- **Steps:**
+  1. *Prepare.* Load both files with `load_binary` and analyse each with `analyze`
+     (`analysis.h` lines 172-177), as `report_link` does for its inputs. Refuse when the
+     architectures differ (`architecture_name` inequality, the `sig.architecture` precedent,
+     `signatures.cpp` lines 349-354) or the bit widths or endianness differ, with diagnostic
+     `diff.architecture`. Record each image's `partial` flag. No project is opened and nothing
+     is written.
+  2. *Exclude, and say so.* Import stubs are never paired: their bytes are the same for every
+     import (`Function::import_name`, `cfg.h` lines 39-46; the G09 generator likewise reports
+     stubs instead of signing them, `docs/SIGNATURES.md` lines 113-116). They are counted as
+     `excluded_stubs`. Functions without an extent, with unreadable bytes, or over the 16 MiB
+     signature cap (`signatures.cpp` line 20) are counted as `excluded_no_extent` and take no
+     part. One-jump thunks (`cfg.h` lines 50-53) are deferred to step 6.
+  3. *Stage A, masked byte hash (x86 and x86-64 forms).* For each remaining function, derive
+     wildcards from its decoded instructions (`AnalysisResult::instructions`, restricted to
+     `[address, end_address)`), masking address fields only in these provable forms:
+     a direct branch, call or conditional jump (`Instruction::direct_target`, `decode.h` line 81)
+     masks its trailing immediate bytes (immediate operand width 1 or 4, else unmaskable);
+     a RIP-relative memory operand (a `Memory` operand whose base is `rip`, the form the decoder
+     turns into a `data_references` entry at `src/decode/decode.cpp` lines 438-444) masks the
+     trailing 4 displacement bytes, provided the instruction has no immediate operand after it;
+     an immediate operand that is the last operand, of width 4 or 8, and whose value lies in a
+     mapped section of its own image (`BinaryImage::section_for_va`, `image.h` line 134) masks
+     its trailing bytes. A segment-overridden (TLS) operand is not an address and is never masked.
+     Any other address-valued form (an absolute memory operand, an AArch64 address immediate per
+     finding 2, an immediate in mapped-range in a non-trailing position) makes the whole function
+     ineligible for stage A. On AArch64 the mask is empty. Build the masked signature with
+     `make_signature` (`signatures.h` lines 52-55; a constant synthetic name such as `"diff"`,
+     which the grouping does not print) and group by `(length, wildcards, prefix, crc32)`: the
+     wildcard list must be identical too, since equal zeroed bytes under different masks do not
+     prove equal code. A group with exactly one old and one new function pairs them as
+     `identical`. Any other non-empty group is `ambiguous` at stage `masked_hash`, with both
+     candidate lists, and is terminal: later stages never pair its members (the byte-identical
+     alias rule of `docs/SIGNATURES.md` lines 66-67, applied to pairing instead of naming).
+  4. *Stage B, canonical instruction fingerprint.* For each still-unpaired function with
+     structured operands on every instruction (`decode.h` lines 85-86; a function with any
+     instruction lacking them is skipped here and counted), build the token stream: mnemonic,
+     instruction class, and per operand its kind, register, size, shift/extend
+     (`decode.h` lines 60-72) and, for memory operands, base, index, scale, size, segment and a
+     displacement reduced to the token `addr` when the operand is RIP-relative or its
+     displacement is a mapped address of its own image, else its exact value; immediates keep
+     their exact value except address-carrying positions (the direct target of a branch or call,
+     a trailing `mov`/`movabs` immediate in mapped range), which become `addr`. Group by the
+     token stream itself (hashed for indexing with `gnu_crc32`, `separate_debug.h` line 27, and
+     compared exactly on a hash hit, so a collision cannot pair functions). A one-to-one group
+     pairs as `matched` (evidence `instruction_fingerprint`): this is where a relocated AArch64
+     function and an x86 function whose mask derived no bytes pair, with `masked_equal: false`.
+     Groups that are not one-to-one are ambiguous at stage `instruction_fingerprint`, terminal
+     as in stage A. The IR is deliberately not used here: only x86 and AArch64 lift
+     (`lift.h` lines 74-77), so an IR fingerprint would make decode-only instruction sets
+     second-class and would double the cost by lifting every function. If a later task needs it,
+     the defined extension point is the `IrFunction`/`IrBlock`/`IrStatement` sequence
+     (`ir.h` lines 175-236, 313-339) with address operands tokenised the same way.
+  5. *Stage C, call-graph and CFG structure.* For each still-unpaired function compute, from the
+     existing structures only: `block_count`; the counts of `CfgEdgeKind`s of edges starting
+     inside the function (`cfg.h` lines 62-97); counts by `InstructionClass`; the mnemonic
+     multiset; and its caller and callee sets from `CallGraph::callers_of`/`callees_of`
+     (`analysis.h` lines 40-60). Then iterate to a fixpoint (at most one round per function):
+     an unpaired old `f` and new `g` are candidates when their CFG features and mnemonic
+     multisets are equal, their caller and callee sets are equal *after translation through the
+     pairs already made*, and at least one corroboration holds — a non-empty translated
+     neighbour set, or equal `from_symbol` names (`cfg.h` line 26) that are each unique in their
+     own image. A candidate pair that is mutual and unique on both sides is paired as `changed`
+     (evidence `call_graph_cfg`) and joins the translation map for the next round. A name alone
+     never pairs: name agreement without a structural feature match is recorded in the ambiguous
+     list, not acted on. Functions left with candidates are `ambiguous` at stage
+     `call_graph_cfg`; the rest are `removed` (old) and `added` (new).
+  6. *Thunks.* A thunk (`cfg.h` lines 50-53) pairs with a thunk of the other image when their
+     `thunk_target`s are paired with each other; exactly one on each side pairs as `matched`
+     (evidence `thunk_target`), anything else is ambiguous or added/removed as in step 5.
+  7. *CLI.* `donkey-cli diff <old> <new> [--json]`, modelled on `link` (`command_link`,
+     lines 3185-3223). The JSON envelope follows every other command (`schema_version` from
+     `kJsonSchemaVersion`, `tool`, `tool_version`, as at `commands.cpp` lines 3113-3115;
+     addresses as quoted hex, absent values `null`, as in the link report). Shape:
+     `old`/`new` objects `{path, sha256, format, architecture, bits, entry_point, functions,
+     partial}`; `partial` (either analysis partial, as at line 3134); `summary` counts
+     `{old_functions, new_functions, identical, matched, changed, ambiguous, added, removed,
+     excluded_stubs, excluded_no_extent}`; `matches` entries `{old_address, new_address, status
+     (identical|matched|changed), evidence, old_name, new_name, old_size, new_size,
+     masked_equal, extent_estimated}` sorted by old then new address; `ambiguous` entries
+     `{stage, old_candidates[], new_candidates[]}`; and `added`/`removed` entries
+     `{address, name, size}`. The human form prints the counts and one line per pair, as the
+     link report does (lines 3151-3178). A partial analysis still produces the report, with
+     `partial: true` and a note.
+- **Ground truth (the oracle).** `tests/corpus/diff_v1.c` and `diff_v2.c` are two small programs
+  (own source, MIT as a Donkey test file), built in `tests/CMakeLists.txt` exactly as the corpus
+  libraries are (lines 88-97): the host C compiler, `-O0` required and `-O2` added only if it
+  passes under GCC and Clang in CI, every function exported and `noinline` by the `CORPUS` macro
+  pattern (`corpus.c` lines 9-18) so no function is cloned or merged away, in separate files so
+  the decompiler corpus counts do not change (the `jump_table.c` precedent, lines 121-135). CI
+  needs no second compiler and no committed binaries: both libraries are built by the same
+  compiler in the same configure, differing only in source, and no fetched or built artefact is
+  committed (the R1 rule, `tools/r1/README.md` lines 3-10). v2 differs from v1 by design, by
+  function name: one body changed, one function added (placed first, so unchanged functions move
+  address), one removed, the rest unchanged, plus two byte-identical exported bodies under
+  different names (the designed ambiguous pair; its corpus assertion is skipped under MSVC,
+  whose linker folds identical bodies, and is covered portably by the unit test below). The test
+  derives ground truth from each library's own symbol table (`BinaryImage::symbols`,
+  `image.h` line 121): expected pairs are the same-name exported functions, and it asserts, by
+  name, the identical/matched set, the changed pair, the added and removed names, the ambiguous
+  twins naming no pair, and zero pairings that contradict the symbols. Which of `identical` or
+  `matched` an unchanged function gets is architecture-dependent (finding 2), so the corpus
+  assertion accepts either and asserts the pairing, not the label.
+- **Tests:**
+  - `Diff.MaskedHashPairsARelocatedX86Function`: stage A pairs a function whose call displacement
+    and RIP-relative load moved, built from hand-encoded instruction bytes decoded through
+    `Decoder`, in the byte-vector style of `tests/unit/signatures_test.cpp` (lines 54, 92-119).
+    Mutations checked: not masking fails it; masking a non-address immediate (a `push` of a
+    mapped-range constant that differs) must not pair as identical.
+  - `Diff.UnmaskableFormSkipsStageAButFingerprints`: an absolute memory operand excludes the
+    function from stage A and stage B still pairs it.
+  - `Diff.IdenticalTwinsAreAmbiguousNeverPaired` and `Diff.StubsAreExcludedNotPaired`.
+  - `Diff.NameAloneNeverPairs`: synthetic results with equal unique symbol names but different
+    CFG features end ambiguous/added/removed, never paired.
+  - `Diff.ThunksFollowTheirTargets`, `Diff.DifferentArchitecturesAreRefused` (`diff.architecture`).
+  - `Diff.CorpusPairMatchesTheKnownChanges`: the ground-truth test above, over both libraries.
+  - `cli.diff_corpus_pair_json` and `cli.diff_refuses_an_architecture_mismatch`, in the
+    `cli.link_*` / `cli.project_link_*` style (`tests/CMakeLists.txt` lines 789-814).
+  - No fuzz target: T1 adds no file-format reader; both inputs pass through the existing,
+    already-fuzzed `load_binary` and `analyze`.
+- **Done when:** the tests pass on the claimed hosts; the PR reports the measured counts on the
+  corpus pair against the designed ground truth (every designed pair found, zero wrong pairings);
+  and `docs/SUPPORT_MATRIX.md`, `docs/DESIGN.md` §17.2, `docs/PARITY.md` row 19 and this ledger's
+  row are updated in the same PR (ledger rule 7), with the level moved only on that evidence.
+- **Pitfalls:** extents are estimates (finding 4), so a truncated extent can split a true pair
+  into added plus removed; the corpus oracle is what exposes it. An immediate that happens to lie
+  in a mapped section but is a magic constant is address-tokenised only in the enumerated
+  positions of step 4, and the mutation test guards it. Identical bodies can be folded by the
+  linker (MSVC `/OPT:ICF`), which is why the twins assertion is a unit test. Two full analyses
+  run in one process, as `link` already does; files at or over 64 MiB are memory-mapped
+  (`image.h` lines 169-173), so no new memory bound is introduced.
+
+**T2 — carry names, comments and types to a new build, with provenance and a review list.**
+
+- **Files:**
+  - `include/donkey/project/carry.h`, `src/project/carry.cpp` (new; added to the explicit
+    `donkey_project` list, `CMakeLists.txt` lines 184-202, which already links `donkey_analysis`).
+  - `apps/donkey-cli/commands.cpp`: `project carry <database> <old-image-id> <new-image-id>
+    [--apply] [--json]` in the `project` dispatch beside `project link` (lines 3307-3344).
+  - `tests/unit/diff_carry_test.cpp` (new); CLI tests in `tests/CMakeLists.txt` beside
+    `cli.project_link_*` (lines 789-814), including a refusals script modelled on
+    `tests/cli/project_link_refusals.cmake`.
+- **Steps:**
+  1. *Open and check.* Open the project, read `images()`, and require both ids to exist and to
+     differ (`diff.same_image` otherwise). Re-load each recorded file and require its SHA-256 to
+     still match the project's, refusing with `project.image_changed` exactly as `project link`
+     does (`commands.cpp` lines 3328-3342): ids in the database must not be trusted against files
+     that changed since import. Analyse both files and run the T1 matcher.
+  2. *Dry run by default.* Without `--apply` nothing is written; the command prints the review
+     list only. With `--apply`, all writes happen in one `write_transaction`
+     (`project.h` lines 219-223), so a refusal or a crash leaves the project unchanged, and the
+     same report is printed with `applied: true`. Undo stays the existing per-annotation edits.
+  3. *What carries, per kind.* Annotations are `(image_id, kind, address, text)` rows
+     (`project.cpp` lines 300-314; kinds at `project.h` lines 30-37) and survive re-import
+     because they are stored separately from derived rows (`project.h` lines 22-23).
+     A `rename` at a paired function's start carries to the new start for `identical`, `matched`
+     and `changed` pairs. A `comment` or `bookmark` carries at a paired function's start for any
+     pair, and at an interior address only for `identical` pairs, translated by the offset inside
+     the function; interior addresses of `matched`/`changed` pairs are listed as not carried.
+     `function`, `code` and `data` annotations are never carried (they assert analysis facts
+     about the old build) and are listed as skipped by rule. Local names (`project.h` lines
+     76-85, the v7 `local_names` table, `project.cpp` lines 316-327) carry only for `identical`
+     pairs, key verbatim. Type applications (`project.h` lines 90-100) carry by `type_id`:
+     types are a project-wide store, not per-image (`project.cpp` lines 258-294), so no type
+     rows are copied; a `FunctionPrototype` application at a paired start follows the pairing,
+     a `DataSlot` application follows only `identical` pairs by offset.
+  4. *Conflicts are never overwritten.* If the new image already has a user rename or comment at
+     the target, or a non-library type application there, the existing work is kept and the item
+     is listed under `conflicts` (the G09 user-name rule, `docs/SIGNATURES.md` lines 68-69;
+     `set_type_application` already encodes the library-source precedence, `project.h` lines
+     234-242). Ambiguous and removed functions carry nothing and are listed. Carried applications
+     are written with source `User` (`TypeProvenance::User`, `types.h` lines 32-37), the only
+     source that fits what they are; no schema change is made (see Done when).
+  5. *Provenance is the review report.* The JSON report records, per carried, conflicted or
+     skipped item: kind, old and new addresses, the match status and evidence from T1, and both
+     images' ids, paths and SHA-256s at the top level, plus summary counts. It is the durable
+     record (`{schema_version, tool, tool_version}` envelope as in T1). The annotations table has
+     no provenance column and the type-application `source` CHECK spans 0-4 (`project.cpp` lines
+     367-371), so durable in-database provenance would be a schema v10 migration with a
+     previous-version-open test (ledger rule 6, lines 66-69); that is a separate, later task if
+     the report-as-record proves insufficient, and T2 does not smuggle it in. Carrying into a
+     *different* project (which would need a type-table merge) is out of scope: both images must
+     already be imported in the one project, by `project save` (`commands.cpp` line 3259).
+- **Tests:**
+  - `DiffCarry.RenamesCommentsTypesAndLocalNamesReachTheNewImage`: over a two-image project built
+    from the corpus pair, assert `annotations(new_id)` and `type_applications(new_id)` after
+    `--apply`, including a changed function's rename carried and its interior comment not carried.
+  - `DiffCarry.DryRunWritesNothing`, `DiffCarry.ExistingUserWorkOnTheNewImageIsKept`,
+    `DiffCarry.AmbiguousAndRemovedFunctionsCarryNothing` (listed, with reasons),
+    `DiffCarry.SameImageIsRefused`.
+  - `cli.project_carry_dry_run_json`, `cli.project_carry_applies_and_reports` (verified through
+    the existing `project annotations --json` path, `tests/CMakeLists.txt` line 934), and
+    `cli.project_carry_refuses_a_changed_file` (a mutated copy of the new binary, as in
+    `project_link_refusals.cmake`).
+- **Done when:** the tests pass; the refusal, conflict and dry-run behaviours above are each
+  covered by a named test; no schema version changes. `docs/SUPPORT_MATRIX.md` and this ledger's
+  row are updated in the same PR.
+- **Pitfalls:** a rename carried onto a `changed` function is the user's name for a function that
+  still exists under changed code — carried deliberately, and flagged `changed` in the review
+  list so it is the first thing reviewed. Interior offsets are only meaningful under
+  `identical` (masked-equal) pairing; under `matched` the bytes moved, so an offset would point
+  into different code.
+
+**T3 — a side-by-side view in the desktop app.**
+
+- **Files:** `src/ui/session.h` and `src/ui/session.cpp` (a read-only companion image, loaded
+  and analysed on the existing worker thread beside the open document; the session still holds
+  exactly one editable document and still writes no SQL itself); `src/ui/diff_view.cpp` (new,
+  beside `xref_graph_view.cpp`), declared in `src/ui/views.h` and registered in
+  `src/ui/workspace.cpp`, with a menu entry through the command palette path. The diff
+  computation itself is the T1 core (`donkey::diff_images` in `donkey_analysis`); if the preview
+  needs the match before the companion analysis finishes, the view shows the session's busy
+  state, never partial pairs.
+- **Steps:** 1. The user picks a second file; the session loads and analyses it off the render
+  thread like `open` (`session.h` line 116) and runs the T1 matcher there. 2. The view lists the
+  T1 outcomes (identical, matched, changed, ambiguous, added, removed) with both addresses;
+  selecting a pair navigates the main disassembly to the current image's address and offers the
+  companion's address for copy/inspection. 3. The companion is read-only: no annotation editing
+  against it, and opening a project still rejects multi-image projects
+  (`project.multi_image_unsupported`). Lifting that rejection generally is G15-T2's desktop part,
+  not this task; if the companion design starts to grow into a general multi-image session, stop
+  and report it as G15-T2 work instead.
+- **Tests:** a scripted UI test (`ui.script_diff`, in the style of `ui.script_xref_graph`),
+  opening the corpus-pair files, asserting the view lists the designed pairs and that selection
+  moves the main view to the current-side address; the pairing logic itself is already covered
+  by T1, so the UI test asserts presentation and navigation only.
+- **Done when:** the scripted test passes under the UI smoke configuration; no analysis or diff
+  work runs on the render thread; `docs/SUPPORT_MATRIX.md` states the companion is read-only and
+  that multi-image editing remains G15-T2.
+- **Pitfalls:** the session's one-document invariant is load-bearing for save/undo; the companion
+  must not enter `save_project`'s annotation snapshot. Pseudocode for the companion, if shown,
+  goes through the same verified-IR path as the main document, never a second renderer.
+
+Depends on, restated: G09 defines the masking comparison T1 reuses (its generator's
+relocation-derived wildcards do not transfer to linked images, finding 1); G15-T2's project
+database already holds two images for T2 (`project link` needs at least two), while its desktop
+part is what T3 must not become. No owner decision is needed for T0 to T3 as scoped here; a
+durable provenance column (T2 step 5) and a general multi-image desktop session (T3) are the two
+named future decisions if they are wanted.
 
 ### G29 Assembling for patches (P2) [owner decision]
 

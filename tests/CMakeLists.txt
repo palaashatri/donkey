@@ -134,6 +134,19 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 endif()
 list(APPEND DONKEY_CORPUS_LIBRARIES donkey_jump_table_O2)
 
+# Binary-diffing ground truth (G28-T1): two small libraries differing by named function
+# (one changed, one added first so the rest move, one removed, plus identical twins).
+# Built like the corpus libraries but kept out of DONKEY_CORPUS_LIBRARIES so the
+# decompiler corpus counts do not change.
+foreach(diff_version v1 v2)
+  add_library(donkey_diff_${diff_version} SHARED corpus/diff_${diff_version}.c)
+  if(NOT MSVC)
+    target_compile_options(donkey_diff_${diff_version} PRIVATE -O0 -fno-stack-protector)
+  else()
+    target_compile_options(donkey_diff_${diff_version} PRIVATE /Od)
+  endif()
+endforeach()
+
 # Scalar floating-point code (G01-T2 and G01-T3) on x86-64 and AArch64: each host
 # builds its own machine code from the same source. Math errno is off so that sqrt
 # is one instruction and no libm call remains.
@@ -161,6 +174,7 @@ add_executable(donkey_unit_tests
   unit/demangle_msvc_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
+  unit/diff_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
   unit/rtti_msvc_test.cpp
@@ -261,6 +275,8 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<TARGET_EXISTS:donkey_corpus_canary_O3>:DONKEY_CORPUS_CANARY_O3_PATH="$<TARGET_FILE:donkey_corpus_canary_O3>">
   $<$<TARGET_EXISTS:donkey_corpus_O3_v2>:DONKEY_CORPUS_O3_V2_PATH="$<TARGET_FILE:donkey_corpus_O3_v2>">
   DONKEY_JUMP_TABLE_O2_PATH="$<TARGET_FILE:donkey_jump_table_O2>"
+  DONKEY_DIFF_V1_PATH="$<TARGET_FILE:donkey_diff_v1>"
+  DONKEY_DIFF_V2_PATH="$<TARGET_FILE:donkey_diff_v2>"
   $<$<TARGET_EXISTS:donkey_corpus_fp_O0>:DONKEY_CORPUS_FP_O0_PATH="$<TARGET_FILE:donkey_corpus_fp_O0>">
   DONKEY_CORPUS_REPORT="${CMAKE_CURRENT_BINARY_DIR}/decompiler-corpus-report.json"
   DONKEY_CORPUS_COMPILER="${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}"
@@ -273,7 +289,7 @@ if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)
   add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
-add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
+add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} donkey_diff_v1 donkey_diff_v2 test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
 donkey_apply_warnings(donkey_unit_tests)
 
 gtest_discover_tests(donkey_unit_tests DISCOVERY_TIMEOUT 30)
@@ -1326,6 +1342,26 @@ add_test(NAME cli.link_reports_calls_through_import_thunks
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
 set_tests_properties(cli.link_reports_calls_through_import_thunks PROPERTIES
   PASS_REGULAR_EXPRESSION "\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_thunk_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
+
+# Binary diffing (G28-T1): the corpus pair's changed function is paired as changed, the
+# designed added/removed names are listed, and the identical twins are never paired.
+add_test(NAME cli.diff_corpus_pair_json
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"status\": \"changed\", \"evidence\": \"call_graph_cfg\", \"old_name\": \"_?diff_changed\", \"new_name\": \"_?diff_changed\"")
+add_test(NAME cli.diff_corpus_pair_added_removed
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added_removed PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_removed\", \"size\": [0-9]+")
+add_test(NAME cli.diff_corpus_pair_added
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_added\", \"size\": [0-9]+")
+add_test(NAME cli.diff_refuses_an_architecture_mismatch
+         COMMAND donkey-cli diff ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/gen/sig_static)
+set_tests_properties(cli.diff_refuses_an_architecture_mismatch PROPERTIES
+  WILL_FAIL TRUE)
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed
