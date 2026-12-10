@@ -188,7 +188,7 @@ P0 is the most important, P3 the least.
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
-| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T4 and T5 need an owner decision) |
+| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T2 PARTIAL: dyld cache index, `dyld list` and one-image open via `--dyld-image` implemented, subcache siblings listed but not opened and slide info reported not applied; T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
@@ -5217,7 +5217,14 @@ of a program to the next.
 - **T0.** Task-level plan.
 - **T1.** COFF objects and import libraries (extends G15-T1).
 - **T2.** The dyld shared cache and Mach-O kernel collections: open one image
-  out of the container, bounded and memory-mapped.
+  out of the container, bounded and memory-mapped. (PARTIAL: the bounded cache
+  index reader, `donkey-cli dyld list` and one-image open via `--dyld-image`
+  are implemented over the mapped cache, with segments validated against the
+  mappings and refused when they disagree; slide info, the code signature and
+  local symbols are recorded, not interpreted or applied, so an image with
+  slide info present is partial; sibling subcache files are listed but never
+  opened; a kernel collection opens as one Mach-O image, with no per-kext
+  prelink extraction. Tested on a hand-built synthetic cache only.)
 - **T3.** Firmware: a raw loader with a user memory map and a vector table
   for Cortex-M, and peripheral names from a user-supplied CMSIS-SVD file.
 - **T4 [owner decision].** WebAssembly.

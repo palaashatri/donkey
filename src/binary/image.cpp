@@ -8,6 +8,7 @@
 #include <iterator>
 #include <tuple>
 
+#include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/records.h"
 #include "donkey/binary/relocate.h"
 #include "donkey/core/checked.h"
@@ -341,6 +342,30 @@ bool BinaryImage::is_thumb_address(std::uint64_t address) const noexcept {
 
 Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string path,
                                  const LoadOptions& options) {
+  // A dyld shared cache is never raw bytes and never its first image: with a
+  // `--dyld-image` selector it opens exactly that one image over this span
+  // (in load_binary, the possibly memory-mapped whole cache), and without one
+  // it is refused by name.
+  if (options.dyld_image.has_value()) {
+    if (options.force_raw) {
+      return error(Status::InvalidInput, "dyld_cache.conflicting_options",
+                   "--dyld-image cannot be combined with --raw", 0);
+    }
+    if (!is_dyld_cache(data)) {
+      return error(Status::InvalidInput, "dyld_cache.bad_magic",
+                   "--dyld-image was given but the file is not a dyld shared cache", 0);
+    }
+    DyldCacheOptions cache_options;
+    cache_options.cancellation_token = options.cancellation_token;
+    return parse_dyld_cache_image(data, path, *options.dyld_image, cache_options);
+  }
+  if (!options.force_raw && is_dyld_cache(data)) {
+    return error(Status::InvalidInput, "dyld_cache.needs_image",
+                 "this is a dyld shared cache; open one image with --dyld-image "
+                 "<path|#index> (list them with `dyld list`)",
+                 0);
+  }
+
   BinaryImage image;
   image.path = std::move(path);
   image.file_size = static_cast<std::uint64_t>(data.size());
@@ -488,7 +513,7 @@ Result<LoadedBinary> load_binary(const std::string& path, const LoadOptions& opt
 
   // Intel HEX and S-record files are decoded into one flat image at their lowest address,
   // which is analysed as raw bytes. A malformed record is an error, not raw bytes.
-  if (!options.force_raw) {
+  if (!options.force_raw && !options.dyld_image.has_value()) {
     const RecordFormat records = detect_record_format(data.span());
     if (records != RecordFormat::None) {
       auto decoded = decode_records(data.span(), records, options.max_file_bytes);
