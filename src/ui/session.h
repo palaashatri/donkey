@@ -27,6 +27,9 @@ namespace donkey::ui {
 struct Document {
   LoadedBinary loaded;
   AnalysisResult analysis;
+  /// The options that produced `analysis` (token cleared), the baseline an incremental
+  /// re-analysis after an edit compares against (G16-T2).
+  AnalysisOptions analysis_options;
   /// DWARF read from the file (null when it has none or it was unreadable;
   /// `debug_info_note` says which). Names from it only fill functions that
   /// have no symbol name, and never replace a user rename.

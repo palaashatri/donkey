@@ -174,7 +174,7 @@ P0 is the most important, P3 the least.
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian) decodes, checked against llvm-objdump; Thumb (16- and 32-bit) decodes and is selected per address from ELF mapping symbols, the entry point's low bit and Thumb function symbols. RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. No ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, Thumb, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; lifting, CFG checks and branch-likely forms TODO) |
 | G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
-| G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
+| G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). A first bounded incremental re-analysis (T2, partial) re-walks only affected functions after an edit (0–2 of 20,084 on the generated benchmark, about 1.4× wall time; a data edit saves nothing there) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
 | G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`); synchronised disassembly, hex, decompiler and graph views on one shared selection, with Follow Selection (G17-T5, `ui.script_sync`); a Theme window editing the built-in theme's colour tokens and font scale, applied live and saved to `theme.ini` beside the dock layout, with reset-to-default (G17 theme editor, `ui.script_theme_save`/`_restore`) | P3 | DONE (T1 to T5 and the theme editor) |
 | G18 | Signed releases | Signed installers | Ad-hoc signed .app, unsigned .exe | P1 | BLOCKED [owner decision]: needs the owner's Apple Developer ID and Windows code-signing certificate. Excluded from this goal |
 | G19 | Accessibility | Platform accessibility APIs | None: Dear ImGui exposes no accessibility tree | P3 | BLOCKED on owner decisions (AccessKit waiver, first platform, minimum bar); design only, see docs/ACCESSIBILITY.md |
@@ -1832,6 +1832,25 @@ platform; do not write new, weaker ones.
     `libxul` (MPL-2.0; do not commit it, download it).
 - **G16-T2 Incremental re-analysis.** After an edit, re-analyse only the
   affected functions. Measure on the benchmark.
+  - **Status:** PARTIAL (first bounded slice). `analyze_incremental` reuses the previous
+    result, decodes again only the pieces an edit moved, re-walks the affected functions
+    (owners of changed instructions or seeds, no-return ancestors, gap-start dependents)
+    and merges the rest, returning the full result field for field (`Incremental.*` on
+    synthetic and tiny-ELF fixtures: define/remove starts, interior starts, data ranges
+    and their undo). The desktop `Session` re-analysis path calls it with fallback to the
+    full analysis on any doubt: a previous result Partial other than the exception-data
+    diagnostics (recomputed on the merged graph), gap starts or jump tables in the previous
+    result, propagated no-return marks the edit touches or a capped previous propagation,
+    non-tiling instructions, other option changes, undecodable changed pieces, changed
+    import bindings, or a resource limit the new run would reach. Measured on the generated
+    20,000-function program (Release, median of 5, machine in `docs/BENCHMARKS.md`):
+    removing a function start re-walks 0 of 20,084 functions in 262.1 ms against 378.5 ms
+    full; defining a start inside a function re-walks 2 in 256.4 ms against 373.5 ms; a
+    data-range edit re-decodes the touched section (221,309 instructions) and saves
+    nothing (380.5 ms against 372.7 ms). Not done: the RPC server (its writes do not change
+    analysis options today), previous results with gap starts or jump tables, data edits
+    that avoid re-decoding the touched section's pieces, and trimming the fixed linear
+    work (seed collection, xref/call-graph rebuilds) that bounds the saving.
 
 ### G17 UI breadth (P3)
 

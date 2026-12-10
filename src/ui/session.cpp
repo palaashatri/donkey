@@ -415,6 +415,8 @@ void Session::open(const std::string& path) {
     auto document = std::make_shared<Document>();
     document->loaded = std::move(loaded.value());
     document->analysis = std::move(analysis.value());
+    document->analysis_options = options;
+    document->analysis_options.cancellation_token = CancellationToken::none();
     if (debug_info_hook) {
       debug_info_hook();
     }
@@ -559,6 +561,8 @@ void Session::open_project(const std::string& path) {
     auto document = std::make_shared<Document>();
     document->loaded = std::move(loaded.value());
     document->analysis = std::move(analysis.value());
+    document->analysis_options = options;
+    document->analysis_options.cancellation_token = CancellationToken::none();
     if (debug_info_hook) {
       debug_info_hook();
     }
@@ -896,6 +900,7 @@ void Session::restore_project(const std::string& backup_path) {
     load_opts.progress = progress_reporter(generation);
     auto loaded = load_binary(image_path, load_opts);
     std::optional<AnalysisResult> analysis;
+    AnalysisOptions document_options;
     std::string load_failure;
     if (!token.is_cancelled()) {
       if (!loaded) {
@@ -906,6 +911,7 @@ void Session::restore_project(const std::string& backup_path) {
         options.cancellation_token = token;
         auto analysed = analyze(loaded.value().image, loaded.value().data, options);
         if (analysed) {
+          document_options = analysis_options_for(*annotations);
           analysis = std::move(analysed.value());
         } else if (!token.is_cancelled()) {
           load_failure = analysed.diagnostic().message + " [" + analysed.diagnostic().code + "]";
@@ -921,6 +927,7 @@ void Session::restore_project(const std::string& backup_path) {
       document = std::make_shared<Document>();
       document->loaded = std::move(loaded.value());
       document->analysis = std::move(*analysis);
+      document->analysis_options = document_options;
       attach_debug_info(*document, token);
       attach_rtti(*document);
       if (token.is_cancelled()) {
@@ -1263,7 +1270,27 @@ void Session::reanalyze() {
     WorkerDoneGuard done_guard{done};
     AnalysisOptions options = analysis_options_for(*annotations);
     options.cancellation_token = token;
-    auto analysis = analyze(current->loaded.image, current->loaded.data, options);
+    // G16-T2: re-analyse only the affected functions when the previous result and the edit
+    // allow it; any doubt falls back to the full analysis below, unchanged.
+    std::optional<AnalysisResult> analysed;
+    std::optional<Diagnostic> failure;
+    if (auto incremental =
+            analyze_incremental(current->loaded.image, current->loaded.data, current->analysis,
+                                current->analysis_options, options);
+        incremental.has_value()) {
+      if (incremental->has_value()) {
+        analysed = std::move(incremental->value().result);
+      } else {
+        failure = incremental->diagnostic();
+      }
+    } else {
+      auto analysis = analyze(current->loaded.image, current->loaded.data, options);
+      if (analysis) {
+        analysed = std::move(analysis.value());
+      } else {
+        failure = analysis.diagnostic();
+      }
+    }
     if (generation_.load() != generation) {
       return;
     }
@@ -1271,15 +1298,15 @@ void Session::reanalyze() {
       fail(generation, "Operation cancelled", "Cancelled");
       return;
     }
-    if (!analysis) {
-      fail(generation, analysis.diagnostic().message + " [" + analysis.diagnostic().code + "]",
-           "Failed to re-analyse");
+    if (failure) {
+      fail(generation, failure->message + " [" + failure->code + "]", "Failed to re-analyse");
       return;
     }
     // The loaded bytes are shared, not copied (ByteBuffer storage).
     auto document = std::make_shared<Document>();
     document->loaded = current->loaded;
-    document->analysis = std::move(analysis.value());
+    document->analysis = std::move(*analysed);
+    document->analysis_options = analysis_options_for(*annotations);
     document->debug_info = current->debug_info;
     document->debug_info_note = current->debug_info_note;
     apply_debug_names(*document);

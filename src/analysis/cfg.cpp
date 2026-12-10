@@ -1152,11 +1152,10 @@ const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept {
   return "unknown";
 }
 
-Result<ControlFlowGraph> build_control_flow_graph(const BinaryImage& image,
-                                                  std::span<const Instruction> instructions,
-                                                  std::span<const Function> seeds,
-                                                  const AnalysisOptions& options,
-                                                  std::span<const std::byte> file) {
+Result<ControlFlowGraph> build_control_flow_graph(
+    const BinaryImage& image, std::span<const Instruction> instructions,
+    std::span<const Function> seeds, const AnalysisOptions& options,
+    std::span<const std::byte> file, const std::unordered_set<std::uint64_t>* traverse_only) {
   if (options.cancellation_token.is_cancelled()) {
     return make_error<ControlFlowGraph>(Status::Cancelled, "analysis.cancelled",
                                         "control-flow analysis was cancelled");
@@ -1229,6 +1228,11 @@ Result<ControlFlowGraph> build_control_flow_graph(const BinaryImage& image,
   };
 
   for (std::size_t seed_index = 0; seed_index < seeds.size(); ++seed_index) {
+    // An incremental rebuild (G16-T2) walks only the seeds it names; the boundary set above
+    // still holds every seed, so a walked function stops where the full walk would.
+    if (traverse_only != nullptr && !traverse_only->contains(seeds[seed_index].address)) {
+      continue;
+    }
     if (block_bound_reached || visit_budget_reached) {
       break;
     }

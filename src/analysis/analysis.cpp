@@ -75,8 +75,8 @@ std::string synthetic_function_name(std::uint64_t address) {
 /// and a straight run of valid instructions from it reaches a terminator within 4096 bytes. x86
 /// only, and only in `.text` (`__text`): other instruction sets have no such layout rule here.
 std::vector<std::uint64_t> gap_function_starts(
-    const BinaryImage& image, const AnalysisResult& result, const ControlFlowGraph& cfg,
-    const std::set<std::uint64_t>& known,
+    const BinaryImage& image, std::span<const Instruction> instructions,
+    const ControlFlowGraph& cfg, const std::set<std::uint64_t>& known,
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
   // A candidate inside a range an unwind table gave is part of that function (a case block or a
   // cold part laid out after a return), not a start.
@@ -116,7 +116,7 @@ std::vector<std::uint64_t> gap_function_starts(
     return address < it->second;
   };
   std::unordered_set<std::uint64_t> jumped_to;
-  for (const Instruction& instruction : result.instructions) {
+  for (const Instruction& instruction : instructions) {
     if ((instruction.classification == InstructionClass::Jump ||
          instruction.classification == InstructionClass::ConditionalJump) &&
         instruction.direct_target.has_value()) {
@@ -136,7 +136,7 @@ std::vector<std::uint64_t> gap_function_starts(
     return m == "int3" || m == "ud2" || m == "hlt" || m == "ud1" || m == "ud0";
   };
   std::vector<std::uint64_t> found;
-  const std::vector<Instruction>& all = result.instructions;
+  const std::span<const Instruction> all = instructions;
   // The kind of the last non-padding instruction before the current one, when the instructions
   // between are contiguous: 0 none, 1 return or trap, 2 unconditional jump.
   int before = 0;
@@ -287,16 +287,18 @@ void name_thunks(AnalysisResult& result) {
 /// imports. It is an import stub, named by the import: `puts` on PE, `puts@plt` on ELF, the form
 /// its PLT stubs take. Found from the decoded instructions, before the control-flow graph, so the
 /// no-return marks (G24-T3) can use it.
-void name_import_thunks(AnalysisResult& result, BinaryFormat format) {
-  if (result.import_slots.empty()) {
+void name_import_thunks(std::vector<Function>& functions, std::span<const Instruction> instructions,
+                        const std::map<std::uint64_t, std::string>& import_slots,
+                        BinaryFormat format) {
+  if (import_slots.empty()) {
     return;
   }
   std::unordered_map<std::uint64_t, std::size_t> instruction_at;
-  instruction_at.reserve(result.instructions.size());
-  for (std::size_t index = 0; index < result.instructions.size(); ++index) {
-    instruction_at.emplace(result.instructions[index].address, index);
+  instruction_at.reserve(instructions.size());
+  for (std::size_t index = 0; index < instructions.size(); ++index) {
+    instruction_at.emplace(instructions[index].address, index);
   }
-  for (Function& function : result.functions) {
+  for (Function& function : functions) {
     if (!function.import_name.empty() || !function.stub_target.empty()) {
       continue;
     }
@@ -305,27 +307,26 @@ void name_import_thunks(AnalysisResult& result, BinaryFormat format) {
       continue;
     }
     std::size_t index = at->second;
-    if (result.instructions[index].mnemonic == "endbr64" ||
-        result.instructions[index].mnemonic == "endbr32") {
-      const Instruction& endbr = result.instructions[index];
+    if (instructions[index].mnemonic == "endbr64" || instructions[index].mnemonic == "endbr32") {
+      const Instruction& endbr = instructions[index];
       ++index;
       // Decoded instructions from separate pieces sit next to each other in the vector, so the
       // jump must start where the ENDBR ends.
-      if (index >= result.instructions.size() ||
-          result.instructions[index].address != endbr.address + endbr.length) {
+      if (index >= instructions.size() ||
+          instructions[index].address != endbr.address + endbr.length) {
         continue;
       }
     }
-    if (index >= result.instructions.size()) {
+    if (index >= instructions.size()) {
       continue;
     }
-    const Instruction& jump = result.instructions[index];
+    const Instruction& jump = instructions[index];
     if (jump.classification != InstructionClass::Jump || jump.direct_target.has_value() ||
         jump.data_references.size() != 1) {
       continue;
     }
-    const auto slot = result.import_slots.find(jump.data_references.front());
-    if (slot == result.import_slots.end()) {
+    const auto slot = import_slots.find(jump.data_references.front());
+    if (slot == import_slots.end()) {
       continue;
     }
     function.import_name = slot->second;
@@ -342,18 +343,20 @@ void name_import_thunks(AnalysisResult& result, BinaryFormat format) {
 /// function. A return, a tail call or fall-through into a function that may return, an indirect
 /// jump that is not a recovered table, or a walk that stopped (a block with no known end) is a way
 /// out, and the function is not marked. Only functions with a known extent are considered.
-std::vector<std::uint64_t> propagate_no_return(const AnalysisResult& result,
+std::vector<std::uint64_t> propagate_no_return(std::span<const Function> functions,
+                                               const ControlFlowGraph& cfg,
+                                               std::span<const Instruction> instructions,
                                                const std::set<std::uint64_t>& targets) {
   std::unordered_map<std::uint64_t, std::vector<const BasicBlock*>> blocks_of;
-  for (const BasicBlock& block : result.cfg.blocks) {
+  for (const BasicBlock& block : cfg.blocks) {
     blocks_of[block.function.value()].push_back(&block);
   }
   std::unordered_map<std::uint64_t, std::vector<const CfgEdge*>> edges_from;
-  for (const CfgEdge& edge : result.cfg.edges) {
+  for (const CfgEdge& edge : cfg.edges) {
     edges_from[edge.from].push_back(&edge);
   }
   std::vector<std::uint64_t> found;
-  for (const Function& function : result.functions) {
+  for (const Function& function : functions) {
     if (function.no_return || !function.has_extent || !function.import_name.empty() ||
         !function.stub_target.empty()) {
       continue;
@@ -374,7 +377,7 @@ std::vector<std::uint64_t> propagate_no_return(const AnalysisResult& result,
         break;
       }
       const Instruction& last =
-          result.instructions[block->first_instruction + block->instruction_count - 1];
+          instructions[block->first_instruction + block->instruction_count - 1];
       switch (last.classification) {
         case InstructionClass::Return:
           returns = true;
@@ -877,6 +880,233 @@ Result<std::vector<StringLiteral>> extract_strings(const BinaryImage& image,
 
 namespace {
 
+/// The function seeds one analysis pass starts from (G24, G16-T2): every source `analyze_pass`
+/// seeds from, gathered in one place so an incremental re-analysis collects exactly the same
+/// seeds. `instructions` is the pass's decoded stream (its call targets seed functions).
+struct SeedCollection {
+  std::vector<Function> functions;
+  std::map<std::uint64_t, std::string> import_slots;
+  ByteRanges unwind_ranges;
+  bool partial = false;
+  std::vector<Diagnostic> diagnostics;
+};
+
+SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte> file,
+                             std::span<const Instruction> instructions,
+                             const AnalysisOptions& options, const ByteRanges& user_data) {
+  SeedCollection collection;
+  // Function seeds: entry point, exported function symbols and call targets.
+  std::set<std::uint64_t> seeds;
+  if (image.has_entry_point()) {
+    seeds.insert(image.entry_point);
+  }
+  std::set<std::uint64_t> named;
+  for (const Symbol& symbol : image.symbols) {
+    // Typed function symbols, and exports in executable code (PE export
+    // tables carry no type: an export in .text is an entry point).
+    const bool code_symbol = symbol.kind == SymbolKind::Function ||
+                             (symbol.kind == SymbolKind::Export && symbol.exported);
+    if (symbol.imported || !code_symbol || symbol.address == 0) {
+      continue;
+    }
+    if (executable_contains(image, symbol.address)) {
+      seeds.insert(symbol.address);
+      named.insert(symbol.address);
+    }
+  }
+  for (const Instruction& instruction : instructions) {
+    if (instruction.classification == InstructionClass::Call &&
+        instruction.direct_target.has_value() &&
+        executable_contains(image, *instruction.direct_target)) {
+      seeds.insert(*instruction.direct_target);
+    }
+  }
+  // Every named PLT stub is a function (G24-T4), also one that only a jump reaches (a tail call
+  // or a conditional tail call into it).
+  const std::map<std::uint64_t, std::string> stub_targets = plt_stub_targets(image, file);
+  for (const auto& [address, name] : stub_targets) {
+    if (executable_contains(image, address)) {
+      seeds.insert(address);
+    }
+  }
+  // Unwind tables (G23-T1): every FDE of `.eh_frame` names a function's range, stripped or not.
+  // A start found only here is marked with the unwind provenance.
+  // A table that could not be read in full may leave function starts out, so the result is
+  // Partial and says why.
+  std::set<std::uint64_t> unwind_starts;
+  // Address ranges the unwind tables give (G24): code inside one belongs to that function.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> unwind_ranges;
+  if (auto frames = read_eh_frame_of_image(image, file); frames) {
+    for (const EhFrameFunction& frame : frames.value().functions) {
+      if (executable_contains(image, frame.start)) {
+        seeds.insert(frame.start);
+        unwind_starts.insert(frame.start);
+      }
+      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
+    }
+    if (frames.value().malformed_records > 0 || frames.value().truncated) {
+      collection.partial = true;
+      collection.diagnostics.push_back(Diagnostic::make(
+          Status::Partial, "analysis.eh_frame_incomplete",
+          ".eh_frame was not read in full (" + std::to_string(frames.value().malformed_records) +
+              " unreadable records" + (frames.value().truncated ? ", walk stopped early" : "") +
+              "); function starts it names may be missing",
+          std::nullopt));
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(frames.diagnostic());
+  }
+  // Mach-O LC_FUNCTION_STARTS (G23-T3): the linker's list of function starts, which a stripped
+  // image keeps. A table that cannot be read leaves starts out, so the result is Partial.
+  std::set<std::uint64_t> table_starts;
+  if (auto listed = read_function_starts_of_image(image, file); listed) {
+    for (const std::uint64_t start : listed.value()) {
+      if (executable_contains(image, start)) {
+        seeds.insert(start);
+        table_starts.insert(start);
+      }
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(listed.diagnostic());
+  }
+  // Mach-O compact unwind (G23-T3): each `__unwind_info` entry starts a function, unless its
+  // encoding marks it as a range inside one (UNWIND_IS_NOT_FUNCTION_START). The linker folds
+  // adjacent functions with one encoding into one entry, so the entries are a subset of the
+  // starts. A section that cannot be read leaves starts out, so the result is Partial.
+  if (auto compact = read_unwind_info_of_image(image, file); compact) {
+    for (const std::uint64_t start : unwind_function_starts(compact.value())) {
+      if (executable_contains(image, start)) {
+        seeds.insert(start);
+        unwind_starts.insert(start);
+      }
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(compact.diagnostic());
+  }
+  // ELF initialisation and termination functions (G24): called by the loader or the C runtime,
+  // so no call in the image reaches them (`_init`, `_fini`, `frame_dummy`, ...). An entry that
+  // cannot be read may leave one out, so the result is then Partial.
+  std::set<std::uint64_t> init_fini_starts;
+  {
+    const InitFiniStarts init_fini = read_init_fini_of_image(image, file);
+    for (const std::uint64_t start : init_fini.starts) {
+      if (executable_contains(image, start)) {
+        seeds.insert(start);
+        init_fini_starts.insert(start);
+      }
+    }
+    if (init_fini.unreadable > 0) {
+      collection.partial = true;
+      collection.diagnostics.push_back(Diagnostic::make(
+          Status::Partial, "analysis.init_fini_incomplete",
+          std::to_string(init_fini.unreadable) +
+              " initialisation or termination entries could not be read; the functions they "
+              "name may be missing",
+          std::nullopt));
+    }
+  }
+  // PE x64 exception directory (G23-T2): each RUNTIME_FUNCTION names a function's range.
+  if (auto pdata = read_pdata_of_image(image, file); pdata) {
+    for (const PdataFunction& frame : pdata.value().functions) {
+      if (executable_contains(image, frame.start)) {
+        seeds.insert(frame.start);
+        unwind_starts.insert(frame.start);
+      }
+      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
+    }
+    if (pdata.value().malformed > 0 || pdata.value().truncated) {
+      collection.partial = true;
+      collection.diagnostics.push_back(
+          Diagnostic::make(Status::Partial, "analysis.pdata_incomplete",
+                           "the exception directory was not read in full (" +
+                               std::to_string(pdata.value().malformed) + " unreadable entries" +
+                               (pdata.value().truncated ? ", entry limit reached" : "") +
+                               "); function starts it names may be missing",
+                           std::nullopt));
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(pdata.diagnostic());
+  }
+  std::set<std::uint64_t> user_defined;
+  for (const std::uint64_t address : options.user_function_starts) {
+    if (executable_contains(image, address)) {
+      seeds.insert(address);
+      user_defined.insert(address);
+    }
+  }
+  for (const std::uint64_t address : options.user_code_starts) {
+    if (executable_contains(image, address)) {
+      seeds.insert(address);
+      user_defined.insert(address);
+    }
+  }
+  for (const std::uint64_t address : options.removed_function_starts) {
+    if (user_defined.count(address) == 0) {
+      seeds.erase(address);
+    }
+  }
+  // A user data range is data, so no start inside one survives, whoever proposed it.
+  for (auto it = seeds.begin(); it != seeds.end();) {
+    it = in_user_data(user_data, *it) ? seeds.erase(it) : std::next(it);
+  }
+
+  // The symbol that names each address: the first one in the image's order. One pass over the
+  // symbols, not one per seed (unwind tables can give tens of thousands of seeds).
+  std::unordered_map<std::uint64_t, const Symbol*> naming_symbol;
+  for (const Symbol& symbol : image.symbols) {
+    if (!symbol.imported && !symbol.name.empty() &&
+        (symbol.kind == SymbolKind::Function || symbol.exported)) {
+      naming_symbol.emplace(symbol.address, &symbol);
+    }
+  }
+  // Import stubs (G24-T4): a PLT entry is named by the import its relocation names, `abort@plt`,
+  // the form `objdump` and the link stage use. A symbol at the same address names it first.
+  const std::map<std::uint64_t, std::string> stubs = plt_stub_imports(image, file);
+  collection.import_slots = got_import_slots(image, file);
+  // PE: each imported name's IAT slot (pe.cpp gives the import symbol the slot's address). A call
+  // or a jump through the slot (`call *slot(%rip)`) goes to that import.
+  if (image.format == BinaryFormat::Pe) {
+    for (const Symbol& symbol : image.symbols) {
+      if (symbol.imported && symbol.address != 0 && !symbol.name.empty()) {
+        collection.import_slots.emplace(symbol.address, symbol.name);
+      }
+    }
+  }
+  for (const std::uint64_t address : seeds) {
+    Function seed;
+    seed.address = address;
+    seed.from_symbol = named.count(address) != 0;
+    seed.from_unwind = unwind_starts.count(address) != 0;
+    seed.from_function_starts = table_starts.count(address) != 0;
+    seed.from_init_fini = init_fini_starts.count(address) != 0;
+    if (const auto symbol = naming_symbol.find(address); symbol != naming_symbol.end()) {
+      seed.name = symbol->second->name;
+      seed.exported = symbol->second->exported;
+    }
+    if (const auto stub = stub_targets.find(address); stub != stub_targets.end()) {
+      seed.stub_target = stub->second;
+      if (stubs.contains(address)) {
+        seed.import_name = stub->second;
+      }
+      if (seed.name.empty()) {
+        seed.name = stub->second + "@plt";
+      }
+    }
+    if (seed.name.empty()) {
+      seed.name = synthetic_function_name(address);
+    }
+    collection.functions.push_back(std::move(seed));
+  }
+  for (std::size_t i = 0; i < collection.functions.size(); ++i) {
+    collection.functions[i].id = FunctionId{i + 1};
+  }
+  return collection;
+}
+
 /// One decoding pass (G24-T5): `proven_data` holds byte ranges that an earlier pass proved to
 /// be data (jump-table bytes), which this pass does not decode and starts no function in.
 /// `depth` bounds the passes: ranges only grow, so a few passes reach a fixed point.
@@ -1022,214 +1252,17 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
                          "analysis stopped at the configured instruction limit"));
   }
 
-  // Function seeds: entry point, exported function symbols and call targets.
-  std::set<std::uint64_t> seeds;
-  if (image.has_entry_point()) {
-    seeds.insert(image.entry_point);
+  // Function seeds (see collect_seeds): entry point, exported symbols, call targets, the
+  // tables, and the user's edits, without starts inside declared data.
+  SeedCollection collected = collect_seeds(image, file, result.instructions, options, user_data);
+  result.partial = result.partial || collected.partial;
+  for (Diagnostic& diagnostic : collected.diagnostics) {
+    result.diagnostics.push_back(std::move(diagnostic));
   }
-  std::set<std::uint64_t> named;
-  for (const Symbol& symbol : image.symbols) {
-    // Typed function symbols, and exports in executable code (PE export
-    // tables carry no type: an export in .text is an entry point).
-    const bool code_symbol = symbol.kind == SymbolKind::Function ||
-                             (symbol.kind == SymbolKind::Export && symbol.exported);
-    if (symbol.imported || !code_symbol || symbol.address == 0) {
-      continue;
-    }
-    if (executable_contains(image, symbol.address)) {
-      seeds.insert(symbol.address);
-      named.insert(symbol.address);
-    }
-  }
-  for (const Xref& xref : result.xrefs) {
-    if (xref.kind == XrefKind::Call && executable_contains(image, xref.to)) {
-      seeds.insert(xref.to);
-    }
-  }
-  // Every named PLT stub is a function (G24-T4), also one that only a jump reaches (a tail call
-  // or a conditional tail call into it).
-  const std::map<std::uint64_t, std::string> stub_targets = plt_stub_targets(image, file);
-  for (const auto& [address, name] : stub_targets) {
-    if (executable_contains(image, address)) {
-      seeds.insert(address);
-    }
-  }
-  // Unwind tables (G23-T1): every FDE of `.eh_frame` names a function's range, stripped or not.
-  // A start found only here is marked with the unwind provenance.
-  // A table that could not be read in full may leave function starts out, so the result is
-  // Partial and says why.
-  std::set<std::uint64_t> unwind_starts;
-  // Address ranges the unwind tables give (G24): code inside one belongs to that function.
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> unwind_ranges;
-  if (auto frames = read_eh_frame_of_image(image, file); frames) {
-    for (const EhFrameFunction& frame : frames.value().functions) {
-      if (executable_contains(image, frame.start)) {
-        seeds.insert(frame.start);
-        unwind_starts.insert(frame.start);
-      }
-      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
-    }
-    if (frames.value().malformed_records > 0 || frames.value().truncated) {
-      result.partial = true;
-      result.diagnostics.push_back(Diagnostic::make(
-          Status::Partial, "analysis.eh_frame_incomplete",
-          ".eh_frame was not read in full (" + std::to_string(frames.value().malformed_records) +
-              " unreadable records" + (frames.value().truncated ? ", walk stopped early" : "") +
-              "); function starts it names may be missing",
-          std::nullopt));
-    }
-  } else {
-    result.partial = true;
-    result.diagnostics.push_back(frames.diagnostic());
-  }
-  // Mach-O LC_FUNCTION_STARTS (G23-T3): the linker's list of function starts, which a stripped
-  // image keeps. A table that cannot be read leaves starts out, so the result is Partial.
-  std::set<std::uint64_t> table_starts;
-  if (auto listed = read_function_starts_of_image(image, file); listed) {
-    for (const std::uint64_t start : listed.value()) {
-      if (executable_contains(image, start)) {
-        seeds.insert(start);
-        table_starts.insert(start);
-      }
-    }
-  } else {
-    result.partial = true;
-    result.diagnostics.push_back(listed.diagnostic());
-  }
-  // Mach-O compact unwind (G23-T3): each `__unwind_info` entry starts a function, unless its
-  // encoding marks it as a range inside one (UNWIND_IS_NOT_FUNCTION_START). The linker folds
-  // adjacent functions with one encoding into one entry, so the entries are a subset of the
-  // starts. A section that cannot be read leaves starts out, so the result is Partial.
-  if (auto compact = read_unwind_info_of_image(image, file); compact) {
-    for (const std::uint64_t start : unwind_function_starts(compact.value())) {
-      if (executable_contains(image, start)) {
-        seeds.insert(start);
-        unwind_starts.insert(start);
-      }
-    }
-  } else {
-    result.partial = true;
-    result.diagnostics.push_back(compact.diagnostic());
-  }
-  // ELF initialisation and termination functions (G24): called by the loader or the C runtime,
-  // so no call in the image reaches them (`_init`, `_fini`, `frame_dummy`, ...). An entry that
-  // cannot be read may leave one out, so the result is then Partial.
-  std::set<std::uint64_t> init_fini_starts;
-  {
-    const InitFiniStarts init_fini = read_init_fini_of_image(image, file);
-    for (const std::uint64_t start : init_fini.starts) {
-      if (executable_contains(image, start)) {
-        seeds.insert(start);
-        init_fini_starts.insert(start);
-      }
-    }
-    if (init_fini.unreadable > 0) {
-      result.partial = true;
-      result.diagnostics.push_back(Diagnostic::make(
-          Status::Partial, "analysis.init_fini_incomplete",
-          std::to_string(init_fini.unreadable) +
-              " initialisation or termination entries could not be read; the functions they "
-              "name may be missing",
-          std::nullopt));
-    }
-  }
-  // PE x64 exception directory (G23-T2): each RUNTIME_FUNCTION names a function's range.
-  if (auto pdata = read_pdata_of_image(image, file); pdata) {
-    for (const PdataFunction& frame : pdata.value().functions) {
-      if (executable_contains(image, frame.start)) {
-        seeds.insert(frame.start);
-        unwind_starts.insert(frame.start);
-      }
-      unwind_ranges.emplace_back(frame.start, frame.start + frame.size);
-    }
-    if (pdata.value().malformed > 0 || pdata.value().truncated) {
-      result.partial = true;
-      result.diagnostics.push_back(
-          Diagnostic::make(Status::Partial, "analysis.pdata_incomplete",
-                           "the exception directory was not read in full (" +
-                               std::to_string(pdata.value().malformed) + " unreadable entries" +
-                               (pdata.value().truncated ? ", entry limit reached" : "") +
-                               "); function starts it names may be missing",
-                           std::nullopt));
-    }
-  } else {
-    result.partial = true;
-    result.diagnostics.push_back(pdata.diagnostic());
-  }
-  std::set<std::uint64_t> user_defined;
-  for (const std::uint64_t address : options.user_function_starts) {
-    if (executable_contains(image, address)) {
-      seeds.insert(address);
-      user_defined.insert(address);
-    }
-  }
-  for (const std::uint64_t address : options.user_code_starts) {
-    if (executable_contains(image, address)) {
-      seeds.insert(address);
-      user_defined.insert(address);
-    }
-  }
-  for (const std::uint64_t address : options.removed_function_starts) {
-    if (user_defined.count(address) == 0) {
-      seeds.erase(address);
-    }
-  }
-  // A user data range is data, so no start inside one survives, whoever proposed it.
-  for (auto it = seeds.begin(); it != seeds.end();) {
-    it = in_user_data(user_data, *it) ? seeds.erase(it) : std::next(it);
-  }
-
-  // The symbol that names each address: the first one in the image's order. One pass over the
-  // symbols, not one per seed (unwind tables can give tens of thousands of seeds).
-  std::unordered_map<std::uint64_t, const Symbol*> naming_symbol;
-  for (const Symbol& symbol : image.symbols) {
-    if (!symbol.imported && !symbol.name.empty() &&
-        (symbol.kind == SymbolKind::Function || symbol.exported)) {
-      naming_symbol.emplace(symbol.address, &symbol);
-    }
-  }
-  // Import stubs (G24-T4): a PLT entry is named by the import its relocation names, `abort@plt`,
-  // the form `objdump` and the link stage use. A symbol at the same address names it first.
-  const std::map<std::uint64_t, std::string> stubs = plt_stub_imports(image, file);
-  result.import_slots = got_import_slots(image, file);
-  // PE: each imported name's IAT slot (pe.cpp gives the import symbol the slot's address). A call
-  // or a jump through the slot (`call *slot(%rip)`) goes to that import.
-  if (image.format == BinaryFormat::Pe) {
-    for (const Symbol& symbol : image.symbols) {
-      if (symbol.imported && symbol.address != 0 && !symbol.name.empty()) {
-        result.import_slots.emplace(symbol.address, symbol.name);
-      }
-    }
-  }
-  for (const std::uint64_t address : seeds) {
-    Function seed;
-    seed.address = address;
-    seed.from_symbol = named.count(address) != 0;
-    seed.from_unwind = unwind_starts.count(address) != 0;
-    seed.from_function_starts = table_starts.count(address) != 0;
-    seed.from_init_fini = init_fini_starts.count(address) != 0;
-    if (const auto symbol = naming_symbol.find(address); symbol != naming_symbol.end()) {
-      seed.name = symbol->second->name;
-      seed.exported = symbol->second->exported;
-    }
-    if (const auto stub = stub_targets.find(address); stub != stub_targets.end()) {
-      seed.stub_target = stub->second;
-      if (stubs.contains(address)) {
-        seed.import_name = stub->second;
-      }
-      if (seed.name.empty()) {
-        seed.name = stub->second + "@plt";
-      }
-    }
-    if (seed.name.empty()) {
-      seed.name = synthetic_function_name(address);
-    }
-    result.functions.push_back(std::move(seed));
-  }
-  for (std::size_t i = 0; i < result.functions.size(); ++i) {
-    result.functions[i].id = FunctionId{i + 1};
-  }
-  name_import_thunks(result, image.format);
+  result.import_slots = std::move(collected.import_slots);
+  ByteRanges unwind_ranges = std::move(collected.unwind_ranges);
+  result.functions = std::move(collected.functions);
+  name_import_thunks(result.functions, result.instructions, result.import_slots, image.format);
 
   // No-return imports (G24-T3): the stubs and slots of the fixed list's names, bound to a runtime
   // library. The CFG walk stops after a call to one.
@@ -1289,7 +1322,7 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
         known.insert(function.address);
       }
       std::vector<std::uint64_t> gaps =
-          gap_function_starts(image, result, graph.value(), known, unwind_ranges);
+          gap_function_starts(image, result.instructions, graph.value(), known, unwind_ranges);
       std::erase_if(gaps, [&](std::uint64_t address) {
         return in_user_data(user_data, address) ||
                std::find(options.removed_function_starts.begin(),
@@ -1324,7 +1357,8 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
           function.has_extent = result.cfg.functions[found->second].has_extent;
         }
       }
-      const std::vector<std::uint64_t> marked = propagate_no_return(result, walk.no_return_targets);
+      const std::vector<std::uint64_t> marked = propagate_no_return(
+          result.functions, result.cfg, result.instructions, walk.no_return_targets);
       if (marked.empty()) {
         graph = Result<ControlFlowGraph>(std::move(result.cfg));
         result.cfg = ControlFlowGraph{};
@@ -1439,6 +1473,814 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
 Result<AnalysisResult> analyze(const BinaryImage& image, std::span<const std::byte> file,
                                const AnalysisOptions& options) {
   return analyze_pass(image, file, options, {}, 0);
+}
+
+namespace {
+
+bool operand_equal(const Operand& left, const Operand& right) {
+  return left.kind == right.kind && left.reg == right.reg && left.immediate == right.immediate &&
+         left.memory.base == right.memory.base && left.memory.index == right.memory.index &&
+         left.memory.scale == right.memory.scale &&
+         left.memory.displacement == right.memory.displacement &&
+         left.memory.size == right.memory.size && left.memory.writeback == right.memory.writeback &&
+         left.memory.post_index == right.memory.post_index &&
+         left.memory.segment == right.memory.segment && left.size == right.size &&
+         left.shift == right.shift && left.extend == right.extend;
+}
+
+bool instruction_equal(const Instruction& left, const Instruction& right) {
+  if (left.address != right.address || left.length != right.length || left.bytes != right.bytes ||
+      left.mnemonic != right.mnemonic || left.operands != right.operands ||
+      left.classification != right.classification || left.direct_target != right.direct_target ||
+      left.data_references != right.data_references ||
+      left.structured_operands.size() != right.structured_operands.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.structured_operands.size(); ++i) {
+    if (!operand_equal(left.structured_operands[i], right.structured_operands[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pieces_equal(const std::vector<CodePiece>& left, const std::vector<CodePiece>& right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    if (left[i].address != right[i].address || left[i].file_offset != right[i].file_offset ||
+        left[i].size != right[i].size || left[i].arm_mode != right[i].arm_mode) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_limit_diagnostic(const Diagnostic& diagnostic) {
+  return diagnostic.code == "analysis.block_limit" ||
+         diagnostic.code == "analysis.traversal_limit" ||
+         diagnostic.code == "analysis.instruction_limit";
+}
+
+bool has_limit_diagnostic(const ControlFlowGraph& graph) {
+  return std::any_of(graph.diagnostics.begin(), graph.diagnostics.end(),
+                     [](const Diagnostic& diagnostic) { return is_limit_diagnostic(diagnostic); });
+}
+
+/// True when every option that is not an annotation-derived edit agrees, so a full run would
+/// see only the decoded pieces and seeds the edit moves. The cancellation token is the new
+/// run's own and is not compared.
+bool options_match_apart_from_annotations(const AnalysisOptions& left,
+                                          const AnalysisOptions& right) {
+  const ElfLibrarySearch& a = left.library_search;
+  const ElfLibrarySearch& b = right.library_search;
+  return left.max_instructions == right.max_instructions && left.max_strings == right.max_strings &&
+         left.min_string_length == right.min_string_length &&
+         left.max_string_length == right.max_string_length &&
+         left.build_control_flow == right.build_control_flow &&
+         left.no_return_analysis == right.no_return_analysis &&
+         left.gap_function_starts == right.gap_function_starts &&
+         left.budget.max_instructions == right.budget.max_instructions &&
+         left.budget.max_strings == right.budget.max_strings &&
+         left.budget.max_functions == right.budget.max_functions &&
+         left.budget.max_blocks == right.budget.max_blocks &&
+         left.budget.timeout == right.budget.timeout &&
+         left.no_return_targets == right.no_return_targets && a.sysroot == b.sysroot &&
+         a.paths == b.paths && a.system_directories == b.system_directories &&
+         a.program == b.program && a.program_image == b.program_image &&
+         a.program_data.data() == b.program_data.data() &&
+         a.program_data.size() == b.program_data.size() && a.queue_limit == b.queue_limit &&
+         a.library_limit == b.library_limit;
+}
+
+/// One function's slice of a CFG: its blocks, the edges its walk and blocks produced in the
+/// order the full build appends them, and its CFG function entry.
+struct FunctionSlice {
+  std::vector<BasicBlock> blocks;
+  std::vector<CfgEdge> edges;
+  Function cfg_function;
+};
+
+}  // namespace
+
+std::optional<Result<IncrementalAnalysis>> analyze_incremental(
+    const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
+    const AnalysisOptions& previous_options, const AnalysisOptions& new_options) {
+  const auto fallback = [] { return std::optional<Result<IncrementalAnalysis>>{}; };
+  const auto cancelled = [] {
+    return std::optional<Result<IncrementalAnalysis>>{make_error<IncrementalAnalysis>(
+        Status::Cancelled, "analysis.cancelled", "analysis was cancelled")};
+  };
+  if (new_options.cancellation_token.is_cancelled()) {
+    return cancelled();
+  }
+  // Guards: anything whose full-run inputs the previous result does not already prove. The
+  // one partial shape allowed is exception data (G23-T5): its edges are appended after the
+  // CFG is built and recomputed on the merged graph below, so they are stripped from the
+  // previous slices and added again exactly as a full pass adds them.
+  const bool exception_diagnostics_only =
+      !previous.diagnostics.empty() &&
+      std::all_of(previous.diagnostics.begin(), previous.diagnostics.end(),
+                  [](const Diagnostic& diagnostic) {
+                    return diagnostic.code == "analysis.exception_handling_not_modelled" ||
+                           diagnostic.code == "analysis.xdata_incomplete";
+                  });
+  if (previous.cfg.partial || !previous.cfg.diagnostics.empty() ||
+      (!previous.diagnostics.empty() && !exception_diagnostics_only) ||
+      previous.partial != exception_diagnostics_only) {
+    return fallback();
+  }
+  if (!previous_options.build_control_flow || !new_options.build_control_flow) {
+    return fallback();
+  }
+  if (!options_match_apart_from_annotations(previous_options, new_options)) {
+    return fallback();
+  }
+  if (!previous.cfg.jump_tables.empty()) {
+    return fallback();
+  }
+  for (const Function& function : previous.functions) {
+    if (function.from_gap) {
+      return fallback();
+    }
+  }
+  // Propagated no-return marks from the previous run: allowed only at the propagation
+  // fixed point (a further round on the previous graph marks nothing new, so the 8-round
+  // cap did not bind) and only outside the affected closure computed below, where their
+  // derivation cannot change. The rounds below re-derive them on the merged graph.
+  std::set<std::uint64_t> propagated_previous;
+  std::set<std::uint64_t> previous_target_addresses;
+  for (const auto& [address, reason] : previous.no_return) {
+    previous_target_addresses.insert(address);
+    if (reason.rfind("propagated:", 0) == 0) {
+      propagated_previous.insert(address);
+    }
+  }
+  if (!propagated_previous.empty()) {
+    ControlFlowGraph without_exceptions = previous.cfg;
+    std::erase_if(without_exceptions.edges,
+                  [](const CfgEdge& edge) { return edge.kind == CfgEdgeKind::ExceptionHandler; });
+    const std::vector<std::uint64_t> more = propagate_no_return(
+        previous.functions, without_exceptions, previous.instructions, previous_target_addresses);
+    if (!more.empty()) {
+      return fallback();
+    }
+  }
+
+  const ByteRanges old_user_data = merged_user_data(previous_options.user_data_ranges);
+  const ByteRanges new_user_data = merged_user_data(new_options.user_data_ranges);
+
+  // The previous instructions must tile every executable section under the old data ranges:
+  // a hole is a jump-table pass's proven data, or any other input this slice does not model.
+  struct Strip {
+    const Section* section = nullptr;
+    std::vector<CodePiece> old_pieces;
+    std::vector<CodePiece> new_pieces;
+    std::size_t old_begin = 0;
+    std::size_t old_count = 0;
+  };
+  std::vector<Strip> strips;
+  std::size_t cursor = 0;
+  for (const Section& section : image.sections) {
+    if (!section.executable || !section.has_file_data || section.file_size == 0) {
+      continue;
+    }
+    if (!checked::in_range(section.file_offset, section.file_size, file.size())) {
+      return fallback();
+    }
+    Strip strip;
+    strip.section = &section;
+    strip.old_pieces = code_pieces(section, old_user_data, image);
+    strip.new_pieces = code_pieces(section, new_user_data, image);
+    strip.old_begin = cursor;
+    for (const CodePiece& piece : strip.old_pieces) {
+      std::uint64_t expected = piece.address;
+      const std::uint64_t end = piece.address + piece.size;
+      while (expected < end) {
+        if (cursor >= previous.instructions.size()) {
+          return fallback();
+        }
+        const Instruction& instruction = previous.instructions[cursor];
+        if (instruction.address != expected || instruction.length == 0) {
+          return fallback();
+        }
+        expected += instruction.length;
+        ++cursor;
+      }
+      if (expected != end) {
+        return fallback();
+      }
+    }
+    strip.old_count = cursor - strip.old_begin;
+    strips.push_back(std::move(strip));
+  }
+  if (cursor != previous.instructions.size()) {
+    return fallback();
+  }
+
+  // Decode again only the pieces an edit moved. A piece is decoded from its own address, so
+  // untouched pieces decode as before, provided the totals stay below the instruction cap
+  // (checked below), where the cap never binds a piece in the full run either.
+  auto created = Decoder::create(image.architecture, image.endian);
+  if (!created) {
+    return fallback();
+  }
+  Decoder decoder = std::move(created.value());
+  std::optional<Decoder> thumb_decoder;
+  if (image.architecture == Architecture::Arm && !image.thumb_ranges.empty()) {
+    auto thumb = Decoder::create(Architecture::Arm, image.endian, ArmMode::Thumb);
+    if (!thumb) {
+      return fallback();
+    }
+    thumb_decoder.emplace(std::move(thumb.value()));
+  }
+  std::vector<Instruction> instructions;
+  instructions.reserve(previous.instructions.size());
+  std::size_t decoded_again = 0;
+  for (const Strip& strip : strips) {
+    if (pieces_equal(strip.old_pieces, strip.new_pieces)) {
+      const auto begin = static_cast<std::ptrdiff_t>(strip.old_begin);
+      const auto count = static_cast<std::ptrdiff_t>(strip.old_count);
+      instructions.insert(instructions.end(), previous.instructions.begin() + begin,
+                          previous.instructions.begin() + begin + count);
+      continue;
+    }
+    for (const CodePiece& piece : strip.new_pieces) {
+      if (!checked::in_range(piece.file_offset, piece.size, file.size())) {
+        return fallback();
+      }
+      auto bytes = file.subspan(static_cast<std::size_t>(piece.file_offset),
+                                static_cast<std::size_t>(piece.size));
+      Decoder* active = &decoder;
+      if (piece.arm_mode == ArmMode::Thumb && thumb_decoder.has_value()) {
+        active = &thumb_decoder.value();
+      }
+      auto stream = active->decode(bytes, piece.address, new_options.max_instructions);
+      if (!stream || stream.value().invalid_bytes != 0 || stream.value().truncated) {
+        return fallback();
+      }
+      if (image.architecture == Architecture::AArch64) {
+        fold_aarch64_data_references(stream.value().instructions);
+      }
+      decoded_again += stream.value().instructions.size();
+      instructions.insert(instructions.end(), stream.value().instructions.begin(),
+                          stream.value().instructions.end());
+    }
+  }
+  if (new_options.cancellation_token.is_cancelled()) {
+    return cancelled();
+  }
+  if (instructions.size() >= new_options.max_instructions) {
+    return fallback();
+  }
+
+  std::unordered_map<std::uint64_t, std::size_t> new_index_by_address;
+  new_index_by_address.reserve(instructions.size() * 2);
+  for (std::size_t i = 0; i < instructions.size(); ++i) {
+    new_index_by_address.emplace(instructions[i].address, i);
+  }
+  std::unordered_map<std::uint64_t, std::size_t> old_index_by_address;
+  old_index_by_address.reserve(previous.instructions.size() * 2);
+  for (std::size_t i = 0; i < previous.instructions.size(); ++i) {
+    old_index_by_address.emplace(previous.instructions[i].address, i);
+  }
+  std::set<std::uint64_t> changed_instructions;
+  for (const Instruction& instruction : previous.instructions) {
+    const auto found = new_index_by_address.find(instruction.address);
+    if (found == new_index_by_address.end() ||
+        !instruction_equal(instruction, instructions[found->second])) {
+      changed_instructions.insert(instruction.address);
+    }
+  }
+  for (const Instruction& instruction : instructions) {
+    if (!old_index_by_address.contains(instruction.address)) {
+      changed_instructions.insert(instruction.address);
+    }
+  }
+
+  // The new seeds, collected exactly as a full pass collects them.
+  SeedCollection collected = collect_seeds(image, file, instructions, new_options, new_user_data);
+  if (collected.partial || !collected.diagnostics.empty() ||
+      collected.import_slots != previous.import_slots) {
+    return fallback();
+  }
+  std::set<std::uint64_t> old_seed_addresses;
+  for (const Function& function : previous.functions) {
+    old_seed_addresses.insert(function.address);
+  }
+  std::set<std::uint64_t> new_seed_addresses;
+  for (const Function& function : collected.functions) {
+    new_seed_addresses.insert(function.address);
+  }
+  std::set<std::uint64_t> changed_seeds;
+  std::set_symmetric_difference(old_seed_addresses.begin(), old_seed_addresses.end(),
+                                new_seed_addresses.begin(), new_seed_addresses.end(),
+                                std::inserter(changed_seeds, changed_seeds.end()));
+
+  // Previous slices by seed, with first-instruction indices remapped to the new stream. An
+  // instruction can sit in two functions' blocks (the call-next idiom walks into the called
+  // code), and their blocks copy per seed regardless; only an edge from such an instruction
+  // would be ambiguous, because either walk could have produced it.
+  std::unordered_map<std::uint64_t, FunctionSlice> slices;
+  std::unordered_map<std::uint64_t, std::uint64_t> owner_of;
+  std::unordered_set<std::uint64_t> shared_instructions;
+  if (previous.cfg.functions.size() != previous.functions.size()) {
+    return fallback();
+  }
+  for (const BasicBlock& block : previous.cfg.blocks) {
+    if (block.function.value() == 0 || block.function.value() > previous.functions.size()) {
+      return fallback();
+    }
+    const std::uint64_t seed = previous.functions[block.function.value() - 1].address;
+    FunctionSlice& slice = slices[seed];
+    BasicBlock copy = block;
+    if (copy.instruction_count > 0) {
+      if (block.first_instruction >= previous.instructions.size()) {
+        return fallback();
+      }
+      const auto found =
+          new_index_by_address.find(previous.instructions[block.first_instruction].address);
+      copy.first_instruction =
+          found == new_index_by_address.end() ? 0 : static_cast<std::uint32_t>(found->second);
+    }
+    slice.blocks.push_back(copy);
+    for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+      const std::size_t at = static_cast<std::size_t>(block.first_instruction) + i;
+      if (at >= previous.instructions.size()) {
+        return fallback();
+      }
+      const std::uint64_t address = previous.instructions[at].address;
+      const auto [it, inserted] = owner_of.emplace(address, seed);
+      if (!inserted && it->second != seed) {
+        shared_instructions.insert(address);
+      }
+    }
+  }
+  for (std::size_t i = 0; i < previous.cfg.functions.size(); ++i) {
+    slices[previous.functions[i].address].cfg_function = previous.cfg.functions[i];
+  }
+  for (const CfgEdge& edge : previous.cfg.edges) {
+    if (edge.kind == CfgEdgeKind::ExceptionHandler) {
+      continue;  // re-added on the merged graph, as a full pass appends them last
+    }
+    if (shared_instructions.contains(edge.from)) {
+      return fallback();
+    }
+    const auto owner = owner_of.find(edge.from);
+    if (owner == owner_of.end()) {
+      return fallback();
+    }
+    slices[owner->second].edges.push_back(edge);
+  }
+
+  // Import bindings, as a full pass computes them from the new seed functions. A changed
+  // binding set changes walks everywhere a bound import is called, so it falls back.
+  name_import_thunks(collected.functions, instructions, collected.import_slots, image.format);
+  RuntimeImportBindings bindings;
+  std::set<std::uint64_t> initial_targets;
+  for (const std::uint64_t target : new_options.no_return_targets) {
+    initial_targets.insert(target);
+  }
+  if (new_options.no_return_analysis) {
+    std::map<std::uint64_t, std::string> import_stubs;
+    for (const Function& function : collected.functions) {
+      if (!function.import_name.empty()) {
+        import_stubs.emplace(function.address, function.import_name);
+      }
+    }
+    std::vector<std::string> unverified;
+    bindings = bind_runtime_imports(image, file, import_stubs, collected.import_slots,
+                                    new_options.library_search, &unverified);
+    if (!unverified.empty()) {
+      return fallback();
+    }
+    for (const auto& [address, reason] : bindings.no_return) {
+      (void)reason;
+      initial_targets.insert(address);
+    }
+    for (Function& function : collected.functions) {
+      if (const auto mark = bindings.no_return.find(function.address);
+          mark != bindings.no_return.end()) {
+        function.no_return = true;
+        function.no_return_reason = mark->second;
+      }
+    }
+  }
+  {
+    std::set<std::uint64_t> expected_targets = initial_targets;
+    expected_targets.insert(propagated_previous.begin(), propagated_previous.end());
+    if (previous_target_addresses != expected_targets ||
+        !std::all_of(propagated_previous.begin(), propagated_previous.end(),
+                     [&](std::uint64_t address) { return !initial_targets.contains(address); })) {
+      return fallback();
+    }
+  }
+
+  // Direct dependents of a changed seed or instruction: the owners of blocks holding or
+  // ending at the address, and the owners of edges into it (a walk stops, splits or goes
+  // on differently there). No-return propagation can also move through callers, so when it
+  // can mark anything, every ancestor of an affected function is re-walked too.
+  std::set<std::uint64_t> changed_addresses = changed_seeds;
+  changed_addresses.insert(changed_instructions.begin(), changed_instructions.end());
+  std::set<std::uint64_t> affected;
+  for (const auto& [seed, slice] : slices) {
+    for (const BasicBlock& block : slice.blocks) {
+      for (const std::uint64_t address : changed_addresses) {
+        if (block.address <= address && address <= block.end_address) {
+          affected.insert(seed);
+          break;
+        }
+      }
+    }
+  }
+  for (const CfgEdge& edge : previous.cfg.edges) {
+    if (changed_addresses.contains(edge.to)) {
+      if (const auto owner = owner_of.find(edge.from); owner != owner_of.end()) {
+        affected.insert(owner->second);
+      }
+    }
+  }
+  for (const CallGraphEdge& edge : previous.call_graph.edges) {
+    if (changed_seeds.contains(edge.callee)) {
+      affected.insert(edge.caller);
+    }
+  }
+  for (const std::uint64_t seed : changed_seeds) {
+    if (new_seed_addresses.contains(seed)) {
+      affected.insert(seed);
+    }
+  }
+  if (new_options.no_return_analysis && !initial_targets.empty()) {
+    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> reverse_edges;
+    const auto link = [&](std::uint64_t from_seed, std::uint64_t to_address) {
+      if (old_seed_addresses.contains(to_address)) {
+        reverse_edges[to_address].push_back(from_seed);
+      }
+    };
+    for (const auto& [seed, slice] : slices) {
+      for (const CfgEdge& edge : slice.edges) {
+        link(seed, edge.to);
+      }
+    }
+    for (const CallGraphEdge& edge : previous.call_graph.edges) {
+      link(edge.caller, edge.callee);
+    }
+    std::set<std::uint64_t> seen = affected;
+    std::vector<std::uint64_t> worklist(affected.begin(), affected.end());
+    while (!worklist.empty()) {
+      const std::uint64_t at = worklist.back();
+      worklist.pop_back();
+      for (const std::uint64_t caller : reverse_edges[at]) {
+        if (seen.insert(caller).second) {
+          affected.insert(caller);
+          worklist.push_back(caller);
+        }
+      }
+    }
+  }
+  for (const std::uint64_t address : propagated_previous) {
+    if (affected.contains(address)) {
+      return fallback();
+    }
+  }
+
+  std::unordered_set<std::uint64_t> reanalysed;
+  // Re-walking `traverse` seeds of `seed_records` and replacing their slices. Returns 0 on
+  // success, 1 to fall back, 2 when cancelled. A restricted build that recovers a jump table,
+  // reaches a resource limit, or puts an edge on an instruction two walks share cannot be
+  // merged as the full build would produce it, so it falls back.
+  const auto rebuild =
+      [&](const std::vector<Function>& seed_records, const std::set<std::uint64_t>& targets,
+          const std::unordered_set<std::uint64_t>& traverse, ControlFlowGraph& graph) -> int {
+    AnalysisOptions walk = new_options;
+    walk.no_return_targets = targets;
+    auto built = build_control_flow_graph(image, instructions, seed_records, walk, file, &traverse);
+    if (!built) {
+      return new_options.cancellation_token.is_cancelled() ? 2 : 1;
+    }
+    ControlFlowGraph& restricted = built.value();
+    if (!restricted.jump_tables.empty() || has_limit_diagnostic(restricted)) {
+      return 1;
+    }
+    std::vector<std::uint64_t> traversed;
+    for (const Function& seed : seed_records) {
+      if (traverse.contains(seed.address)) {
+        traversed.push_back(seed.address);
+      }
+    }
+    if (restricted.functions.size() != traversed.size()) {
+      return 1;
+    }
+    std::unordered_map<std::uint64_t, FunctionSlice> fresh;
+    for (std::size_t i = 0; i < traversed.size(); ++i) {
+      fresh[traversed[i]].cfg_function = restricted.functions[i];
+    }
+    std::unordered_map<std::uint64_t, std::uint64_t> restricted_owner;
+    std::unordered_set<std::uint64_t> restricted_shared;
+    for (const BasicBlock& block : restricted.blocks) {
+      if (block.function.value() == 0 || block.function.value() > seed_records.size()) {
+        return 1;
+      }
+      const std::uint64_t seed = seed_records[block.function.value() - 1].address;
+      fresh[seed].blocks.push_back(block);
+      for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+        const std::size_t at = static_cast<std::size_t>(block.first_instruction) + i;
+        if (at >= instructions.size()) {
+          return 1;
+        }
+        // As with the previous slices, blocks may overlap; only an edge from a shared
+        // instruction cannot be assigned to the walk that produced it.
+        const std::uint64_t address = instructions[at].address;
+        const auto [it, inserted] = restricted_owner.emplace(address, seed);
+        if (!inserted && it->second != seed) {
+          restricted_shared.insert(address);
+        }
+      }
+    }
+    for (const CfgEdge& edge : restricted.edges) {
+      if (restricted_shared.contains(edge.from)) {
+        return 1;
+      }
+      const auto owner = restricted_owner.find(edge.from);
+      if (owner == restricted_owner.end()) {
+        return 1;
+      }
+      fresh[owner->second].edges.push_back(edge);
+    }
+    for (auto& [seed, slice] : fresh) {
+      slices[seed] = std::move(slice);
+      reanalysed.insert(seed);
+    }
+    graph = std::move(restricted);
+    return 0;
+  };
+
+  const auto assemble = [&](const std::vector<Function>& seed_records) {
+    std::optional<ControlFlowGraph> cfg;
+    ControlFlowGraph graph;
+    std::uint64_t block_id = 1;
+    for (std::size_t i = 0; i < seed_records.size(); ++i) {
+      const auto found = slices.find(seed_records[i].address);
+      if (found == slices.end()) {
+        return cfg;
+      }
+      Function entry = found->second.cfg_function;
+      entry.id = FunctionId{i + 1};
+      graph.functions.push_back(entry);
+      for (BasicBlock block : found->second.blocks) {
+        block.id = BasicBlockId{block_id++};
+        block.function = FunctionId{i + 1};
+        graph.blocks.push_back(block);
+      }
+      graph.edges.insert(graph.edges.end(), found->second.edges.begin(), found->second.edges.end());
+    }
+    cfg = std::move(graph);
+    return cfg;
+  };
+
+  // The pre-gap build: re-walk the affected seeds with the new instructions and seeds.
+  std::unordered_set<std::uint64_t> traverse;
+  for (const std::uint64_t seed : affected) {
+    if (new_seed_addresses.contains(seed)) {
+      traverse.insert(seed);
+    }
+  }
+  ControlFlowGraph stage_graph;
+  const int stage_rc = rebuild(collected.functions, initial_targets, traverse, stage_graph);
+  if (stage_rc == 1) {
+    return fallback();
+  }
+  if (stage_rc == 2) {
+    return cancelled();
+  }
+  std::vector<Diagnostic> final_diagnostics = stage_graph.diagnostics;
+  bool final_partial = stage_graph.partial;
+  std::vector<Function> final_records = collected.functions;
+  std::unordered_set<std::uint64_t> final_traverse = traverse;
+
+  // Gap starts, computed from the pre-gap graph exactly as a full pass computes them. The
+  // previous result had none (guard above), so this graph is the one the full pass scans.
+  std::vector<std::uint64_t> gaps;
+  if (new_options.gap_function_starts && image.format != BinaryFormat::MachO &&
+      (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
+    auto pre_gap = assemble(collected.functions);
+    if (!pre_gap.has_value()) {
+      return fallback();
+    }
+    gaps = gap_function_starts(image, instructions, *pre_gap, new_seed_addresses,
+                               collected.unwind_ranges);
+    std::erase_if(gaps, [&](std::uint64_t address) {
+      return in_user_data(new_user_data, address) ||
+             std::find(new_options.removed_function_starts.begin(),
+                       new_options.removed_function_starts.end(),
+                       address) != new_options.removed_function_starts.end();
+    });
+  }
+  if (!gaps.empty()) {
+    const std::set<std::uint64_t> gap_set(gaps.begin(), gaps.end());
+    for (const std::uint64_t gap : gaps) {
+      Function seed;
+      seed.address = gap;
+      seed.from_gap = true;
+      seed.name = synthetic_function_name(gap);
+      final_records.push_back(std::move(seed));
+      final_traverse.insert(gap);
+    }
+    // Owners whose walks run into a gap start stop there in the full build's second graph.
+    for (const auto& [seed, slice] : slices) {
+      if (!new_seed_addresses.contains(seed)) {
+        continue;
+      }
+      for (const BasicBlock& block : slice.blocks) {
+        for (const std::uint64_t gap : gap_set) {
+          if (block.address <= gap && gap <= block.end_address) {
+            final_traverse.insert(seed);
+            break;
+          }
+        }
+      }
+      for (const CfgEdge& edge : slice.edges) {
+        if (gap_set.contains(edge.to)) {
+          final_traverse.insert(seed);
+          break;
+        }
+      }
+    }
+    if (new_options.cancellation_token.is_cancelled()) {
+      return cancelled();
+    }
+    const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph);
+    if (rc == 1) {
+      return fallback();
+    }
+    if (rc == 2) {
+      return cancelled();
+    }
+    final_diagnostics = stage_graph.diagnostics;
+    final_partial = stage_graph.partial;
+  }
+
+  // No-return propagation, in the full build's rounds and with its cap. A mark outside the
+  // re-walked set would mean a dependent was missed, so it falls back instead of guessing.
+  std::map<std::uint64_t, std::string> no_return_map;
+  if (new_options.no_return_analysis) {
+    no_return_map = bindings.no_return;
+  }
+  for (const std::uint64_t target : new_options.no_return_targets) {
+    no_return_map.emplace(target, "given by the caller of the analysis");
+  }
+  if (new_options.no_return_analysis) {
+    std::set<std::uint64_t> walk_targets = initial_targets;
+    std::unordered_map<std::uint64_t, std::size_t> record_at;
+    for (std::size_t i = 0; i < final_records.size(); ++i) {
+      record_at.emplace(final_records[i].address, i);
+    }
+    for (int round = 0; round < 8; ++round) {
+      if (new_options.cancellation_token.is_cancelled()) {
+        return cancelled();
+      }
+      auto assembled = assemble(final_records);
+      if (!assembled.has_value()) {
+        return fallback();
+      }
+      std::vector<Function> current = final_records;
+      for (std::size_t i = 0; i < current.size(); ++i) {
+        current[i].id = FunctionId{i + 1};
+        const auto slice = slices.find(current[i].address);
+        if (slice != slices.end()) {
+          current[i].has_extent = slice->second.cfg_function.has_extent;
+        }
+      }
+      const std::vector<std::uint64_t> marked =
+          propagate_no_return(current, *assembled, instructions, walk_targets);
+      if (marked.empty()) {
+        break;
+      }
+      for (const std::uint64_t address : marked) {
+        // Outside the re-walked set only a previously propagated mark may re-derive: its
+        // callee subgraph is untouched by the edit, so the fixed point carries it.
+        if (!final_traverse.contains(address) && !propagated_previous.contains(address)) {
+          return fallback();
+        }
+      }
+      for (const std::uint64_t address : marked) {
+        Function& record = final_records[record_at.at(address)];
+        record.no_return = true;
+        record.no_return_reason = "propagated:every path ends in a call that does not return";
+        no_return_map.emplace(address, record.no_return_reason);
+        walk_targets.insert(address);
+      }
+      const int rc = rebuild(final_records, walk_targets, final_traverse, stage_graph);
+      if (rc == 1) {
+        return fallback();
+      }
+      if (rc == 2) {
+        return cancelled();
+      }
+      final_diagnostics = stage_graph.diagnostics;
+      final_partial = stage_graph.partial;
+    }
+  }
+
+  // The merged graph must stay inside the budgets a full build applies in seed order: the
+  // block bound and the visit budget (both from cfg.cpp). Reaching either falls back.
+  {
+    std::size_t total_blocks = 0;
+    std::size_t total_visits = 0;
+    for (const Function& record : final_records) {
+      const auto found = slices.find(record.address);
+      if (found == slices.end()) {
+        return fallback();
+      }
+      total_blocks += found->second.blocks.size();
+      for (const BasicBlock& block : found->second.blocks) {
+        total_visits += block.instruction_count;
+        if (block.instruction_count > 0 &&
+            static_cast<std::size_t>(block.first_instruction) + block.instruction_count >
+                instructions.size()) {
+          return fallback();
+        }
+      }
+    }
+    const std::size_t block_bound = std::max<std::size_t>(200'000, instructions.size());
+    const std::size_t visit_budget = std::max<std::size_t>(4'000'000, instructions.size() * 16);
+    if (total_blocks >= block_bound || total_visits >= visit_budget) {
+      return fallback();
+    }
+  }
+  if (new_options.cancellation_token.is_cancelled()) {
+    return cancelled();
+  }
+
+  auto final_cfg = assemble(final_records);
+  if (!final_cfg.has_value()) {
+    return fallback();
+  }
+  final_cfg->partial = final_partial;
+  final_cfg->diagnostics = final_diagnostics;
+
+  AnalysisResult result;
+  result.architecture = image.architecture;
+  result.strings = previous.strings;
+  result.import_slots = collected.import_slots;
+  result.no_return = std::move(no_return_map);
+  result.c_library_imports = bindings.c_library;
+  result.partial = final_partial;
+  result.diagnostics = final_diagnostics;
+  {
+    std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint8_t>> seen_xrefs;
+    for (const Instruction& instruction : instructions) {
+      if (instruction.direct_target.has_value()) {
+        XrefKind kind =
+            instruction.classification == InstructionClass::Call ? XrefKind::Call : XrefKind::Jump;
+        const std::tuple<std::uint64_t, std::uint64_t, std::uint8_t> key{
+            instruction.address, *instruction.direct_target, static_cast<std::uint8_t>(kind)};
+        if (seen_xrefs.insert(key).second) {
+          result.xrefs.push_back(Xref{instruction.address, *instruction.direct_target, kind});
+        }
+      }
+      for (const std::uint64_t reference : instruction.data_references) {
+        const std::tuple<std::uint64_t, std::uint64_t, std::uint8_t> key{
+            instruction.address, reference, static_cast<std::uint8_t>(XrefKind::Data)};
+        if (seen_xrefs.insert(key).second) {
+          result.xrefs.push_back(Xref{instruction.address, reference, XrefKind::Data});
+        }
+      }
+    }
+    std::sort(result.xrefs.begin(), result.xrefs.end(), [](const Xref& a, const Xref& b) {
+      if (a.from != b.from) {
+        return a.from < b.from;
+      }
+      if (a.to != b.to) {
+        return a.to < b.to;
+      }
+      return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
+    });
+  }
+  for (std::size_t i = 0; i < final_records.size(); ++i) {
+    Function function = final_records[i];
+    function.id = FunctionId{i + 1};
+    const FunctionSlice& slice = slices.at(function.address);
+    function.end_address = slice.cfg_function.end_address;
+    function.block_count = slice.cfg_function.block_count;
+    function.has_extent = slice.cfg_function.has_extent;
+    function.estimated = slice.cfg_function.estimated;
+    result.functions.push_back(std::move(function));
+  }
+  result.cfg = std::move(*final_cfg);
+  result.instructions = std::move(instructions);
+  name_thunks(result);
+  if (!result.cfg.blocks.empty()) {
+    add_exception_edges(image, file, result);
+  }
+  result.call_graph = build_call_graph(result.cfg, result.instructions);
+
+  IncrementalAnalysis out;
+  out.result = std::move(result);
+  out.stats.functions_reanalysed = reanalysed.size();
+  out.stats.instructions_decoded_again = decoded_again;
+  return Result<IncrementalAnalysis>(std::move(out));
 }
 
 CallGraph build_call_graph(const ControlFlowGraph& cfg, std::span<const Instruction> instructions) {

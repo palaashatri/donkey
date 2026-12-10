@@ -1,0 +1,466 @@
+// G16-T2: incremental re-analysis after an edit. The contract under test is equality with a
+// full `analyze` under the new options, field for field, plus the guards that fall back.
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "donkey/analysis/analysis.h"
+#include "donkey/binary/image.h"
+
+namespace {
+
+std::string fixture(const std::string& name) {
+  return std::string(DONKEY_FIXTURE_DIR) + "/binaries/" + name;
+}
+
+donkey::BinaryImage text_image(std::vector<std::byte>& data) {
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.entry_point = 0x1000;
+  image.file_size = data.size();
+  donkey::Section text;
+  text.name = ".text";
+  text.address = 0x1000;
+  text.file_offset = 0;
+  text.file_size = data.size();
+  text.virtual_size = data.size();
+  text.executable = true;
+  text.readable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  return image;
+}
+
+void put(std::vector<std::byte>& data, std::size_t at, std::initializer_list<unsigned> bytes) {
+  for (const unsigned byte : bytes) {
+    data[at++] = static_cast<std::byte>(byte);
+  }
+}
+
+// 0x1000 entry: call 0x1010; mov eax, 1; ret        (then nop padding)
+// 0x1010 f:     mov ebx, 2; add ebx, 3; ret           (called from entry)
+// 0x1020 g:     mov ecx, 4; ret                       (nothing calls it; `mov` opens it, so the
+//                                                      gap heuristic does not claim it either)
+// 0x1030..0x1070: mov eax, imm; ret                   (six uncalled fillers, full of nops between)
+std::vector<std::byte> layout() {
+  std::vector<std::byte> data(0x90, std::byte{0x90});
+  put(data, 0x00, {0xe8, 0x0b, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});
+  put(data, 0x10, {0xbb, 0x02, 0x00, 0x00, 0x00, 0x83, 0xc3, 0x03, 0xc3});
+  put(data, 0x20, {0xb9, 0x04, 0x00, 0x00, 0x00, 0xc3});
+  for (std::size_t i = 0; i < 6; ++i) {
+    put(data, 0x30 + i * 0x10, {0xb8, static_cast<unsigned>(5 + i), 0x00, 0x00, 0x00, 0xc3});
+  }
+  return data;
+}
+
+donkey::AnalysisResult analyze_or_die(const donkey::BinaryImage& image,
+                                      const std::vector<std::byte>& data,
+                                      const donkey::AnalysisOptions& options) {
+  auto result = donkey::analyze(image, data, options);
+  EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
+  return result.has_value() ? std::move(result.value()) : donkey::AnalysisResult{};
+}
+
+donkey::AnalysisResult clean_previous(const donkey::BinaryImage& image,
+                                      const std::vector<std::byte>& data,
+                                      const donkey::AnalysisOptions& options) {
+  donkey::AnalysisResult previous = analyze_or_die(image, data, options);
+  if (previous.partial || !previous.diagnostics.empty() || !previous.cfg.diagnostics.empty()) {
+    ADD_FAILURE() << "the fixture previous result must be clean";
+    return previous;
+  }
+  for (const donkey::Function& function : previous.functions) {
+    if (function.from_gap) {
+      ADD_FAILURE() << "the fixture previous result must have no gap starts";
+      break;
+    }
+  }
+  return previous;
+}
+
+void expect_operand_equal(const donkey::Operand& left, const donkey::Operand& right) {
+  EXPECT_EQ(left.kind, right.kind);
+  EXPECT_EQ(left.reg, right.reg);
+  EXPECT_EQ(left.immediate, right.immediate);
+  EXPECT_EQ(left.memory.base, right.memory.base);
+  EXPECT_EQ(left.memory.index, right.memory.index);
+  EXPECT_EQ(left.memory.scale, right.memory.scale);
+  EXPECT_EQ(left.memory.displacement, right.memory.displacement);
+  EXPECT_EQ(left.memory.size, right.memory.size);
+  EXPECT_EQ(left.memory.writeback, right.memory.writeback);
+  EXPECT_EQ(left.memory.post_index, right.memory.post_index);
+  EXPECT_EQ(left.memory.segment, right.memory.segment);
+  EXPECT_EQ(left.size, right.size);
+  EXPECT_EQ(left.shift, right.shift);
+  EXPECT_EQ(left.extend, right.extend);
+}
+
+void expect_instruction_equal(const donkey::Instruction& left, const donkey::Instruction& right) {
+  EXPECT_EQ(left.address, right.address);
+  EXPECT_EQ(left.length, right.length);
+  EXPECT_EQ(left.bytes, right.bytes);
+  EXPECT_EQ(left.mnemonic, right.mnemonic);
+  EXPECT_EQ(left.operands, right.operands);
+  EXPECT_EQ(left.classification, right.classification);
+  EXPECT_EQ(left.direct_target, right.direct_target);
+  EXPECT_EQ(left.data_references, right.data_references);
+  ASSERT_EQ(left.structured_operands.size(), right.structured_operands.size());
+  for (std::size_t i = 0; i < left.structured_operands.size(); ++i) {
+    expect_operand_equal(left.structured_operands[i], right.structured_operands[i]);
+  }
+}
+
+void expect_function_equal(const donkey::Function& left, const donkey::Function& right) {
+  EXPECT_EQ(left.id.value(), right.id.value()) << "function at " << std::hex << left.address;
+  EXPECT_EQ(left.name, right.name) << "function at " << std::hex << left.address;
+  EXPECT_EQ(left.address, right.address);
+  EXPECT_EQ(left.end_address, right.end_address);
+  EXPECT_EQ(left.block_count, right.block_count);
+  EXPECT_EQ(left.has_extent, right.has_extent);
+  EXPECT_EQ(left.exported, right.exported);
+  EXPECT_EQ(left.from_symbol, right.from_symbol);
+  EXPECT_EQ(left.from_unwind, right.from_unwind);
+  EXPECT_EQ(left.from_function_starts, right.from_function_starts);
+  EXPECT_EQ(left.from_init_fini, right.from_init_fini);
+  EXPECT_EQ(left.from_gap, right.from_gap);
+  EXPECT_EQ(left.estimated, right.estimated);
+  EXPECT_EQ(left.import_name, right.import_name);
+  EXPECT_EQ(left.stub_target, right.stub_target);
+  EXPECT_EQ(left.import_slot, right.import_slot);
+  EXPECT_EQ(left.thunk, right.thunk);
+  EXPECT_EQ(left.thunk_target, right.thunk_target);
+  EXPECT_EQ(left.no_return, right.no_return);
+  EXPECT_EQ(left.no_return_reason, right.no_return_reason);
+}
+
+void expect_diagnostics_equal(const std::vector<donkey::Diagnostic>& left,
+                              const std::vector<donkey::Diagnostic>& right) {
+  ASSERT_EQ(left.size(), right.size());
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    EXPECT_EQ(left[i].status, right[i].status);
+    EXPECT_EQ(left[i].code, right[i].code);
+    EXPECT_EQ(left[i].message, right[i].message);
+    EXPECT_EQ(left[i].offset, right[i].offset);
+  }
+}
+
+/// The whole contract: incremental == full, field for field.
+void expect_analysis_equal(const donkey::AnalysisResult& left,
+                           const donkey::AnalysisResult& right) {
+  EXPECT_EQ(left.architecture, right.architecture);
+  EXPECT_EQ(left.partial, right.partial);
+  expect_diagnostics_equal(left.diagnostics, right.diagnostics);
+
+  ASSERT_EQ(left.instructions.size(), right.instructions.size());
+  for (std::size_t i = 0; i < left.instructions.size(); ++i) {
+    expect_instruction_equal(left.instructions[i], right.instructions[i]);
+  }
+
+  ASSERT_EQ(left.functions.size(), right.functions.size());
+  for (std::size_t i = 0; i < left.functions.size(); ++i) {
+    expect_function_equal(left.functions[i], right.functions[i]);
+  }
+  ASSERT_EQ(left.cfg.functions.size(), right.cfg.functions.size());
+  for (std::size_t i = 0; i < left.cfg.functions.size(); ++i) {
+    expect_function_equal(left.cfg.functions[i], right.cfg.functions[i]);
+  }
+
+  ASSERT_EQ(left.cfg.blocks.size(), right.cfg.blocks.size());
+  for (std::size_t i = 0; i < left.cfg.blocks.size(); ++i) {
+    EXPECT_EQ(left.cfg.blocks[i].id.value(), right.cfg.blocks[i].id.value());
+    EXPECT_EQ(left.cfg.blocks[i].function.value(), right.cfg.blocks[i].function.value());
+    EXPECT_EQ(left.cfg.blocks[i].address, right.cfg.blocks[i].address);
+    EXPECT_EQ(left.cfg.blocks[i].end_address, right.cfg.blocks[i].end_address);
+    EXPECT_EQ(left.cfg.blocks[i].first_instruction, right.cfg.blocks[i].first_instruction);
+    EXPECT_EQ(left.cfg.blocks[i].instruction_count, right.cfg.blocks[i].instruction_count);
+  }
+  ASSERT_EQ(left.cfg.edges.size(), right.cfg.edges.size());
+  for (std::size_t i = 0; i < left.cfg.edges.size(); ++i) {
+    EXPECT_EQ(left.cfg.edges[i].from, right.cfg.edges[i].from);
+    EXPECT_EQ(left.cfg.edges[i].to, right.cfg.edges[i].to);
+    EXPECT_EQ(left.cfg.edges[i].kind, right.cfg.edges[i].kind);
+  }
+  EXPECT_EQ(left.cfg.partial, right.cfg.partial);
+  expect_diagnostics_equal(left.cfg.diagnostics, right.cfg.diagnostics);
+  ASSERT_EQ(left.cfg.jump_tables.size(), right.cfg.jump_tables.size());
+  for (std::size_t i = 0; i < left.cfg.jump_tables.size(); ++i) {
+    const auto& a = left.cfg.jump_tables[i];
+    const auto& b = right.cfg.jump_tables[i];
+    EXPECT_EQ(a.jump_address, b.jump_address);
+    EXPECT_EQ(a.check_address, b.check_address);
+    EXPECT_EQ(a.default_target, b.default_target);
+    expect_operand_equal(a.selector, b.selector);
+    EXPECT_EQ(a.targets, b.targets);
+    EXPECT_EQ(a.table_address, b.table_address);
+    EXPECT_EQ(a.entry_size, b.entry_size);
+  }
+
+  ASSERT_EQ(left.call_graph.edges.size(), right.call_graph.edges.size());
+  for (std::size_t i = 0; i < left.call_graph.edges.size(); ++i) {
+    EXPECT_EQ(left.call_graph.edges[i].caller, right.call_graph.edges[i].caller);
+    EXPECT_EQ(left.call_graph.edges[i].callee, right.call_graph.edges[i].callee);
+    EXPECT_EQ(left.call_graph.edges[i].site, right.call_graph.edges[i].site);
+  }
+  ASSERT_EQ(left.call_graph.unresolved.size(), right.call_graph.unresolved.size());
+  for (std::size_t i = 0; i < left.call_graph.unresolved.size(); ++i) {
+    EXPECT_EQ(left.call_graph.unresolved[i].caller, right.call_graph.unresolved[i].caller);
+    EXPECT_EQ(left.call_graph.unresolved[i].site, right.call_graph.unresolved[i].site);
+  }
+  EXPECT_EQ(left.call_graph.orphan_sites, right.call_graph.orphan_sites);
+
+  ASSERT_EQ(left.xrefs.size(), right.xrefs.size());
+  for (std::size_t i = 0; i < left.xrefs.size(); ++i) {
+    EXPECT_EQ(left.xrefs[i].from, right.xrefs[i].from);
+    EXPECT_EQ(left.xrefs[i].to, right.xrefs[i].to);
+    EXPECT_EQ(left.xrefs[i].kind, right.xrefs[i].kind);
+  }
+
+  ASSERT_EQ(left.strings.size(), right.strings.size());
+  for (std::size_t i = 0; i < left.strings.size(); ++i) {
+    EXPECT_EQ(left.strings[i].file_offset, right.strings[i].file_offset);
+    EXPECT_EQ(left.strings[i].address, right.strings[i].address);
+    EXPECT_EQ(left.strings[i].mapped, right.strings[i].mapped);
+    EXPECT_EQ(left.strings[i].text, right.strings[i].text);
+    EXPECT_EQ(left.strings[i].encoding, right.strings[i].encoding);
+  }
+
+  EXPECT_EQ(left.import_slots, right.import_slots);
+  EXPECT_EQ(left.no_return, right.no_return);
+  ASSERT_EQ(left.c_library_imports.size(), right.c_library_imports.size());
+  for (const auto& [address, bound] : left.c_library_imports) {
+    const auto found = right.c_library_imports.find(address);
+    ASSERT_NE(found, right.c_library_imports.end());
+    EXPECT_EQ(bound.name, found->second.name);
+    EXPECT_EQ(bound.provenance, found->second.provenance);
+  }
+}
+
+donkey::IncrementalAnalysis incremental_or_die(const donkey::BinaryImage& image,
+                                               const std::vector<std::byte>& data,
+                                               const donkey::AnalysisResult& previous,
+                                               const donkey::AnalysisOptions& previous_options,
+                                               const donkey::AnalysisOptions& new_options) {
+  auto incremental =
+      donkey::analyze_incremental(image, data, previous, previous_options, new_options);
+  EXPECT_TRUE(incremental.has_value()) << "incremental fell back to a full analysis";
+  if (incremental.has_value()) {
+    EXPECT_TRUE(incremental->has_value()) << incremental->diagnostic().message;
+  }
+  if (!incremental.has_value() || !incremental->has_value()) {
+    return {};
+  }
+  return std::move(incremental->value());
+}
+
+void expect_matches_full(const donkey::BinaryImage& image, const std::vector<std::byte>& data,
+                         const donkey::AnalysisResult& previous,
+                         const donkey::AnalysisOptions& previous_options,
+                         const donkey::AnalysisOptions& new_options,
+                         donkey::IncrementalAnalysis* captured = nullptr) {
+  const donkey::AnalysisResult full = analyze_or_die(image, data, new_options);
+  donkey::IncrementalAnalysis incremental =
+      incremental_or_die(image, data, previous, previous_options, new_options);
+  expect_analysis_equal(full, incremental.result);
+  if (captured != nullptr) {
+    *captured = std::move(incremental);
+  }
+}
+
+}  // namespace
+
+TEST(Incremental, DefinedCodeStartMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts.push_back(0x1020);
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+}
+
+TEST(Incremental, DefinedInteriorStartMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  // 0x1005 is the `mov eax, 1` inside the entry function's fall-through path: the entry
+  // function's walk stops there once it is a start, so it is a dependent, not just a new seed.
+  donkey::AnalysisOptions options;
+  options.user_function_starts.push_back(0x1005);
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, RemovedFunctionStartMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.removed_function_starts.push_back(0x1010);
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, DataRangeOverFunctionMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1010, 0, 9});
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, DataRangeOneByteMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  // One byte of `mov ebx, 2`: decoding resumes at 0x1011, misaligned, and resyncs later.
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1010, 1, 1});
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, DataRangeUndoneMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1010, 0, 9});
+  const auto previous = clean_previous(image, data, previous_options);
+
+  expect_matches_full(image, data, previous, previous_options, {});
+}
+
+TEST(Incremental, NoEditMatchesFull) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+  expect_matches_full(image, data, previous, previous_options, previous_options);
+}
+
+TEST(Incremental, OneFunctionOfManyIsReanalysed) {
+  auto data = layout();
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  for (std::uint64_t at = 0x1020; at <= 0x1070; at += 0x10) {
+    previous_options.user_code_starts.push_back(at);
+  }
+  const auto previous = clean_previous(image, data, previous_options);
+  ASSERT_GE(previous.functions.size(), 8u);
+
+  donkey::AnalysisOptions options = previous_options;
+  // The `ret` byte of the 0x1040 filler (its fifth byte is the last of `mov eax, imm`):
+  // the function stays a seed, only its tail changes.
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1045, 0, 1});
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+  EXPECT_LT(captured.stats.functions_reanalysed, previous.functions.size());
+}
+
+TEST(Incremental, NewGapStartMatchesFull) {
+  // 0x1000 entry: call H; ret
+  // 0x1010 H: mov eax, 1; jmp C; nop padding; ret; nop padding
+  // 0x1040 C: push rbp; pop rbp; ret
+  // C is covered by H's jump (and named by it), so the previous result has no gap start.
+  // Declaring the jump data removes both: C is uncovered, untargeted, and laid out like a
+  // start after the padding that follows the ret at 0x1020, so the full analysis finds it
+  // as a gap start and the incremental one must too.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3});
+  put(data, 0x10, {0xb8, 0x01, 0x00, 0x00, 0x00});
+  put(data, 0x15, {0xe9, 0x26, 0x00, 0x00, 0x00});
+  put(data, 0x20, {0xc3});
+  put(data, 0x40, {0x55, 0x5d, 0xc3});
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1015, 0, 5});
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(std::any_of(full.functions.begin(), full.functions.end(),
+                          [](const donkey::Function& function) {
+                            return function.from_gap && function.address == 0x1040;
+                          }))
+      << "the fixture must produce the gap start in a full analysis";
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 2u);
+}
+
+TEST(Incremental, PartialPreviousFallsBack) {
+  auto data = layout();
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.max_instructions = 3;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(previous.partial);
+
+  donkey::AnalysisOptions options = previous_options;
+  options.user_code_starts.push_back(0x1020);
+  auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
+  EXPECT_FALSE(incremental.has_value());
+}
+
+TEST(Incremental, PreviousWithGapStartsFallsBack) {
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});
+  put(data, 0x10, {0x55, 0xeb, 0x1d});
+  put(data, 0x30, {0x53, 0x5b, 0xc3});
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(std::any_of(previous.functions.begin(), previous.functions.end(),
+                          [](const donkey::Function& function) { return function.from_gap; }));
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts.push_back(0x1030);
+  auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
+  EXPECT_FALSE(incremental.has_value());
+}
+
+TEST(Incremental, OptionChangeFallsBack) {
+  auto data = layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.gap_function_starts = false;
+  auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
+  EXPECT_FALSE(incremental.has_value());
+}
+
+TEST(Incremental, TinyElfDefinedCodeStartMatchesFull) {
+  auto loaded = donkey::load_binary(fixture("tiny-elf-x86_64"));
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  const donkey::LoadedBinary binary = std::move(loaded.value());
+  const std::vector<std::byte> file_bytes(binary.data.span().begin(), binary.data.span().end());
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(binary.image, file_bytes, previous_options);
+
+  donkey::AnalysisOptions options;
+  options.user_code_starts.push_back(0x40010c);
+  const donkey::AnalysisResult full = analyze_or_die(binary.image, file_bytes, options);
+  auto incremental =
+      donkey::analyze_incremental(binary.image, file_bytes, previous, previous_options, options);
+  ASSERT_TRUE(incremental.has_value()) << "incremental fell back on the tiny ELF fixture";
+  ASSERT_TRUE(incremental->has_value()) << incremental->diagnostic().message;
+  expect_analysis_equal(full, incremental->value().result);
+}

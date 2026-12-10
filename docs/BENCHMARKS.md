@@ -1,8 +1,8 @@
 # Scale benchmark (G16)
 
 Status: **first real-binary series recorded** (G16-T1, partly). Two inputs are measured: generated
-programs and one real large binary (the LLVM 18 shared library). There is still one real binary, no
-UI frame-time measurement, and no incremental re-analysis (G16-T2).
+programs and one real large binary (the LLVM 18 shared library). There is still one real binary and no
+UI frame-time measurement. A first bounded incremental re-analysis (G16-T2) is measured below.
 
 ## What is measured
 
@@ -111,6 +111,48 @@ The same generated inputs with the Debug build, for comparison. All runs are com
 | 20,000 | 2,124,032 | 266100 | 59303 | Complete | 5.55 | 257.9 |
 | 40,000 | 4,206,304 | 519569 | 119909 | Complete | 16.58 | 414.1 |
 
+## Incremental re-analysis (G16-T2, first slice)
+
+`analyze_incremental` (`donkey/analysis/analysis.h`) re-analyses after an annotation edit reusing the
+previous result: it decodes again only the pieces an edit moved, re-walks only the affected functions
+(owners of changed instructions or seeds, their no-return ancestors, and gap-start dependents), and
+merges the rest. The desktop `Session` re-analysis path calls it and falls back to the full analysis
+on any doubt (below). The RPC server does not: its write methods (`rename`, `comment`, `type.apply`)
+do not change the analysis options, and `ensure_analysis` caches one default analysis.
+
+Fallback (full analysis) guards: a previous result that is Partial for any reason other than the
+exception-data diagnostics (which are recomputed on the merged graph); gap starts or recovered jump
+tables in the previous result; propagated no-return marks the edit touches, or a previous propagation
+that stopped at its round cap; instructions that do not tile the executable sections; any option
+change other than the annotation-derived ones; an undecodable or truncated changed piece; a changed
+import binding; a resource limit the new run would reach.
+
+Measured at library level (not through `donkey-cli analyze`) on the generated 20,000-function program
+from `tools/bench/scale_benchmark.py`, compiled on this machine with MinGW-W64 GCC 16.2.0 `-O2`
+(PE, 1,886,295 bytes, SHA-256 `fa9820fe17735435124db04837682bb6905dd413bca97e3228f3ad16705351c6`),
+Donkey built Release (`headless-windows` options), instruction cap 4,000,000 as in the scale runs.
+Machine: Windows 11 Home (10.0.26300), Intel Core i7-14700F, 34,117,873,664 bytes of RAM. Times are
+the median of 5 runs in one process, previous analysis reused; the harness was temporary and is not
+committed. The previous analysis reported 20,084 functions, 221,310 instructions and 54,810 blocks,
+Partial only for `analysis.exception_handling_not_modelled`, with no gap functions and no jump
+tables. For each edit the incremental result matched the full one's function, block and edge counts,
+and the harness compared instructions, functions, blocks, edges, diagnostics, `no_return` and
+`import_slots` field for field; the committed tests (`Incremental.*`) prove the same equality on
+synthetic and tiny-ELF fixtures.
+
+| Edit | Full (ms) | Incremental (ms) | Walks re-run | Instructions decoded again |
+|---|---:|---:|---:|---:|
+| Remove the `f19999` function start | 378.5 | 262.1 | 0 of 20,084 | 0 |
+| Define a start inside `f19999` | 373.5 | 256.4 | 2 of 20,084 | 0 |
+| Declare the first instruction of `f19998` data | 372.7 | 380.5 | 0 of 20,084 | 221,309 |
+
+Seed edits avoid the decode and every walk but keep the fixed linear work (seed collection including
+the table reads, xref and call-graph rebuilds, merging, the exception-data re-read), so 0–2 walks
+against 20,084 functions is about 1.4× of wall time here, not orders of magnitude. A data-range edit
+re-decodes every piece of the touched section (here the whole `.text`), so it saves nothing on this
+binary. Both numbers will move with the guards above: binaries with gap starts or jump tables, and
+edits that touch propagated no-return functions, take the full path.
+
 ## What the numbers say
 
 - **Memory is about 0.9 to 1.0 KB per decoded instruction on the real binary** (1,002.7 MB for 1,000,000
@@ -124,8 +166,10 @@ The same generated inputs with the Debug build, for comparison. All runs are com
   a tenfold budget (1,000,000 to 10,000,000 instructions) costs about 4.5 times the time.
 - **The Debug build is about five times slower** at the same sizes, so the Release numbers are the ones
   to quote.
-- Incremental re-analysis (G16-T2) would avoid repeating the whole pass after an edit. It does not
-  remove the growth above by itself.
+- Incremental re-analysis (G16-T2, first slice) re-walks 0–2 of 20,084 functions after a seed edit on
+  the generated program, but the fixed linear work it keeps makes that about 1.4× of wall time, and a
+  data-range edit re-decodes the touched section and saves nothing there. It does not remove the
+  growth above by itself.
 
 ## Corrections
 
@@ -155,3 +199,6 @@ fixed code.
   have more indirect control flow, more data and debug information, so the cost per instruction differs.
 - **One run per size and budget** on a shared virtual machine. Treat the times as indicative.
 - **The UI frame-time measurement** of G16-T1 (with the UI scripts) is not part of this benchmark.
+- **The incremental measurement is library-level, on one generated PE program and one machine**, with
+  a temporary harness that is not committed. It does not measure the desktop session end to end, and
+  its data-edit row re-decodes the whole section because the touched pieces are the whole `.text`.
