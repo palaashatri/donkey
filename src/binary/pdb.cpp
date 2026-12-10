@@ -252,24 +252,35 @@ std::optional<std::pair<std::uint64_t, std::uint64_t>> numeric(const ByteReader&
   }
 }
 
+constexpr std::uint16_t kLfVtShape = 0x000a;
 constexpr std::uint16_t kLfModifier = 0x1001;
 constexpr std::uint16_t kLfPointer = 0x1002;
 constexpr std::uint16_t kLfProcedure = 0x1008;
+constexpr std::uint16_t kLfMFunction = 0x1009;
 constexpr std::uint16_t kLfArgList = 0x1201;
 constexpr std::uint16_t kLfFieldList = 0x1203;
+constexpr std::uint16_t kLfDerived = 0x1204;
+constexpr std::uint16_t kLfMethodList = 0x1206;
+constexpr std::uint16_t kLfBClass = 0x1400;
+constexpr std::uint16_t kLfVBClass = 0x1401;
+constexpr std::uint16_t kLfIVBClass = 0x1402;
 constexpr std::uint16_t kLfIndex = 0x1404;
-constexpr std::uint16_t kLfArray = 0x1503;
-constexpr std::uint16_t kLfMember = 0x150d;
+constexpr std::uint16_t kLfVFuncTab = 0x1409;
+constexpr std::uint16_t kLfFriendCls = 0x140a;
+constexpr std::uint16_t kLfVFuncOff = 0x140c;
 constexpr std::uint16_t kLfEnumerate = 0x1502;
+constexpr std::uint16_t kLfArray = 0x1503;
+constexpr std::uint16_t kLfFriendFcn = 0x150c;
+constexpr std::uint16_t kLfMember = 0x150d;
+constexpr std::uint16_t kLfSTMember = 0x150e;
+constexpr std::uint16_t kLfMethod = 0x150f;
+constexpr std::uint16_t kLfNestType = 0x1510;
+constexpr std::uint16_t kLfOneMethod = 0x1511;
 
-/// An LF_FIELDLIST record: its instance fields, an LF_INDEX continuation to another list, and
-/// whether a subrecord this reader does not decode ended it early (then it is incomplete).
-struct FieldList {
-  std::vector<PdbMember> members;
-  std::vector<PdbEnumerator> enumerators;
-  std::uint32_t continuation = 0;
-  bool complete = true;
-};
+/// Whether [at, at + length) lies inside [0, end): a record's subrecord must not read past it.
+bool fits(std::uint64_t at, std::uint64_t length, std::uint64_t end) {
+  return at <= end && length <= end - at;
+}
 
 /// A numeric leaf as a signed value: the signed kinds (LF_CHAR, LF_SHORT, LF_LONG, LF_QUADWORD)
 /// are sign-extended, and the others are read as they are. Returns the value and its length.
@@ -304,9 +315,122 @@ std::optional<std::pair<std::int64_t, std::uint64_t>> signed_numeric(const ByteR
   }
 }
 
+/// `numeric` for a leaf that must fit before `end`: its encoded length is checked first, so a
+/// truncated or oversized leaf never reads into the next record.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> numeric_within(const ByteReader& reader,
+                                                                      std::uint64_t at,
+                                                                      std::uint64_t end) {
+  const auto leaf = reader.u16(at, Endian::Little);
+  if (!leaf) {
+    return std::nullopt;
+  }
+  std::uint64_t length = 0;
+  if (leaf.value() < 0x8000) {
+    length = 2;
+  } else {
+    switch (leaf.value()) {
+      case 0x8000:  // LF_CHAR
+        length = 3;
+        break;
+      case 0x8001:  // LF_SHORT
+      case 0x8002:  // LF_USHORT
+        length = 4;
+        break;
+      case 0x8003:  // LF_LONG
+      case 0x8004:  // LF_ULONG
+        length = 6;
+        break;
+      case 0x8009:  // LF_QUADWORD
+      case 0x800a:  // LF_UQUADWORD
+        length = 10;
+        break;
+      default:
+        return std::nullopt;
+    }
+  }
+  if (!fits(at, length, end)) {
+    return std::nullopt;
+  }
+  return numeric(reader, at);
+}
+
+/// `signed_numeric` for a leaf that must fit before `end`, as numeric_within.
+std::optional<std::pair<std::int64_t, std::uint64_t>> signed_numeric_within(
+    const ByteReader& reader, std::uint64_t at, std::uint64_t end) {
+  const auto leaf = reader.u16(at, Endian::Little);
+  if (!leaf) {
+    return std::nullopt;
+  }
+  std::uint64_t length = 0;
+  if (leaf.value() < 0x8000) {
+    length = 2;
+  } else {
+    switch (leaf.value()) {
+      case 0x8000:
+        length = 3;
+        break;
+      case 0x8001:
+      case 0x8002:
+        length = 4;
+        break;
+      case 0x8003:
+      case 0x8004:
+        length = 6;
+        break;
+      case 0x8009:
+      case 0x800a:
+        length = 10;
+        break;
+      default:
+        return std::nullopt;
+    }
+  }
+  if (!fits(at, length, end)) {
+    return std::nullopt;
+  }
+  return signed_numeric(reader, at);
+}
+
+/// One method of a field list: an LF_ONEMETHOD, or an LF_METHOD naming an overload set.
+struct MethodEntry {
+  std::string name;
+  std::uint16_t attributes = 0;
+  std::uint32_t type = 0;
+  std::int32_t vtable_offset = 0;
+  std::uint32_t method_list = 0;  ///< an LF_METHOD's LF_METHODLIST index, 0 for LF_ONEMETHOD
+  std::uint16_t overloads = 0;    ///< an LF_METHOD's count of overloads
+};
+
+/// One item of an LF_METHODLIST: a method of an overload set.
+struct MethodItem {
+  std::uint16_t attributes = 0;
+  std::uint32_t type = 0;
+  std::int32_t vtable_offset = 0;
+};
+
+/// An LF_FIELDLIST record: its instance fields, base classes, vfptrs and methods, an LF_INDEX
+/// continuation to another list, and whether a subrecord this reader does not decode (or one
+/// that runs past its record) ended it early (then it is incomplete).
+struct FieldList {
+  std::vector<PdbMember> members;
+  std::vector<PdbEnumerator> enumerators;
+  std::vector<PdbBase> bases;
+  std::vector<PdbVfTable> vftables;
+  std::vector<MethodEntry> methods;
+  std::uint32_t continuation = 0;
+  bool complete = true;
+};
+
+/// Whether a method property (CV_methodprop_e) states that the method introduces its vftable
+/// slot: an introducing or pure introducing virtual method then carries the slot's offset.
+bool introduces_virtual(std::uint16_t attributes) {
+  const std::uint16_t property = static_cast<std::uint16_t>((attributes >> 2U) & 0x7U);
+  return property == 4 || property == 6;
+}
+
 /// Reads the subrecords of an LF_FIELDLIST body in [begin, end). Subrecords are padded to 4
-/// bytes with bytes of 0xF0 and up. A subrecord kind this reader does not decode (a base class,
-/// a virtual table, a method) ends the list as incomplete: the fields after it are not read.
+/// bytes with bytes of 0xF0 and up. A subrecord kind this reader does not decode ends the list
+/// as incomplete: the fields after it are not read.
 FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::uint64_t end) {
   FieldList list;
   std::uint64_t at = begin;
@@ -320,20 +444,33 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
       ++at;  // padding before the next subrecord
       continue;
     }
+    if (!fits(at, 2, end)) {
+      list.complete = false;
+      break;
+    }
     const auto leaf = reader.u16(at, Endian::Little);
     if (!leaf) {
       list.complete = false;
       break;
     }
-    if (leaf.value() == kLfMember) {
+    const std::uint16_t kind = leaf.value();
+    if (kind == kLfMember) {
+      if (!fits(at, 8, end)) {
+        list.complete = false;
+        break;
+      }
       const auto type = reader.u32(at + 4, Endian::Little);
-      const auto offset = numeric(reader, at + 8);
+      const auto offset = numeric_within(reader, at + 8, end);
       if (!type || !offset) {
         list.complete = false;
         break;
       }
       const std::uint64_t name_at = at + 8 + offset->second;
-      const auto name = reader.c_string(name_at, 4096);
+      if (name_at >= end) {
+        list.complete = false;
+        break;
+      }
+      const auto name = reader.c_string(name_at, end - name_at);
       if (!name) {
         list.complete = false;
         break;
@@ -344,15 +481,23 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
       member.offset = offset->first;
       list.members.push_back(std::move(member));
       at = name_at + name.value().size() + 1;
-    } else if (leaf.value() == kLfEnumerate) {
+    } else if (kind == kLfEnumerate) {
       // attributes (access, ignored here), then the value as a numeric leaf, then the name.
-      const auto value = signed_numeric(reader, at + 4);
+      if (!fits(at, 4, end)) {
+        list.complete = false;
+        break;
+      }
+      const auto value = signed_numeric_within(reader, at + 4, end);
       if (!value) {
         list.complete = false;
         break;
       }
       const std::uint64_t name_at = at + 4 + value->second;
-      const auto name = reader.c_string(name_at, 4096);
+      if (name_at >= end) {
+        list.complete = false;
+        break;
+      }
+      const auto name = reader.c_string(name_at, end - name_at);
       if (!name) {
         list.complete = false;
         break;
@@ -362,7 +507,11 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
       enumerator.value = value->first;
       list.enumerators.push_back(std::move(enumerator));
       at = name_at + name.value().size() + 1;
-    } else if (leaf.value() == kLfIndex) {
+    } else if (kind == kLfIndex) {
+      if (!fits(at, 8, end)) {
+        list.complete = false;
+        break;
+      }
       const auto continuation = reader.u32(at + 4, Endian::Little);
       if (!continuation) {
         list.complete = false;
@@ -370,6 +519,151 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
       }
       list.continuation = continuation.value();
       at += 8;
+    } else if (kind == kLfBClass) {
+      if (!fits(at, 8, end)) {
+        list.complete = false;
+        break;
+      }
+      const auto attributes = reader.u16(at + 2, Endian::Little);
+      const auto base = reader.u32(at + 4, Endian::Little);
+      const auto offset = numeric_within(reader, at + 8, end);
+      if (!attributes || !base || !offset) {
+        list.complete = false;
+        break;
+      }
+      PdbBase entry;
+      entry.type = base.value();
+      entry.offset = offset->first;
+      list.bases.push_back(entry);
+      at += 8 + offset->second;
+    } else if (kind == kLfVBClass || kind == kLfIVBClass) {
+      if (!fits(at, 12, end)) {
+        list.complete = false;
+        break;
+      }
+      const auto attributes = reader.u16(at + 2, Endian::Little);
+      const auto direct = reader.u32(at + 4, Endian::Little);
+      const auto vbptr = reader.u32(at + 8, Endian::Little);
+      const auto vbptr_offset = numeric_within(reader, at + 12, end);
+      const auto vbase_offset =
+          vbptr_offset ? numeric_within(reader, at + 12 + vbptr_offset->second, end) : std::nullopt;
+      if (!attributes || !direct || !vbptr || !vbptr_offset || !vbase_offset) {
+        list.complete = false;
+        break;
+      }
+      PdbBase entry;
+      entry.type = direct.value();
+      entry.virtual_base = true;
+      entry.vbptr_type = vbptr.value();
+      entry.vbptr_offset = vbptr_offset->first;
+      entry.vbase_offset = vbase_offset->first;
+      list.bases.push_back(entry);
+      at += 12 + vbptr_offset->second + vbase_offset->second;
+    } else if (kind == kLfVFuncTab || kind == kLfVFuncOff) {
+      const std::uint64_t length = kind == kLfVFuncOff ? 12 : 8;
+      if (!fits(at, length, end)) {
+        list.complete = false;
+        break;
+      }
+      const auto type = reader.u32(at + 4, Endian::Little);
+      if (!type) {
+        list.complete = false;
+        break;
+      }
+      PdbVfTable entry;
+      entry.type = type.value();
+      if (kind == kLfVFuncOff) {
+        const auto offset = reader.u32(at + 8, Endian::Little);
+        if (!offset) {
+          list.complete = false;
+          break;
+        }
+        entry.offset = offset.value();
+        entry.offset_known = true;
+      }
+      list.vftables.push_back(entry);
+      at += length;
+    } else if (kind == kLfOneMethod) {
+      if (!fits(at, 8, end)) {
+        list.complete = false;
+        break;
+      }
+      const auto attributes = reader.u16(at + 2, Endian::Little);
+      const auto type = reader.u32(at + 4, Endian::Little);
+      if (!attributes || !type) {
+        list.complete = false;
+        break;
+      }
+      MethodEntry entry;
+      entry.attributes = attributes.value();
+      entry.type = type.value();
+      std::uint64_t name_at = at + 8;
+      if (introduces_virtual(entry.attributes)) {
+        if (!fits(name_at, 4, end)) {
+          list.complete = false;
+          break;
+        }
+        const auto offset = reader.u32(name_at, Endian::Little);
+        if (!offset) {
+          list.complete = false;
+          break;
+        }
+        entry.vtable_offset = static_cast<std::int32_t>(offset.value());
+        name_at += 4;
+      }
+      if (name_at >= end) {
+        list.complete = false;
+        break;
+      }
+      const auto name = reader.c_string(name_at, end - name_at);
+      if (!name) {
+        list.complete = false;
+        break;
+      }
+      entry.name = text_of(name.value());
+      list.methods.push_back(std::move(entry));
+      at = name_at + name.value().size() + 1;
+    } else if (kind == kLfMethod) {
+      if (!fits(at, 8, end) || at + 8 >= end) {
+        list.complete = false;
+        break;
+      }
+      const auto count = reader.u16(at + 2, Endian::Little);
+      const auto method_list = reader.u32(at + 4, Endian::Little);
+      if (!count || !method_list) {
+        list.complete = false;
+        break;
+      }
+      const auto name = reader.c_string(at + 8, end - (at + 8));
+      if (!name) {
+        list.complete = false;
+        break;
+      }
+      MethodEntry entry;
+      entry.name = text_of(name.value());
+      entry.method_list = method_list.value();
+      entry.overloads = count.value();
+      list.methods.push_back(std::move(entry));
+      at = at + 8 + name.value().size() + 1;
+    } else if (kind == kLfSTMember || kind == kLfNestType || kind == kLfFriendCls ||
+               kind == kLfFriendFcn) {
+      // Static data members, nested types and friends have no place in the layout.
+      const bool named = kind != kLfFriendCls;
+      const std::uint64_t name_at = at + 8;
+      if (!fits(at, 8, end) || (named && name_at >= end)) {
+        list.complete = false;
+        break;
+      }
+      if (!named) {
+        at += 8;
+        continue;
+      }
+      const auto name = reader.c_string(name_at, end - name_at);
+      if (!name) {
+        list.complete = false;
+        break;
+      }
+      at = name_at + name.value().size() + 1;
     } else {
       list.complete = false;
       break;
@@ -378,26 +672,70 @@ FieldList read_field_list(const ByteReader& reader, std::uint64_t begin, std::ui
   return list;
 }
 
-/// Appends the fields of field list `index` and of its continuations. Depth is limited, so a
+/// Reads an LF_METHODLIST body: each item is a method of the overload set.
+std::vector<MethodItem> read_method_list(const ByteReader& reader, std::uint64_t body,
+                                         std::uint64_t end) {
+  std::vector<MethodItem> items;
+  std::uint64_t at = body;
+  while (at + 8 <= end) {
+    const auto attributes = reader.u16(at, Endian::Little);
+    const auto type = reader.u32(at + 4, Endian::Little);
+    if (!attributes || !type) {
+      break;
+    }
+    MethodItem item;
+    item.attributes = attributes.value();
+    item.type = type.value();
+    at += 8;
+    if (introduces_virtual(item.attributes)) {
+      if (at + 4 > end) {
+        break;
+      }
+      const auto offset = reader.u32(at, Endian::Little);
+      if (!offset) {
+        break;
+      }
+      item.vtable_offset = static_cast<std::int32_t>(offset.value());
+      at += 4;
+    }
+    items.push_back(item);
+  }
+  return items;
+}
+
+/// What a class's field list holds: its instance fields, base classes, vfptrs and methods.
+struct CollectedFields {
+  std::vector<PdbMember> members;
+  std::vector<PdbBase> bases;
+  std::vector<PdbVfTable> vftables;
+  std::vector<MethodEntry> methods;
+  bool complete = true;
+};
+
+/// Appends the entries of field list `index` and of its continuations. Depth is limited, so a
 /// continuation cycle is reported as incomplete rather than followed forever.
-void collect_members(const std::map<std::uint32_t, FieldList>& lists, std::uint32_t index,
-                     std::vector<PdbMember>& out, bool& complete, int depth) {
+void collect_fields(const std::map<std::uint32_t, FieldList>& lists, std::uint32_t index,
+                    CollectedFields& out, int depth) {
   const auto found = lists.find(index);
   if (depth > 16 || found == lists.end()) {
-    complete = false;
+    out.complete = false;
     return;
   }
-  out.insert(out.end(), found->second.members.begin(), found->second.members.end());
-  if (!found->second.complete) {
-    complete = false;
+  const FieldList& list = found->second;
+  out.members.insert(out.members.end(), list.members.begin(), list.members.end());
+  out.bases.insert(out.bases.end(), list.bases.begin(), list.bases.end());
+  out.vftables.insert(out.vftables.end(), list.vftables.begin(), list.vftables.end());
+  out.methods.insert(out.methods.end(), list.methods.begin(), list.methods.end());
+  if (!list.complete) {
+    out.complete = false;
   }
-  if (found->second.continuation != 0) {
-    collect_members(lists, found->second.continuation, out, complete, depth + 1);
+  if (list.continuation != 0) {
+    collect_fields(lists, list.continuation, out, depth + 1);
   }
 }
 
-/// Appends the enumerators of field list `index` and of its continuations, as collect_members does
-/// for the fields.
+/// Appends the enumerators of field list `index` and of its continuations, as collect_fields does
+/// for a class's entries.
 void collect_enumerators(const std::map<std::uint32_t, FieldList>& lists, std::uint32_t index,
                          std::vector<PdbEnumerator>& out, bool& complete, int depth) {
   const auto found = lists.find(index);
@@ -433,7 +771,9 @@ void read_types(const Msf& msf, PdbInfo& info, const PdbLimits& limits) {
   std::size_t records = 0;
   std::map<std::uint32_t, FieldList> field_lists;
   std::map<std::uint32_t, std::vector<std::uint32_t>> argument_lists;
-  std::map<std::uint32_t, std::uint32_t> procedure_arglists;  // procedure index -> arglist index
+  std::map<std::uint32_t, std::uint32_t> arglists_of_types;  // procedure or method index
+  std::map<std::uint32_t, std::vector<MethodItem>> method_lists;
+  std::map<std::uint32_t, std::vector<std::uint32_t>> derived_lists;
   while (at + 4 <= stream->size()) {
     if (++records > limits.max_types) {
       note(info, Status::ResourceLimit, "pdb.type_limit", "more types than the limit", at);
@@ -449,43 +789,58 @@ void read_types(const Msf& msf, PdbInfo& info, const PdbLimits& limits) {
     const std::uint64_t end = at + 2 + length.value();
     const std::uint16_t leaf = kind.value();
     if (leaf == kLfClass || leaf == kLfStructure || leaf == kLfUnion || leaf == kLfEnum) {
-      const auto property = reader.u16(body + 2, Endian::Little);
-      PdbType type;
-      type.index = index;
-      type.kind = leaf == kLfClass       ? "class"
-                  : leaf == kLfStructure ? "struct"
-                  : leaf == kLfUnion     ? "union"
-                                         : "enum";
-      type.forward = property && (property.value() & kPropForwardReference) != 0;
-      std::uint64_t name_at = 0;
-      if (leaf == kLfEnum) {
-        name_at = body + 12;  // count, property, underlying type, field list
-      } else if (leaf == kLfUnion) {
-        if (const auto size = numeric(reader, body + 8)) {
+      // The fixed part: count, property, field list, and for a class the derived list and
+      // vftable shape; an enum has its underlying type instead, a union only the field list.
+      const std::uint64_t fixed = leaf == kLfEnum ? 12 : leaf == kLfUnion ? 8 : 16;
+      if (!fits(body, fixed, end)) {
+        note(info, Status::Partial, "pdb.type_record", "a class record is truncated", at);
+      } else {
+        const auto property = reader.u16(body + 2, Endian::Little);
+        PdbType type;
+        type.index = index;
+        type.kind = leaf == kLfClass       ? "class"
+                    : leaf == kLfStructure ? "struct"
+                    : leaf == kLfUnion     ? "union"
+                                           : "enum";
+        type.forward = property && (property.value() & kPropForwardReference) != 0;
+        std::uint64_t name_at = 0;
+        if (leaf == kLfEnum) {
+          name_at = body + 12;  // count, property, underlying type, field list
+        } else if (leaf == kLfUnion) {
+          if (const auto size = numeric_within(reader, body + 8, end)) {
+            type.size = size->first;
+            name_at = body + 8 + size->second;
+          }
+        } else if (const auto size = numeric_within(reader, body + 16, end)) {
           type.size = size->first;
-          name_at = body + 8 + size->second;
+          name_at = body + 16 + size->second;
         }
-      } else if (const auto size = numeric(reader, body + 16)) {
-        type.size = size->first;
-        name_at = body + 16 + size->second;
-      }
-      if (name_at != 0 && name_at < end) {
-        if (const auto name = reader.c_string(name_at, 4096)) {
-          type.name = text_of(name.value());
+        if (name_at != 0 && name_at < end) {
+          if (const auto name = reader.c_string(name_at, end - name_at)) {
+            type.name = text_of(name.value());
+          }
         }
-      }
-      if (type.forward) {
-        type.size = 0;
-      } else if (const auto field_list =
-                     reader.u32(leaf == kLfEnum ? body + 8 : body + 4, Endian::Little)) {
-        type.field_list = field_list.value();  // enum: its enumerators, not read here
-      }
-      if (leaf == kLfEnum) {
-        if (const auto underlying = reader.u32(body + 4, Endian::Little)) {
-          type.underlying = underlying.value();
+        if (type.forward) {
+          type.size = 0;
+        } else if (const auto field_list =
+                       reader.u32(leaf == kLfEnum ? body + 8 : body + 4, Endian::Little)) {
+          type.field_list = field_list.value();  // enum: its enumerators, not read here
         }
+        if (leaf == kLfEnum) {
+          if (const auto underlying = reader.u32(body + 4, Endian::Little)) {
+            type.underlying = underlying.value();
+          }
+        } else if (leaf == kLfClass || leaf == kLfStructure) {
+          // count, property, field list, derived list, vftable shape, size, name.
+          if (const auto derived = reader.u32(body + 8, Endian::Little)) {
+            type.derived_list = derived.value();
+          }
+          if (const auto vshape = reader.u32(body + 12, Endian::Little)) {
+            type.vtshape = vshape.value();
+          }
+        }
+        info.types.push_back(std::move(type));
       }
-      info.types.push_back(std::move(type));
     } else if (leaf == kLfFieldList) {
       field_lists.emplace(index, read_field_list(reader, body, end));
     } else if (leaf == kLfArgList) {
@@ -566,16 +921,80 @@ void read_types(const Msf& msf, PdbInfo& info, const PdbLimits& limits) {
         derived.index = index;
         derived.kind = "procedure";
         derived.referent = returns.value();
-        procedure_arglists[index] = arglist.value();
+        arglists_of_types[index] = arglist.value();
         info.derived.push_back(std::move(derived));
+      }
+    } else if (leaf == kLfMFunction) {
+      // return, class, this, calling convention and flags, parameter count, arglist, adjustment.
+      if (!fits(body, 24, end)) {
+        note(info, Status::Partial, "pdb.mfunction", "a member function record is truncated", at);
+      } else {
+        const auto returns = reader.u32(body, Endian::Little);
+        const auto parent = reader.u32(body + 4, Endian::Little);
+        const auto this_type = reader.u32(body + 8, Endian::Little);
+        const auto arglist = reader.u32(body + 16, Endian::Little);
+        const auto adjust = reader.u32(body + 20, Endian::Little);
+        if (!returns || !parent || !this_type || !arglist || !adjust) {
+          note(info, Status::Partial, "pdb.mfunction", "a member function record is truncated", at);
+        } else {
+          PdbDerived derived;
+          derived.index = index;
+          derived.kind = "member function";
+          derived.referent = returns.value();
+          derived.class_type = parent.value();
+          derived.this_type = this_type.value();
+          derived.this_adjust = static_cast<std::int32_t>(adjust.value());
+          arglists_of_types[index] = arglist.value();
+          info.derived.push_back(std::move(derived));
+        }
+      }
+    } else if (leaf == kLfMethodList) {
+      method_lists[index] = read_method_list(reader, body, end);
+    } else if (leaf == kLfVtShape) {
+      // The vftable shape: a count, then one 4-bit descriptor per slot, high nibble first.
+      const auto count = reader.u16(body, Endian::Little);
+      if (!count) {
+        note(info, Status::Partial, "pdb.vtshape", "a vftable shape is truncated", at);
+      } else {
+        const std::uint64_t bytes = (static_cast<std::uint64_t>(count.value()) + 1) / 2;
+        if (!fits(body + 2, bytes, end)) {
+          note(info, Status::Partial, "pdb.vtshape", "a vftable shape runs past its record", at);
+        } else {
+          PdbVtShape shape;
+          shape.index = index;
+          for (std::uint32_t slot = 0; slot < count.value(); ++slot) {
+            const auto byte = reader.u8(body + 2 + slot / 2);
+            if (!byte) {
+              break;
+            }
+            shape.entries.push_back(slot % 2 == 0 ? (byte.value() >> 4U) : (byte.value() & 0x0fU));
+          }
+          info.vtshapes.push_back(std::move(shape));
+        }
+      }
+    } else if (leaf == kLfDerived) {
+      // A class's derived list: a 32-bit count, then the type indices of the derived classes.
+      const auto count = reader.u32(body, Endian::Little);
+      const std::uint64_t room = end >= body + 4 ? (end - body - 4) / 4 : 0;
+      if (!count || count.value() > room) {
+        note(info, Status::Partial, "pdb.derived_list", "a derived list runs past its record", at);
+      } else {
+        std::vector<std::uint32_t> classes;
+        for (std::uint64_t i = 0; i < count.value(); ++i) {
+          if (const auto derived = reader.u32(body + 4 + 4 * i, Endian::Little)) {
+            classes.push_back(derived.value());
+          }
+        }
+        derived_lists[index] = std::move(classes);
       }
     }
     at = end;
     ++index;
   }
 
-  // Resolve the references the records named: a complete struct's fields, and a procedure's
-  // parameters. A reference to a record that is not there is reported, not guessed.
+  // Resolve the references the records named: a class's bases, vfptrs, methods and derived list,
+  // and a procedure's or method's parameters. A reference to a record that is not there is
+  // reported, not guessed.
   for (PdbType& type : info.types) {
     if (type.forward) {
       continue;
@@ -590,20 +1009,49 @@ void read_types(const Msf& msf, PdbInfo& info, const PdbLimits& limits) {
       }
       continue;
     }
+    if (type.derived_list != 0) {
+      const auto found = derived_lists.find(type.derived_list);
+      if (found == derived_lists.end()) {
+        note(info, Status::Partial, "pdb.derived_list", "a class names a missing derived list",
+             type.derived_list);
+      } else {
+        type.derived = found->second;
+      }
+    }
     if (type.field_list == 0) {
       type.members_complete = true;  // no fields: complete
       continue;
     }
-    bool complete = true;
-    collect_members(field_lists, type.field_list, type.members, complete, 0);
+    CollectedFields collected;
+    collect_fields(field_lists, type.field_list, collected, 0);
+    type.members = std::move(collected.members);
+    type.bases = std::move(collected.bases);
+    type.vftables = std::move(collected.vftables);
+    bool complete = collected.complete;
+    for (const MethodEntry& method : collected.methods) {
+      if (method.method_list == 0) {
+        type.methods.push_back(
+            PdbMethod{method.name, method.type, method.attributes, method.vtable_offset});
+        continue;
+      }
+      const auto overloads = method_lists.find(method.method_list);
+      if (overloads == method_lists.end() || overloads->second.size() != method.overloads) {
+        complete = false;
+        continue;
+      }
+      for (const MethodItem& item : overloads->second) {
+        type.methods.push_back(
+            PdbMethod{method.name, item.type, item.attributes, item.vtable_offset});
+      }
+    }
     type.members_complete = complete;
   }
   for (PdbDerived& derived : info.derived) {
-    if (derived.kind != "procedure") {
+    if (derived.kind != "procedure" && derived.kind != "member function") {
       continue;
     }
-    const auto arglist = procedure_arglists.find(derived.index);
-    const auto arguments = arglist == procedure_arglists.end()
+    const auto arglist = arglists_of_types.find(derived.index);
+    const auto arguments = arglist == arglists_of_types.end()
                                ? argument_lists.end()
                                : argument_lists.find(arglist->second);
     if (arguments == argument_lists.end()) {
