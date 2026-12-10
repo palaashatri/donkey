@@ -205,7 +205,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 |---|---|---|---|---|
 | Linux x86_64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
 | Linux arm64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
-| macOS arm64 (11+) | .dmg .zip | yes | yes | no |
+| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — the `NativeDebug` suite runs on macos-15 in CI under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root; evidence pending that run) |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
 | Windows arm64 | setup .exe, .zip | yes | yes | no |
 
@@ -260,7 +260,7 @@ files, and refuses a file whose SHA-256 has changed.
 |---|---|---|---|---|---|
 | x86-64 | yes | yes | integer subset and scalar SSE (`ss`/`sd`): see the corpora below | yes, absolute and PC-relative tables, including `sub`-based bounds checks | Linux, Windows |
 | x86-32 | yes | yes | smaller subset (cdecl stack arguments are not recovered) | yes | no |
-| AArch64 | yes | yes, with ADRP folding | integer subset and scalar floating point (`s` and `d` registers): see the corpora below | yes for the GCC and Clang forms; other shapes are reported as unresolved indirect branches | Linux |
+| AArch64 | yes | yes, with ADRP folding | integer subset and scalar floating point (`s` and `d` registers): see the corpora below | yes for the GCC and Clang forms; other shapes are reported as unresolved indirect branches | Linux, macOS (partial, G14-T3) |
 | 32-bit ARM (A32 and Thumb) | yes, little-endian; A32 matches llvm-objdump on the test image (55 instructions). Thumb (16- and 32-bit) decodes, and the state is chosen per address from ELF mapping symbols ($t/$a/$x/$d), the entry point's low bit and Thumb function symbols (`DecodeIsa.ThumbSixteenAndThirtyTwoBitFormsDecode`, `DecodeIsa.ElfMappingSymbolsSelectTheArmStatePerRange`, `DecodeIsa.ElfEntryPointLowBitSelectsThumb`, `DecodeIsa.ElfThumbFunctionSymbolKeepsItsRealAddress`). `.ARM.attributes` is not read, and a Mach-O, PE or raw ARM image without these hints decodes as A32 | not measured | Unsupported (`lift.unsupported_architecture`) | no | no |
 | RISC-V 64 (RV64GC) | yes, little-endian; matches llvm-objdump on the test image (56 instructions, compressed included) | not measured | Unsupported (`lift.unsupported_architecture`) | no | no |
 | MIPS32 (little- and big-endian) | yes; matches llvm-objdump on both byte orders of the test image (23 instructions each). The CFG keeps each branch's, call's and return's delay slot in its block, and the fall-through starts after it (`DecodeIsa.MipsDelaySlotsStayWithTheirBranchesInTheGraph`). Branch-likely forms (`beql` and kin) run their slot only when taken, which is not modelled: the graph is Partial with `analysis.mips_branch_likely`. microMIPS and MIPS16 images (their e_flags) are refused as Unknown with `elf.mips_isa_extension`; they are not read as MIPS32. 64-bit MIPS is decoded in its 64-bit mode and matches llvm-objdump on the test image (27 instructions, the padding excluded) | yes for the test image, with no unmodelled branch form; not checked against another disassembler's CFG | Unsupported (`lift.unsupported_architecture`) | no | no |

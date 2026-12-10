@@ -5,7 +5,8 @@ Donkey is a native binary reverse-engineering workbench: a desktop program
 It reads ELF, PE and Mach-O files (and raw blobs), disassembles x86, x86-64
 and AArch64, recovers functions, control flow, call graphs and jump tables,
 decompiles a verified subset to C-like pseudocode, keeps your work in project
-databases, patches copies of files, and debugs programs on Linux and Windows.
+databases, patches copies of files, and debugs programs on Linux, Windows and
+macOS (the macOS debugger is partial; see Debugging).
 
 Opening a file only reads it. Donkey never runs a program unless you start
 it under the debugger and confirm. It has no telemetry, no updater and makes
@@ -98,9 +99,12 @@ leaves no partial file. `donkey-cli patch apply` does the same from scripts.
 
 ## Debugging
 
-Native debugging works on Linux (x86-64, AArch64) and Windows (x64).
-macOS and Windows on Arm cannot debug yet, and the Debugger panel
-says so.
+Native debugging works on Linux (x86-64, AArch64) and Windows (x64). On
+macOS (x86-64, AArch64) there is a partial native backend (G14-T3, Mach task
+ports plus BSD ptrace) whose macOS CI evidence is still pending; treat it as
+Partial until that row in `docs/SUPPORT_MATRIX.md` says otherwise. Windows
+on Arm cannot debug yet, and the Debugger panel says so where a host has no
+backend.
 
 **Launch…** asks for confirmation, because debugging runs the program with
 your permissions. When any thread stops, every thread of the program stops,
@@ -112,6 +116,16 @@ shown only while the program is stopped, never stale.
   or `/proc/sys/kernel/yama/ptrace_scope` set to 0. Donkey reports exactly
   this when an attach is refused.
 - **Windows:** protected and higher-integrity processes cannot be attached.
+- **macOS:** getting a Mach task port (`task_for_pid`, which the macOS
+  backend uses for memory, threads and registers) needs the
+  `com.apple.security.cs.debugger` entitlement or root. Sign the Donkey app
+  and `donkey-cli` with that entitlement and grant the running copy
+  Developer Tools permission (System Settings → Privacy & Security →
+  Developer Tools), or run the debugger with `sudo`. Donkey's own CI runs
+  the native-debugger tests with `sudo` for exactly this reason. Without
+  one of those, launch and attach are refused with
+  `debug.permission_denied` saying so; System Integrity Protection and
+  hardened-runtime targets can refuse even then.
 
 ## donkey-cli
 
