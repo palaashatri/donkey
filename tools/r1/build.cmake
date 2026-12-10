@@ -202,19 +202,25 @@ function(r1_fetch index)
       list(GET status 0 code)
       list(GET status 1 reason)
       if(code EQUAL 0)
-        # The hash is checked here rather than with EXPECTED_HASH, so a file that does not match is
-        # deleted and never retried: it is not the pinned one.
+        # The hash is checked here rather than with EXPECTED_HASH. A mismatch is retried, boundedly
+        # within this same loop, because the bytes can be corrupted in transit (truncated or proxied);
+        # that is indistinguishable from a re-rolled tarball at mismatch time, and a genuine re-roll
+        # still fails after the retries with the same message. A hash is never accepted unless it
+        # equals the pin.
         file(SHA256 "${archive}.part" got)
-        if(NOT got STREQUAL sha)
-          file(REMOVE "${archive}.part")
+        if(got STREQUAL sha)
+          file(RENAME "${archive}.part" "${archive}")
+          break()
+        endif()
+        file(REMOVE "${archive}.part")
+        if(attempt GREATER_EQUAL 3)
           message(FATAL_ERROR "r1: ${name}: the SHA-256 of ${url} is ${got}, not the pinned ${sha}")
         endif()
-        file(RENAME "${archive}.part" "${archive}")
-        break()
-      endif()
-      file(REMOVE "${archive}.part")
-      if(attempt GREATER_EQUAL 3)
-        message(FATAL_ERROR "r1: fetch failed for ${name} (${url}) after ${attempt} attempts: ${reason}")
+      else()
+        file(REMOVE "${archive}.part")
+        if(attempt GREATER_EQUAL 3)
+          message(FATAL_ERROR "r1: fetch failed for ${name} (${url}) after ${attempt} attempts: ${reason}")
+        endif()
       endif()
       math(EXPR attempt "${attempt} + 1")
       execute_process(COMMAND ${CMAKE_COMMAND} -E sleep 5)
