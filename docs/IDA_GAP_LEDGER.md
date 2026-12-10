@@ -185,7 +185,7 @@ P0 is the most important, P3 the least.
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 to T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
-| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). An opt-in writable image copy (stores never touch the file bytes), a bounded free-less stub heap with deterministic bump addresses, and host import hooks (T2, partial: library API plus the CLI's `--writable-image`/`--heap-size`/return-only `--import-return`) extend it; an unhooked import still stops with `ir.eval_call`. No desktop panel (T3), no debugger-stop start (T4) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 PARTIAL 2026-12-10: writable image copy-on-write, stub heap and import hooks in the library and CLI (`Emulation.WritableImageWritesStayInTheCopy`, `Emulation.ImportHookSuppliesResultAndMemory`, `Emulation.DeclinedHookStopsAsIrEvalCall`, `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`, `Emulation.HookStepsAreChargedToTheBudget`, `cli.emulate_writable_image_json`, `cli.emulate_readonly_image_stops`, `cli.emulate_import_return_json`); T3 to T4 TODO) |
+| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). An opt-in writable image copy (stores never touch the file bytes), a bounded free-less stub heap with deterministic bump addresses, and host import hooks (T2, partial: library API plus the CLI's `--writable-image`/`--heap-size`/return-only `--import-return`) extend it; an unhooked import still stops with `ir.eval_call`. The desktop Emulate panel runs the selected function off the render thread and keeps the result as a comment or a data definition (T3, partial: `ui.script_emulate` proves the comment round-trip; no positional arguments, mapped inputs or import returns in the panel, and no script-proven data definition). No debugger-stop start (T4) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 PARTIAL 2026-12-10: writable image copy-on-write, stub heap and import hooks in the library and CLI (`Emulation.WritableImageWritesStayInTheCopy`, `Emulation.ImportHookSuppliesResultAndMemory`, `Emulation.DeclinedHookStopsAsIrEvalCall`, `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`, `Emulation.HookStepsAreChargedToTheBudget`, `cli.emulate_writable_image_json`, `cli.emulate_readonly_image_stops`, `cli.emulate_import_return_json`); T3 PARTIAL 2026-12-10: desktop Emulate panel, off-thread verified runs, stored comment/data annotations (`ui.script_emulate`); T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
@@ -4803,7 +4803,41 @@ bytes (T1); the image copy is read-only.
   Partial because the CLI hook answers a fixed return value only and the
   heap has no free (both as planned); T3/T4 remain TODO.
 - **T3.** In the desktop app: emulate a selection and keep the result as a
-  comment or a data definition.
+  comment or a data definition. **PARTIAL (desktop subset) 2026-12-10:**
+  the Decompiler view's Emulate panel (plus Navigate and command-palette
+  "Emulate selected function", enabled only with a document and a selected
+  function) emulates the function the pseudocode shows -- a selection inside
+  it from its entry -- on one `JobScheduler` thread (`AsyncEmulateState` in
+  `src/ui/workspace.h`, the run in `src/ui/decompiler_view.cpp`), never on
+  the render thread: the worker lifts with a shared summary cache, refuses
+  unverified IR (`emulation.invalid_ir` after `verify_ir`), resolves
+  same-image callees on demand as the CLI does, and calls `emulate_ir` over
+  a copy of the image bytes. Inputs are the panel's typed ones: `name=value`
+  register preset lines (unlisted registers zero, no positional arguments;
+  widths from the preset name as in the CLI), a step cap (1 to 100,000,000,
+  default 1,000,000), a 64 KiB stack, the opt-in writable image copy and the
+  stub heap (default 1 MiB). A newer run supersedes the generation and a
+  stale result is discarded; a run in flight is not cancellable (the machine
+  has no token; the step cap bounds it), stated in the panel. The outcome --
+  return value or stop code and location, steps, final registers and changed
+  bytes -- is shown in the panel. "Store as comment" writes one comment at
+  the function entry through `Session::set_annotation`:
+  `emulation: returned return=0x.. steps=N`, or `emulation: stopped
+  code=NAME steps=N`; "Define written data" writes `1:<count>` at the
+  writes' start only when the file-backed writes form one range (stack/heap
+  scratch excluded, a truncated write list never). Both are ordinary
+  undoable, project-persisted annotations (a data range re-runs analysis as
+  usual), and a run over one document is never stored into another's. No
+  schema change and no new `src/ui` file. Evidence: `ui.script_emulate`
+  (x86-64 hosts, registered in `tests/CMakeLists.txt` beside `rename`):
+  `donkey_debuggee_tick` with `rdi=7` preset and a writable image returns
+  (the preset register is asserted in the outcome) and its comment is
+  stored and asserted; read-only the same run stops `ir.eval_memory` and
+  that comment is stored and asserted. Partial because the script proves
+  the comment round-trip only -- the debuggee's written global is in `.bss`,
+  so no file-backed data definition is script-proven -- and the panel has
+  no positional arguments, mapped inputs or import returns (those stay
+  CLI/library). T4 remains TODO.
 - **T4.** Start from a debugger stop (registers and memory of the live
   target).
 

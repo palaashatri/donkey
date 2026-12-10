@@ -610,6 +610,12 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
+  # The emulation gesture (G27-T3) interprets the selected function's verified IR and
+  # keeps the result as a comment. The script presets rdi, so it runs only on x86-64
+  # hosts, whose debuggee it emulates there.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    donkey_ui_script(emulate)
+  endif()
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and

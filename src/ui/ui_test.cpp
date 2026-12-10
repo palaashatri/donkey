@@ -643,6 +643,32 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_annotation_contains") {
+    // assert_annotation_contains rename|comment|code|data <address-or-name> <text...>: the
+    // stored annotation contains TEXT (the rest of the line). For an emulation comment the
+    // step count is compiler-specific, so scripts assert the provenance prefix, not the
+    // whole text.
+    const std::string kind = arg(0);
+    const std::uint64_t address = workspace.resolve_location(arg(1));
+    const std::size_t text_at = c.rest.find(arg(1)) + arg(1).size() + 1;
+    const std::string want = text_at <= c.rest.size() ? c.rest.substr(text_at) : std::string();
+    const auto annotations = session.annotations();
+    const std::string* got = nullptr;
+    if (annotations && kind == "rename") {
+      got = annotations->rename_at(address);
+    } else if (annotations && kind == "comment") {
+      got = annotations->comment_at(address);
+    } else if (annotations && kind == "code") {
+      got = annotations->code_start_at(address);
+    } else if (annotations && kind == "data") {
+      got = annotations->data_range_at(address);
+    }
+    if (got == nullptr || want.empty() || got->find(want) == std::string::npos) {
+      fail(c, "annotation is '" + (got != nullptr ? *got : std::string("<none>")) +
+                  "', wanted it to contain '" + want + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_local_rows_min") {
     // assert_local_rows_min N: the Decompiler's Locals list has at least N rows (G12-T3).
     const auto want = static_cast<std::size_t>(number(0, 1.0));
@@ -921,6 +947,103 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     const std::string error = workspace.search_error();
     if (error.rfind(arg(0) + ":", 0) != 0) {
       fail(c, "the search error is '" + error + "', wanted code " + arg(0));
+    }
+    return true;
+  }
+  if (c.name == "emulate_run") {
+    // emulate_run [--writable] [--heap BYTES] [--max-steps N] [name=value ...]: run an
+    // emulation of the selected function with the panel's inputs (G27-T3). Registers are
+    // preset lines; unlisted registers are zero and no arguments are placed.
+    bool writable = false;
+    std::string heap = "1048576";
+    std::string max_steps = "1000000";
+    std::string registers;
+    bool bad = false;
+    for (std::size_t i = 0; i < c.args.size(); ++i) {
+      const std::string& token = c.args[i];
+      if (token == "--writable") {
+        writable = true;
+      } else if (token == "--heap" && i + 1 < c.args.size()) {
+        heap = c.args[++i];
+      } else if (token == "--max-steps" && i + 1 < c.args.size()) {
+        max_steps = c.args[++i];
+      } else if (token.rfind("--", 0) == 0) {
+        fail(c, "emulate_run option '" + token + "' needs its value");
+        bad = true;
+        break;
+      } else {
+        if (!registers.empty()) {
+          registers += "\n";
+        }
+        registers += token;
+      }
+    }
+    if (!bad) {
+      workspace.set_emulate_inputs(registers, writable, heap, max_steps);
+      workspace.run_emulate_selected();
+    }
+    return true;
+  }
+  if (c.name == "wait_emulate") {
+    workspace.wait_emulate();
+    return true;
+  }
+  if (c.name == "emulate_store_comment") {
+    if (!workspace.store_emulate_comment()) {
+      fail(c, "no emulation result to store as a comment (" + workspace.emulate_status() + ")");
+    }
+    return true;
+  }
+  if (c.name == "emulate_store_data") {
+    if (!workspace.store_emulate_data()) {
+      fail(c, "the emulation writes form no single file-backed range to define");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_returned") {
+    // assert_emulate_returned [VALUE]: the run returned, with VALUE (decimal or 0x) if given.
+    std::uint64_t got = 0;
+    if (!workspace.emulate_return_value(got)) {
+      fail(c, "the emulation did not return (" + workspace.emulate_status() + "; " +
+                  workspace.emulate_error() + ")");
+      return true;
+    }
+    if (!arg(0).empty()) {
+      char* end = nullptr;
+      const unsigned long long want = std::strtoull(arg(0).c_str(), &end, 0);
+      if (end == arg(0).c_str() || *end != '\0' || got != want) {
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer), "returned 0x%llx, wanted %s",
+                      static_cast<unsigned long long>(got), arg(0).c_str());
+        fail(c, buffer);
+      }
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_stopped") {
+    // assert_emulate_stopped CODE: the run stopped with that ir.eval_* code.
+    const std::string got = workspace.emulate_stop_code();
+    if (got != arg(0)) {
+      fail(c, "the emulation stopped with '" + got + "', wanted '" + arg(0) + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_register") {
+    // assert_emulate_register NAME VALUE: the outcome's register NAME is VALUE.
+    std::uint64_t got = 0;
+    char* end = nullptr;
+    const unsigned long long want = arg(1).empty() ? 0ULL : std::strtoull(arg(1).c_str(), &end, 0);
+    if (!workspace.emulate_register_value(arg(0), got) || end == arg(1).c_str() ||
+        (end != nullptr && *end != '\0') || got != want) {
+      fail(c, "register " + arg(0) + " is not " + arg(1));
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_error") {
+    // assert_emulate_error CODE: the run was refused with that diagnostic code.
+    const std::string error = workspace.emulate_error();
+    if (error.rfind(arg(0) + ":", 0) != 0) {
+      fail(c, "the emulation error is '" + error + "', wanted code " + arg(0));
     }
     return true;
   }

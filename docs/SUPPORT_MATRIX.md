@@ -632,7 +632,7 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
-## Emulation (G27-T1, G27-T2 partial)
+## Emulation (G27-T1, G27-T2 and G27-T3 partial)
 
 `donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
 [--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N] [--writable-image]
@@ -688,10 +688,43 @@ registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
 1; precondition failures (an unknown register, two presets of one canonical
 register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
 past the registers with a caller-provided stack) are refused before anything
-runs. Not done (G27-T3/T4): the desktop panel, and starting from a debugger
-stop. G27-T2 is partial in that the CLI hook answers a fixed return value
-only (general host callbacks are library-level `IrImportHook`s), and the heap
-has no free.
+runs.
+
+Desktop (G27-T3, partial): the Decompiler view's Emulate panel (and the
+Navigate-menu and command-palette "Emulate selected function" entries,
+enabled only with a document and a selected function) runs the selected
+function -- a selection inside it, from its entry -- on a scheduler thread,
+never the render thread. The worker lifts with a shared summary cache,
+refuses unverified IR (`verify_ir`, reported as `emulation.invalid_ir`),
+resolves same-image callees lifted and verified on demand as the CLI does,
+and runs `emulate_ir` over a copy of the image bytes. Panel inputs:
+`name=value` register preset lines (unlisted registers zero, no positional
+arguments and no `--map` inputs; preset widths from the register name as in
+the CLI), a step cap (1 to 100,000,000, default 1,000,000), a fixed 64 KiB
+stack, the opt-in writable image copy, and the stub heap (checkbox, default
+1 MiB, 0 to 64 MiB). A newer run supersedes an older one (its stale result
+is discarded); a run in flight is not cancellable -- the step cap bounds it,
+stated in the panel. The outcome (return value, or stop code/message and
+location, steps, final registers, changed bytes) is shown in the panel.
+"Store as comment" writes the provenance `emulation: returned
+return=0x.. steps=N` (or `emulation: stopped code=.. steps=N`) as one
+comment at the function's entry through `Session::set_annotation`;
+"Define written data" writes `1:<count>` at the writes' start only when the
+file-backed writes form one range (stack/heap scratch does not count; a
+truncated write list never qualifies). Both are ordinary undoable
+annotations persisted by the project (a data range re-runs analysis through
+the existing path), and a run over one document is never stored into
+another's. Evidence: `ui.script_emulate` (x86-64 hosts: the debuggee's
+`donkey_debuggee_tick` with `rdi=7` preset and a writable image returns --
+the preset register is asserted in the outcome -- and its comment is stored
+and asserted; read-only the same run stops with `ir.eval_memory` and that
+comment is stored too). Partial because the script proves the comment
+round-trip only (the debuggee's written global is in `.bss`, so the
+file-backed data definition is implemented but not script-proven) and the
+panel has no positional arguments, mapped inputs or import returns.
+Not done (G27-T4): starting from a debugger stop. G27-T2 is partial in that
+the CLI hook answers a fixed return value only (general host callbacks are
+library-level `IrImportHook`s), and the heap has no free.
 
 ## Debugger
 
