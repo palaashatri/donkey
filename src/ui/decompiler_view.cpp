@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "components.h"
+#include "donkey/debug/emulate_start.h"
 #include "donkey/ir/lift.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/project/string_literals.h"
@@ -218,6 +219,99 @@ class DesktopEmulateCallees {
   std::function<const IrFunction*(std::uint64_t)> resolve_;
 };
 
+/// A `DebugAdapter` backed by one published controller snapshot (G27-T4b):
+/// T4a's capture reads registers from the snapshot the controller already
+/// published for the stop, and reads stack memory through
+/// `DebugController::read_memory` round-trips -- each read is executed by
+/// the controller's own worker thread, which owns the real adapter, while
+/// this shim (and T4a's capture over it) runs on the emulation scheduler.
+/// No capture semantics live here: chunking, canonicalization, flag bits,
+/// refused registers and the address-space refusal are T4a's, verbatim.
+/// Everything else refuses by name; T4a never calls it.
+class SnapshotStopAdapter final : public debug::DebugAdapter {
+ public:
+  SnapshotStopAdapter(debug::DebugSnapshot snapshot, debug::DebugController& controller)
+      : snapshot_(std::move(snapshot)), controller_(controller) {}
+
+  [[nodiscard]] debug::DebugCapabilities capabilities() const noexcept override {
+    return snapshot_.capabilities;
+  }
+  [[nodiscard]] debug::SessionState state() const noexcept override { return snapshot_.state; }
+  [[nodiscard]] const debug::AddressTranslator& address_translator() const noexcept override {
+    return snapshot_.translator;
+  }
+  [[nodiscard]] Result<std::vector<debug::RegisterValue>> read_registers() override {
+    return snapshot_.registers;
+  }
+  [[nodiscard]] Result<std::vector<std::byte>> read_memory(std::uint64_t address,
+                                                           std::size_t size) override {
+    const std::uint64_t before = controller_.snapshot().revision;
+    controller_.read_memory(address, size);
+    constexpr int kReadTimeoutMs = 10000;
+    const bool settled = controller_.wait_until(
+        [before, address](const debug::DebugSnapshot& snap) {
+          return snap.revision > before && !snap.busy && snap.memory_address == address;
+        },
+        kReadTimeoutMs);
+    const debug::DebugSnapshot snap = controller_.snapshot();
+    if (settled && snap.memory_address == address && snap.memory.size() == size) {
+      return snap.memory;
+    }
+    return make_error<std::vector<std::byte>>(
+        Status::InvalidInput, "debug.memory_unreadable",
+        "the stopped target did not return the requested stack bytes" +
+            (snap.message.empty() ? std::string() : ": " + snap.message));
+  }
+
+  [[nodiscard]] Result<bool> launch(const debug::LaunchConfig&) override {
+    return unsupported<bool>();
+  }
+  [[nodiscard]] Result<bool> attach(std::uint32_t) override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> detach() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> terminate() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> resume() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> pause() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> step_into() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> step_over() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<bool> step_out() override { return unsupported<bool>(); }
+  [[nodiscard]] Result<debug::Breakpoint> set_breakpoint(std::uint64_t) override {
+    return unsupported<debug::Breakpoint>();
+  }
+  [[nodiscard]] Result<bool> remove_breakpoint(std::uint64_t) override {
+    return unsupported<bool>();
+  }
+  [[nodiscard]] Result<std::size_t> write_memory(std::uint64_t,
+                                                 std::span<const std::byte>) override {
+    return unsupported<std::size_t>();
+  }
+  [[nodiscard]] Result<bool> write_register(const std::string&, std::uint64_t) override {
+    return unsupported<bool>();
+  }
+  [[nodiscard]] Result<std::vector<debug::StackFrame>> call_stack() override {
+    return unsupported<std::vector<debug::StackFrame>>();
+  }
+  [[nodiscard]] Result<std::vector<debug::DebugThread>> threads() override {
+    return unsupported<std::vector<debug::DebugThread>>();
+  }
+  [[nodiscard]] Result<std::vector<debug::DebugModule>> modules() override {
+    return unsupported<std::vector<debug::DebugModule>>();
+  }
+  [[nodiscard]] Result<debug::StopInfo> poll_events() override {
+    return unsupported<debug::StopInfo>();
+  }
+
+ private:
+  template <typename T>
+  static Result<T> unsupported() {
+    return make_error<T>(Status::Unsupported, "emulation.snapshot_adapter_unsupported",
+                         "a snapshot-backed stop adapter only serves the stop's state, "
+                         "registers and memory reads");
+  }
+
+  debug::DebugSnapshot snapshot_;
+  debug::DebugController& controller_;
+};
+
 struct EmulateOutput {
   std::string error;
   std::string status;
@@ -225,7 +319,52 @@ struct EmulateOutput {
   std::string comment_text;
   std::optional<std::pair<std::uint64_t, std::size_t>> data_range;
   std::size_t max_steps = 0;
+  /// G27-T4b: the stop this run started from (see AsyncEmulateState).
+  bool from_stop = false;
+  std::uint64_t from_stop_static_pc = 0;
+  std::uint64_t from_stop_runtime_pc = 0;
+  std::vector<std::string> from_stop_refused_registers;
+  bool from_stop_runtime_space = false;
 };
+
+/// The single file-backed range an emulation's reported writes form, when
+/// they form one (the plan's "Define written data" rule, G27-T3): writes
+/// inside file-backed bytes only (stack and heap scratch do not count), and
+/// never from a truncated write list.
+std::optional<std::pair<std::uint64_t, std::size_t>> file_backed_write_range(
+    const Document& document, const IrEmulationOutcome& outcome) {
+  if (outcome.memory_writes_truncated) {
+    return std::nullopt;
+  }
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+  for (const IrMemoryWrite& write : outcome.memory_writes) {
+    if (write.bytes.empty()) {
+      continue;
+    }
+    const auto location = file_location_of(document.loaded.image, write.address);
+    if (!location || write.bytes.size() > location->remaining ||
+        write.bytes.size() > std::numeric_limits<std::uint64_t>::max() - write.address) {
+      continue;
+    }
+    ranges.emplace_back(write.address, write.address + write.bytes.size());
+  }
+  std::sort(ranges.begin(), ranges.end());
+  if (ranges.empty()) {
+    return std::nullopt;
+  }
+  const std::uint64_t begin = ranges.front().first;
+  std::uint64_t end = ranges.front().second;
+  for (std::size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first != end) {
+      return std::nullopt;
+    }
+    end = ranges[i].second;
+  }
+  if (end - begin > std::numeric_limits<std::size_t>::max()) {
+    return std::nullopt;
+  }
+  return std::pair<std::uint64_t, std::size_t>{begin, static_cast<std::size_t>(end - begin)};
+}
 
 /// Lift (with the shared summary cache, as the CLI does), verify -- a run
 /// over unverified IR is refused, never interpreted -- and emulate one
@@ -337,40 +476,131 @@ EmulateOutput run_emulation(const Document& document, const EmulateRequest& requ
     out.comment_text =
         "emulation: stopped code=" + outcome.code + " steps=" + std::to_string(outcome.steps);
   }
-  // "Define written data" (the plan's rule): offered only when the writes
-  // inside file-backed bytes form exactly one range (stack and heap writes are
-  // run scratch and do not count), and never from a truncated write list.
-  if (!outcome.memory_writes_truncated) {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    for (const IrMemoryWrite& write : outcome.memory_writes) {
-      if (write.bytes.empty()) {
-        continue;
-      }
-      const auto location = file_location_of(document.loaded.image, write.address);
-      if (!location || write.bytes.size() > location->remaining ||
-          write.bytes.size() > std::numeric_limits<std::uint64_t>::max() - write.address) {
-        continue;
-      }
-      ranges.emplace_back(write.address, write.address + write.bytes.size());
-    }
-    std::sort(ranges.begin(), ranges.end());
-    if (!ranges.empty()) {
-      const std::uint64_t begin = ranges.front().first;
-      std::uint64_t end = ranges.front().second;
-      bool one_range = true;
-      for (std::size_t i = 1; i < ranges.size(); ++i) {
-        if (ranges[i].first != end) {
-          one_range = false;
-          break;
-        }
-        end = ranges[i].second;
-      }
-      if (one_range && end - begin <= std::numeric_limits<std::size_t>::max()) {
-        out.data_range =
-            std::pair<std::uint64_t, std::size_t>{begin, static_cast<std::size_t>(end - begin)};
-      }
-    }
+  out.data_range = file_backed_write_range(document, outcome);
+  return out;
+}
+
+/// Emulate from a debugger stop (G27-T4b), on the scheduler thread: T4a's
+/// `emulate_from_stop` over the snapshot-backed adapter above, starting the
+/// function containing the stop's static PC at that PC. The typed register
+/// presets of the panel play no part (the stop's registers are the presets);
+/// the panel's step cap, heap size and writable-image choice apply as in
+/// `run_emulation`. Every refusal -- not stopped, no containing function, no
+/// statement boundary, `emulation.address_space` under a delta -- is the
+/// core's diagnostic verbatim, never a desktop paraphrase. The target is
+/// only read (through the controller), never written or resumed.
+EmulateOutput run_emulation_from_stop(const Document& document, const EmulateRequest& request,
+                                      const CancellationToken& token) {
+  EmulateOutput out;
+  out.from_stop = true;
+  std::uint64_t parsed = 0;
+  if (!parse_u64_text(request.max_steps_text, parsed) || parsed == 0 || parsed > 100'000'000ULL) {
+    out.error = "emulation.max_steps: type a step cap from 1 to 100000000";
+    out.status = "Refused";
+    return out;
   }
+  out.max_steps = static_cast<std::size_t>(parsed);
+  if (!parse_u64_text(request.heap_size_text, parsed) || parsed > 64ULL * 1024ULL * 1024ULL) {
+    out.error = "emulation.heap_size: type a heap size from 0 to 67108864 bytes";
+    out.status = "Refused";
+    return out;
+  }
+  const std::size_t heap_size = static_cast<std::size_t>(parsed);
+
+  if (!request.debug_controller) {
+    out.error =
+        "emulation.target_not_stopped: emulation from a debugger stop needs a "
+        "stopped target; the target is " +
+        std::string(debug::session_state_name(debug::SessionState::Disconnected));
+    out.status = "Refused";
+    return out;
+  }
+  // The snapshot this capture is built from, taken here on the worker: if
+  // the target was resumed between the click and this run, it is no longer
+  // stopped and T4a refuses by name below.
+  const debug::DebugSnapshot snap = request.debug_controller->snapshot();
+  out.from_stop_static_pc = snap.static_pc;
+  out.from_stop_runtime_pc = snap.stop.address;
+  SnapshotStopAdapter adapter(snap, *request.debug_controller);
+  if (snap.state != debug::SessionState::Stopped) {
+    // T4a's own refusal, obtained from T4a's own capture (which checks the
+    // state before anything else): `emulation.target_not_stopped`, verbatim.
+    const auto capture =
+        debug::capture_emulation_from_stop(adapter, document.loaded.image.architecture);
+    out.error = capture ? "emulation.target_not_stopped: emulation from a debugger stop "
+                          "needs a stopped target; the target is " +
+                              std::string(debug::session_state_name(snap.state))
+                        : capture.diagnostic().code + ": " + capture.diagnostic().message;
+    out.status = "Refused";
+    return out;
+  }
+  if (request.function.address == 0) {
+    char buffer[160];
+    std::snprintf(buffer, sizeof(buffer), "%s", components::format_address(snap.static_pc).c_str());
+    out.error = std::string("emulation.start_not_at_statement_boundary: the stopped PC ") + buffer +
+                " is in no function of this image";
+    out.status = "Refused";
+    return out;
+  }
+  if (token.is_cancelled()) {
+    out.status = "Cancelled";
+    return out;
+  }
+
+  auto summaries = std::make_shared<CallSummaryCache>();
+  LiftOptions lift_options;
+  lift_options.call_summaries = summaries;
+  lift_options.file_bytes = document.loaded.data;
+  auto lifted =
+      lift_function(document.loaded.image, document.analysis, request.function, lift_options);
+  if (!lifted) {
+    out.error = lifted.diagnostic().code + ": " + lifted.diagnostic().message;
+    out.status = "Unsupported";
+    return out;
+  }
+  if (const auto verified = verify_ir(lifted.value()); !verified) {
+    out.error =
+        "emulation.invalid_ir: the lifted IR does not verify: " + verified.diagnostic().message;
+    out.status = "Refused";
+    return out;
+  }
+  if (token.is_cancelled()) {
+    out.status = "Cancelled";
+    return out;
+  }
+
+  DesktopEmulateCallees callees(document.loaded.image, document.analysis, summaries,
+                                document.loaded.data);
+  debug::EmulateFromStopOptions options;
+  options.convention = emulate_convention(document.loaded.image);
+  options.max_steps = out.max_steps;
+  options.heap_size = heap_size;
+  options.writable_image = request.writable_image;
+  options.callees = callees.get();
+  auto ran = debug::emulate_from_stop(adapter, document.loaded.image, document.loaded.data,
+                                      lifted.value(), options);
+  if (!ran) {
+    out.error = ran.diagnostic().code + ": " + ran.diagnostic().message;
+    out.status = "Refused";
+    return out;
+  }
+  out.from_stop_static_pc = ran.value().capture.static_pc;
+  out.from_stop_runtime_pc = ran.value().capture.runtime_pc;
+  out.from_stop_refused_registers = ran.value().capture.refused_registers;
+  out.from_stop_runtime_space = ran.value().ran_in_runtime_space;
+  out.outcome = std::move(ran.value().outcome);
+  const IrEmulationOutcome& outcome = *out.outcome;
+  if (outcome.return_value.has_value()) {
+    out.status = "Returned";
+    out.comment_text = "emulation: from stop returned return=" +
+                       components::format_address(*outcome.return_value) +
+                       " steps=" + std::to_string(outcome.steps);
+  } else {
+    out.status = "Stopped";
+    out.comment_text = "emulation: from stop stopped code=" + outcome.code +
+                       " steps=" + std::to_string(outcome.steps);
+  }
+  out.data_range = file_backed_write_range(document, outcome);
   return out;
 }
 
@@ -565,12 +795,18 @@ void AsyncEmulateState::start(std::shared_ptr<const Document> doc, EmulateReques
     function_name = request.function.name;
     document_key = doc->loaded.image.sha256 + "|" + doc->loaded.image.path;
     writable_image = request.writable_image;
+    from_stop = request.from_stop;
+    from_stop_static_pc = 0;
+    from_stop_runtime_pc = 0;
+    from_stop_refused_registers.clear();
+    from_stop_runtime_space = false;
   }
   scheduler.cancel_all();  // a newer run supersedes one still queued or running
   scheduler.submit(
       JobPriority::Visible,
       [this, gen, doc, request](const CancellationToken& token) {
-        EmulateOutput out = run_emulation(*doc, request, token);
+        EmulateOutput out = request.from_stop ? run_emulation_from_stop(*doc, request, token)
+                                              : run_emulation(*doc, request, token);
         std::lock_guard<std::mutex> lock(mutex);
         if (generation != gen) {
           return;  // superseded: its result is not shown
@@ -581,6 +817,11 @@ void AsyncEmulateState::start(std::shared_ptr<const Document> doc, EmulateReques
         outcome = std::move(out.outcome);
         comment_text = std::move(out.comment_text);
         data_range = out.data_range;
+        from_stop = out.from_stop;
+        from_stop_static_pc = out.from_stop_static_pc;
+        from_stop_runtime_pc = out.from_stop_runtime_pc;
+        from_stop_refused_registers = std::move(out.from_stop_refused_registers);
+        from_stop_runtime_space = out.from_stop_runtime_space;
         if (out.max_steps != 0) {
           max_steps = out.max_steps;
         }
@@ -754,6 +995,11 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
     std::optional<std::pair<std::uint64_t, std::size_t>> data_range;
     std::size_t max_steps = 1'000'000;
     bool writable_image = false;
+    bool from_stop = false;
+    std::uint64_t from_stop_static_pc = 0;
+    std::uint64_t from_stop_runtime_pc = 0;
+    std::vector<std::string> from_stop_refused_registers;
+    bool from_stop_runtime_space = false;
   };
   Snapshot snap;
   {
@@ -767,6 +1013,11 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
     snap.data_range = emulate.data_range;
     snap.max_steps = emulate.max_steps;
     snap.writable_image = emulate.writable_image;
+    snap.from_stop = emulate.from_stop;
+    snap.from_stop_static_pc = emulate.from_stop_static_pc;
+    snap.from_stop_runtime_pc = emulate.from_stop_runtime_pc;
+    snap.from_stop_refused_registers = emulate.from_stop_refused_registers;
+    snap.from_stop_runtime_space = emulate.from_stop_runtime_space;
   }
 
   ImGui::Separator();
@@ -775,6 +1026,21 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
   }
   ImGui::TextDisabled(
       "Interpret this function's verified IR over a copy of the bytes (never native code).");
+  if (snap.from_stop) {
+    ImGui::TextDisabled("Last run: from a debugger stop at static %s (runtime %s).",
+                        components::format_address(snap.from_stop_static_pc).c_str(),
+                        components::format_address(snap.from_stop_runtime_pc).c_str());
+    if (snap.from_stop_runtime_space) {
+      ImGui::TextDisabled("Ran in the runtime address space (non-zero ASLR delta).");
+    }
+    if (!snap.from_stop_refused_registers.empty()) {
+      std::string refused;
+      for (const std::string& name : snap.from_stop_refused_registers) {
+        refused += (refused.empty() ? "" : ", ") + name;
+      }
+      ImGui::TextDisabled("Registers not preset from the stop: %s.", refused.c_str());
+    }
+  }
   ImGui::TextDisabled("Registers, one name=value per line; unlisted registers are zero.");
   // Not disabled while a run is in flight: Run again supersedes it (its stale
   // result is discarded; the run itself is not cancellable).

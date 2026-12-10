@@ -185,7 +185,7 @@ P0 is the most important, P3 the least.
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 to T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
-| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). An opt-in writable image copy (stores never touch the file bytes), a bounded free-less stub heap with deterministic bump addresses, and host import hooks (T2, partial: library API plus the CLI's `--writable-image`/`--heap-size`/return-only `--import-return`) extend it; an unhooked import still stops with `ir.eval_call`. The desktop Emulate panel runs the selected function off the render thread and keeps the result as a comment or a data definition (T3, partial: `ui.script_emulate` proves the comment round-trip; no positional arguments, mapped inputs or import returns in the panel, and no script-proven data definition). Emulation from a debugger stop in the library and CLI (T4a, partial: `debug/emulate_start.h` captures canonicalized registers, flag bits and a bounded stack copy from a stopped target -- read only, never written or resumed -- and starts at the stop's PC at a statement boundary; a non-zero ASLR delta with an absolute in-image operand is refused with `emulation.address_space`, register/stack code under a delta runs at runtime bases; `debug launch --emulate-at-stop` nests the outcome in the debug document). No desktop stop action (T4b) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 PARTIAL 2026-12-10: writable image copy-on-write, stub heap and import hooks in the library and CLI (`Emulation.WritableImageWritesStayInTheCopy`, `Emulation.ImportHookSuppliesResultAndMemory`, `Emulation.DeclinedHookStopsAsIrEvalCall`, `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`, `Emulation.HookStepsAreChargedToTheBudget`, `cli.emulate_writable_image_json`, `cli.emulate_readonly_image_stops`, `cli.emulate_import_return_json`); T3 PARTIAL 2026-12-10: desktop Emulate panel, off-thread verified runs, stored comment/data annotations (`ui.script_emulate`); T4a PARTIAL (library + CLI) 2026-12-10: emulation from a debugger stop, statement-boundary starts with preset flags, bounded captured stack, `emulation.address_space` refusal under a non-zero ASLR delta with absolute in-image operands (`Emulation.StartsAtAStatementBoundaryWithPresetFlags`, `Emulation.RefusesAmbiguousAndNonBoundaryStarts`, `Emulation.FlagBitsAgreeWithConditionHolds`, `Emulation.FromMockStop`, `Emulation.AddressSpaceRefusalAndRuntimeSpaceUnderDelta`, `cli.debug_launch_emulate_mock_json`, `cli.debug_native_emulate_at_stop_json`, `NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget`); T4b (desktop) TODO) |
+| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). An opt-in writable image copy (stores never touch the file bytes), a bounded free-less stub heap with deterministic bump addresses, and host import hooks (T2, partial: library API plus the CLI's `--writable-image`/`--heap-size`/return-only `--import-return`) extend it; an unhooked import still stops with `ir.eval_call`. The desktop Emulate panel runs the selected function off the render thread and keeps the result as a comment or a data definition (T3, partial: `ui.script_emulate` proves the comment round-trip; no positional arguments, mapped inputs or import returns in the panel, and no script-proven data definition). Emulation from a debugger stop in the library and CLI (T4a, partial: `debug/emulate_start.h` captures canonicalized registers, flag bits and a bounded stack copy from a stopped target -- read only, never written or resumed -- and starts at the stop's PC at a statement boundary; a non-zero ASLR delta with an absolute in-image operand is refused with `emulation.address_space`, register/stack code under a delta runs at runtime bases; `debug launch --emulate-at-stop` nests the outcome in the debug document). The desktop "Emulate from stop" action (T4b, partial: the Debugger panel's button, plus Navigate-menu and palette entries, enabled only while the target is stopped, runs T4a's capture on the emulation scheduler -- snapshot registers, stack through `DebugController::read_memory` -- and shows the outcome, refused registers and runtime-space flag with the core's diagnostics verbatim; a from-stop result stores through the T3 comment/data paths with `from stop` provenance; `ui.script_emulate_stop` proves the not-stopped refusal everywhere and, behind the native-debugger gate, a real breakpoint stop's capture with the target still stopped afterwards, but the comment store is not script-proven because at that ASLR stop the core outcome is the `emulation.address_space` refusal, and under a non-zero delta absolute-operand functions are still refused rather than rebased) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 PARTIAL 2026-12-10: writable image copy-on-write, stub heap and import hooks in the library and CLI (`Emulation.WritableImageWritesStayInTheCopy`, `Emulation.ImportHookSuppliesResultAndMemory`, `Emulation.DeclinedHookStopsAsIrEvalCall`, `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`, `Emulation.HookStepsAreChargedToTheBudget`, `cli.emulate_writable_image_json`, `cli.emulate_readonly_image_stops`, `cli.emulate_import_return_json`); T3 PARTIAL 2026-12-10: desktop Emulate panel, off-thread verified runs, stored comment/data annotations (`ui.script_emulate`); T4a PARTIAL (library + CLI) 2026-12-10: emulation from a debugger stop, statement-boundary starts with preset flags, bounded captured stack, `emulation.address_space` refusal under a non-zero ASLR delta with absolute in-image operands (`Emulation.StartsAtAStatementBoundaryWithPresetFlags`, `Emulation.RefusesAmbiguousAndNonBoundaryStarts`, `Emulation.FlagBitsAgreeWithConditionHolds`, `Emulation.FromMockStop`, `Emulation.AddressSpaceRefusalAndRuntimeSpaceUnderDelta`, `cli.debug_launch_emulate_mock_json`, `cli.debug_native_emulate_at_stop_json`, `NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget`); T4b PARTIAL 2026-12-10: desktop "Emulate from stop" gesture (Debugger panel button, Navigate menu and palette entries, stopped-only; T4a capture on the scheduler over a snapshot-backed adapter -- published registers, `DebugController::read_memory` round-trips on the controller thread -- so the render thread never touches the target and no capture semantics are new; every refusal verbatim from the core, `emulation.target_not_stopped` included; stored results reuse T3's comment/data paths with `from stop` provenance) (`ui.script_emulate_stop`); T4 stays PARTIAL until absolute operands under a non-zero delta are rebased at lift time) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
@@ -4839,7 +4839,7 @@ bytes (T1); the image copy is read-only.
   no positional arguments, mapped inputs or import returns (those stay
   CLI/library). T4 remains TODO.
 - **T4.** Start from a debugger stop (registers and memory of the live
-  target). **PARTIAL (T4a, library + CLI) 2026-12-10; T4b (desktop) TODO:**
+  target). **PARTIAL (T4a, library + CLI, and T4b, desktop) 2026-12-10:**
   split as planned, T4a first. The evaluator gains M3: a start at a
   statement boundary (`IrEmulationOptions::start_source_address` /
   `start_block`, refused as `emulation.start_not_at_statement_boundary` or
@@ -4899,10 +4899,51 @@ bytes (T1); the image copy is read-only.
   `cli.debug_native_emulate_at_stop_json` and
   `NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget` (a real
   breakpoint stop behind the existing native host gating; under ASLR the
-  named refusal, target untouched, exit 42). Partial because the desktop
-  "Emulate from stop" action is T4b, and because under a non-zero delta
-  absolute-operand functions are refused rather than rebased at lift time
-  (the lifter change M6 reserves, not an emulation guess).
+  named refusal, target untouched, exit 42).
+  **T4b (desktop) landed 2026-12-10:** an "Emulate from stop" action in the
+  Debugger panel (`src/ui/debugger_view.cpp`), with Navigate-menu and
+  command-palette entries (`src/ui/workspace.cpp`), enabled only while
+  `DebugSnapshot::state` is `Stopped` -- the button is disabled otherwise,
+  and the menu/palette entries carry the same enabling rule. The gesture
+  forwards to `Workspace::run_emulate_from_stop`, which resolves the
+  function containing the stop's static PC (the CLI's containment rule; no
+  function -- the worker refuses with
+  `emulation.start_not_at_statement_boundary` naming the PC, never a
+  substituted function) and starts a T3-scheduler run whose capture is
+  T4a's `emulate_from_stop` verbatim, over a snapshot-backed `DebugAdapter`
+  (`src/ui/decompiler_view.cpp`): registers, translator and state come from
+  the controller's already-published snapshot, and stack reads are
+  `DebugController::read_memory` round-trips executed by the controller's
+  own worker thread (address- and revision-matched, so a read is never
+  another request's bytes) -- the render thread neither captures nor
+  emulates, the target is only read while stopped, and no capture semantics
+  are new on the desktop. The panel's step cap, heap size and writable-image
+  choice apply; its typed register presets do not (the stop's registers are
+  the presets). The Debugger panel shows the outcome (return value or stop
+  code/location), both stop addresses, the registers T4a refused by name
+  and the runtime-space flag, with every refusal -- not stopped
+  (`emulation.target_not_stopped`, obtained from T4a's own capture), no
+  boundary, `emulation.address_space` -- printed as the core's
+  `code: message`, never paraphrased; the Decompiler's Emulate panel shows
+  the same provenance over the full outcome, registers and writes, and
+  "Store as comment"/"Define written data" store a from-stop run through
+  T3's paths with `emulation: from stop ...` provenance (the controller is
+  now shared state, so a run outlives a controller replacement; a run in
+  flight still supersedes-and-discards like T3's). Evidence:
+  `ui.script_emulate_stop` (registered beside `emulate` in
+  `tests/CMakeLists.txt`): with no target stopped, `emulate_from_stop` is
+  refused `emulation.target_not_stopped` on every host; behind
+  `require_native_debugger`, a real breakpoint stop at
+  `donkey_debuggee_tick` is emulated from -- the captured static PC is the
+  breakpoint's function and the target is still stopped there afterwards
+  (read-only capture, verified on Windows x64, where the ASLR delta makes
+  the core outcome at that stop the `emulation.address_space` refusal the
+  script accepts alongside a completed outcome). Partial because that
+  comment store is not script-proven (at the scripted ASLR stop there is no
+  outcome to store; the store paths are T3's, script-proven there), and
+  because under a non-zero delta absolute-operand functions are refused
+  rather than rebased at lift time (the lifter change M6 reserves, not an
+  emulation guess).
 
 **Pitfalls.** Emulation never runs native code. Opening a file still never
 executes it.

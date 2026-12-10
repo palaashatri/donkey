@@ -98,6 +98,10 @@ void Workspace::draw(bool& quit) {
     state_.emulate_store_data_requested = false;
     store_emulate_data();
   }
+  if (state_.emulate_from_stop_requested) {
+    state_.emulate_from_stop_requested = false;
+    run_emulate_from_stop();
+  }
   // A boundary edit made while the worker was busy runs once it is free.
   if (!session_.busy() && session_.reanalysis_pending()) {
     session_.reanalyze();
@@ -583,6 +587,15 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                    focus_window_ = kDecompilerWindow;
                                    run_emulate_selected();
                                  }});
+  // G27-T4b: like the Debugger panel's button, only runnable while the
+  // target is stopped (a disabled palette entry cannot be chosen).
+  const bool stopped = state_.debug_controller != nullptr &&
+                       state_.debug_controller->snapshot().state == debug::SessionState::Stopped;
+  entries.push_back(PaletteEntry{"Emulate from stop", "", document && stopped, [this] {
+                                   show_debugger_ = true;
+                                   focus_window_ = kDebuggerWindow;
+                                   run_emulate_from_stop();
+                                 }});
   const bool bookmarked =
       state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
   entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B",
@@ -816,6 +829,15 @@ void Workspace::draw_menu_bar(bool& quit) {
         focus_window_ = kDecompilerWindow;
         run_emulate_selected();
       }
+      // G27-T4b: the same stopped-only rule as the Debugger panel's button.
+      const bool stopped =
+          menu_document != nullptr && state_.debug_controller != nullptr &&
+          state_.debug_controller->snapshot().state == debug::SessionState::Stopped;
+      if (ImGui::MenuItem("Emulate from stop", nullptr, false, stopped)) {
+        show_debugger_ = true;
+        focus_window_ = kDebuggerWindow;
+        run_emulate_from_stop();
+      }
     }
     ImGui::EndMenu();
   }
@@ -892,7 +914,7 @@ void Workspace::draw_menu_bar(bool& quit) {
 
 bool Workspace::debug_supported_for_testing() {
   if (state_.debug_controller == nullptr) {
-    state_.debug_controller = std::make_unique<debug::DebugController>(false);
+    state_.debug_controller = std::make_shared<debug::DebugController>(false);
   }
   return state_.debug_controller->snapshot().capabilities.can_launch;
 }
@@ -1135,6 +1157,78 @@ void Workspace::run_emulate_selected() {
   request.heap_size_text = state_.emulate_stub_heap ? state_.emulate_heap_size : "0";
   request.writable_image = state_.emulate_writable_image;
   state_.emulate->start(document, std::move(request));
+}
+
+void Workspace::run_emulate_from_stop() {
+  const auto document = session_.document();
+  if (!document) {
+    return;
+  }
+  if (!state_.emulate) {
+    state_.emulate = std::make_shared<AsyncEmulateState>();
+  }
+  if (!state_.debug_controller) {
+    state_.debug_controller = std::make_shared<debug::DebugController>(state_.debug_simulation);
+  }
+  // The function containing the stop's static PC -- the CLI's containment
+  // rule (`--emulate-at-stop`): the greatest function start at or below the
+  // PC whose extent, when known, reaches it. None means the worker refuses
+  // with `emulation.start_not_at_statement_boundary`; the gesture never
+  // substitutes another function (a statement-boundary PC inside it is
+  // T4a's to refuse or run, verbatim).
+  const debug::DebugSnapshot snap = state_.debug_controller->snapshot();
+  Function target;
+  if (snap.state == debug::SessionState::Stopped && snap.static_pc != 0) {
+    const Function* containing = nullptr;
+    for (const Function& candidate : document->analysis.functions) {
+      if (candidate.address <= snap.static_pc && candidate.address != 0 &&
+          (containing == nullptr || candidate.address >= containing->address) &&
+          !(candidate.has_extent && snap.static_pc >= candidate.end_address)) {
+        containing = &candidate;
+      }
+    }
+    if (containing != nullptr) {
+      target = *containing;
+      if (const auto annotations = session_.annotations()) {
+        if (const std::string* rename = annotations->rename_at(target.address)) {
+          target.name = *rename;
+        }
+      }
+    }
+  }
+  EmulateRequest request;
+  request.function = std::move(target);
+  request.max_steps_text = state_.emulate_max_steps;
+  request.heap_size_text = state_.emulate_stub_heap ? state_.emulate_heap_size : "0";
+  request.writable_image = state_.emulate_writable_image;
+  request.from_stop = true;
+  request.debug_controller = state_.debug_controller;
+  state_.emulate->start(document, std::move(request));
+}
+
+std::uint64_t Workspace::emulate_from_stop_static_pc() {
+  if (!state_.emulate) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  return state_.emulate->from_stop ? state_.emulate->from_stop_static_pc : 0;
+}
+
+bool Workspace::emulate_from_stop_ran() {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  if (!state_.emulate->from_stop || state_.emulate->running) {
+    return false;
+  }
+  if (state_.emulate->outcome.has_value()) {
+    return true;
+  }
+  // At a stop under a non-zero ASLR delta, T4a refuses a function with an
+  // absolute in-image operand by name instead of running it; that refusal
+  // is the core outcome at such a stop, not a desktop failure.
+  return state_.emulate->error.rfind("emulation.address_space:", 0) == 0;
 }
 
 void Workspace::wait_emulate() {

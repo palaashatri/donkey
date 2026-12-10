@@ -1047,6 +1047,42 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "emulate_from_stop") {
+    // emulate_from_stop: run the Debugger panel gesture (G27-T4b) off the
+    // render thread. While no target is stopped the run is refused with
+    // emulation.target_not_stopped, which assert_emulate_error checks.
+    workspace.run_emulate_from_stop();
+    return true;
+  }
+  if (c.name == "assert_emulate_from_stop_ran") {
+    // The from-stop run reached a core outcome (an outcome, or T4a's
+    // emulation.address_space refusal at an ASLR stop).
+    if (!workspace.emulate_from_stop_ran()) {
+      fail(c, "the emulate-from-stop run reached no outcome (status " + workspace.emulate_status() +
+                  "; error " + workspace.emulate_error() + ")");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_from_stop_pc") {
+    // assert_emulate_from_stop_pc ADDRESS|NAME: the stop the run captured
+    // from is that static address.
+    const std::uint64_t want = workspace.resolve_location(arg(0));
+    const std::uint64_t got = workspace.emulate_from_stop_static_pc();
+    if (want == 0 || got != want) {
+      char buffer[32];
+      std::snprintf(buffer, sizeof(buffer), "%llx", static_cast<unsigned long long>(got));
+      fail(c, std::string("the emulate-from-stop static PC is 0x") + buffer + ", wanted " + arg(0));
+    }
+    return true;
+  }
+  if (c.name == "assert_debug_stopped") {
+    // The target is (still) stopped: an emulation from its stop reads it
+    // without resuming or writing it (G27-T4b).
+    if (!workspace.debug_stopped_for_testing()) {
+      fail(c, "the debug target is not stopped");
+    }
+    return true;
+  }
   if (c.name == "assert_command_palette") {
     // assert_command_palette 0|1: the command palette is closed (0) or open (1) (G17-T1).
     const bool want = number(0, 1) != 0.0;

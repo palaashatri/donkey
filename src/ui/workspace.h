@@ -186,6 +186,14 @@ struct EmulateRequest {
   std::string heap_size_text = "1048576";
   bool writable_image = false;
   std::size_t stack_size = 64 * 1024;
+  /// G27-T4b: start from a debugger stop instead of `function`'s entry. The
+  /// typed register presets are then ignored (the stop's registers are the
+  /// presets, as T4a captures them); `function` is the function containing
+  /// the stop's static PC (address 0 when none does, which the worker
+  /// refuses), and `debug_controller` is the session's controller, shared so
+  /// it outlives the run even if the Debugger view replaces it.
+  bool from_stop = false;
+  std::shared_ptr<debug::DebugController> debug_controller;
 };
 
 /// The desktop emulation runs (G27-T3). Lifting, verifying and interpreting run
@@ -224,6 +232,15 @@ struct AsyncEmulateState {
   std::optional<std::pair<std::uint64_t, std::size_t>> data_range;  // guarded by mutex
   std::size_t max_steps = 1'000'000;                                // guarded by mutex
   bool writable_image = false;                                      // guarded by mutex
+  /// G27-T4b: the last run started from a debugger stop, with the capture's
+  /// addresses and diagnostics as the core reported them (the refused
+  /// registers and the runtime-space flag come from T4a's capture on a run
+  /// that got that far; a refusal before the run leaves them empty).
+  bool from_stop = false;                                // guarded by mutex
+  std::uint64_t from_stop_static_pc = 0;                 // guarded by mutex
+  std::uint64_t from_stop_runtime_pc = 0;                // guarded by mutex
+  std::vector<std::string> from_stop_refused_registers;  // guarded by mutex
+  bool from_stop_runtime_space = false;                  // guarded by mutex
 
   /// Declared last, so it is destroyed first: its workers stop before the members above go.
   JobScheduler scheduler{1};
@@ -346,6 +363,9 @@ struct UiState {
   bool emulate_stub_heap = true;
   bool emulate_store_comment_requested = false;
   bool emulate_store_data_requested = false;
+  /// The Debugger panel's "Emulate from stop" button (G27-T4b); Workspace
+  /// forwards it to run_emulate_from_stop, as it forwards the store requests.
+  bool emulate_from_stop_requested = false;
 
   // --- navigation history ---------------------------------------------------
   NavigationHistory nav_history;
@@ -441,7 +461,10 @@ struct UiState {
   // --- Debugger state -------------------------------------------------------
   // The controller runs the adapter on its own thread; the render thread only
   // enqueues commands and draws the latest published snapshot.
-  std::unique_ptr<debug::DebugController> debug_controller;
+  /// Shared so an emulate-from-stop run on the scheduler keeps the
+  /// controller (and its worker thread) alive until its capture reads are
+  /// done, even if the Debugger view replaces it meanwhile (G27-T4b).
+  std::shared_ptr<debug::DebugController> debug_controller;
   bool debug_simulation = false;      ///< controller uses the mock, by explicit choice
   bool debug_confirm_launch = false;  ///< launch modal requested
   char debug_arguments[512] = {};
@@ -544,6 +567,21 @@ class Workspace {
   /// arguments, unlisted registers zero (G27-T3). No document or no function
   /// makes it a no-op.
   void run_emulate_selected();
+  /// Emulate from the debugger stop (G27-T4b): start the function containing
+  /// the stop's static PC at that PC, with the stop's registers, flags and
+  /// captured stack, on the scheduler (never the render thread). The button,
+  /// menu and palette action are enabled only while the target is stopped;
+  /// a run started otherwise (the UI script's `emulate_from_stop`) is refused
+  /// by the core with `emulation.target_not_stopped`, shown verbatim. The
+  /// panel's step cap, heap size and writable-image choice apply, as in
+  /// run_emulate_selected; the typed register presets do not (the stop's do).
+  void run_emulate_from_stop();
+  /// The static PC of the last emulate-from-stop run's stop (0 if none).
+  [[nodiscard]] std::uint64_t emulate_from_stop_static_pc();
+  /// True when the last emulate-from-stop run reached a core outcome: either
+  /// an emulation outcome, or T4a's `emulation.address_space` refusal at a
+  /// stop under a non-zero ASLR delta (a host property, not a desktop one).
+  [[nodiscard]] bool emulate_from_stop_ran();
   /// Blocks until the emulation that is running has finished (UI scripts only).
   void wait_emulate();
   /// Set the panel's inputs (UI scripts only), as if typed.
