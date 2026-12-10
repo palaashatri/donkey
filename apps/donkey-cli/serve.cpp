@@ -15,10 +15,14 @@
 
 #include "serve.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -80,6 +84,276 @@ void write_line(const std::string& text) {
   std::fwrite(text.data(), 1, text.size(), stdout);
   std::fputc('\n', stdout);
   std::fflush(stdout);
+}
+
+// One batch failure, as the per-file `error` object in the directory form's
+// output: a stable `code` (an RPC `donkey_code`, or a `batch.*` code for a
+// file the batch itself skipped) and a human message.
+struct BatchError {
+  std::string code;
+  std::string message;
+};
+
+BatchError batch_error(const rpc::RpcError& error) {
+  return BatchError{error.donkey_code, error.message};
+}
+
+std::string batch_error_json(const BatchError& error) {
+  return "{\"code\": " + json_quote_utf8(error.code) +
+         ", \"message\": " + json_quote_utf8(error.message) + "}";
+}
+
+// Reads one batch script file: a JSON array of requests, capped at the RPC
+// message limit per script file, as single-file batch has always done. On
+// failure `error` holds the diagnostic after the "donkey-cli batch: " prefix.
+bool read_batch_script(const std::string& path, JsonValue& script, std::string& error) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    error = "cannot open " + path;
+    return false;
+  }
+  std::string text;
+  char buffer[65536];
+  std::size_t count = 0;
+  while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    if (text.size() + count > rpc::kMaxMessageBytes) {
+      std::fclose(file);
+      error = path + " is larger than the 16 MiB limit";
+      return false;
+    }
+    text.append(buffer, count);
+  }
+  std::fclose(file);
+
+  JsonLimits limits;
+  limits.max_bytes = rpc::kMaxMessageBytes;
+  auto parsed = parse_json(text, limits);
+  if (!parsed) {
+    error = path + ": " + parsed.diagnostic().code + ": " + parsed.diagnostic().message;
+    return false;
+  }
+  if (!parsed.value().is_array()) {
+    error = path + " must hold a JSON array of requests";
+    return false;
+  }
+  script = std::move(parsed.value());
+  return true;
+}
+
+// Runs one script's requests in order through the shared dispatch, collecting
+// the responses (notifications have none) and the first error response, if
+// any. A request that errors does not stop the requests after it.
+void run_batch_requests(const JsonValue& script, rpc::Backend& backend,
+                        std::vector<std::string>& responses,
+                        std::optional<BatchError>& first_error) {
+  for (const JsonValue& request : script.items) {
+    auto response = rpc::handle_request(request, backend);
+    if (!response.has_value()) {
+      continue;
+    }
+    if (!first_error.has_value()) {
+      JsonLimits limits;
+      limits.max_bytes = rpc::kMaxMessageBytes;
+      if (auto parsed = parse_json(*response, limits); parsed) {
+        if (const JsonValue* error = parsed.value().find("error");
+            error != nullptr && error->is_object()) {
+          BatchError batch{"rpc.error", ""};
+          if (const JsonValue* data = error->find("data"); data != nullptr && data->is_object()) {
+            if (const JsonValue* code = data->find("donkey_code");
+                code != nullptr && code->is_string() && !code->text.empty()) {
+              batch.code = code->text;
+            }
+          }
+          if (const JsonValue* message = error->find("message");
+              message != nullptr && message->is_string()) {
+            batch.message = message->text;
+          }
+          first_error = std::move(batch);
+        }
+      }
+    }
+    responses.push_back(std::move(*response));
+  }
+}
+
+// Directory batch bounds: at most this many candidate files per run, and no
+// file larger than the loader's default limit (`LoadOptions.max_file_bytes`,
+// 2 GiB) is opened. Both are reported, never silently worked around.
+constexpr std::size_t kMaxBatchFiles = 10000;
+constexpr std::uint64_t kMaxBatchFileBytes = 1ULL << 31;
+
+struct BatchFile {
+  std::filesystem::path path;
+  bool regular = false;
+  bool size_known = false;
+  std::uint64_t size = 0;
+  std::string stat_error;
+};
+
+std::string normalized_batch_path(const std::filesystem::path& path) {
+  std::error_code ec;
+  auto absolute = std::filesystem::absolute(path, ec);
+  if (ec) {
+    absolute = path;
+  }
+  auto normalized = std::filesystem::weakly_canonical(absolute, ec);
+  if (ec) {
+    normalized = absolute.lexically_normal();
+  }
+  return normalized.generic_string();
+}
+
+// Collects the batch's candidate files under `directory`, recursively and in
+// sorted path order (deterministic output). Directory symlinks are not
+// followed; other non-regular entries are collected so the caller can record
+// a per-file diagnostic for them. `excluded` holds normalized paths (the
+// before/after scripts) that must never be analysed as inputs.
+bool gather_batch_files(const std::filesystem::path& directory,
+                        const std::vector<std::string>& excluded, std::vector<BatchFile>& files,
+                        std::string& error) {
+  std::error_code ec;
+  std::filesystem::recursive_directory_iterator it(
+      directory, std::filesystem::directory_options::skip_permission_denied, ec);
+  if (ec) {
+    error = "cannot read directory " + directory.generic_string() + ": " + ec.message();
+    return false;
+  }
+  const std::filesystem::recursive_directory_iterator end;
+  while (it != end) {
+    const std::filesystem::directory_entry entry = *it;
+    std::error_code link_ec;
+    const auto link_status = entry.symlink_status(link_ec);
+    std::error_code dir_ec;
+    const bool follows_to_directory =
+        link_status.type() == std::filesystem::file_type::symlink && entry.is_directory(dir_ec);
+    const bool is_directory =
+        link_status.type() == std::filesystem::file_type::directory || follows_to_directory;
+    if (!is_directory) {
+      const std::string key = normalized_batch_path(entry.path());
+      const bool is_excluded = std::find(excluded.begin(), excluded.end(), key) != excluded.end();
+      if (!is_excluded) {
+        if (files.size() >= kMaxBatchFiles) {
+          error = directory.generic_string() + " holds more than " +
+                  std::to_string(kMaxBatchFiles) + " files";
+          return false;
+        }
+        BatchFile file;
+        file.path = entry.path();
+        if (link_ec) {
+          file.stat_error = link_ec.message();
+        }
+        std::error_code type_ec;
+        file.regular = entry.is_regular_file(type_ec);
+        if (type_ec && file.stat_error.empty()) {
+          file.stat_error = type_ec.message();
+        }
+        if (file.regular) {
+          std::error_code size_ec;
+          file.size = entry.file_size(size_ec);
+          if (!size_ec) {
+            file.size_known = true;
+          } else if (file.stat_error.empty()) {
+            file.stat_error = size_ec.message();
+          }
+        }
+        files.push_back(std::move(file));
+      }
+    }
+    it.increment(ec);
+    if (ec) {
+      error = "cannot read directory " + directory.generic_string() + ": " + ec.message();
+      return false;
+    }
+  }
+  std::sort(files.begin(), files.end(), [](const BatchFile& left, const BatchFile& right) {
+    return left.path.generic_string() < right.path.generic_string();
+  });
+  return true;
+}
+
+std::string batch_file_json(const std::filesystem::path& path, const std::string& sha256,
+                            const std::vector<std::string>& before,
+                            const std::vector<std::string>& after,
+                            const std::optional<BatchError>& error) {
+  auto join_responses = [](const std::vector<std::string>& responses) {
+    std::string joined;
+    bool first = true;
+    for (const std::string& response : responses) {
+      joined += first ? "" : ", ";
+      joined += response;
+      first = false;
+    }
+    return joined;
+  };
+  return "{\"path\": " + json_quote_utf8(path.generic_string()) +
+         ", \"sha256\": " + json_quote_utf8(sha256) + ", \"before\": [" + join_responses(before) +
+         "], \"after\": [" + join_responses(after) +
+         "], \"error\": " + (error.has_value() ? batch_error_json(*error) : std::string("null")) +
+         "}";
+}
+
+// One directory-batch file: a fresh session, `open` the file, run the before
+// script, force the analysis, then run the after script. The first failure
+// (a skipped file, a failed open, a script error response, a failed analysis)
+// is the file's `error`; the file is then done and the batch moves on.
+std::string run_batch_file(const BatchFile& file, const JsonValue& before_script,
+                           const JsonValue& after_script, const std::string& project_path,
+                           bool allow_write, bool& file_error) {
+  std::string sha256;
+  std::vector<std::string> before;
+  std::vector<std::string> after;
+  std::optional<BatchError> error;
+  auto record = [&error](BatchError failure) {
+    if (!error.has_value()) {
+      error = std::move(failure);
+    }
+  };
+
+  if (!file.regular) {
+    std::string message = "not a regular file; skipped: " + file.path.generic_string();
+    if (!file.stat_error.empty()) {
+      message += ": " + file.stat_error;
+    }
+    record(BatchError{"batch.not_regular_file", std::move(message)});
+  } else if (!file.size_known) {
+    record(BatchError{
+        "batch.stat_failed",
+        "cannot stat file; skipped: " + file.path.generic_string() + ": " + file.stat_error});
+  } else if (file.size > kMaxBatchFileBytes) {
+    record(BatchError{"batch.file_too_large", file.path.generic_string() + " is " +
+                                                  std::to_string(file.size) + " bytes, over the " +
+                                                  std::to_string(kMaxBatchFileBytes) +
+                                                  " byte loader limit; skipped"});
+  } else {
+    std::string project_error;
+    auto backend = make_cli_backend(project_path, allow_write, project_error);
+    if (!backend) {
+      record(BatchError{"batch.project_failed", std::move(project_error)});
+    } else if (auto open_error = backend->open(file.path.string(), CancellationToken{})) {
+      record(batch_error(*open_error));
+    } else {
+      if (const rpc::Snapshot snapshot = backend->snapshot(); snapshot.loaded != nullptr) {
+        sha256 = snapshot.loaded->image.sha256;
+      }
+      std::optional<BatchError> script_error;
+      run_batch_requests(before_script, *backend, before, script_error);
+      if (script_error.has_value()) {
+        record(*script_error);
+      }
+      if (auto analysis_error = backend->ensure_analysis(CancellationToken{})) {
+        record(batch_error(*analysis_error));
+      } else {
+        std::optional<BatchError> after_error;
+        run_batch_requests(after_script, *backend, after, after_error);
+        if (after_error.has_value()) {
+          record(*after_error);
+        }
+      }
+    }
+  }
+
+  file_error = error.has_value();
+  return batch_file_json(file.path, sha256, before, after, error);
 }
 
 }  // namespace
@@ -423,55 +697,148 @@ int command_serve(const std::vector<std::string_view>& arguments) {
 }
 
 int command_batch(const std::vector<std::string_view>& arguments) {
-  if (arguments.size() != 1) {
+  if (arguments.empty()) {
     std::fprintf(stderr,
-                 "donkey-cli batch: expected one script file: donkey-cli batch <script.json>\n");
+                 "donkey-cli batch: expected a script file or a directory: donkey-cli batch "
+                 "<script.json> [--project <db>] [--allow-write], or donkey-cli batch "
+                 "<directory> --before <requests.json> --after <requests.json> "
+                 "[--project <db>] [--allow-write]\n");
     return 2;
   }
-  const std::string path(arguments[0]);
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    std::fprintf(stderr, "donkey-cli batch: cannot open %s\n", path.c_str());
-    return kExitFailure;
+  const std::string target(arguments[0]);
+  std::string before_path;
+  std::string after_path;
+  std::string project_path;
+  bool has_before = false;
+  bool has_after = false;
+  bool allow_write = false;
+  for (std::size_t i = 1; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    auto take_value = [&arguments, &i](const char* flag, std::string& value) {
+      if (i + 1 >= arguments.size()) {
+        std::fprintf(stderr, "donkey-cli batch: %s needs a path\n", flag);
+        return false;
+      }
+      value = std::string(arguments[++i]);
+      return true;
+    };
+    if (argument == "--before") {
+      if (!take_value("--before", before_path)) {
+        return 2;
+      }
+      has_before = true;
+    } else if (argument == "--after") {
+      if (!take_value("--after", after_path)) {
+        return 2;
+      }
+      has_after = true;
+    } else if (argument == "--project") {
+      if (!take_value("--project", project_path)) {
+        return 2;
+      }
+    } else if (argument == "--allow-write") {
+      allow_write = true;
+    } else {
+      std::fprintf(stderr,
+                   "donkey-cli batch: unknown argument %s; the options are --before "
+                   "<requests.json>, --after <requests.json>, --project <database> and "
+                   "--allow-write\n",
+                   std::string(argument).c_str());
+      return 2;
+    }
   }
-  std::string text;
-  char buffer[65536];
-  std::size_t count = 0;
-  while ((count = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
-    if (text.size() + count > rpc::kMaxMessageBytes) {
-      std::fclose(file);
-      std::fprintf(stderr, "donkey-cli batch: %s is larger than the 16 MiB limit\n", path.c_str());
+  if (allow_write && project_path.empty()) {
+    std::fprintf(stderr, "donkey-cli batch: --allow-write needs --project <database>\n");
+    return 2;
+  }
+
+  if (has_before || has_after) {
+    // Directory form (G31-T4): both scripts are required. Per file, in sorted
+    // path order: a fresh session opens the file, runs the before script,
+    // forces the analysis, then runs the after script. One JSON array of
+    // per-file objects goes to stdout; a file that fails is recorded and the
+    // run continues. Exit 0 only if every file ran clean, 1 if any errored.
+    if (!has_before || !has_after) {
+      std::fprintf(stderr,
+                   "donkey-cli batch: a directory batch needs both --before <requests.json> "
+                   "and --after <requests.json>\n");
+      return 2;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(target, ec)) {
+      std::fprintf(stderr, "donkey-cli batch: %s is not a directory\n", target.c_str());
       return kExitFailure;
     }
-    text.append(buffer, count);
-  }
-  std::fclose(file);
+    JsonValue before_script;
+    JsonValue after_script;
+    std::string script_error;
+    if (!read_batch_script(before_path, before_script, script_error) ||
+        !read_batch_script(after_path, after_script, script_error)) {
+      std::fprintf(stderr, "donkey-cli batch: %s\n", script_error.c_str());
+      return kExitFailure;
+    }
+    if (!project_path.empty()) {
+      std::string project_error;
+      auto probe = make_cli_backend(project_path, allow_write, project_error);
+      if (!probe) {
+        std::fprintf(stderr, "donkey-cli batch: cannot open project %s: %s\n", project_path.c_str(),
+                     project_error.c_str());
+        return kExitFailure;
+      }
+    }
+    const std::vector<std::string> excluded{normalized_batch_path(before_path),
+                                            normalized_batch_path(after_path)};
+    std::vector<BatchFile> files;
+    std::string gather_error;
+    if (!gather_batch_files(target, excluded, files, gather_error)) {
+      std::fprintf(stderr, "donkey-cli batch: %s\n", gather_error.c_str());
+      return kExitFailure;
+    }
 
-  JsonLimits limits;
-  limits.max_bytes = rpc::kMaxMessageBytes;
-  auto parsed = parse_json(text, limits);
-  if (!parsed) {
-    std::fprintf(stderr, "donkey-cli batch: %s: %s: %s\n", path.c_str(),
-                 parsed.diagnostic().code.c_str(), parsed.diagnostic().message.c_str());
+    std::fwrite("[", 1, 1, stdout);
+    bool first = true;
+    bool any_error = false;
+    for (const BatchFile& file : files) {
+      bool file_error = false;
+      const std::string entry =
+          run_batch_file(file, before_script, after_script, project_path, allow_write, file_error);
+      const char* separator = first ? "\n  " : ",\n  ";
+      std::fwrite(separator, 1, std::strlen(separator), stdout);
+      std::fwrite(entry.data(), 1, entry.size(), stdout);
+      first = false;
+      any_error = any_error || file_error;
+    }
+    const char* closing = first ? "]\n" : "\n]\n";
+    std::fwrite(closing, 1, std::strlen(closing), stdout);
+    std::fflush(stdout);
+    return any_error ? kExitFailure : kExitOk;
+  }
+
+  // Single-file form, as before: one session for the whole script, so an
+  // `open` early in it serves the requests after it. The responses are printed
+  // as one JSON array, in request order; notifications have none. Exit is 0
+  // when the script was read and run, even if some requests failed.
+  JsonValue script;
+  std::string script_error;
+  if (!read_batch_script(target, script, script_error)) {
+    std::fprintf(stderr, "donkey-cli batch: %s\n", script_error.c_str());
     return kExitFailure;
   }
-  if (!parsed.value().is_array()) {
-    std::fprintf(stderr, "donkey-cli batch: %s must hold a JSON array of requests\n", path.c_str());
+  std::string project_error;
+  auto session = make_cli_backend(project_path, allow_write, project_error);
+  if (!session) {
+    std::fprintf(stderr, "donkey-cli batch: cannot open project %s: %s\n", project_path.c_str(),
+                 project_error.c_str());
     return kExitFailure;
   }
-
-  // One session for the whole script, so an `open` early in it serves the requests after it. The
-  // responses are printed as one JSON array, in request order; notifications have none.
-  CliBackend session("", false);
+  std::vector<std::string> responses;
+  std::optional<BatchError> ignored_error;
+  run_batch_requests(script, *session, responses, ignored_error);
   std::string out = "[";
   bool first = true;
-  for (const JsonValue& request : parsed.value().items) {
-    auto response = rpc::handle_request(request, session);
-    if (!response.has_value()) {
-      continue;
-    }
+  for (const std::string& response : responses) {
     out += first ? "\n  " : ",\n  ";
-    out += *response;
+    out += response;
     first = false;
   }
   out += first ? "]\n" : "\n]\n";
