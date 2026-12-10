@@ -1,7 +1,8 @@
 System.Object[]
 System.Object[]
+System.Object[]
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables and literal pools in executable code are data (their bytes are not decoded and no function starts inside them; pools from x86-64 rip-relative and AArch64 literal/adr/adrp-relative reads of reached code, `Cfg.*Literal*`, `Cfg.X86RipRelativeConstantIsDataNotCode`); T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
-| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan) and build information is not parsed (sections recorded in the fixture PROVENANCE); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` added. T2 PARTIAL 2026-12-09: Rust legacy and v0 demangling, 218 of 218 `rustfilt` pairs match (109 legacy, 109 v0), no recorded residual; T4 PARTIAL 2026-12-10: Swift `$s`/`$S` demangling (implemented subset), 50 of 50 docs-derived pairs match (18 transcribed from swiftlang/swift `manglings.txt`, 32 constructed from the ABI Mangling document; no local `swift demangle` verification — no Swift toolchain on the generating host), no recorded residual; T3 PARTIAL 2026-12-10: Objective-C class-list, method-list and selref reading on synthetic hand-built fixtures (no `llvm-objdump` on the generating host), chained-fixup and MH_OBJECT images refused whole, categories not done; selector-to-`objc_msgSend` association DONE as a follow-up for provable constant loads (direct calls to a named stub only; `objc_msgSendSuper`, indirect sends and receiver-to-method association not done)) |
+| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan) and build information is not parsed (sections recorded in the fixture PROVENANCE); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` added. T2 PARTIAL 2026-12-09: Rust legacy and v0 demangling, 218 of 218 `rustfilt` pairs match (109 legacy, 109 v0), no recorded residual; T4 PARTIAL 2026-12-10: Swift `$s`/`$S` demangling (implemented subset), 50 of 50 docs-derived pairs match (18 transcribed from swiftlang/swift `manglings.txt`, 32 constructed from the ABI Mangling document; no local `swift demangle` verification — no Swift toolchain on the generating host), no recorded residual; T3 PARTIAL 2026-12-10: Objective-C class-list, method-list and selref reading on synthetic hand-built fixtures (no `llvm-objdump` on the generating host), chained-fixup and MH_OBJECT images refused whole, categories read (an orphan category is skipped and counted); selector-to-`objc_msgSend` association DONE as a follow-up for provable constant loads (direct calls to a named stub only; `objc_msgSendSuper`, indirect sends and receiver-to-method association not done)) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T3 TODO) |
@@ -4708,7 +4709,7 @@ this; Donkey ignores it.
 
 **Donkey today.** Rust demangling (G25-T2, partial), Swift `$s`/`$S`
 demangling subset (G25-T4, partial, docs-derived pairs), and Objective-C
-class/method/selref metadata reading for Mach-O (G25-T3, partial, synthetic
+class/method/category/selref metadata reading for Mach-O (G25-T3, partial, synthetic
 fixtures; chained-fixup images refused); Go has the pclntab starts and names
 (G25-T1, partial) and no other metadata.
 
@@ -5166,7 +5167,7 @@ Rules shared by T1 to T4:
   disk `class_t.data` names the `class_ro_t` directly (the `class_rw_t` is the
   runtime-realized in-memory form, as `llvm-objdump`'s printer shows), and a relative
   method's offsets are per-field with the selector indirect through a selref slot. Not
-  done: decoding chained fixups (modern arm64e images read nothing), categories,
+  done: decoding chained fixups (modern arm64e images read nothing),
   protocols and `__objc_nlclslist`, and any 32-bit
   fixture (the 32-bit offsets are implemented, unexercised).
   **Follow-up (2026-12-10, stacked on this task): the selector-to-send association.**
@@ -5192,6 +5193,27 @@ Rules shared by T1 to T4:
   `Analysis.ObjcMsgSendAssociationNeedsObjcMetadata` and `cli.xrefs_objc_msgsend_json`; the
   two `objc_msgsend_*` fixtures' sender cases, stub and LC_SYMTAB symbol are in
   `tests/fixtures/objc/PROVENANCE.md`. Still PARTIAL overall for the residuals above.
+  **Follow-up (2026-12-11, stacked on this task): categories.** `read_objc_of_image` now
+  walks `__objc_catlist`: each entry is a `category_t` {name, cls, instanceMethods,
+  classMethods, protocols} (the public runtime header's field order), its `cls` resolved
+  against the classes read from `__objc_classlist`, and both method lists read in the
+  absolute and relative forms through the same code path as a class's (the protocol
+  pointer is not walked). A category on a listed class becomes
+  `ObjcMetadata::categories`, and analysis names and seeds its executable `imp`s
+  `-[Class(Category) selector]` / `+[Class(Category) selector]`; classes are processed
+  first, so a class still wins a shared `imp`. A category whose class is not listed is an
+  orphan: skipped, counted in `malformed`, and the analysis Partial with
+  `analysis.objc_incomplete` -- never attached to a guessed class. The catlist is capped
+  (`kObjcMaxCategories`, `objc.too_many_categories`) and gated like the classlist
+  (chained fixups and MH_OBJECT refused whole; a catlist outside the file refused).
+  Evidence, over the regenerated synthetic fixtures (two categories: `Foo(Extras)` on the
+  listed Foo, and `Ghost(Orphan)` orphaned on the deliberately unlisted Ghost):
+  `Objc.ReadsClassesAndMethodsOfTheFixtures`,
+  `Analysis.ObjcCategoryMethodsSeedAStrippedBinary` (the three Extras methods named and
+  `from_objc`, the ghost imp never seeded, the Partial diagnostic present),
+  `Objc.TruncatedCatlistIsSkippedAndCounted` (a catlist size cut to one and a half
+  entries) and `Objc.LimitsAreEnforced`; `fuzz_objc` checks the category caps. Still no
+  oracle run (`llvm-objdump` remains absent on the generating host).
 - **Pitfalls.** On arm64e the pointers in the class struct are authenticated or
   obscured beyond the mask in step 2; a class whose fields do not validate as
   mapped addresses is malformed and skipped, never repaired by clearing bits
