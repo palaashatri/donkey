@@ -189,7 +189,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 to T4 TODO) |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2); the verified IR as versioned JSON over RPC (G31-T3) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 PARTIAL: the `ir` method and `donkey.ir.v1` schema (see the T3 status note); T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -4733,6 +4733,39 @@ manager, not the Hex editor's; a `debug.launch` reply completes at queue time (c
 required) rather than waiting for the modal outcome; and the runner core sits in
 `donkey_session` rather than `donkey_ui` so it is unit-testable headless (the console view
 is in `donkey_ui`, as planned). T3 (the IR JSON method) and T4 (directory batch) untouched.
+
+**G31-T3 status (2026-12-10): PARTIAL, the IR JSON method done.** A new `ir` RPC method returns
+the verified IR as versioned JSON (`donkey.ir.v1`, the `kIrJsonSchema` constant in
+`include/donkey/ir/ir_json.h`): `ir_to_json` (new `src/ir/ir_json.cpp` in `donkey_ir`) verifies
+the function first and emits nothing on a verifier failure, then serializes every `IrFunction`
+field — parameters, locals, pointer structs, call names, unresolved calls and blocks — with
+stable snake-case op/condition/kind names (`ir_op_name`/`ir_condition_name` plus the new
+`ir_operand_kind_name` and `ir_float_model_name` beside them in `ir.h`/`ir.cpp`, the one source
+of truth; never enum ordinals), addresses and 64-bit constants as hex strings, a memory
+displacement as signed decimal recovered from the stored bits, and conditional per-op fields
+(`text` only for `Unsupported`, `switch_cases` only for `Switch`, `float_model` only for the
+float ops, the call fields only for `Call`, `merged_width` only when non-zero, `writes_flags`/
+`unreachable` only when false/true; there is no lane field — the IR models a wide register's
+lanes as separate register operands, so only the modelled width is emitted). The method lives
+in the shared `donkey_rpc` dispatch (src/rpc/rpc.cpp), so both backends answer it: `decompile`
+and `ir` now share one lift helper (debug names, project rename and local names apply to both;
+string literals stay a pseudocode-formatter option, so `decompile` output is unchanged), an
+unknown function is `rpc.unknown_function`, a verifier failure is `rpc.analysis_failed`, and a
+Partial function still yields its IR with `partial`/`notes` verbatim. The UTF-8 JSON quoter the
+RPC already used moved to the core (`json_quote_utf8` in `donkey/core/json.h`) so the IR
+serializer shares it instead of copying it. The Python client gained an `ir` wrapper. Tests:
+`IrJson.GoldenForTinyFunction` (field-by-field golden at `0x400100`: a constant past 2^63 as an
+exact hex string, register operands, a named memory slot with displacement -8, a call with
+arguments), `IrJson.EveryOpHasAStableName` (every op/kind/condition name non-empty and unique),
+`IrJson.PartialKeepsNotes`, `IrJson.VerifierFailureEmitsNothing`, `IrJson.InvalidUtf8NameIsReplaced`,
+`IrJson.ConditionalFieldsFollowTheOp` (switch/unsupported), `IrJson.FloatAndCallConditionals`
+(float model, merged width, writes-flags, no-return/unreachable),
+`RpcBackend.ServeAndLiveBackendsAgreeOnReadMethods` (now including `ir`),
+`RpcBackend.IrMethodShapeAndUnknownFunction` (schema shape, the Partial `_start` with notes,
+`rpc.unknown_function`, missing address), and `ScriptRunner.RunsFileAgainstLiveSession` (an
+in-app script file fetching `ir`). Remaining for T3 to close: coverage row 4 stays Partial for
+want of a pseudocode line/source map (the plan assigns no CLI `ir` subcommand; the surface is
+the library function and the RPC method), and T4 (directory batch) is untouched.
 
 ### G32 Collaboration (P3) [owner decision]
 

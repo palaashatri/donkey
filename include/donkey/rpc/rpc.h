@@ -249,7 +249,8 @@ class Backend {
 };
 
 /// The methods `donkey-cli serve` advertises, in `hello` order (the G31-T1
-/// set). The live backend appends its own `ui.*`/`debug.*` names to these.
+/// set, plus `ir` from G31-T3). The live backend appends its own
+/// `ui.*`/`debug.*` names to these.
 [[nodiscard]] const std::vector<std::string>& cli_method_names();
 
 /// One request line in, at most one response line out (nullopt for a

@@ -48,4 +48,8 @@ struct JsonValue {
 /// Parses exactly one JSON value that fills `text`, allowing surrounding whitespace only.
 [[nodiscard]] Result<JsonValue> parse_json(std::string_view text, const JsonLimits& limits = {});
 
+/// Quotes `text` as a JSON string. Bytes that are not valid UTF-8 are written as U+FFFD, so
+/// the result is always valid UTF-8 JSON, whatever bytes a binary held.
+[[nodiscard]] std::string json_quote_utf8(std::string_view text);
+
 }  // namespace donkey

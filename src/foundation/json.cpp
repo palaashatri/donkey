@@ -1,6 +1,7 @@
 #include "donkey/core/json.h"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <unordered_set>
 #include <utility>
@@ -385,6 +386,85 @@ const JsonValue* JsonValue::find(std::string_view key) const noexcept {
 Result<JsonValue> parse_json(std::string_view text, const JsonLimits& limits) {
   Parser parser(text, limits);
   return parser.run();
+}
+
+std::string json_quote_utf8(std::string_view text) {
+  std::string out = "\"";
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80U) {
+      switch (c) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c < 0x20U) {
+            char escaped[8];
+            std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned>(c));
+            out += escaped;
+          } else {
+            out.push_back(static_cast<char>(c));
+          }
+      }
+      ++i;
+      continue;
+    }
+    std::size_t length = 0;
+    std::uint32_t code_point = 0;
+    std::uint32_t minimum = 0;
+    if ((c & 0xe0U) == 0xc0U) {
+      length = 2;
+      code_point = c & 0x1fU;
+      minimum = 0x80U;
+    } else if ((c & 0xf0U) == 0xe0U) {
+      length = 3;
+      code_point = c & 0x0fU;
+      minimum = 0x800U;
+    } else if ((c & 0xf8U) == 0xf0U) {
+      length = 4;
+      code_point = c & 0x07U;
+      minimum = 0x10000U;
+    } else {
+      out += "\\ufffd";
+      ++i;
+      continue;
+    }
+    bool valid = i + length <= text.size();
+    for (std::size_t k = 1; valid && k < length; ++k) {
+      const auto continuation = static_cast<unsigned char>(text[i + k]);
+      if ((continuation & 0xc0U) != 0x80U) {
+        valid = false;
+      } else {
+        code_point = (code_point << 6U) | (continuation & 0x3fU);
+      }
+    }
+    if (valid && (code_point < minimum || code_point > 0x10ffffU ||
+                  (code_point >= 0xd800U && code_point <= 0xdfffU))) {
+      valid = false;
+    }
+    if (!valid) {
+      out += "\\ufffd";
+      ++i;
+      continue;
+    }
+    out.append(text.substr(i, length));
+    i += length;
+  }
+  out += "\"";
+  return out;
 }
 
 }  // namespace donkey

@@ -841,6 +841,32 @@ const char* ir_condition_name(IrCondition condition) noexcept {
   return "none";
 }
 
+const char* ir_operand_kind_name(IrOperandKind kind) noexcept {
+  switch (kind) {
+    case IrOperandKind::None:
+      return "none";
+    case IrOperandKind::Constant:
+      return "constant";
+    case IrOperandKind::Register:
+      return "register";
+    case IrOperandKind::Memory:
+      return "memory";
+    case IrOperandKind::Block:
+      return "block";
+  }
+  return "unknown";
+}
+
+const char* ir_float_model_name(IrFloatModel model) noexcept {
+  switch (model) {
+    case IrFloatModel::X86:
+      return "x86";
+    case IrFloatModel::AArch64:
+      return "aarch64";
+  }
+  return "unknown";
+}
+
 const char* ir_condition_operator(IrCondition condition) noexcept {
   switch (condition) {
     case IrCondition::Equal:

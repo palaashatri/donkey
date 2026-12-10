@@ -180,6 +180,9 @@ TEST(RpcBackend, ServeAndLiveBackendsAgreeOnReadMethods) {
       {"decompile",
        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"decompile\",\"params\":{\"address\":"
        "\"0x400100\"}}"},
+      {"ir",
+       "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ir\",\"params\":{\"address\":"
+       "\"0x400100\"}}"},
   };
   for (const auto& [name, line] : reads) {
     const auto cli_response = call(*cli, line);
@@ -215,6 +218,32 @@ TEST(RpcBackend, ServeAndLiveBackendsAgreeOnReadMethods) {
       EXPECT_TRUE(contains(text_of(live_result, "pseudocode"), text_of(live_result, "name")))
           << name;
     }
+    if (name == "ir") {
+      // G31-T3: the verified IR JSON agrees across both backends (same lift).
+      EXPECT_EQ(text_of(cli_result, "schema"), "donkey.ir.v1") << name;
+      EXPECT_EQ(text_of(cli_result, "schema"), text_of(live_result, "schema")) << name;
+      EXPECT_EQ(text_of(cli_result, "address"), text_of(live_result, "address")) << name;
+      EXPECT_EQ(text_of(cli_result, "name"), text_of(live_result, "name")) << name;
+      EXPECT_EQ(text_of(cli_result, "tool_version"), text_of(live_result, "tool_version")) << name;
+      const JsonValue* cli_blocks = member(cli_result, "blocks");
+      const JsonValue* live_blocks = member(live_result, "blocks");
+      ASSERT_NE(cli_blocks, nullptr);
+      ASSERT_NE(live_blocks, nullptr);
+      ASSERT_FALSE(cli_blocks->items.empty());
+      EXPECT_EQ(cli_blocks->items.size(), live_blocks->items.size()) << name;
+      EXPECT_EQ(text_of(cli_blocks->items.front(), "address"),
+                text_of(live_blocks->items.front(), "address"))
+          << name;
+      const JsonValue* cli_statements = member(cli_blocks->items.front(), "statements");
+      const JsonValue* live_statements = member(live_blocks->items.front(), "statements");
+      ASSERT_NE(cli_statements, nullptr);
+      ASSERT_NE(live_statements, nullptr);
+      ASSERT_FALSE(cli_statements->items.empty());
+      EXPECT_EQ(cli_statements->items.size(), live_statements->items.size()) << name;
+      EXPECT_EQ(text_of(cli_statements->items.front(), "op"),
+                text_of(live_statements->items.front(), "op"))
+          << name;
+    }
     if (name == "hello") {
       const JsonValue* cli_methods = member(cli_result, "methods");
       const JsonValue* live_methods = member(live_result, "methods");
@@ -236,6 +265,54 @@ TEST(RpcBackend, ServeAndLiveBackendsAgreeOnReadMethods) {
       EXPECT_EQ(text_of(live_result, "writes"), "enabled");
     }
   }
+}
+
+// G31-T3: `ir` answers the versioned IR JSON shape, and an address with no
+// function start is `rpc.unknown_function` (the `decompile` diagnostics).
+TEST(RpcBackend, IrMethodShapeAndUnknownFunction) {
+  std::string error;
+  auto cli = donkey::cli::make_cli_backend("", false, error);
+  ASSERT_NE(cli, nullptr) << error;
+  const auto opened = call(*cli,
+                           "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"open\",\"params\":"
+                           "{\"path\":\"" +
+                               json_escape_path(fixture_path("tiny-elf-x86_64")) + "\"}}");
+  ASSERT_TRUE(opened.has_value()) << *opened;
+  EXPECT_EQ(error_code_of(*opened), "");
+
+  const auto ir = call(*cli,
+                       "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ir\",\"params\":"
+                       "{\"address\":\"0x400100\"}}");
+  ASSERT_TRUE(ir.has_value()) << *ir;
+  EXPECT_EQ(error_code_of(*ir), "");
+  const JsonValue result = result_value(*ir);
+  EXPECT_EQ(text_of(result, "schema"), "donkey.ir.v1");
+  EXPECT_EQ(text_of(result, "address"), "0x400100");
+  const JsonValue* blocks = member(result, "blocks");
+  ASSERT_NE(blocks, nullptr);
+  ASSERT_FALSE(blocks->items.empty());
+  const JsonValue* partial = member(result, "partial");
+  ASSERT_NE(partial, nullptr);
+  EXPECT_TRUE(partial->is_bool());
+  // `_start` in this fixture lifts Partial (its call is not modelled): the IR
+  // still answers, with `partial` true and its notes verbatim (G31-T3).
+  EXPECT_TRUE(partial->boolean);
+  const JsonValue* notes = member(result, "notes");
+  ASSERT_NE(notes, nullptr);
+  ASSERT_FALSE(notes->items.empty());
+  EXPECT_TRUE(contains(notes->items.front().text, "not Complete") ||
+              contains(notes->items.front().text, "x86-64 subset"))
+      << notes->items.front().text;
+
+  const auto unknown = call(*cli,
+                            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ir\",\"params\":"
+                            "{\"address\":\"0x401000\"}}");
+  ASSERT_TRUE(unknown.has_value()) << *unknown;
+  EXPECT_EQ(error_code_of(*unknown), "rpc.unknown_function");
+
+  const auto missing = call(*cli, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ir\"}");
+  ASSERT_TRUE(missing.has_value()) << *missing;
+  EXPECT_EQ(error_code_of(*missing), "rpc.invalid_params");
 }
 
 // Live writes land in the session snapshot with undo, and later live reads
@@ -412,6 +489,8 @@ TEST(ScriptRunner, RunsFileAgainstLiveSession) {
            "\"0x400100\",\"text\":\"file_entry\"}}\n";
     out << "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"decompile\",\"params\":{\"address\":"
            "\"0x400100\"}}\n";
+    out << "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ir\",\"params\":{\"address\":"
+           "\"0x400100\"}}\n";
   }
 
   ScriptRunner runner(live);
@@ -426,6 +505,7 @@ TEST(ScriptRunner, RunsFileAgainstLiveSession) {
   }
   EXPECT_TRUE(contains(joined, "file_entry")) << joined;
   EXPECT_TRUE(contains(joined, "pseudocode")) << joined;
+  EXPECT_TRUE(contains(joined, "\"schema\": \"donkey.ir.v1\"")) << joined;
   ASSERT_NE(session.annotations()->rename_at(0x400100), nullptr);
   EXPECT_EQ(*session.annotations()->rename_at(0x400100), "file_entry");
 

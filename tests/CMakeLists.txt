@@ -209,6 +209,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/ir_test.cpp
+  unit/ir_json_test.cpp
   unit/local_names_test.cpp
   unit/stack_delta_test.cpp
   unit/large_file_test.cpp

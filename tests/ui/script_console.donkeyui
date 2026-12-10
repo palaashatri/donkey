@@ -2,8 +2,10 @@
 # live session on its worker thread: hello reports the live method set, a
 # rename lands in the session snapshot (undoable, like a typed edit), the
 # decompile read shows the new name, ui.navigate moves the selection via
-# the render-thread drain, and debug.launch queues only the consent modal
-# request. Runs on tiny-elf-x86_64 (passed as FILE): _start at 0x400100.
+# the render-thread drain, debug.launch queues only the consent modal
+# request, and the `ir` read returns the verified IR as donkey.ir.v1 JSON
+# under the new name (G31-T3). Runs on tiny-elf-x86_64 (passed as FILE):
+# _start at 0x400100.
 wait_idle
 frames 5
 assert_no_error
@@ -33,5 +35,9 @@ script_line {"jsonrpc":"2.0","id":5,"method":"debug.launch","params":{"arguments
 wait_script 10000
 assert_script_output consent
 frames 5
+script_line {"jsonrpc":"2.0","id":6,"method":"ir","params":{"address":"0x400100"}}
+wait_script 10000
+assert_script_output donkey.ir.v1
+assert_script_output script_entry
 assert_script_idle
 assert_no_error

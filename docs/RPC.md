@@ -1,7 +1,8 @@
 # `donkey-cli serve`: JSON-RPC protocol (`donkey.rpc.v1`)
 
-Status: **implemented** for the G11-T1 method set plus the G31-T1 coverage methods below (31
-methods in all), and, in the desktop app, the G31-T2 live-only methods. Every `serve` method in
+Status: **implemented** for the G11-T1 method set plus the G31-T1 coverage methods and the
+G31-T3 `ir` method below (32 methods in all), and, in the desktop app, the G31-T2 live-only
+methods. Every `serve` method in
 the table below works and is tested (`cli.serve_session`, `cli.serve_project`, and the Python
 client's `python.rpc_client`); the write methods run only when the server is started with a
 project and `--allow-write`. Fuzzed with `fuzz_rpc`, which runs the request handling on arbitrary
@@ -77,6 +78,7 @@ write addresses as hexadecimal strings.
 | `disasm` | `address` (required), `count` (1 to 4096, default 64) | `address` and `instructions` (address, bytes, length, mnemonic, operands, class, target or null), starting at the decoded instruction at `address` |
 | `callgraph` | `limit` | `edge_count`, `edges` (caller, callee, site), `unresolved` and `orphan_sites` |
 | `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (why the result is Partial, if it is), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names |
+| `ir` | `address` (required, the start of a function) | The verified IR as `donkey.ir.v1` JSON (see *Verified IR JSON* below). Shares the `decompile` lift, so debug names, a project rename and local names apply the same way; a Partial function still yields its IR with `partial` and `notes` verbatim. `rpc.unknown_function` when no function starts at the address; a verifier failure is `rpc.analysis_failed` and emits nothing |
 | `annotations.list` | none; needs `--project` | `count` and `annotations` (kind, address, text) the project holds for the open binary |
 | `rename` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
 | `comment` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
@@ -101,7 +103,7 @@ write addresses as hexadecimal strings.
 | `analyze` | none | `status` (`Complete` or `Partial`), `partial`, `functions`, `instructions`, `diagnostics`. Forces a re-analysis with the project's annotations |
 
 Methods that need an open binary return `rpc.no_image` until `open` succeeds. `disasm` returns
-`rpc.not_found` when no decoded instruction starts at the address. `decompile` returns
+`rpc.not_found` when no decoded instruction starts at the address. `decompile` and `ir` return
 `rpc.unknown_function` when no function starts at the address. The live-only namespaces are not
 registered in this transport: `ui.*` (navigation) and `debug.*` (the debugger) return
 `rpc.method_not_found` from `donkey-cli serve` and are not listed in its `hello.methods`; they
@@ -132,7 +134,7 @@ session owns it; G31-T2).
 | 1 | Open a binary; image info | `open`, `info` | Partial (no project attach/close at runtime; the project is fixed at start-up, and batch has none) |
 | 2 | List functions, strings; disassemble; call graph | `functions`, `strings`, `disasm`, `callgraph` | Covered |
 | 3 | Cross-references to an address | `xrefs` | Covered |
-| 4 | Decompile a function | `decompile` | Partial (pseudocode text with project renames, local names and string literals; no line/source map, and the verified IR is not exposed — G31-T3) |
+| 4 | Decompile a function | `decompile`, `ir` | Partial (pseudocode text with project renames, local names and string literals, and the verified IR as `donkey.ir.v1` JSON from G31-T3; no line/source map linking pseudocode lines to statements) |
 | 5 | Rename at an address | `rename` | Covered |
 | 6 | Comment at an address | `comment` | Covered |
 | 7 | Make code | `make_code` | Covered |
@@ -146,6 +148,68 @@ session owns it; G31-T2).
 | 15 | Types: list, add, apply, read back, clear | `types.list`, `type.apply`, `type.applications` | Partial (adding types is `donkey-cli project type add`; no RPC method) |
 | 16 | Debugger control | `debug.*` in the desktop Script Console (enqueue-only; `debug.launch` raises the consent modal); `rpc.method_not_found` here | Covered live-only (G31-T2) |
 | 17 | Analysis control: re-run with user edits, cancel, options | `analyze`; boundary writes re-analyse on the next read; in the desktop, the Script Console's Stop cancels the running request's token | Partial (cancelling an in-flight analysis is a live-session action; this sequential loop cannot cancel its own request) |
+
+## Verified IR JSON (`donkey.ir.v1`, G31-T3)
+
+The `ir` method returns one JSON object with `"schema": "donkey.ir.v1"` (the version constant
+`kIrJsonSchema` in `include/donkey/ir/ir_json.h`; bump it only with a documented schema change)
+and `"tool_version"`. It is the `IrFunction` the `decompile` lift produced — verified before
+anything is emitted, so a verifier failure is `rpc.analysis_failed` with no partial object, while
+a Partial function still yields its IR with `partial` and `notes` verbatim, never dropped.
+
+```json
+{"schema": "donkey.ir.v1", "tool_version": "<version>",
+ "address": "0x400100", "name": "_start", "partial": false, "notes": [],
+ "parameters": [{"name": "a0", "width": 8, "abi_register": "rdi",
+                 "floating_point": false, "pointee_struct": ""}],
+ "return_width": 0, "return_floating_point": false, "signature_inferred": true,
+ "locals": [{"name": "v0", "width": 4, "offset": -4, "base_reg": "rbp", "is_parameter": false}],
+ "pointer_structs": [{"parameter": "a0", "base_register": "rdi", "type_name": "a0_fields",
+                      "applied": false,
+                      "fields": [{"offset": 0, "width": 4, "name": ""}]}],
+ "call_names": {"0x400109": "_start"},
+ "unresolved_calls": [{"address": "0x0", "target": "0x0", "kind": "indirect", "name": ""}],
+ "blocks": [{"address": "0x400100", "statements": [
+   {"op": "assign", "dest": {"kind": "register", "reg": "rax", "width": 8},
+    "a": {"kind": "constant", "constant": "0x1", "width": 8},
+    "b": {"kind": "none"}, "c": {"kind": "none"},
+    "condition": "none", "width": 8, "source_address": "0x400100"}]}]}
+```
+
+Field rules:
+
+- Addresses and 64-bit values (constants, switch-case values, call targets in
+  `unresolved_calls`) are hexadecimal strings (`"0x400100"`, `"0x0"`), as everywhere in this
+  protocol: a JSON number would lose bits past 2^53. Widths, scales, block indices and offsets
+  are JSON numbers; a memory `displacement` is a signed decimal number recovered from the stored
+  bits.
+- `op`, `condition` and operand `kind` are the stable names from `ir_op_name`,
+  `ir_condition_name` and `ir_operand_kind_name` (lower snake case: `assign`, `cond_branch`,
+  `none`), never enum ordinals, which a new op would silently renumber. `float_model` is `x86`
+  or `aarch64`; an unresolved call's `kind` is `import`, `import_slot`, `same_image`,
+  `unknown_target`, `indirect` or `aarch64`.
+- An operand is a union by `kind`: `none` → `{"kind": "none"}`; `constant` → `kind`, `constant`
+  (hex string), `width`; `register` → `kind`, `reg`, `width`; `memory` → `kind`, `reg` (base),
+  `index`, `scale`, `displacement`, `width`, plus `name` only when the slot is a named frame
+  slot; `block` → `kind`, `block` (the target block index). There is no lane field: the IR
+  models a wide register's lanes as separate register operands (an XMM high lane is a register
+  operand such as `xmm0_hi`), so `width` is the modelled access width in bytes.
+- Every statement carries `op`, `dest`, `a`, `b`, `c`, `condition`, `width` and
+  `source_address` (hex string, `"0x0"` when synthesized). The rest is conditional, emitted
+  only for the op it belongs to and never invented for others: `text` only for `Unsupported`;
+  `switch_cases` (`value` hex string, `target_block`) only for `Switch`; `float_model` only for
+  the floating-point ops; for `Call`: `call_arguments` (operands, ABI order),
+  `signature_inferred`, `no_return`, `call_writes`, and `call_model` / `signature_source` /
+  `virtual_call_name` only when non-empty; `merged_width` only when non-zero; `writes_flags`
+  only when false; `unreachable` only when true.
+- `parameters` carry `name`, `width`, `abi_register`, `floating_point` and `pointee_struct`;
+  `locals` carry `name`, `width`, `offset`, `base_reg` and `is_parameter`; `pointer_structs`
+  carry `parameter`, `base_register`, `type_name`, `applied` and `fields` (`offset`, `width`,
+  `name`); `call_names` maps a called address (hex string) to its display name.
+
+The shape is tested field by field (`IrJson.*` in the unit tests, including a golden function
+with a constant past 2^63, a register operand, a named memory slot and a call), and the method
+answers identically over the CLI backend and the live session (`RpcBackend.*`).
 
 ## Batch mode
 
@@ -222,8 +286,8 @@ are stable; the messages are for people and may change.
 | -32001 | `rpc.no_image` | No binary is open |
 | -32002 | (retired) | Formerly `rpc.not_implemented`; no method returns it now |
 | -32003 | `rpc.write_disabled` | A write method was called without a project or without `--allow-write` |
-| -32004 | `rpc.unknown_function` | `decompile` found no function at the address |
-| -32005 | `rpc.analysis_failed` | The analysis, lift or format failed. The message carries its code |
+| -32004 | `rpc.unknown_function` | `decompile` or `ir` found no function at the address |
+| -32005 | `rpc.analysis_failed` | The analysis, lift, IR verification (`ir`) or format failed. The message carries its code |
 | -32006 | `rpc.not_found` | `disasm` found no decoded instruction at the address |
 | -32008 | `rpc.no_project` | `annotations.list`, `types.list`, `type.applications` or a write method needs a project (`--project`) |
 | -32009 | `rpc.project_failed` | The project refused the read or the write. The message carries its code (for example `project.type_not_found`) |

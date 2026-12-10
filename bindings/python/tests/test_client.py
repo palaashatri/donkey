@@ -136,6 +136,10 @@ def test_typed_wrappers_and_writes(tmp_path):
         session.open(str(FIXTURE))
 
         assert session.decompile(0x400100)["address"] == "0x400100"
+        ir = session.ir(0x400100)
+        assert ir["schema"] == "donkey.ir.v1"
+        assert ir["address"] == "0x400100"
+        assert ir["blocks"]
         assert session.bytes(0x400100, count=1)["hex"] == "55"
         assert session.search_bytes("68 65 6c 6c 6f")["addresses"] == ["0x400180"]
         assert session.search_immediate(0x400109)["addresses"] == ["0x400104"]

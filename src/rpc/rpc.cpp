@@ -31,6 +31,7 @@
 #include "donkey/core/version.h"
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/ir.h"
+#include "donkey/ir/ir_json.h"
 #include "donkey/ir/lift.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/project/string_literals.h"
@@ -109,87 +110,6 @@ std::string quote(std::string_view input) {
           out.push_back(ch);
         }
     }
-  }
-  out += "\"";
-  return out;
-}
-
-// Quotes a string as JSON. Names taken from a binary can hold any bytes, so bytes that are not
-// valid UTF-8 are written as U+FFFD; every response is valid UTF-8 JSON.
-std::string quote_utf8(std::string_view text) {
-  std::string out = "\"";
-  std::size_t i = 0;
-  while (i < text.size()) {
-    const auto c = static_cast<unsigned char>(text[i]);
-    if (c < 0x80U) {
-      switch (c) {
-        case '"':
-          out += "\\\"";
-          break;
-        case '\\':
-          out += "\\\\";
-          break;
-        case '\n':
-          out += "\\n";
-          break;
-        case '\r':
-          out += "\\r";
-          break;
-        case '\t':
-          out += "\\t";
-          break;
-        default:
-          if (c < 0x20U) {
-            char escaped[8];
-            std::snprintf(escaped, sizeof(escaped), "\\u%04x", static_cast<unsigned>(c));
-            out += escaped;
-          } else {
-            out.push_back(static_cast<char>(c));
-          }
-      }
-      ++i;
-      continue;
-    }
-    std::size_t length = 0;
-    std::uint32_t code_point = 0;
-    std::uint32_t minimum = 0;
-    if ((c & 0xe0U) == 0xc0U) {
-      length = 2;
-      code_point = c & 0x1fU;
-      minimum = 0x80U;
-    } else if ((c & 0xf0U) == 0xe0U) {
-      length = 3;
-      code_point = c & 0x0fU;
-      minimum = 0x800U;
-    } else if ((c & 0xf8U) == 0xf0U) {
-      length = 4;
-      code_point = c & 0x07U;
-      minimum = 0x10000U;
-    } else {
-      out += "\\ufffd";
-      ++i;
-      continue;
-    }
-    bool valid = i + length <= text.size();
-    for (std::size_t k = 1; valid && k < length; ++k) {
-      const auto continuation = static_cast<unsigned char>(text[i + k]);
-      if ((continuation & 0xc0U) != 0x80U) {
-        valid = false;
-      } else {
-        code_point = (code_point << 6U) | (continuation & 0x3fU);
-      }
-    }
-    if (valid && (code_point < minimum || code_point > 0x10ffffU ||
-                  (code_point >= 0xd800U && code_point <= 0xdfffU))) {
-      valid = false;
-    }
-    if (!valid) {
-      out += "\\ufffd";
-      ++i;
-      continue;
-    }
-    out.append(text.substr(i, length));
-    i += length;
   }
   out += "\"";
   return out;
@@ -339,8 +259,8 @@ std::string diagnostics_json(const std::vector<Diagnostic>& diagnostics) {
   items.reserve(diagnostics.size());
   for (const Diagnostic& diagnostic : diagnostics) {
     items.push_back("{\"status\": " + quote(status_name(diagnostic.status)) +
-                    ", \"code\": " + quote_utf8(diagnostic.code) +
-                    ", \"message\": " + quote_utf8(diagnostic.message) + "}");
+                    ", \"code\": " + json_quote_utf8(diagnostic.code) +
+                    ", \"message\": " + json_quote_utf8(diagnostic.message) + "}");
   }
   return join(items, "[", "]");
 }
@@ -478,7 +398,7 @@ Reply open_method(const JsonValue& params, Backend& backend, const CancellationT
     return failure(kOpenFailed, "rpc.open_failed", "the file could not be loaded");
   }
   const BinaryImage& image = snapshot.loaded->image;
-  return success("{\"path\": " + quote_utf8(image.path) +
+  return success("{\"path\": " + json_quote_utf8(image.path) +
                  ", \"format\": " + quote(format_name(image.format)) +
                  ", \"architecture\": " + quote(architecture_name(image.architecture)) +
                  ", \"bits\": " + std::to_string(image.bits) +
@@ -501,8 +421,9 @@ Reply info_method(const JsonValue& params, Backend& backend) {
   const BinaryImage& image = snapshot.loaded->image;
   std::vector<std::string> sections;
   for (const Section& section : image.sections) {
-    sections.push_back("{\"name\": " + quote_utf8(section.name) + ", \"type\": " +
-                       quote_utf8(section.type) + ", \"address\": " + quote(hex(section.address)) +
+    sections.push_back("{\"name\": " + json_quote_utf8(section.name) +
+                       ", \"type\": " + json_quote_utf8(section.type) +
+                       ", \"address\": " + quote(hex(section.address)) +
                        ", \"file_offset\": " + std::to_string(section.file_offset) +
                        ", \"file_size\": " + std::to_string(section.file_size) +
                        ", \"virtual_size\": " + std::to_string(section.virtual_size) +
@@ -515,7 +436,7 @@ Reply info_method(const JsonValue& params, Backend& backend) {
     if (symbols.size() >= limit) {
       break;
     }
-    symbols.push_back("{\"name\": " + quote_utf8(symbol.name) + ", \"address\": " +
+    symbols.push_back("{\"name\": " + json_quote_utf8(symbol.name) + ", \"address\": " +
                       quote(hex(symbol.address)) + ", \"size\": " + std::to_string(symbol.size) +
                       ", \"kind\": " + quote(symbol_kind_name(symbol.kind)) +
                       ", \"binding\": " + quote(symbol_binding_name(symbol.binding)) +
@@ -570,7 +491,7 @@ Reply functions_method(const JsonValue& params, Backend& backend, const Cancella
     }
     const auto renamed = renames.find(function.address);
     const std::string& shown_name = renamed != renames.end() ? renamed->second : function.name;
-    items.push_back("{\"name\": " + quote_utf8(shown_name.empty() ? "<unnamed>" : shown_name) +
+    items.push_back("{\"name\": " + json_quote_utf8(shown_name.empty() ? "<unnamed>" : shown_name) +
                     ", \"address\": " + quote(hex(function.address)) + ", \"end_address\": " +
                     (function.has_extent ? quote(hex(function.end_address)) : std::string("null")) +
                     ", \"blocks\": " + std::to_string(function.block_count) +
@@ -604,7 +525,7 @@ Reply strings_method(const JsonValue& params, Backend& backend, const Cancellati
     items.push_back("{\"address\": " + quote(hex(literal.address)) +
                     ", \"file_offset\": " + std::to_string(literal.file_offset) +
                     ", \"mapped\": " + (literal.mapped ? "true" : "false") + ", \"encoding\": " +
-                    quote(literal.encoding) + ", \"text\": " + quote_utf8(literal.text) + "}");
+                    quote(literal.encoding) + ", \"text\": " + json_quote_utf8(literal.text) + "}");
   }
   return success("{\"count\": " + std::to_string(analysis.strings.size()) +
                  ", \"strings\": " + join(items, "[", "]") + "}");
@@ -675,7 +596,7 @@ Reply disasm_method(const JsonValue& params, Backend& backend, const Cancellatio
     items.push_back(
         "{\"address\": " + quote(hex(it->address)) + ", \"bytes\": " + quote(bytes_hex(*it)) +
         ", \"length\": " + std::to_string(it->length) + ", \"mnemonic\": " +
-        quote_utf8(it->mnemonic) + ", \"operands\": " + quote_utf8(it->operands) +
+        json_quote_utf8(it->mnemonic) + ", \"operands\": " + json_quote_utf8(it->operands) +
         ", \"class\": " + quote(instruction_class_name(it->classification)) + ", \"target\": " +
         (it->direct_target.has_value() ? quote(hex(*it->direct_target)) : std::string("null")) +
         "}");
@@ -711,11 +632,23 @@ Reply callgraph_method(const JsonValue& params, Backend& backend, const Cancella
                  ", \"orphan_sites\": " + std::to_string(graph.orphan_sites) + "}");
 }
 
-// One function's pseudocode, lifted and named the way `donkey-cli decompile`
-// names it. The lift runs on the caller's thread (never the render thread in
-// the desktop); its result is published only if the snapshot is still
-// current and the token was not cancelled while it ran.
-Reply decompile_method(const JsonValue& params, Backend& backend, const CancellationToken& token) {
+// The one lift `decompile` and `ir` share (G31-T3): find the function, lift it, and name it
+// the way `donkey-cli decompile` names it -- debug names, then the user's rename and local
+// names, so a user name wins. `decompile` then formats pseudocode from it (the string
+// literals it prints are a formatter option, not IR); `ir` serializes it as `donkey.ir.v1`
+// JSON. The lift runs on the caller's thread (never the render thread in the desktop);
+// callers publish the result only if the snapshot is still current and the token was not
+// cancelled while it ran.
+struct NamedLift {
+  Snapshot snapshot;
+  IrFunction function;
+  std::string display_name;
+  PseudocodeOptions pseudo_options;
+  std::uint64_t address = 0;
+};
+
+std::optional<Reply> lift_for_method(const JsonValue& params, Backend& backend,
+                                     const CancellationToken& token, NamedLift& out) {
   Snapshot snapshot = backend.snapshot();
   if (auto error = require_image(snapshot)) {
     return failure(*error);
@@ -797,22 +730,57 @@ Reply decompile_method(const JsonValue& params, Backend& backend, const Cancella
       }
     }
   }
-  if (auto error = check_current(backend, snapshot, token)) {
+  out.snapshot = std::move(snapshot);
+  out.function = std::move(lifted.value());
+  out.display_name = std::move(display_name);
+  out.pseudo_options = std::move(pseudo_options);
+  out.address = address;
+  return std::nullopt;
+}
+
+// One function's pseudocode, from the shared lift.
+Reply decompile_method(const JsonValue& params, Backend& backend, const CancellationToken& token) {
+  NamedLift lift;
+  if (auto reply = lift_for_method(params, backend, token, lift)) {
+    return *reply;
+  }
+  if (auto error = check_current(backend, lift.snapshot, token)) {
     return failure(*error);
   }
-  auto text = format_pseudocode(lifted.value(), pseudo_options);
+  auto text = format_pseudocode(lift.function, lift.pseudo_options);
   if (!text) {
     return failure(kAnalysisFailed, "rpc.format_failed",
                    text.diagnostic().code + ": " + text.diagnostic().message);
   }
   std::vector<std::string> notes;
-  for (const std::string& note : lifted.value().notes) {
-    notes.push_back(quote_utf8(note));
+  for (const std::string& note : lift.function.notes) {
+    notes.push_back(json_quote_utf8(note));
   }
-  return success("{\"address\": " + quote(hex(function->address)) +
-                 ", \"name\": " + quote_utf8(display_name) +
-                 ", \"partial\": " + (lifted.value().partial ? "true" : "false") + ", \"notes\": " +
-                 join(notes, "[", "]") + ", \"pseudocode\": " + quote_utf8(text.value()) + "}");
+  return success("{\"address\": " + quote(hex(lift.address)) +
+                 ", \"name\": " + json_quote_utf8(lift.display_name) +
+                 ", \"partial\": " + (lift.function.partial ? "true" : "false") +
+                 ", \"notes\": " + join(notes, "[", "]") +
+                 ", \"pseudocode\": " + json_quote_utf8(text.value()) + "}");
+}
+
+// One function's verified IR as `donkey.ir.v1` JSON (G31-T3), from the same lift as
+// `decompile`. An unknown function is `rpc.unknown_function`; a verifier failure is
+// `rpc.analysis_failed` and emits nothing. A Partial function still yields its IR, with
+// `partial` and `notes` verbatim.
+Reply ir_method(const JsonValue& params, Backend& backend, const CancellationToken& token) {
+  NamedLift lift;
+  if (auto reply = lift_for_method(params, backend, token, lift)) {
+    return *reply;
+  }
+  if (auto error = check_current(backend, lift.snapshot, token)) {
+    return failure(*error);
+  }
+  auto json = ir_to_json(lift.function);
+  if (!json) {
+    return failure(kAnalysisFailed, "rpc.analysis_failed",
+                   json.diagnostic().code + ": " + json.diagnostic().message);
+  }
+  return success(std::move(json.value()));
 }
 
 // The annotations the backend holds for the open binary.
@@ -828,7 +796,7 @@ Reply annotations_list_method(Backend& backend) {
   std::vector<std::string> items;
   for (const Annotation& row : snapshot.annotations) {
     items.push_back("{\"kind\": " + quote(annotation_kind_name(row.kind)) + ", \"address\": " +
-                    quote(hex(row.address)) + ", \"text\": " + quote_utf8(row.text) + "}");
+                    quote(hex(row.address)) + ", \"text\": " + json_quote_utf8(row.text) + "}");
   }
   return success("{\"count\": " + std::to_string(items.size()) +
                  ", \"annotations\": " + join(items, "[", "]") + "}");
@@ -836,7 +804,7 @@ Reply annotations_list_method(Backend& backend) {
 
 Reply annotation_reply(std::string_view method, std::uint64_t address, const std::string& text) {
   return success("{\"method\": " + quote(method) + ", \"address\": " + quote(hex(address)) +
-                 ", \"text\": " + quote_utf8(text) + "}");
+                 ", \"text\": " + json_quote_utf8(text) + "}");
 }
 
 // rename, comment and bookmark (an explicit set or clear, never the
@@ -992,7 +960,7 @@ Reply undefine_method(const JsonValue& params, Backend& backend, const Cancellat
     return failure(*error);
   }
   return success("{\"method\": \"undefine\", \"address\": " + quote(hex(address)) +
-                 ", \"kind\": " + quote(kind_name) + ", \"text\": " + quote_utf8(text) + "}");
+                 ", \"kind\": " + quote(kind_name) + ", \"text\": " + json_quote_utf8(text) + "}");
 }
 
 // Define (`define`), remove (`remove`) or clear (`clear`) a function start
@@ -1023,8 +991,8 @@ Reply function_edit_method(const JsonValue& params, Backend& backend) {
     return failure(*error);
   }
   return success("{\"method\": \"function_edit\", \"address\": " + quote(hex(address)) +
-                 ", \"action\": " + quote_utf8(action->text) + ", \"text\": " + quote_utf8(text) +
-                 "}");
+                 ", \"action\": " + json_quote_utf8(action->text) +
+                 ", \"text\": " + json_quote_utf8(text) + "}");
 }
 
 // Rename one local of one function. The function is `function` (the
@@ -1065,8 +1033,8 @@ Reply local_rename_method(const JsonValue& params, Backend& backend) {
     return failure(*error);
   }
   return success("{\"method\": \"local_rename\", \"function\": " + quote(hex(function_address)) +
-                 ", \"variable\": " + quote_utf8(variable->text) +
-                 ", \"name\": " + quote_utf8(name->text) + "}");
+                 ", \"variable\": " + json_quote_utf8(variable->text) +
+                 ", \"name\": " + json_quote_utf8(name->text) + "}");
 }
 
 // Applies a stored type to an address as a function prototype or as a data
@@ -1254,7 +1222,7 @@ Reply patch_list_method(Backend& backend) {
         (entry.virtual_address ? quote(hex(*entry.virtual_address)) : std::string("null")) +
         ", \"original\": " + quote(raw_bytes_hex(entry.original_bytes)) +
         ", \"replacement\": " + quote(raw_bytes_hex(entry.replacement_bytes)) + ", \"comment\": " +
-        quote_utf8(entry.comment) + ", \"applied\": " + (entry.applied ? "true" : "false") +
+        json_quote_utf8(entry.comment) + ", \"applied\": " + (entry.applied ? "true" : "false") +
         ", \"reverted\": " + (entry.reverted ? "true" : "false") + "}");
   }
   return success("{\"count\": " + std::to_string(items.size()) +
@@ -1293,13 +1261,14 @@ Reply patch_export_method(const JsonValue& params, Backend& backend) {
   }
   std::vector<std::string> warnings;
   for (const std::string& warning : exported.value().warnings) {
-    warnings.push_back(quote_utf8(warning));
+    warnings.push_back(json_quote_utf8(warning));
   }
-  return success("{\"method\": \"patch.export\", \"path\": " + quote_utf8(exported.value().path) +
-                 ", \"sha256\": " + quote(exported.value().sha256) + ", \"bytes_written\": " +
-                 std::to_string(exported.value().bytes_written) + ", \"signature_invalidated\": " +
-                 (exported.value().signature_invalidated ? "true" : "false") +
-                 ", \"warnings\": " + join(warnings, "[", "]") + "}");
+  return success(
+      "{\"method\": \"patch.export\", \"path\": " + json_quote_utf8(exported.value().path) +
+      ", \"sha256\": " + quote(exported.value().sha256) + ", \"bytes_written\": " +
+      std::to_string(exported.value().bytes_written) + ", \"signature_invalidated\": " +
+      (exported.value().signature_invalidated ? "true" : "false") +
+      ", \"warnings\": " + join(warnings, "[", "]") + "}");
 }
 
 std::string addresses_json(const SearchHits& hits) {
@@ -1438,15 +1407,15 @@ Reply types_list_method(const JsonValue& params, Backend& backend) {
       break;
     }
     items.push_back("{\"id\": " + std::to_string(type.id.value()) + ", \"name\": " +
-                    quote_utf8(type.name) + ", \"kind\": " + quote(type_kind_name(type.kind)) +
+                    json_quote_utf8(type.name) + ", \"kind\": " + quote(type_kind_name(type.kind)) +
                     ", \"provenance\": " + quote(type_provenance_name(type.provenance)) +
                     ", \"size\": " + std::to_string(type.size) +
                     ", \"signed\": " + (type.is_signed ? "true" : "false") +
                     ", \"count\": " + std::to_string(type.count) +
                     ", \"target\": " + std::to_string(type.target.value()) +
                     ", \"variadic\": " + (type.variadic ? "true" : "false") +
-                    ", \"library\": " + std::to_string(type.library) +
-                    ", \"declaration\": " + quote_utf8(c_declaration(table, type.id, "")) + "}");
+                    ", \"library\": " + std::to_string(type.library) + ", \"declaration\": " +
+                    json_quote_utf8(c_declaration(table, type.id, "")) + "}");
   }
   return success("{\"count\": " + std::to_string(types.size()) +
                  ", \"types\": " + join(items, "[", "]") + "}");
@@ -1578,7 +1547,7 @@ Reply debug_status_method(Backend& backend) {
       quote(debug::session_state_name(snapshot.state)) +
       ", \"revision\": " + std::to_string(snapshot.revision) +
       ", \"busy\": " + std::string(snapshot.busy ? "true" : "false") + ", \"static_pc\": " +
-      quote(hex(snapshot.static_pc)) + ", \"message\": " + quote_utf8(snapshot.message) +
+      quote(hex(snapshot.static_pc)) + ", \"message\": " + json_quote_utf8(snapshot.message) +
       ", \"breakpoints\": " + join(breakpoints, "[", "]") +
       ", \"capabilities\": {\"can_launch\": " +
       std::string(snapshot.capabilities.can_launch ? "true" : "false") +
@@ -1667,6 +1636,9 @@ Reply dispatch(std::string_view method, const JsonValue& params, Backend& backen
   }
   if (method == "decompile") {
     return decompile_method(params, backend, token);
+  }
+  if (method == "ir") {
+    return ir_method(params, backend, token);
   }
   if (method == "annotations.list") {
     return annotations_list_method(backend);
@@ -1798,7 +1770,7 @@ std::string id_json(const JsonValue* id) {
     return "null";
   }
   if (id->is_string()) {
-    return quote_utf8(id->text);
+    return json_quote_utf8(id->text);
   }
   return id->text;
 }
@@ -1806,7 +1778,7 @@ std::string id_json(const JsonValue* id) {
 std::string error_line(const std::string& id, const RpcError& error) {
   return "{\"jsonrpc\": \"2.0\", \"id\": " + id +
          ", \"error\": {\"code\": " + std::to_string(error.code) +
-         ", \"message\": " + quote_utf8(error.message) +
+         ", \"message\": " + json_quote_utf8(error.message) +
          ", \"data\": {\"donkey_code\": " + quote(error.donkey_code) + "}}}";
 }
 
@@ -1823,6 +1795,7 @@ const std::vector<std::string>& cli_method_names() {
       "disasm",
       "callgraph",
       "decompile",
+      "ir",
       "annotations.list",
       "rename",
       "comment",

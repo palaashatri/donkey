@@ -127,6 +127,11 @@ enum class IrOperandKind : std::uint8_t {
   Block,
 };
 
+/// A stable name for an operand kind: "none", "constant", "register", "memory" or "block".
+/// Used by the versioned JSON form (donkey/ir/ir_json.h); never an enum ordinal, which a new
+/// kind would silently renumber.
+const char* ir_operand_kind_name(IrOperandKind kind) noexcept;
+
 struct IrOperand {
   IrOperandKind kind = IrOperandKind::None;
   /// Constant value or displacement.
@@ -171,6 +176,9 @@ struct IrSwitchCase {
 /// differ: the NaN an invalid operation produces, the integer a conversion gives
 /// for a NaN or an out-of-range value, and the flags a comparison sets.
 enum class IrFloatModel : std::uint8_t { X86, AArch64 };
+
+/// A stable name for a float model: "x86" or "aarch64".
+const char* ir_float_model_name(IrFloatModel model) noexcept;
 
 struct IrStatement {
   IrOp op = IrOp::Nop;

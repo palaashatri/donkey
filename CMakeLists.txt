@@ -159,6 +159,7 @@ add_library(donkey_ir STATIC
   src/ir/format_string.cpp
   src/ir/libc_models.cpp
   src/ir/ir.cpp
+  src/ir/ir_json.cpp
   src/ir/lift.cpp
   src/ir/lift_aarch64.cpp
   src/ir/frame_check.cpp
