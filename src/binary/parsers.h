@@ -2,6 +2,7 @@
 
 #include "donkey/binary/byte_reader.h"
 #include "donkey/binary/dyld_cache.h"
+#include "donkey/binary/firmware.h"
 #include "donkey/binary/image.h"
 
 namespace donkey::binary::detail {
@@ -34,6 +35,11 @@ struct MachoContainerContext {
 /// deciding endianness and width from its magic (G30-T2).
 [[nodiscard]] Result<void> parse_macho_at(ByteReader reader, BinaryImage& image,
                                           const MachoContainerContext& context);
+
+/// Fills `image` (path, file size and SHA-256 already set by the caller) as a
+/// firmware image placed by a user memory map (G30-T3). `svd` may be nullptr.
+[[nodiscard]] Result<void> parse_firmware_image(ByteReader reader, BinaryImage& image,
+                                                const MemoryMap& map, const SvdIndex* svd);
 
 // Helpers shared by format parsers.
 [[nodiscard]] Result<std::uint64_t> rva_to_file_offset(const BinaryImage& image, std::uint64_t rva);

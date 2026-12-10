@@ -1,0 +1,11 @@
+# Hand-written user memory map for the synthetic firmware fixture (G30-T3).
+# Flash holds the vector table slice and a code slice; RAM has no file bytes
+# and must still appear as a segment.
+arch arm
+bits 32
+endian little
+region FLASH 0x08000000 0x10000 r-x
+region RAM 0x20000000 0x10000 rw-
+file 0x0000 0x08000000 0x100
+file 0x1000 0x08001000 0x1000
+vector-table 0x08000000
