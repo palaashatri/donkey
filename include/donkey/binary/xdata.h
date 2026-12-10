@@ -70,7 +70,8 @@ struct ExceptionData {
     SehScopeTable,  ///< __C_specific_handler: a scope table
     CxxFrameInfo3,  ///< __CxxFrameHandler3: a FuncInfo (magic 0x19930520/21/22)
     CxxFrameInfo4,  ///< __CxxFrameHandler4: recognised by its handler, not decoded
-    Unknown,        ///< a handler whose data is none of these (for example GCC's LSDA)
+    Unknown,  ///< a handler whose data is none of these (for example GCC's LSDA), or a FuncInfo
+              ///< known only by the FH3/FH4-shared magic 0x19930522, which is not decoded
   };
   Kind kind = Kind::None;
   /// The handler's name, when the image imports it (the thunk at the handler address jumps
