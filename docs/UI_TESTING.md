@@ -39,6 +39,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `virtualization` | M2 | A 1,000,000-row table, jumped across in 300 frames: at most 200 rows submitted per frame, Dear ImGui's persistent storage grows by at most 16 entries, p95 frame time ≤ 33 ms. |
 | `display_dpi_device` | M10, A22 | Display-scale changes rebuild style and font scale (2.0, 1.25, 1.0); a window left where no display is gets moved back when a display is removed; a lost graphics device is recreated (twice) with both Dear ImGui backends, and drawing continues. Runs on the software renderer and on the default renderer (SDL_GPU where available). |
 | `layout_save` + `layout_restore` | A22 | A panel undocked in one run is still floating in the next: the dock layout persists in the per-user preference directory (or `--config-dir`). |
+| `theme_save` + `theme_restore` | G17 | The Theme window opens and focuses; a font-scale change made through the window's apply-and-save path (`theme_set_font_scale`, `assert_theme_font_scale` reads the token and the live style's `FontScaleDpi`) is still the loaded font scale in the next run with the same `--config-dir`, and `theme_reset` restores the built-in tokens (`assert_theme_accent` reads the accent token and the live check-mark colour). Colour-picker and slider drags have no mouse command in the harness, so they are not driven; the fields they call are the shared components the Gallery window exercises by keyboard. |
 | `xref_graph` | G17-T4, G10-T4 | The Xref Graph window draws the call neighbourhood of `main` in the debuggee: 5 functions and 4 calls one call deep, 11 and 11 two deep, both the CLI's call graph walked the same way (`donkey-cli callgraph --json`). The Xrefs window names the function containing each end of a reference (`assert_function_containing`), and the graph header shows the selected function's readable name. Checked by mutation: ignoring the depth and making the containing-function lookup return nothing each fail the script. Runs on Linux x86-64 only, because it asserts that debuggee's call graph. |
 | `symbols` | G17-T3 | The Symbols window lists the hierarchy fixture's 90 symbols (the loader's count, as `donkey-cli info` reports), shows `_ZN5ShapeD2Ev` as `Shape::~Shape()`, and filters case-insensitively: `Shape` keeps 7 symbols and `shape ~` keeps 3, both as `nm -C` finds them. Runs on Linux x86-64 only, because it asserts that fixture's loader counts. |
 | `search` | G17-T2 | The Search window: bytes (with ?? wildcards) find the one `/lib64` at 0x318, an immediate number (8) finds `sub rsp, 8` at 0x1004, a regular expression finds the pushes, and refused patterns report `search.pattern`, `search.regex` and `search.value`. Hits are shown with their bytes or instruction text. Runs on Linux x86-64 only, because it asserts that debuggee's fixed offsets. |
@@ -100,6 +101,7 @@ macOS and Ctrl elsewhere, `ctrl+z`, `alt+left`, `semicolon`,
 `tab`, `pagedown`), `text UTF-8…`, `ime_compose UTF-8…`, `focus_lost`,
 `focus_gained`, `scale F`, `move_window X Y`, `display_removed`,
 `device_lost`, `undock WINDOW`, `gallery_open`, `gallery_close`,
+`theme_open`, `theme_close`, `theme_set_font_scale F`, `theme_reset`,
 `focus_window WINDOW`, `os_focus_lost` (an unmarked focus loss in the same
 frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
 (selects the local F2 renames), `select_in_view VIEW ADDRESS|NAME`,
@@ -130,6 +132,8 @@ annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
 `assert_scale F`, `assert_window_on_display`, `assert_graphics_resets N`,
 `assert_floating WINDOW`, `assert_docked WINDOW`,
 `assert_gallery_rows_max N`, `assert_gallery_selected ROW`,
+`assert_theme_open 0|1`, `assert_theme_font_scale F`,
+`assert_theme_accent R G B A`,
 `assert_gallery_scrolled_past ROW`, `assert_storage_growth_max N`,
 `assert_p95 LABEL MS`, `assert_p99 LABEL MS` (with `DONKEY_UI_NO_TIMING` set:
 printed as a NOTE, not enforced), `assert_no_error`.

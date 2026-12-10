@@ -234,7 +234,9 @@ int host_screenshot_target(const UiTestHost& host) {
   return host.screenshot_error.empty() ? host.screenshots_saved + 1 : host.screenshots_saved;
 }
 
-std::string layout_file(const AppOptions& options) {
+/// A file in the per-user configuration directory (`--config-dir`, or SDL's
+/// preference path): the dock layout and the theme tokens live side by side.
+std::string config_file(const AppOptions& options, const char* name) {
   std::string dir = options.config_dir;
   if (dir.empty()) {
     char* pref = SDL_GetPrefPath("Donkey", "Donkey");
@@ -246,7 +248,7 @@ std::string layout_file(const AppOptions& options) {
   }
   std::error_code ec;
   std::filesystem::create_directories(dir, ec);
-  return (std::filesystem::path(dir) / "layout.ini").string();
+  return (std::filesystem::path(dir) / name).string();
 }
 
 }  // namespace
@@ -310,15 +312,23 @@ int run(const AppOptions& options) {
   io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
   // The dock layout persists in the user's preference directory. Without a
   // saved file the workspace builds its default layout.
-  const std::string layout_path = layout_file(options);
+  const std::string layout_path = config_file(options, "layout.ini");
   std::error_code layout_ec;
   const bool layout_saved =
       !layout_path.empty() && std::filesystem::is_regular_file(layout_path, layout_ec);
   io.IniFilename = layout_path.empty() ? nullptr : layout_path.c_str();
 
+  // The user's theme tokens (G17), saved from the Theme window next to the
+  // dock layout. A missing file keeps the built-in theme.
+  const std::string theme_path = config_file(options, "theme.ini");
+  theme::Theme initial_theme = theme::defaults();
+  if (!theme_path.empty()) {
+    (void)theme::load(theme_path, initial_theme);
+  }
+
   float current_scale = main_scale > 0.0f ? main_scale : 1.0f;
   float scale_override = 0.0f;
-  theme::apply(current_scale);
+  theme::apply(current_scale, initial_theme);
 
   // Scripted runs measure frame cost, so they do not wait for vsync.
   const bool vsync = !scripted;
@@ -333,6 +343,9 @@ int run(const AppOptions& options) {
   AppState state;
   state.window = window;
   state.workspace.set_open_file_handler([&state]() { open_file_dialog(state); });
+  state.workspace.set_theme(initial_theme, [theme_path](const theme::Theme& tokens) {
+    return !theme_path.empty() && theme::save(theme_path, tokens);
+  });
   state.workspace.set_layout_restored(layout_saved);
   if (!options.initial_project.empty()) {
     state.session.open_project(options.initial_project);
@@ -528,6 +541,8 @@ int run(const AppOptions& options) {
     }
   }
 
+  // Save any live-only Theme edits before the context goes away.
+  state.workspace.save_theme_if_pending();
   shutdown_backends(graphics);
   // Saves the dock layout (io.IniFilename) before the context goes away.
   ImGui::DestroyContext();
