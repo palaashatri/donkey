@@ -39,11 +39,13 @@
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/demangle.h"
 #include "donkey/binary/dyld_cache.h"
+#include "donkey/binary/firmware.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/link.h"
 #include "donkey/binary/minidump.h"
 #include "donkey/binary/rtti.h"
 #include "donkey/binary/separate_debug.h"
+#include "donkey/binary/svd.h"
 #include "donkey/core/checked.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
@@ -71,6 +73,15 @@ constexpr int kExitOk = 0;
 constexpr int kExitFailure = 1;
 constexpr int kExitUsage = 2;
 constexpr std::size_t kMaxDisassemblyCount = 100000;
+/// Whole-file caps for the text inputs a load flag reads before loading
+/// (G30-T3): the user memory map and the user-supplied CMSIS-SVD file.
+constexpr std::uint64_t kMaxMemoryMapBytes = 1ULL << 20;
+constexpr std::uint64_t kMaxSvdBytes = 16ULL << 20;
+
+/// A load flag that reads and parses a file before loading (`--memory-map`,
+/// `--svd`) reports its library diagnostic through here, so the caller's
+/// `flag_error` usage path can still print the `fwmap.`/`svd.` code.
+thread_local std::optional<Diagnostic> load_flag_diagnostic;
 
 bool parse_u64(std::string_view text, std::uint64_t& out) {
   int base = 10;
@@ -99,6 +110,52 @@ int fail(const Diagnostic& diagnostic) {
 int usage_error(const char* message) {
   std::fprintf(stderr, "donkey-cli: %s\n", message);
   return kExitUsage;
+}
+
+int report_flag_error(const char* message) {
+  if (load_flag_diagnostic.has_value()) {
+    const Diagnostic diagnostic = load_flag_diagnostic.value();
+    load_flag_diagnostic.reset();
+    return fail(diagnostic);
+  }
+  return usage_error(message);
+}
+
+/// Reads a whole regular file of at most `cap` bytes. False with `diagnostic`
+/// set when the file cannot be opened, sized or read, or exceeds the cap.
+bool read_whole_file_capped(const std::string& path, std::uint64_t cap, std::vector<std::byte>& out,
+                            Diagnostic& diagnostic, const char* too_large_code,
+                            const char* read_code, const char* what) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not open the ") + what + " file");
+    return false;
+  }
+  const std::streampos end = file.tellg();
+  if (end < 0) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not determine the ") + what + " file size");
+    return false;
+  }
+  const auto size = static_cast<std::uint64_t>(end);
+  if (size > cap) {
+    diagnostic = Diagnostic::make(Status::ResourceLimit, too_large_code,
+                                  std::string("the ") + what + " file exceeds the size limit");
+    return false;
+  }
+  out.resize(static_cast<std::size_t>(size));
+  if (size == 0) {
+    return true;
+  }
+  file.seekg(0, std::ios::beg);
+  file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+  if (!file || static_cast<std::uint64_t>(file.gcount()) != size) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not read the whole ") + what + " file");
+    return false;
+  }
+  return true;
 }
 
 bool take_value(const std::vector<std::string_view>& arguments, std::size_t& index,
@@ -176,6 +233,7 @@ AnalysisOptions analysis_options() {
 
 bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::size_t& index,
                          LoadOptions& options, const char*& error_message) {
+  load_flag_diagnostic.reset();
   const std::string_view argument = arguments[index];
   if (argument == "--isolate") {
     options.isolate = true;
@@ -212,6 +270,62 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
       return true;
     }
     options.dyld_image = std::string(value);
+    return true;
+  }
+  if (argument == "--memory-map" || argument == "--fwmap") {
+    std::string_view value;
+    if (!take_value(arguments, index, value) || value.empty()) {
+      error_message = "--memory-map needs a memory-map file";
+      return true;
+    }
+    if (options.memory_map.has_value()) {
+      error_message = "duplicate --memory-map";
+      return true;
+    }
+    // The library API stays span-based: the CLI reads the map whole (1 MiB
+    // cap) and parses it before loading (G30-T3).
+    std::vector<std::byte> bytes;
+    Diagnostic diagnostic;
+    if (!read_whole_file_capped(std::string(value), kMaxMemoryMapBytes, bytes, diagnostic,
+                                "fwmap.file_too_large", "fwmap.read_failed", "memory map")) {
+      load_flag_diagnostic = std::move(diagnostic);
+      error_message = "invalid memory map";
+      return true;
+    }
+    auto map = parse_memory_map(bytes);
+    if (!map) {
+      load_flag_diagnostic = map.diagnostic();
+      error_message = "invalid memory map";
+      return true;
+    }
+    options.memory_map = std::move(map.value());
+    return true;
+  }
+  if (argument == "--svd") {
+    std::string_view value;
+    if (!take_value(arguments, index, value) || value.empty()) {
+      error_message = "--svd needs an SVD file";
+      return true;
+    }
+    if (options.svd.has_value()) {
+      error_message = "duplicate --svd";
+      return true;
+    }
+    std::vector<std::byte> bytes;
+    Diagnostic diagnostic;
+    if (!read_whole_file_capped(std::string(value), kMaxSvdBytes, bytes, diagnostic,
+                                "svd.file_too_large", "svd.read_failed", "SVD")) {
+      load_flag_diagnostic = std::move(diagnostic);
+      error_message = "invalid SVD file";
+      return true;
+    }
+    auto svd = read_svd(bytes);
+    if (!svd) {
+      load_flag_diagnostic = svd.diagnostic();
+      error_message = "invalid SVD file";
+      return true;
+    }
+    options.svd = std::move(svd.value());
     return true;
   }
   if (argument == "--arch") {
@@ -303,6 +417,20 @@ std::string demangled_name(const std::string& name) {
   return demangled.has_value() ? demangled.value() : std::string();
 }
 
+/// A label symbol `info` lists beside imports/exports: an SVD register
+/// (Object with its peripheral module) or a firmware handler (Function on a
+/// Raw image). Ordinary local symbols of other formats are not listed, as
+/// before.
+bool is_label_symbol(const BinaryImage& image, const Symbol& symbol) noexcept {
+  if (symbol.imported || symbol.exported) {
+    return false;
+  }
+  if (symbol.kind == SymbolKind::Object) {
+    return !symbol.module.empty() || image.format == BinaryFormat::Raw;
+  }
+  return symbol.kind == SymbolKind::Function && image.format == BinaryFormat::Raw;
+}
+
 void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
   std::printf("File:      %s\n", image.path.c_str());
   std::printf("Size:      %" PRIu64 " bytes\n", image.file_size);
@@ -349,12 +477,14 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
   std::printf("\nSymbols: %zu total, %zu imports, %zu exports\n", image.symbols.size(), imports,
               exports);
   std::size_t shown = 0;
+  bool truncated = false;
   for (const auto& symbol : image.symbols) {
     if (!symbol.imported && !symbol.exported) {
       continue;
     }
     if (shown++ >= max_symbols) {
       std::printf("  ... truncated\n");
+      truncated = true;
       break;
     }
     std::printf("  %-8s %-40s %s", symbol.imported ? "import" : "export", symbol.name.c_str(),
@@ -366,6 +496,25 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
       std::printf("  [%s]", demangled.c_str());
     }
     std::printf("\n");
+  }
+  // Label symbols (G30-T3): SVD registers and firmware handlers, listed with
+  // their kind so a label is never mistaken for an import/export.
+  if (!truncated) {
+    for (const auto& symbol : image.symbols) {
+      if (!is_label_symbol(image, symbol)) {
+        continue;
+      }
+      if (shown++ >= max_symbols) {
+        std::printf("  ... truncated\n");
+        break;
+      }
+      std::printf("  %-8s %-40s %s", symbol_kind_name(symbol.kind), symbol.name.c_str(),
+                  hex(symbol.address).c_str());
+      if (!symbol.module.empty()) {
+        std::printf(" (%s)", symbol.module.c_str());
+      }
+      std::printf("\n");
+    }
   }
 
   if (!image.diagnostics.empty()) {
@@ -437,23 +586,27 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
 
   std::size_t imports = 0;
   std::size_t exports = 0;
+  std::size_t labels = 0;
   for (const auto& symbol : image.symbols) {
     imports += symbol.imported ? 1U : 0U;
     exports += symbol.exported ? 1U : 0U;
+    labels += is_label_symbol(image, symbol) ? 1U : 0U;
   }
   out += "  \"symbols\": {\"total\": " + std::to_string(image.symbols.size()) +
          ", \"imports\": " + std::to_string(imports) + ", \"exports\": " + std::to_string(exports) +
          ", \"items\": [";
   std::size_t written = 0;
   for (const auto& symbol : image.symbols) {
-    if (!symbol.imported && !symbol.exported) {
+    const bool label = is_label_symbol(image, symbol);
+    if (!symbol.imported && !symbol.exported && !label) {
       continue;
     }
     if (written >= max_symbols) {
       break;
     }
     out += written == 0 ? "\n" : ",\n";
-    out += "    {\"kind\": " + quote(symbol.imported ? "import" : "export") +
+    out += "    {\"kind\": " +
+           quote(label ? symbol_kind_name(symbol.kind) : (symbol.imported ? "import" : "export")) +
            ", \"name\": " + quote(symbol.name) +
            ", \"demangled\": " + quote(demangled_name(symbol.name)) +
            ", \"module\": " + quote(symbol.module) +
@@ -466,7 +619,7 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
     out += "], \"truncated\": false},\n";
   } else {
     out += "\n  ], \"truncated\": ";
-    out += written < imports + exports ? "true" : "false";
+    out += written < imports + exports + labels ? "true" : "false";
     out += "},\n";
   }
 
@@ -998,6 +1151,12 @@ void print_usage(std::FILE* out) {
       "Open one image out of a dyld shared cache with --dyld-image <path|#index> on any load\n"
       "command (`dyld list` names them); a cache given without it is refused, never read raw.\n"
       "\n"
+      "Place a raw firmware file with --memory-map <file> (alias --fwmap) on any load command:\n"
+      "the map names regions, file slices and an optional Cortex-M vector table, which is\n"
+      "validated when declared (Thumb code itself is not decoded or lifted). --svd <file>\n"
+      "attaches peripheral/register/interrupt names from a user-supplied CMSIS-SVD file as\n"
+      "labels; no SVD file is bundled.\n"
+      "\n"
       "Every command except `debug launch` only reads files and never executes them.\n"
       "`debug launch` runs the program under the native debugger (it stops at the\n"
       "entry point; --run continues through breakpoints and terminates the target\n"
@@ -1024,7 +1183,7 @@ int command_info(const std::vector<std::string_view>& arguments) {
       options.max_symbols = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for info");
@@ -1085,7 +1244,7 @@ int command_disasm(const std::vector<std::string_view>& arguments) {
       options.section = std::string(value);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for disasm");
@@ -1140,7 +1299,7 @@ int command_strings(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for strings");
@@ -1182,7 +1341,7 @@ int command_functions(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for functions");
@@ -1224,7 +1383,7 @@ int command_callgraph(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for callgraph");
@@ -1311,7 +1470,7 @@ int command_core(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for core");
@@ -1400,7 +1559,7 @@ int command_debuginfo(const std::vector<std::string_view>& arguments) {
       debug_file = std::string(value);
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for debuginfo");
@@ -1571,7 +1730,7 @@ int command_xrefs(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for xrefs");
@@ -1606,7 +1765,7 @@ int command_analyze(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for analyze");
@@ -1651,7 +1810,7 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for cfg");
@@ -1857,7 +2016,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       request.no_pseudocode = true;
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for decompile");
@@ -3391,7 +3550,7 @@ int command_link(const std::vector<std::string_view>& arguments) {
       const char* flag_error = nullptr;
       try_parse_load_flag(arguments, i, unused, flag_error);
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for link");
@@ -3439,7 +3598,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
       force = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for project");

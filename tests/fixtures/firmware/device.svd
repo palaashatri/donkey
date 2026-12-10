@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hand-written tiny CMSIS-SVD subset fixture (G30-T3). Invented peripheral
+     names only; no vendor SVD was copied. Element names follow the public
+     CMSIS-SVD schema documents (Arm) in Donkey's own words. -->
+<device>
+  <name>DemoFixtureDevice</name>
+  <peripherals>
+    <peripheral>
+      <name>DEMO_UART</name>
+      <baseAddress>0x40011000</baseAddress>
+      <addressBlock>
+        <size>0x1000</size>
+        <usage>registers</usage>
+      </addressBlock>
+      <interrupt>
+        <name>DEMO_UART_IRQ</name>
+        <value>0</value>
+        <description>Demo UART interrupt</description>
+      </interrupt>
+      <registers>
+        <register>
+          <name>DR</name>
+          <description>Data register</description>
+          <addressOffset>0x00</addressOffset>
+          <fields>
+            <field>
+              <name>DATA</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>8</bitWidth>
+            </field>
+            <field>
+              <name>FLAGS</name>
+              <bitRange>
+                <lsb>8</lsb>
+                <msb>15</msb>
+              </bitRange>
+            </field>
+          </fields>
+        </register>
+        <register>
+          <name>CR</name>
+          <addressOffset>0x04</addressOffset>
+          <fields>
+            <field>
+              <name>ENABLE</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+    <peripheral>
+      <name>DEMO_TIMER</name>
+      <derivedFrom>DEMO_UART</derivedFrom>
+      <baseAddress>0x40012000</baseAddress>
+      <interrupt>
+        <name>DEMO_TIMER_IRQ</name>
+        <value>1</value>
+      </interrupt>
+    </peripheral>
+  </peripherals>
+</device>

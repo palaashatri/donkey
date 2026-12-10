@@ -1,0 +1,4 @@
+# Deliberately bad memory map for CLI refusal tests: line 2 names a directive
+# the grammar does not have (fwmap.unknown_directive).
+arch arm
+frobnicate 0x1000

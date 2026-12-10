@@ -351,6 +351,14 @@ Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string pa
       return error(Status::InvalidInput, "dyld_cache.conflicting_options",
                    "--dyld-image cannot be combined with --raw", 0);
     }
+    if (options.memory_map.has_value()) {
+      return error(Status::InvalidInput, "fwmap.conflicting_options",
+                   "--dyld-image cannot be combined with --memory-map", 0);
+    }
+    if (options.svd.has_value()) {
+      return error(Status::InvalidInput, "svd.conflicting_options",
+                   "--svd cannot be combined with --dyld-image", 0);
+    }
     if (!is_dyld_cache(data)) {
       return error(Status::InvalidInput, "dyld_cache.bad_magic",
                    "--dyld-image was given but the file is not a dyld shared cache", 0);
@@ -391,7 +399,7 @@ Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string pa
   }
 
   const ByteReader reader(data);
-  if (options.force_raw) {
+  if (options.force_raw || options.memory_map.has_value()) {
     image.format = BinaryFormat::Raw;
   } else {
     auto format = detect_format(data);
@@ -419,13 +427,43 @@ Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string pa
       }
       break;
     case BinaryFormat::Raw:
-      if (auto parsed = parse_raw(reader, image, options); !parsed) {
+      if (options.memory_map.has_value()) {
+        // Firmware: the user's map places the original bytes (no decoded
+        // copy, file offsets absolute), beside the records branch above.
+        // Map singletons win; the plain raw flags only fill what it omits.
+        MemoryMap effective_map = options.memory_map.value();
+        if (!effective_map.has_architecture &&
+            options.preferred_architecture != Architecture::Unknown) {
+          effective_map.architecture = options.preferred_architecture;
+          effective_map.has_architecture = true;
+        }
+        if (!effective_map.has_bits && options.raw_bits != 0) {
+          effective_map.bits = options.raw_bits;
+          effective_map.has_bits = true;
+        }
+        if (!effective_map.has_endian) {
+          effective_map.endian = options.raw_endian;
+          effective_map.has_endian = true;
+        }
+        const SvdIndex* svd = options.svd.has_value() ? &options.svd.value() : nullptr;
+        if (auto parsed = binary::detail::parse_firmware_image(reader, image, effective_map, svd);
+            !parsed) {
+          return parsed.diagnostic();
+        }
+      } else if (auto parsed = parse_raw(reader, image, options); !parsed) {
         return parsed.diagnostic();
       }
       break;
     case BinaryFormat::Unknown:
       return error(Status::InternalError, "image.unknown_format",
                    "format detection returned an unknown format", 0);
+  }
+
+  // SVD names are labels only (G30-T3): the firmware path applied them
+  // itself; every other format gets them here. This never marks the image
+  // partial.
+  if (options.svd.has_value() && !options.memory_map.has_value()) {
+    apply_svd_names(image, options.svd.value());
   }
 
   // Assign stable IDs in deterministic order.
@@ -513,7 +551,7 @@ Result<LoadedBinary> load_binary(const std::string& path, const LoadOptions& opt
 
   // Intel HEX and S-record files are decoded into one flat image at their lowest address,
   // which is analysed as raw bytes. A malformed record is an error, not raw bytes.
-  if (!options.force_raw && !options.dyld_image.has_value()) {
+  if (!options.force_raw && !options.dyld_image.has_value() && !options.memory_map.has_value()) {
     const RecordFormat records = detect_record_format(data.span());
     if (records != RecordFormat::None) {
       auto decoded = decode_records(data.span(), records, options.max_file_bytes);

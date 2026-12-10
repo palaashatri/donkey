@@ -82,6 +82,8 @@ donkey_apply_warnings(donkey_foundation)
 add_library(donkey_binary STATIC
   src/binary/archive.cpp
   src/binary/dyld_cache.cpp
+  src/binary/firmware.cpp
+  src/binary/svd.cpp
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
@@ -452,6 +454,18 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_dyld_cache PRIVATE cxx_std_20)
   target_compile_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_memory_map fuzz/fuzz_memory_map.cpp)
+  target_link_libraries(fuzz_memory_map PRIVATE donkey::binary)
+  target_compile_features(fuzz_memory_map PRIVATE cxx_std_20)
+  target_compile_options(fuzz_memory_map PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_memory_map PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_svd fuzz/fuzz_svd.cpp)
+  target_link_libraries(fuzz_svd PRIVATE donkey::binary)
+  target_compile_features(fuzz_svd PRIVATE cxx_std_20)
+  target_compile_options(fuzz_svd PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_svd PRIVATE ${DONKEY_FUZZ_SANITIZE})
 
   add_executable(fuzz_cdecl fuzz/fuzz_cdecl.cpp)
   target_link_libraries(fuzz_cdecl PRIVATE donkey::project)

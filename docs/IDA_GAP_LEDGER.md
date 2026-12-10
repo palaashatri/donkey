@@ -188,7 +188,7 @@ P0 is the most important, P3 the least.
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
-| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T2 PARTIAL: dyld cache index, `dyld list` and one-image open via `--dyld-image` implemented, subcache siblings listed but not opened and slide info reported not applied; T4 and T5 need an owner decision) |
+| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T2 PARTIAL: dyld cache index, `dyld list` and one-image open via `--dyld-image` implemented, subcache siblings listed but not opened and slide info reported not applied; T3 PARTIAL: firmware raw loader with a user memory map (`--memory-map`/`--fwmap`), validated Cortex-M vector table and peripheral names from a user-supplied CMSIS-SVD subset (`--svd`), tested on a hand-written synthetic fixture only, Thumb lifting remains G13; T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
@@ -5227,6 +5227,21 @@ of a program to the next.
   prelink extraction. Tested on a hand-built synthetic cache only.)
 - **T3.** Firmware: a raw loader with a user memory map and a vector table
   for Cortex-M, and peripheral names from a user-supplied CMSIS-SVD file.
+  (PARTIAL: the `fwmap.` memory-map reader (`region`/`file`/`vector-table`/
+  `entry` plus `arch`/`bits`/`endian` singletons, line-numbered errors, caps
+  of 256 regions / 1,024 slices / 4,096 lines / 256 MiB mapped), the
+  multi-segment raw loader beside the records branch, strict Cortex-M
+  vector-table validation (word 0 stack pointer 8-byte aligned inside a
+  writable region, word 1 odd in-image reset becomes the entry, later odd
+  in-image words become handler symbols, unused slots are not errors) and
+  the bounded hand-scanned CMSIS-SVD subset (peripherals, `derivedFrom`
+  chains capped at 8, registers, fields, interrupts; no bundled vendor file)
+  are implemented, with SVD names attached as register/handler labels only.
+  Thumb lifting remains G13 and is not done, so firmware code does
+  not thereby decompile; `enumeratedValues`, `dim` array expansion, clusters
+  and `alternateRegister` are not read. Tested on hand-written synthetic
+  fixtures only (`FirmwareMap.*`, `VectorTable.*`, `Svd.*`, `Firmware.*`,
+  `cli.firmware_*`, `cli.svd_*`).)
 - **T4 [owner decision].** WebAssembly.
 - **T5 [owner decision].** DEX, Java class files and .NET metadata. These are
   not native code and need their own IR. Decide the scope first.

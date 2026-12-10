@@ -156,6 +156,7 @@ add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
   unit/dyld_cache_test.cpp
+  unit/firmware_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
@@ -1281,6 +1282,40 @@ set_tests_properties(cli.dyld_image_info PROPERTIES
 add_test(NAME cli.dyld_without_image_is_refused
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
 set_tests_properties(cli.dyld_without_image_is_refused PROPERTIES WILL_FAIL TRUE)
+
+# Firmware (G30-T3): the synthetic firmware places by the user memory map, the
+# vector table supplies the entry, and the user-supplied SVD names registers.
+add_test(NAME cli.firmware_memory_map_loads
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.firmware_memory_map_loads PROPERTIES
+  PASS_REGULAR_EXPRESSION "firmware \\(user memory map\\).*\nArch:.*\nBase:.*\nEntry:.*0x8001000")
+add_test(NAME cli.firmware_fwmap_flag_loads
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --fwmap ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.firmware_fwmap_flag_loads PROPERTIES
+  PASS_REGULAR_EXPRESSION "Entry:.*0x8001000")
+add_test(NAME cli.svd_marks_register_symbols
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/device.svd)
+set_tests_properties(cli.svd_marks_register_symbols PROPERTIES
+  PASS_REGULAR_EXPRESSION "object +DR +0x40011000 \\(DEMO_UART\\)")
+add_test(NAME cli.svd_marks_register_symbols_json
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/device.svd --json)
+set_tests_properties(cli.svd_marks_register_symbols_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"kind\": \"object\", \"name\": \"DR\", \"demangled\": \"\", \"module\": \"DEMO_UART\", \"address\": \"0x40011000\"")
+add_test(NAME cli.firmware_bad_memory_map_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/bad_memory_map.txt)
+set_tests_properties(cli.firmware_bad_memory_map_is_refused PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.svd_bad_file_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.svd_bad_file_is_refused PROPERTIES WILL_FAIL TRUE)
 # Signature generation (G09-T2): the fixture archive gives five functions (four global, one static),
 # with no skips and no partial reading.
 add_test(NAME cli.sig_make_writes_a_set_from_an_archive
