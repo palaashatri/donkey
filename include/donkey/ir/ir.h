@@ -253,6 +253,11 @@ struct IrParameter {
   /// Set by apply_prototype when the parameter is a pointer to this structure
   /// (`struct corpus_point *`). Empty when no prototype applies.
   std::string pointee_struct;
+  /// The user's type for this parameter (G12-T3), as a whole C declaration with the parameter's
+  /// name in it (`char *count`). Set only by apply_user_local_types; empty when untyped, and the
+  /// printer then derives the type from the width as before. Display only: neither the evaluator
+  /// nor the verifier reads it, so a type never changes what the function computes.
+  std::string user_declaration;
 };
 
 struct IrLocalVariable {
@@ -261,6 +266,10 @@ struct IrLocalVariable {
   std::int64_t offset = 0;
   std::string base_reg;
   bool is_parameter = false;
+  /// The user's type for this slot (G12-T3), as a whole C declaration with the slot's name in it
+  /// (`int total[4]`). Set only by apply_user_local_types; empty when untyped, and the printer
+  /// then declares the width as before. Display only, like IrParameter::user_declaration.
+  std::string user_declaration;
 };
 
 /// A field of a structure reached through a pointer parameter.

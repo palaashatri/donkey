@@ -17,7 +17,7 @@ namespace donkey {
 
 /// Storage schema version written to `PRAGMA user_version`. It is independent
 /// of the analysis engine version.
-constexpr int kProjectSchemaVersion = 9;
+constexpr int kProjectSchemaVersion = 10;
 
 /// User annotations keyed by image address. They are stored separately from
 /// derived analysis rows so re-importing a binary keeps them.
@@ -86,6 +86,18 @@ struct LocalName {
 
 /// True when `variable` has the shape of a local key (see LocalName).
 [[nodiscard]] bool local_variable_key_valid(const std::string& variable) noexcept;
+
+/// A user type for one local of one function (G12-T3): the same key as LocalName, and `type` the
+/// stored declaration template (see donkey/ir/local_names.h: the whole declaration with
+/// kLocalTypeDeclarator where the local's name belongs). Storing the rendered template, rather
+/// than a type id, keeps the annotation readable after the type store changes and lets every
+/// surface (CLI, RPC, desktop) persist it the same way; it is produced and checked at set time
+/// through the type store and the C declaration parser (donkey/project/local_types.h).
+struct LocalType {
+  std::uint64_t function_address = 0;
+  std::string variable;
+  std::string type;
+};
 
 /// Where a type is applied (G05-T3 uses these): a function prototype at its entry, or a
 /// data slot (a stack slot or a global) at its address.
@@ -207,6 +219,21 @@ class Project {
   /// refused and the previous names stay in place. A name is checked as set_local_name checks it.
   [[nodiscard]] Result<void> replace_local_names(std::int64_t image_id,
                                                  const std::vector<LocalName>& names);
+
+  /// Set or replace the user type of one local (G12-T3). Empty text clears the type. The key
+  /// must have the shape of a LocalName variable, and the type must be a stored declaration
+  /// template (see LocalType).
+  [[nodiscard]] Result<void> set_local_type(std::int64_t image_id, std::uint64_t function_address,
+                                            const std::string& variable, const std::string& type);
+
+  /// Every user local type for one image, ordered by function address then key.
+  [[nodiscard]] Result<std::vector<LocalType>> local_types(std::int64_t image_id) const;
+
+  /// Replace every user local type of one image in a single transaction, as replace_local_names
+  /// does for names. A repeated (function address, key) pair is refused and the previous types
+  /// stay in place; each type is checked as set_local_type checks it.
+  [[nodiscard]] Result<void> replace_local_types(std::int64_t image_id,
+                                                 const std::vector<LocalType>& types);
 
   /// Every type in the project's type store (G05-T1), validated as a whole.
   [[nodiscard]] Result<TypeTable> types() const;

@@ -1,0 +1,114 @@
+#include <gtest/gtest.h>
+
+#include <string>
+
+#include "donkey/project/cdecl.h"
+#include "donkey/project/local_types.h"
+#include "donkey/project/types.h"
+
+namespace {
+
+donkey::CDeclarationOptions sysv_options() {
+  donkey::CDeclarationOptions options;
+  options.bit_fields = donkey::CBitFieldLayout::SystemV;
+  options.long_double_size = 16;
+  return options;
+}
+
+donkey::TypeTable table_with(std::string_view declarations) {
+  auto parsed = donkey::parse_c_declarations(declarations, donkey::TypeTable{}, sysv_options());
+  EXPECT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  donkey::TypeTable table;
+  if (parsed.has_value()) {
+    for (const donkey::TypeDefinition& definition : parsed.value()) {
+      table.put(definition);
+    }
+  }
+  return table;
+}
+
+}  // namespace
+
+// G12-T3: a snippet is checked by the bounded C declaration parser and stored as a declaration
+// template around the reserved declarator.
+TEST(LocalTypeResolve, SnippetsBecomeTemplates) {
+  const donkey::TypeTable empty;
+  const auto integer = donkey::resolve_local_type("int", empty, sysv_options());
+  ASSERT_TRUE(integer.has_value()) << integer.diagnostic().message;
+  EXPECT_EQ(integer.value().declaration_template, "int __donkey_local_type__");
+
+  const auto pointer = donkey::resolve_local_type("char *", empty, sysv_options());
+  ASSERT_TRUE(pointer.has_value()) << pointer.diagnostic().message;
+  EXPECT_EQ(pointer.value().declaration_template, "char *__donkey_local_type__");
+
+  const auto unsigned_long = donkey::resolve_local_type("unsigned long", empty, sysv_options());
+  ASSERT_TRUE(unsigned_long.has_value()) << unsigned_long.diagnostic().message;
+  EXPECT_EQ(unsigned_long.value().declaration_template, "unsigned long __donkey_local_type__");
+}
+
+TEST(LocalTypeResolve, StoreNamesResolveByName) {
+  const donkey::TypeTable table = table_with(
+      "struct point { int x; int y; };\ntypedef struct point point_t;\ntypedef int scores[4];\n");
+  const auto by_typedef = donkey::resolve_local_type("point_t", table, sysv_options());
+  ASSERT_TRUE(by_typedef.has_value()) << by_typedef.diagnostic().message;
+  EXPECT_EQ(by_typedef.value().declaration_template, "point_t __donkey_local_type__");
+  EXPECT_TRUE(by_typedef.value().added.empty());
+
+  const auto by_tag = donkey::resolve_local_type("point", table, sysv_options());
+  ASSERT_TRUE(by_tag.has_value()) << by_tag.diagnostic().message;
+  EXPECT_EQ(by_tag.value().declaration_template, "struct point __donkey_local_type__");
+
+  const auto array = donkey::resolve_local_type("scores", table, sysv_options());
+  ASSERT_TRUE(array.has_value()) << array.diagnostic().message;
+  EXPECT_EQ(array.value().declaration_template, "scores __donkey_local_type__");
+}
+
+TEST(LocalTypeResolve, AStructDefinitionInASnippetIsReturnedForStorage) {
+  const donkey::TypeTable empty;
+  const auto resolved =
+      donkey::resolve_local_type("struct rect { int w; int h; } *", empty, sysv_options());
+  ASSERT_TRUE(resolved.has_value()) << resolved.diagnostic().message;
+  EXPECT_EQ(resolved.value().declaration_template, "struct rect *__donkey_local_type__");
+  bool stored_rect = false;
+  for (const donkey::TypeDefinition& definition : resolved.value().added) {
+    stored_rect = stored_rect || definition.name == "rect";
+    EXPECT_NE(definition.name, "__donkey_local_type__");
+  }
+  EXPECT_TRUE(stored_rect);
+}
+
+TEST(LocalTypeResolve, UnknownAndUnusableTypesAreRefused) {
+  const donkey::TypeTable empty;
+  const auto unknown = donkey::resolve_local_type("nosuchtype *", empty, sysv_options());
+  ASSERT_FALSE(unknown.has_value());
+  EXPECT_EQ(unknown.diagnostic().code, "cdecl.unknown_type");
+
+  const auto garbage = donkey::resolve_local_type("int [", empty, sysv_options());
+  ASSERT_FALSE(garbage.has_value());
+
+  const auto void_local = donkey::resolve_local_type("void", empty, sysv_options());
+  ASSERT_FALSE(void_local.has_value());
+  EXPECT_EQ(void_local.diagnostic().code, "project.local_type_invalid");
+  EXPECT_TRUE(donkey::resolve_local_type("void *", empty, sysv_options()).has_value());
+
+  const auto blank = donkey::resolve_local_type("  ", empty, sysv_options());
+  ASSERT_FALSE(blank.has_value());
+  EXPECT_EQ(blank.diagnostic().code, "project.local_type_invalid");
+
+  const auto reserved =
+      donkey::resolve_local_type("int __donkey_local_type__", empty, sysv_options());
+  ASSERT_FALSE(reserved.has_value());
+}
+
+TEST(LocalTypeResolve, FunctionAndIncompleteTypesAreRefusedByValueOnly) {
+  const donkey::TypeTable table = table_with("int puts(char *s);\nstruct opaque;\n");
+  const auto function = donkey::resolve_local_type("puts", table, sysv_options());
+  ASSERT_FALSE(function.has_value());
+  EXPECT_EQ(function.diagnostic().code, "project.local_type_invalid");
+
+  const auto incomplete = donkey::resolve_local_type("struct opaque", table, sysv_options());
+  ASSERT_FALSE(incomplete.has_value());
+  const auto pointer = donkey::resolve_local_type("struct opaque *", table, sysv_options());
+  ASSERT_TRUE(pointer.has_value()) << pointer.diagnostic().message;
+  EXPECT_EQ(pointer.value().declaration_template, "struct opaque *__donkey_local_type__");
+}

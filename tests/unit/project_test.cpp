@@ -41,7 +41,8 @@ namespace {
 
 /// What version 9 added, removed again, so a file reads as version 8 wrote it.
 constexpr const char* kDowngradeV9ToV8 =
-    "ALTER TABLE type_applications DROP COLUMN source; DROP TABLE type_libraries; "
+    "DROP TABLE IF EXISTS local_types; ALTER TABLE type_applications DROP COLUMN source; DROP "
+    "TABLE type_libraries; "
     "ALTER TABLE types DROP COLUMN complete; ALTER TABLE types DROP COLUMN typedef_named; "
     "ALTER TABLE types DROP COLUMN library; ";
 
@@ -389,7 +390,7 @@ TEST(Project, MigratesVersionOneDatabaseForward) {
             db,
             "DROP TABLE IF EXISTS type_applications; DROP TABLE IF EXISTS type_enumerators; DROP "
             "TABLE IF EXISTS type_fields; DROP TABLE IF EXISTS types; DROP TABLE IF EXISTS "
-            "local_names; PRAGMA user_version=1",
+            "local_names; DROP TABLE IF EXISTS local_types; PRAGMA user_version=1",
             nullptr, nullptr, nullptr),
         SQLITE_OK);
     sqlite3_close(db);
@@ -453,7 +454,7 @@ TEST(Project, MigratesVersionTwoDatabaseToVersionThree) {
             db,
             "DROP TABLE IF EXISTS type_applications; DROP TABLE IF EXISTS type_enumerators; DROP "
             "TABLE IF EXISTS type_fields; DROP TABLE IF EXISTS types; DROP TABLE IF EXISTS "
-            "local_names; PRAGMA user_version=2",
+            "local_names; DROP TABLE IF EXISTS local_types; PRAGMA user_version=2",
             nullptr, nullptr, nullptr),
         SQLITE_OK);
     sqlite3_close(db);
@@ -1068,7 +1069,7 @@ TEST(Project, MigratesSchemaV3AnnotationsToV4AndAcceptsFunctionEdits) {
             "  VALUES (1, 'comment', 16, 'kept'), (1, 'bookmark', 32, 'mark');"
             "DROP TABLE IF EXISTS type_applications; DROP TABLE IF EXISTS type_enumerators; DROP "
             "TABLE IF EXISTS type_fields; DROP TABLE IF EXISTS types; DROP TABLE IF EXISTS "
-            "local_names; PRAGMA user_version=3;",
+            "local_names; DROP TABLE IF EXISTS local_types; PRAGMA user_version=3;",
             nullptr, nullptr, nullptr),
         SQLITE_OK);
     // The old constraint really rejects the new kind.
@@ -1223,7 +1224,7 @@ TEST(Types, MigratesFromSchemaV4) {
     ASSERT_EQ(sqlite3_exec(db,
                            "DROP TABLE type_applications; DROP TABLE type_enumerators; "
                            "DROP TABLE type_fields; DROP TABLE types; DROP TABLE IF EXISTS "
-                           "local_names; PRAGMA user_version=4;",
+                           "local_names; DROP TABLE IF EXISTS local_types; PRAGMA user_version=4;",
                            nullptr, nullptr, nullptr),
               SQLITE_OK);
     sqlite3_close(db);
@@ -2563,7 +2564,8 @@ TEST(Project, MigratesVersionSixDatabaseToVersionSevenAndKeepsItsAnnotations) {
     // Version 8's and 9's columns go too, so the file is what version 6 wrote.
     ASSERT_EQ(sqlite3_exec(raw,
                            (std::string(kDowngradeV9ToV8) +
-                            "DROP TABLE local_names; ALTER TABLE type_fields DROP "
+                            "DROP TABLE local_names; DROP TABLE IF EXISTS local_types; ALTER TABLE "
+                            "type_fields DROP "
                             "COLUMN padding; ALTER TABLE types DROP COLUMN local; PRAGMA "
                             "user_version=6")
                                .c_str(),
@@ -2701,6 +2703,172 @@ TEST(Project, ReplacesEveryLocalNameAtOnceAndKeepsThePreviousSetWhenRefused) {
   auto cleared = project.value().local_names(image_id);
   ASSERT_TRUE(cleared.has_value());
   EXPECT_TRUE(cleared.value().empty());
+}
+
+// G12-T3: local types are stored beside the local names (schema v10), as declaration templates.
+TEST(Project, StoresLocalTypesAndRefusesBadKeysAndTypes) {
+  TempPath path("local-types");
+  std::error_code copy_error;
+  std::filesystem::copy_file(std::string(DONKEY_FIXTURE_DIR) + "/projects/schema-v5.db", path.str(),
+                             std::filesystem::copy_options::overwrite_existing, copy_error);
+  ASSERT_FALSE(copy_error) << copy_error.message();
+  auto project = Project::open(path.str());
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto images = project.value().images();
+  ASSERT_TRUE(images.has_value());
+  const std::int64_t image_id = images.value()[0].id;
+
+  ASSERT_TRUE(project.value()
+                  .set_local_type(image_id, 0x400100, "frame:rbp:-8", "int __donkey_local_type__")
+                  .has_value());
+  ASSERT_TRUE(project.value()
+                  .set_local_type(image_id, 0x400100, "arg:0", "char *__donkey_local_type__")
+                  .has_value());
+  // A later type for the same key replaces the first.
+  ASSERT_TRUE(project.value()
+                  .set_local_type(image_id, 0x400100, "arg:0", "long __donkey_local_type__")
+                  .has_value());
+
+  for (const char* variable : {"arg:", "arg:x", "frame:rbp", "local:1"}) {
+    EXPECT_FALSE(project.value()
+                     .set_local_type(image_id, 0x400100, variable, "int __donkey_local_type__")
+                     .has_value())
+        << variable;
+  }
+  for (const char* type : {"int x", "int __donkey_local_type__ __donkey_local_type__"}) {
+    const auto refused = project.value().set_local_type(image_id, 0x400100, "arg:0", type);
+    ASSERT_FALSE(refused.has_value()) << type;
+    EXPECT_EQ(refused.diagnostic().code, "project.local_type_invalid") << type;
+  }
+  const std::string too_long = "int " + std::string(70000, 'x') + " __donkey_local_type__";
+  EXPECT_FALSE(project.value().set_local_type(image_id, 0x400100, "arg:0", too_long).has_value());
+
+  const auto unknown_image =
+      project.value().set_local_type(999, 0x400100, "arg:0", "int __donkey_local_type__");
+  ASSERT_FALSE(unknown_image.has_value());
+  EXPECT_EQ(unknown_image.diagnostic().code, "project.image_not_found");
+  EXPECT_FALSE(project.value()
+                   .set_local_type(image_id, ~0ULL, "arg:0", "int __donkey_local_type__")
+                   .has_value());
+
+  auto listed = project.value().local_types(image_id);
+  ASSERT_TRUE(listed.has_value()) << listed.diagnostic().message;
+  ASSERT_EQ(listed.value().size(), 2U);
+  EXPECT_EQ(listed.value()[0].variable, "arg:0");
+  EXPECT_EQ(listed.value()[0].type, "long __donkey_local_type__");
+  EXPECT_EQ(listed.value()[1].variable, "frame:rbp:-8");
+
+  // An empty type clears the entry; clearing an absent one succeeds.
+  ASSERT_TRUE(project.value().set_local_type(image_id, 0x400100, "arg:0", "").has_value());
+  ASSERT_TRUE(project.value().set_local_type(image_id, 0x400100, "arg:0", "").has_value());
+
+  // The types survive a reopen, and the names table is unaffected.
+  project = Project::open(path.str());
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto reopened = project.value().local_types(image_id);
+  ASSERT_TRUE(reopened.has_value());
+  ASSERT_EQ(reopened.value().size(), 1U);
+  EXPECT_EQ(reopened.value()[0].variable, "frame:rbp:-8");
+  EXPECT_EQ(reopened.value()[0].function_address, 0x400100U);
+}
+
+// G12-T3: the session saves its whole set of local types at once, atomically like the names.
+TEST(Project, ReplacesEveryLocalTypeAtOnceAndKeepsThePreviousSetWhenRefused) {
+  TempPath path("replace-local-types");
+  std::error_code copy_error;
+  std::filesystem::copy_file(std::string(DONKEY_FIXTURE_DIR) + "/projects/schema-v5.db", path.str(),
+                             std::filesystem::copy_options::overwrite_existing, copy_error);
+  ASSERT_FALSE(copy_error) << copy_error.message();
+  auto project = Project::open(path.str());
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto images = project.value().images();
+  ASSERT_TRUE(images.has_value());
+  const std::int64_t image_id = images.value()[0].id;
+
+  ASSERT_TRUE(
+      project.value()
+          .replace_local_types(
+              image_id, {donkey::LocalType{0x400100, "arg:0", "int __donkey_local_type__"},
+                         donkey::LocalType{0x400100, "frame:rbp:-8", "long __donkey_local_type__"}})
+          .has_value());
+  ASSERT_TRUE(project.value()
+                  .replace_local_types(image_id, {donkey::LocalType{0x400100, "arg:0",
+                                                                    "char *__donkey_local_type__"}})
+                  .has_value());
+  auto second = project.value().local_types(image_id);
+  ASSERT_TRUE(second.has_value());
+  ASSERT_EQ(second.value().size(), 1U);
+  EXPECT_EQ(second.value()[0].type, "char *__donkey_local_type__");
+
+  const auto refused = project.value().replace_local_types(
+      image_id, {donkey::LocalType{0x400100, "arg:0", "int __donkey_local_type__"},
+                 donkey::LocalType{0x400100, "arg:0", "long __donkey_local_type__"}});
+  EXPECT_FALSE(refused.has_value());
+  auto kept = project.value().local_types(image_id);
+  ASSERT_TRUE(kept.has_value());
+  ASSERT_EQ(kept.value().size(), 1U);
+  EXPECT_EQ(kept.value()[0].type, "char *__donkey_local_type__");
+
+  EXPECT_FALSE(project.value()
+                   .replace_local_types(image_id, {donkey::LocalType{0x400100, "arg:0", "int x"}})
+                   .has_value());
+  EXPECT_FALSE(
+      project.value()
+          .replace_local_types(image_id + 99,
+                               {donkey::LocalType{0x400100, "arg:0", "int __donkey_local_type__"}})
+          .has_value());
+
+  ASSERT_TRUE(project.value().replace_local_types(image_id, {}).has_value());
+  auto cleared = project.value().local_types(image_id);
+  ASSERT_TRUE(cleared.has_value());
+  EXPECT_TRUE(cleared.value().empty());
+}
+
+// Version 10 adds the local_types table and nothing else. A version 9 database is therefore one
+// without that table, and opening it must add the table and keep its annotations and names.
+TEST(Project, MigratesVersionNineDatabaseToVersionTenAndKeepsItsRows) {
+  TempPath path("migrate-v9-v10");
+  std::error_code copy_error;
+  std::filesystem::copy_file(std::string(DONKEY_FIXTURE_DIR) + "/projects/schema-v5.db", path.str(),
+                             std::filesystem::copy_options::overwrite_existing, copy_error);
+  ASSERT_FALSE(copy_error) << copy_error.message();
+  std::int64_t image_id = 0;
+  {
+    auto project = Project::open(path.str());
+    ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+    auto images = project.value().images();
+    ASSERT_TRUE(images.has_value());
+    ASSERT_EQ(images.value().size(), 1U);
+    image_id = images.value()[0].id;
+    ASSERT_TRUE(project.value().set_local_name(image_id, 0x400100, "arg:0", "count").has_value());
+    ASSERT_TRUE(project.value()
+                    .set_local_type(image_id, 0x400100, "arg:0", "int __donkey_local_type__")
+                    .has_value());
+  }
+
+  // Make the file a version 9 database again.
+  {
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(path.str().c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(raw, "DROP TABLE local_types; PRAGMA user_version=9", nullptr, nullptr,
+                           nullptr),
+              SQLITE_OK);
+    sqlite3_close(raw);
+  }
+
+  auto migrated = Project::open(path.str());
+  ASSERT_TRUE(migrated.has_value()) << migrated.diagnostic().message;
+  EXPECT_EQ(migrated.value().schema_version(), donkey::kProjectSchemaVersion);
+  auto names = migrated.value().local_names(image_id);
+  ASSERT_TRUE(names.has_value()) << names.diagnostic().message;
+  ASSERT_EQ(names.value().size(), 1U);
+  EXPECT_EQ(names.value()[0].name, "count");
+  auto types = migrated.value().local_types(image_id);
+  ASSERT_TRUE(types.has_value()) << types.diagnostic().message;
+  EXPECT_TRUE(types.value().empty());
+  EXPECT_TRUE(migrated.value()
+                  .set_local_type(image_id, 0x400100, "arg:0", "int __donkey_local_type__")
+                  .has_value());
 }
 
 // G22-T3: schema v9 records the source of each type application. A v8 project opens, and its

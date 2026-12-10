@@ -184,6 +184,7 @@ donkey_apply_warnings(donkey_ir)
 
 add_library(donkey_project STATIC
   src/project/cdecl.cpp
+  src/project/local_types.cpp
   src/project/project.cpp
   src/project/string_literals.cpp
   src/project/typelib.cpp

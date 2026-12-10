@@ -1632,6 +1632,12 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
           recovered = &candidate;
         }
       }
+      if (!function.parameters[index].user_declaration.empty()) {
+        // The user's type (G12-T3) is a whole declaration with the name in it and wins over the
+        // derived type: it is the annotation the user asked to see.
+        signature += function.parameters[index].user_declaration;
+        continue;
+      }
       if (!function.parameters[index].pointee_struct.empty()) {
         signature += "struct " + function.parameters[index].pointee_struct + " *";
       } else if (recovered != nullptr) {
@@ -1650,7 +1656,13 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   std::set<std::string> declared;
   for (const auto& var : function.local_variables) {
     if (!var.is_parameter && declared.insert(var.name).second) {
-      append_line("  " + std::string(width_type(var.width)) + " " + var.name + ";");
+      // A typed slot (G12-T3) declares its user's whole declaration; an untyped one keeps the
+      // width-derived declaration it had before.
+      if (!var.user_declaration.empty()) {
+        append_line("  " + var.user_declaration + ";");
+      } else {
+        append_line("  " + std::string(width_type(var.width)) + " " + var.name + ";");
+      }
     }
   }
 

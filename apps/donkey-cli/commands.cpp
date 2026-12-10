@@ -55,6 +55,7 @@
 #include "donkey/patch/patch.h"
 #include "donkey/plugin/plugin.h"
 #include "donkey/project/cdecl.h"
+#include "donkey/project/local_types.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
 #include "donkey/project/typelib.h"
@@ -958,6 +959,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project annotations <database> <image-id> [--json]\n"
       "  donkey-cli project local-name <database> <image-id> <function> <variable> <name>|--clear\n"
       "  donkey-cli project local-names <database> <image-id> [--json]\n"
+      "  donkey-cli project local-type <database> <image-id> <function> <variable> <type>|--clear\n"
+      "  donkey-cli project local-types <database> <image-id> [--json]\n"
       "  donkey-cli project backup <database> <backup> [--force] [--json]\n"
       "  donkey-cli project restore <database> <backup> [--json]\n"
       "  donkey-cli project type library add <database> <library.dtl> [--json]\n"
@@ -1893,6 +1896,9 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
   // The local names the project saved for this binary (G12-T3). They are applied after the debug
   // names, so a user name wins.
   std::map<std::uint64_t, std::vector<UserLocalName>> user_names;
+  // The local types saved with them (G12-T3), applied after the names so the printed declaration
+  // carries the final name. Display only: no statement or width changes.
+  std::map<std::uint64_t, std::vector<UserLocalType>> user_types;
   std::map<std::uint64_t, std::string> library_prototype_notes;
   std::map<std::uint64_t, donkey::CallPrototype> call_prototypes;
   // The strings the project defines, as the literals the pseudocode prints (G12-T2).
@@ -1924,6 +1930,13 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
     }
     for (const LocalName& entry : names.value()) {
       user_names[entry.function_address].push_back(UserLocalName{entry.variable, entry.name});
+    }
+    auto types = project.value().local_types(*image_id);
+    if (!types) {
+      return fail(types.diagnostic());
+    }
+    for (const LocalType& entry : types.value()) {
+      user_types[entry.function_address].push_back(UserLocalType{entry.variable, entry.type});
     }
     auto rows = project.value().annotations(*image_id);
     if (!rows) {
@@ -2007,13 +2020,20 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
                                         applied.diagnostic().message);
         }
       }
+      if (const auto found = user_types.find(function.address); found != user_types.end()) {
+        auto applied = apply_user_local_types(lifted.value(), found->second);
+        if (!applied) {
+          return make_error<IrFunction>(applied.diagnostic().status, applied.diagnostic().code,
+                                        applied.diagnostic().message);
+        }
+      }
     }
     return lifted;
   };
-  // A name the decompiler refuses fails the command before any output, instead of showing up as
-  // an unsupported function.
+  // A name or type the decompiler refuses fails the command before any output, instead of
+  // showing up as an unsupported function.
   for (const Function* function : selected) {
-    if (user_names.count(function->address) == 0) {
+    if (user_names.count(function->address) == 0 && user_types.count(function->address) == 0) {
       continue;
     }
     auto checked = lift_named(*function);
@@ -2431,26 +2451,8 @@ int command_project_type(const std::vector<std::string_view>& positional, bool j
     if (!images) {
       return fail(images.diagnostic());
     }
-    donkey::CDeclarationOptions parse_options;
-    std::optional<donkey::ImageAbi> project_abi;
-    bool one_abi = !images.value().empty();
-    for (const ProjectImage& image : images.value()) {
-      const donkey::ImageAbi abi = donkey::image_abi(image.format, image.architecture, image.bits);
-      if (abi.abi.empty() ||
-          (project_abi && (project_abi->abi != abi.abi || project_abi->platform != abi.platform))) {
-        one_abi = false;
-        break;
-      }
-      project_abi = abi;
-    }
-    if (one_abi && project_abi) {
-      // ELF names no platform; Linux and FreeBSD share these layouts. Plain char is unsigned only
-      // on AArch64 outside Apple's platforms.
-      const std::string platform = project_abi->platform.empty() ? "linux" : project_abi->platform;
-      parse_options = donkey::declaration_options(
-          project_abi->abi, platform,
-          project_abi->architecture != "aarch64" || platform == "macos");
-    }
+    const donkey::CDeclarationOptions parse_options =
+        donkey::cdecl_options_for_images(images.value());
     // Parsed against the types as they are under the write lock, and stored in the same
     // transaction, so a library loaded meanwhile is neither lost nor overwritten.
     std::size_t added = 0;
@@ -3709,6 +3711,148 @@ int command_project(const std::vector<std::string_view>& arguments) {
       for (const LocalName& entry : found.value()) {
         std::printf("  %-18s %-24s %s\n", hex(entry.function_address).c_str(),
                     entry.variable.c_str(), entry.name.c_str());
+      }
+    }
+    return kExitOk;
+  }
+
+  if (subcommand == "local-type") {
+    // project local-type <db> <image-id> <function> <variable> <type>, or ... --clear.
+    // <type> is a type-store name or a quoted declaration snippet, as resolve_local_type
+    // accepts; it is resolved against the project's types and stored as a declaration
+    // template, so the decompiler prints it once the local's name is known.
+    if (clear ? positional.size() != 4 : positional.size() != 5) {
+      return usage_error(
+          "project local-type needs a database, image id, function address, variable key and a "
+          "type (a type-store name or a quoted snippet such as 'char *'), or --clear without "
+          "the type");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    std::uint64_t function_address = 0;
+    if (!parse_u64(positional[2], function_address)) {
+      return usage_error("invalid function address");
+    }
+    const std::string variable(positional[3]);
+    const std::string type_text = clear ? std::string() : std::string(positional[4]);
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    std::string stored_type;
+    if (!clear) {
+      auto images = project.value().images();
+      if (!images) {
+        return fail(images.diagnostic());
+      }
+      const bool image_known = std::any_of(
+          images.value().begin(), images.value().end(), [parsed_id](const ProjectImage& image) {
+            return image.id == static_cast<std::int64_t>(parsed_id);
+          });
+      if (!image_known) {
+        return fail(Diagnostic::make(Status::InvalidInput, "project.image_not_found",
+                                     "no image with id " + std::to_string(parsed_id)));
+      }
+      const donkey::CDeclarationOptions parse_options =
+          donkey::cdecl_options_for_images(images.value());
+      // Resolved and stored against the types as they are under the write lock, so a type a
+      // snippet declares (a struct definition) is kept with the annotation that uses it.
+      auto saved = project.value().update_types(
+          [&](const donkey::TypeTable& known) -> Result<donkey::TypeTable> {
+            auto resolved = donkey::resolve_local_type(type_text, known, parse_options);
+            if (!resolved) {
+              return resolved.diagnostic();
+            }
+            stored_type = resolved.value().declaration_template;
+            donkey::TypeTable table = known;
+            for (const donkey::TypeDefinition& definition : resolved.value().added) {
+              table.put(definition);
+            }
+            auto valid = table.validate();
+            if (!valid) {
+              return valid.diagnostic();
+            }
+            return table;
+          });
+      if (!saved) {
+        return fail(saved.diagnostic());
+      }
+    }
+    auto written = project.value().set_local_type(static_cast<std::int64_t>(parsed_id),
+                                                  function_address, variable, stored_type);
+    if (!written) {
+      return fail(written.diagnostic());
+    }
+    if (json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"function\": " + quote(hex(function_address)) + ",\n";
+      out += "  \"variable\": " + quote(variable) + ",\n";
+      out +=
+          std::string("  \"type\": ") + (clear ? std::string("null") : quote(stored_type)) + ",\n";
+      out += std::string("  \"given\": ") + (clear ? std::string("null") : quote(type_text)) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else if (clear) {
+      std::printf("Cleared the local type of %s in %s\n", variable.c_str(),
+                  hex(function_address).c_str());
+    } else {
+      std::printf("Typed %s in %s as %s\n", variable.c_str(), hex(function_address).c_str(),
+                  type_text.c_str());
+    }
+    return kExitOk;
+  }
+
+  if (subcommand == "local-types") {
+    if (positional.size() != 2) {
+      return usage_error("project local-types needs a database and an image id");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    auto found = project.value().local_types(static_cast<std::int64_t>(parsed_id));
+    if (!found) {
+      return fail(found.diagnostic());
+    }
+    if (json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"local_types\": [";
+      for (std::size_t i = 0; i < found.value().size(); ++i) {
+        const LocalType& entry = found.value()[i];
+        out += i == 0 ? "\n" : ",\n";
+        out += "    {\"function\": " + quote(hex(entry.function_address)) +
+               ", \"variable\": " + quote(entry.variable) + ", \"type\": " + quote(entry.type) +
+               "}";
+      }
+      out += found.value().empty() ? "]\n" : "\n  ]\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("Image %llu: %zu local types\n", static_cast<unsigned long long>(parsed_id),
+                  found.value().size());
+      for (const LocalType& entry : found.value()) {
+        std::printf("  %-18s %-24s %s\n", hex(entry.function_address).c_str(),
+                    entry.variable.c_str(), entry.type.c_str());
       }
     }
     return kExitOk;

@@ -38,12 +38,13 @@ std::vector<LocalEntry> locals_of(const IrFunction& function) {
     LocalEntry entry;
     entry.variable = "arg:" + std::to_string(i);
     entry.name = function.parameters[i].name;
+    entry.type = function.parameters[i].user_declaration;
     seen.insert(entry.variable);
     locals.push_back(std::move(entry));
   }
-  std::map<std::pair<std::string, std::int64_t>, std::string> frames;
+  std::map<std::pair<std::string, std::int64_t>, std::pair<std::string, std::string>> frames;
   for (const IrLocalVariable& local : function.local_variables) {
-    frames[{local.base_reg, local.offset}] = local.name;
+    frames[{local.base_reg, local.offset}] = {local.name, local.user_declaration};
   }
   for (const IrBlock& block : function.blocks) {
     for (const IrStatement& statement : block.statements) {
@@ -55,14 +56,14 @@ std::vector<LocalEntry> locals_of(const IrFunction& function) {
         const auto key = std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
         auto found = frames.find(key);
         if (found == frames.end()) {
-          frames.emplace(key, operand->name);
-        } else if (found->second.empty()) {
-          found->second = operand->name;
+          frames.emplace(key, std::pair<std::string, std::string>{operand->name, ""});
+        } else if (found->second.first.empty()) {
+          found->second.first = operand->name;
         }
       }
     }
   }
-  for (const auto& [key, name] : frames) {
+  for (const auto& [key, named] : frames) {
     if (locals.size() >= kMaxLocals) {
       break;
     }
@@ -71,7 +72,8 @@ std::vector<LocalEntry> locals_of(const IrFunction& function) {
     if (!seen.insert(entry.variable).second) {
       continue;
     }
-    entry.name = name;
+    entry.name = named.first;
+    entry.type = named.second;
     locals.push_back(std::move(entry));
   }
   return locals;
@@ -79,6 +81,7 @@ std::vector<LocalEntry> locals_of(const IrFunction& function) {
 
 AsyncDecompileState::Output lift_and_format(const Document& document, const Function& target,
                                             const std::vector<UserLocalName>& locals,
+                                            const std::vector<UserLocalType>& local_types,
                                             const std::map<std::uint64_t, std::string>& literals) {
   AsyncDecompileState::Output out;
   LiftOptions options;
@@ -95,6 +98,15 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
     // A refused set is not applied at all: the function keeps its unnamed locals, and the
     // refusal code is shown beside the pseudocode.
     auto applied = apply_user_local_names(lifted.value(), locals);
+    if (!applied) {
+      out.code = applied.diagnostic().code;
+    }
+  }
+  if (!local_types.empty() && out.code.empty()) {
+    // After the names, so a type declares the final name; skipped when the names were refused,
+    // because the declarations would carry names the function does not show. A refusal is shown
+    // like a name refusal (the code beside the pseudocode) and the types are not applied.
+    auto applied = apply_user_local_types(lifted.value(), local_types);
     if (!applied) {
       out.code = applied.diagnostic().code;
     }
@@ -123,11 +135,20 @@ std::string local_names_key(const std::vector<UserLocalName>& locals) {
   return key;
 }
 
-/// The identity of one lifted text: the printed function name and the user's local names.
+std::string local_types_key(const std::vector<UserLocalType>& types) {
+  std::string key;
+  for (const UserLocalType& type : types) {
+    key += type.variable + "=" + type.declaration + ";";
+  }
+  return key;
+}
+
+/// The identity of one lifted text: the printed function name and the user's local names/types.
 std::string cache_key(const Function& target, const std::vector<UserLocalName>& locals,
+                      const std::vector<UserLocalType>& types,
                       const std::map<std::uint64_t, std::string>& literals) {
-  std::string key =
-      std::to_string(target.address) + ":" + target.name + "|" + local_names_key(locals);
+  std::string key = std::to_string(target.address) + ":" + target.name + "|" +
+                    local_names_key(locals) + "|" + local_types_key(types);
   // The literals change what is printed, so they are part of the identity too.
   key += "|";
   for (const auto& [address, literal] : literals) {
@@ -171,7 +192,8 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
   if (!doc) {
     return;
   }
-  const std::string key = cache_key(request.function, request.locals, request.string_literals);
+  const std::string key =
+      cache_key(request.function, request.locals, request.local_types, request.string_literals);
   {
     std::lock_guard<std::mutex> lock(mutex);
     current_generation = gen;
@@ -199,8 +221,8 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
             return;  // superseded before the CPU-heavy part
           }
         }
-        Output out =
-            lift_and_format(*doc, request.function, request.locals, request.string_literals);
+        Output out = lift_and_format(*doc, request.function, request.locals, request.local_types,
+                                     request.string_literals);
         std::lock_guard<std::mutex> lock(mutex);
         if (cache_document == doc.get()) {
           cache[key] = out;
@@ -225,7 +247,8 @@ void AsyncDecompileState::prefetch(const std::shared_ptr<const Document>& doc,
     return;
   }
   for (LiftRequest& target : targets) {
-    const std::string key = cache_key(target.function, target.locals, target.string_literals);
+    const std::string key =
+        cache_key(target.function, target.locals, target.local_types, target.string_literals);
     {
       std::lock_guard<std::mutex> lock(mutex);
       reset_cache_for(doc.get());
@@ -239,8 +262,8 @@ void AsyncDecompileState::prefetch(const std::shared_ptr<const Document>& doc,
           if (token.is_cancelled()) {
             return;
           }
-          Output out =
-              lift_and_format(*doc, target.function, target.locals, target.string_literals);
+          Output out = lift_and_format(*doc, target.function, target.locals, target.local_types,
+                                       target.string_literals);
           std::lock_guard<std::mutex> lock(mutex);
           if (cache_document == doc.get() && !token.is_cancelled()) {
             cache.emplace(key, std::move(out));
@@ -288,6 +311,19 @@ std::vector<UserLocalName> local_names_of(const Annotations* annotations, std::u
   return names;
 }
 
+/// The user's types for the locals of the function at `address`, in key order (G12-T3).
+std::vector<UserLocalType> local_types_of(const Annotations* annotations, std::uint64_t address) {
+  std::vector<UserLocalType> types;
+  if (annotations == nullptr) {
+    return types;
+  }
+  for (auto it = annotations->local_types.lower_bound({address, std::string()});
+       it != annotations->local_types.end() && it->first.first == address; ++it) {
+    types.push_back(UserLocalType{it->first.second, it->second});
+  }
+  return types;
+}
+
 /// Lifts and formats one function asynchronously off the render thread, caching
 /// the result in the shared UI state. The render thread never executes CPU-heavy
 /// lifting synchronously.
@@ -299,9 +335,10 @@ void refresh(UiState& state, const Document& document, const Function& function)
     target.name = *renamed;
   }
   const std::vector<UserLocalName> locals = local_names_of(state.annotations, function.address);
-  // What is shown is identified by the printed name and the local names, as the cache key is.
+  const std::vector<UserLocalType> types = local_types_of(state.annotations, function.address);
+  // What is shown is identified by the printed name and the local names/types, as the cache key is.
   const std::map<std::uint64_t, std::string> literals = literals_of(document, state.annotations);
-  const std::string identity = cache_key(target, locals, literals);
+  const std::string identity = cache_key(target, locals, types, literals);
 
   // 1. If currently showing this exact function and not in progress, nothing to do.
   if (state.pseudocode_document == &document && state.pseudocode_address == function.address &&
@@ -363,7 +400,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
   }
 
   state.async_decompile->request_lift(gen, state.pseudocode_document_owner,
-                                      LiftRequest{std::move(target), locals, literals});
+                                      LiftRequest{std::move(target), locals, types, literals});
 
   // Callees are the likeliest next stop; lift a few in the background.
   constexpr std::size_t kPrefetch = 4;
@@ -384,7 +421,8 @@ void refresh(UiState& state, const Document& document, const Function& function)
           }
         }
         next.push_back(LiftRequest{std::move(callee),
-                                   local_names_of(state.annotations, candidate.address), literals});
+                                   local_names_of(state.annotations, candidate.address),
+                                   local_types_of(state.annotations, candidate.address), literals});
         break;
       }
     }
@@ -426,8 +464,8 @@ void decompiler(const Document& document, UiState& state) {
   }
   ImGui::SameLine();
   ImGui::TextDisabled("verified IR only; no string-formatted or model-generated code");
-  if (state.pseudocode_code.rfind("ir.local_name_", 0) == 0) {
-    ImGui::TextDisabled("Local names refused (%s); showing the unnamed pseudocode.",
+  if (state.pseudocode_code.rfind("ir.local_", 0) == 0) {
+    ImGui::TextDisabled("Local names or types refused (%s); showing the pseudocode without them.",
                         state.pseudocode_code.c_str());
   }
   // The debug-info prototype is shown beside, not inside, the pseudocode:
@@ -463,15 +501,18 @@ void decompiler(const Document& document, UiState& state) {
   }
 
   // The locals of the lift (G12-T3): a parameter ("arg:<index>") or a frame slot
-  // ("frame:<base>:<offset>"). A row is renamed by its context menu, a double click or F2.
+  // ("frame:<base>:<offset>"). A row is renamed by its context menu, a double click or F2, and
+  // typed from its context menu or the palette; the Type column shows the declaration the
+  // pseudocode prints for a typed local.
   if (!state.pseudocode_locals.empty() &&
       ImGui::CollapsingHeader("Locals", ImGuiTreeNodeFlags_DefaultOpen)) {
     const ImGuiTableFlags local_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
                                         ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
-    if (ImGui::BeginTable("##locals", 2, local_flags, ImVec2(0.0f, 110.0f))) {
+    if (ImGui::BeginTable("##locals", 3, local_flags, ImVec2(0.0f, 110.0f))) {
       ImGui::TableSetupScrollFreeze(0, 1);
-      ImGui::TableSetupColumn("Local", ImGuiTableColumnFlags_WidthStretch, 1.4f);
-      ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+      ImGui::TableSetupColumn("Local", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+      ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+      ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.4f);
       ImGui::TableHeadersRow();
       for (const LocalEntry& local : state.pseudocode_locals) {
         ImGui::TableNextRow();
@@ -495,15 +536,46 @@ void decompiler(const Document& document, UiState& state) {
             state.selected_local = local.variable;
             state.request_local_rename(function->address, local.variable, "");
           }
+          if (ImGui::MenuItem("Type…")) {
+            state.selected_local = local.variable;
+            // Prefill with the stored snippet (the template without its declarator).
+            std::string snippet;
+            if (state.annotations != nullptr) {
+              if (const std::string* stored =
+                      state.annotations->local_type_at(function->address, local.variable)) {
+                snippet = *stored;
+                const std::string declarator(kLocalTypeDeclarator);
+                if (const std::size_t at = snippet.find(declarator); at != std::string::npos) {
+                  snippet.replace(at, declarator.size(), "");
+                }
+                while (!snippet.empty() && snippet.back() == ' ') {
+                  snippet.pop_back();
+                }
+              }
+            }
+            state.request_local_type(function->address, local.variable, snippet);
+          }
+          if (ImGui::MenuItem("Remove type", nullptr, false, !local.type.empty())) {
+            state.selected_local = local.variable;
+            state.request_local_type(function->address, local.variable, "");
+          }
           ImGui::EndPopup();
         }
         ImGui::TableSetColumnIndex(1);
         ImGui::TextDisabled("%s", local.variable.c_str());
+        ImGui::TableSetColumnIndex(2);
+        if (local.type.empty()) {
+          ImGui::TextDisabled("—");
+        } else {
+          ImGui::TextUnformatted(local.type.c_str());
+        }
         ImGui::PopID();
       }
       ImGui::EndTable();
     }
-    ImGui::TextDisabled("F2 renames the selected local; a name is display only.");
+    ImGui::TextDisabled(
+        "F2 renames the selected local; a row menu or the palette types it. "
+        "Name and type are display only.");
   }
   ImGui::Separator();
   // The line the shared selection points at, if the pseudocode has one.
