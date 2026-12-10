@@ -185,6 +185,10 @@ struct Scan {
   bool has_bare_return = false;
   // The returned value is in a floating-point register (xmm0, v0, d0 or s0).
   bool return_is_fp = false;
+  // A register was read at width 16 before any write (G08-T3 stage 2): a
+  // vector argument read whole, which signature inference cannot yet seed
+  // whole (vector arguments by value are a later stage).
+  bool wide_argument_read = false;
   // Default to the width of the ABI's own return register (rax/x0: 8, eax: 4)
   // so a function that never writes it still reports the right size.
   std::uint8_t current_return_width = 8;
@@ -284,8 +288,16 @@ void walk_block(const IrBlock& block, const AbiModel& model, std::vector<bool>& 
         scan->argument_read[index] = true;
         // An XMM argument is as wide as the read that uses it: 4 for a single.
         // The width is the one the read uses: a 4-byte read of edi is a 4-byte
-        // argument, even though the family is rdi.
-        const std::uint8_t width = read_width(statement, name);
+        // argument, even though the family is rdi. A read wider than 8 bytes
+        // (G08-T3 stage 2) does not make a 16-byte scalar parameter, which the
+        // verifier rejects and the evaluator cannot seed: the parameter stays
+        // at the seeded low half's width and the function is marked Partial
+        // below, until vector arguments are seeded whole.
+        std::uint8_t width = read_width(statement, name);
+        if (width > 8) {
+          scan->wide_argument_read = true;
+          width = 8;
+        }
         if (width > scan->argument_width[index]) {
           scan->argument_width[index] = width;
         }
@@ -428,6 +440,12 @@ void infer_signature(IrFunction& function, Architecture architecture, BinaryForm
 
   function.notes.push_back("signature inferred from " + model.convention_name +
                            " register use, not debug info");
+  if (result.wide_argument_read) {
+    function.partial = true;
+    function.notes.push_back(
+        "a 16-byte register is read before it is written; vector arguments by value are "
+        "not seeded whole yet (G08-T3 stage 4)");
+  }
   if (result.has_value_return && result.has_bare_return) {
     function.notes.push_back("some return paths carry no value; return type is a guess");
   }

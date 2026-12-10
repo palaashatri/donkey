@@ -436,12 +436,37 @@ bool divide_wide(bool is_signed, std::uint8_t width, std::uint64_t hi, std::uint
   return true;
 }
 
-/// Where a register name lives in the canonical register file.
+/// Where a register name lives in the register file (G08-T3 stage 2): a
+/// canonical cell holding a whole 128-bit value, of which an 8-byte name may
+/// be the low half (`high` false: a general register, `xmm0`, `s0`/`d0` of
+/// `v0`) or the high half (`xmm0_hi`, the second 64-bit lane of `xmm0`).
 struct Slot {
   std::string canonical;
   unsigned shift = 0;  ///< 8 for ah/bh/ch/dh
   bool zero = false;   ///< xzr / wzr
+  bool high = false;   ///< the high 64-bit half of the cell (`<name>_hi`)
 };
+
+/// The cell a `<base>_hi` name views, when `base` is a vector register of
+/// this architecture (`xmm0` on x86, `v0` on AArch64); empty otherwise. The
+/// packed lifter names an XMM register's high lane this way (G08-T1), and no
+/// other register name in the IR ends in `_hi`.
+std::string high_half_base(const std::string& name, bool aarch64) {
+  if (name.size() < 4 || name.compare(name.size() - 3, 3, "_hi") != 0) {
+    return {};
+  }
+  const std::string base = name.substr(0, name.size() - 3);
+  const std::string prefix = aarch64 ? "v" : "xmm";
+  if (base.rfind(prefix, 0) != 0 || base.size() == prefix.size()) {
+    return {};
+  }
+  for (std::size_t i = prefix.size(); i < base.size(); ++i) {
+    if (base[i] < '0' || base[i] > '9') {
+      return {};
+    }
+  }
+  return base;
+}
 
 Slot x86_slot(const std::string& name) {
   static const std::unordered_map<std::string, Slot> kTable = [] {
@@ -476,6 +501,9 @@ Slot x86_slot(const std::string& name) {
   if (auto it = kTable.find(name); it != kTable.end()) {
     return it->second;
   }
+  if (const std::string base = high_half_base(name, false); !base.empty()) {
+    return Slot{base, 0, false, true};  // xmmN_hi is the high half of xmmN
+  }
   return Slot{name, 0, false};  // temporaries, flags
 }
 
@@ -485,6 +513,9 @@ Slot aarch64_slot(const std::string& name) {
   }
   if (internal::scalar_fp_width(name) != 0) {
     return Slot{"v" + name.substr(1), 0, false};  // s and d are views of v
+  }
+  if (const std::string base = high_half_base(name, true); !base.empty()) {
+    return Slot{base, 0, false, true};  // vN_hi is the high half of vN
   }
   if (name == "wsp") {
     return Slot{"sp", 0, false};
@@ -535,8 +566,9 @@ class Machine {
     if (s.zero) {
       return 0;
     }
-    const std::uint64_t full = registers_[s.canonical];
-    return (full >> s.shift) & mask(width);
+    const IrWideValue& cell = registers_[s.canonical];
+    const std::uint64_t half = s.high ? cell.high : cell.low;
+    return (half >> s.shift) & mask(width);
   }
 
   void write_register(const std::string& name, std::uint8_t width, std::uint64_t value) {
@@ -549,15 +581,20 @@ class Machine {
     if (s.zero) {
       return;
     }
-    std::uint64_t& full = registers_[s.canonical];
+    // A write at 8 bytes or fewer touches only the named half of the cell
+    // (G08-T3 stage 2): writing `xmm0` keeps `xmm0`'s high half, and writing
+    // `xmm0_hi` keeps its low half, exactly as the packed lifter's separate
+    // lane writes require. The width rules below apply within that half.
+    IrWideValue& cell = registers_[s.canonical];
+    std::uint64_t& half = s.high ? cell.high : cell.low;
     const bool temporary = s.canonical.rfind("var_", 0) == 0;
     if (width >= 8 || temporary) {
-      full = width >= 8 ? value : (value & mask(width));
+      half = width >= 8 ? value : (value & mask(width));
     } else if (width == 4 && (aarch64_ || options_.architecture == Architecture::X86_64)) {
-      full = value & 0xffffffffULL;  // 32-bit writes zero the upper half
+      half = value & 0xffffffffULL;  // 32-bit writes zero the upper half
     } else {
       const std::uint64_t field = mask(width) << s.shift;
-      full = (full & ~field) | ((value << s.shift) & field);
+      half = (half & ~field) | ((value << s.shift) & field);
     }
   }
 
@@ -578,19 +615,18 @@ class Machine {
     return address;
   }
 
-  /// The 16-byte value a wide move reads or writes (G08-T3 stage 1), held as
-  /// two halves. A register's halves are its canonical slot and the sibling
-  /// slot named `<canonical>_hi` -- the slots the packed lifter already uses
-  /// for an XMM register's low and high lanes (`xmm0` and `xmm0_hi`) -- so an
-  /// 8-byte read of either name sees the matching half. A memory operand is
-  /// one 16-byte access. Anything else (a constant, a width other than 16)
-  /// has no 16-byte value here.
+  /// The 16-byte value a wide move reads or writes (G08-T3 stage 2): the
+  /// register file holds each cell whole, so a width-16 read or write names
+  /// the cell whatever view the operand spells (`xmm0` and `xmm0_hi` are the
+  /// same cell; an 8-byte read of either name sees its half, above). A memory
+  /// operand is one 16-byte access. Anything else (a constant, a width other
+  /// than 16) has no 16-byte value here.
   IrWideValue read_wide_register(const std::string& name) {
     const Slot s = slot(name);
     if (s.zero) {
       return {};
     }
-    return IrWideValue{registers_[s.canonical], registers_[s.canonical + "_hi"]};
+    return registers_[s.canonical];
   }
 
   void write_wide_register(const std::string& name, IrWideValue value) {
@@ -598,8 +634,7 @@ class Machine {
     if (s.zero) {
       return;
     }
-    registers_[s.canonical] = value.low;
-    registers_[s.canonical + "_hi"] = value.high;
+    registers_[s.canonical] = value;
   }
 
   std::optional<IrWideValue> value_of_wide(const IrOperand& operand) {
@@ -1388,7 +1423,10 @@ class Machine {
   }
 
   std::size_t steps_ = 0;
-  std::unordered_map<std::string, std::uint64_t> registers_;
+  /// The register file (G08-T3 stage 2): one whole 128-bit cell per canonical
+  /// register. General registers use only the low half; `xmmN`/`vN` cells use
+  /// both, through their low and `_hi` views.
+  std::unordered_map<std::string, IrWideValue> registers_;
 
  private:
   const IrFunction& f_;
