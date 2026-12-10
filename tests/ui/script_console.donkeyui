@@ -1,0 +1,37 @@
+# G31-T2: the in-app script runner executes JSON-RPC requests against the
+# live session on its worker thread: hello reports the live method set, a
+# rename lands in the session snapshot (undoable, like a typed edit), the
+# decompile read shows the new name, ui.navigate moves the selection via
+# the render-thread drain, and debug.launch queues only the consent modal
+# request. Runs on tiny-elf-x86_64 (passed as FILE): _start at 0x400100.
+wait_idle
+frames 5
+assert_no_error
+
+script_line {"jsonrpc":"2.0","id":1,"method":"hello"}
+wait_script 10000
+assert_script_output donkey.rpc.v1
+assert_script_output ui.navigate
+assert_script_output debug.launch
+
+script_line {"jsonrpc":"2.0","id":2,"method":"rename","params":{"address":"0x400100","text":"script_entry"}}
+wait_script 10000
+assert_script_output script_entry
+assert_annotation rename 0x400100 script_entry
+
+script_line {"jsonrpc":"2.0","id":3,"method":"decompile","params":{"address":"0x400100"}}
+wait_script 10000
+assert_script_output pseudocode
+assert_script_output script_entry
+
+script_line {"jsonrpc":"2.0","id":4,"method":"ui.navigate","params":{"address":"0x400104"}}
+wait_script 10000
+frames 5
+assert_selected 0x400104
+
+script_line {"jsonrpc":"2.0","id":5,"method":"debug.launch","params":{"arguments":"--flag"}}
+wait_script 10000
+assert_script_output consent
+frames 5
+assert_script_idle
+assert_no_error

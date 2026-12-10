@@ -45,6 +45,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `command_palette` | G17-T1 | Ctrl/Cmd+Shift+P opens the palette; words filter the commands, Down and Enter run the chosen one, Escape closes it; a "Show" command shows and focuses its window; a disabled command (Undo with nothing to undo) is listed but does not run. Checked by mutation: Undo always enabled fails it. |
 | `rename` | G12-T3 | F2 in the Decompiler renames the selected local through the session: a parameter, then a frame slot; the typed name appears in the pseudocode, undo/redo take it back and reapply it, and a C keyword is refused in the modal. |
 | `sync` | G17-T5 | The disassembly, hex dump, decompiler and graph share one selection: a selection made in one view reaches the others, and turning Follow Selection off freezes them where they were until it is turned back on. Addresses are looked up by name, so it runs on every platform. |
+| `script_console` | G31-T2 | The in-app Script Console runner against the live session (on `tiny-elf-x86_64`, passed as FILE): `script_line` submits JSON-RPC requests (`hello`, `rename`, `decompile`, `ui.navigate`, `debug.launch`) to the runner's worker, `wait_script` yields frames until it is idle, the rename lands in the session snapshot and shows in the decompiled text, the queued navigation moves the selection on the render-thread drain, and the launch queues only the consent request. Backend equivalence and Stop-drops-result are covered headless by `RpcBackend.*`/`ScriptRunner.*`. |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
 | `responsiveness` | DESIGN §12.2 | With 8 background analysis threads, input-to-frame p95 ≤ 50 ms. |
@@ -106,6 +107,11 @@ frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
 `follow_selection 0|1`, `screenshot NAME`,
 `debug_run_to NAME`, `debug_terminate`.
 
+Script runner (G31-T2): `script_line JSON` (one JSON-RPC request line, the
+rest of the line verbatim), `script_file PATH` (one request per line),
+`script_stop`, and `wait_script [ms]` (yield frames until the runner is
+idle; queued `ui.*` actions are applied by those frames).
+
 Flow: `frames N`, `wait_idle [ms]`, `wait_pseudocode [ms]` (until the decompiler has finished the
 function containing the selection), `measure LABEL FRAMES`,
 `sweep LABEL FRAMES` (jumps the gallery table every frame),
@@ -132,4 +138,6 @@ annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
 `assert_gallery_rows_max N`, `assert_gallery_selected ROW`,
 `assert_gallery_scrolled_past ROW`, `assert_storage_growth_max N`,
 `assert_p95 LABEL MS`, `assert_p99 LABEL MS` (with `DONKEY_UI_NO_TIMING` set:
-printed as a NOTE, not enforced), `assert_no_error`.
+printed as a NOTE, not enforced), `assert_no_error`,
+`assert_script_output TEXT` (some Script Console output line contains TEXT),
+`assert_script_idle`.

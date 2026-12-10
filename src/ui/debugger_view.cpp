@@ -35,10 +35,7 @@ std::vector<std::string> split_arguments(const char* text) {
 }
 
 debug::DebugController& controller(UiState& state) {
-  if (state.debug_controller == nullptr) {
-    state.debug_controller = std::make_unique<debug::DebugController>(state.debug_simulation);
-  }
-  return *state.debug_controller;
+  return state.ensure_debug_controller();
 }
 
 bool is_live(SessionState s) {
@@ -236,7 +233,7 @@ void debugger(const Document& document, UiState& state) {
     bool simulation = state.debug_simulation;
     if (ImGui::Checkbox("Use simulation adapter", &simulation)) {
       state.debug_simulation = simulation;
-      state.debug_controller.reset();
+      state.reset_debug_controller();
       return;
     }
   }

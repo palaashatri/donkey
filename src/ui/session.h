@@ -158,6 +158,10 @@ class Session {
   [[nodiscard]] bool is_cancelled() const;
 
   [[nodiscard]] bool busy() const noexcept { return busy_.load(); }
+  /// The worker generation: bumped by every open/save/re-analyse operation,
+  /// so a result computed for an older generation can be recognised as
+  /// superseded (the script runner's generation check, G31-T2).
+  [[nodiscard]] std::uint64_t generation() const noexcept { return generation_.load(); }
   [[nodiscard]] std::optional<std::string> take_error();
   [[nodiscard]] std::shared_ptr<const Document> document() const;
   [[nodiscard]] std::shared_ptr<const Annotations> annotations() const;

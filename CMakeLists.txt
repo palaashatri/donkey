@@ -251,11 +251,34 @@ target_link_libraries(donkey_plugin PUBLIC donkey::foundation ${CMAKE_DL_LIBS})
 target_compile_features(donkey_plugin PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_plugin)
 
+# The shared JSON-RPC dispatch (G31-T2): one protocol over the CLI backend
+# (`donkey-cli serve`) and the live desktop session backend. Core types
+# only -- no SDL, ImGui or session types -- so both transports run the
+# identical method code.
+add_library(donkey_rpc STATIC
+  src/rpc/rpc.cpp
+)
+add_library(donkey::rpc ALIAS donkey_rpc)
+target_include_directories(donkey_rpc
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(donkey_rpc
+  PUBLIC donkey::foundation donkey::analysis donkey::project donkey::patch donkey::debug
+  PRIVATE donkey::ir
+)
+target_compile_features(donkey_rpc PUBLIC cxx_std_20)
+donkey_apply_warnings(donkey_rpc)
+
 # The session owns loading, analysis and project persistence on a worker
 # thread. It has no SDL or ImGui dependency, so it is built headless and is
-# covered by the unit tests even when the desktop shell is disabled.
+# covered by the unit tests even when the desktop shell is disabled. It also
+# holds the live RPC backend and the script runner's scheduling core
+# (G31-T2), which are likewise ImGui-free.
 add_library(donkey_session STATIC
   src/ui/names.cpp
+  src/ui/rpc_live_session.cpp
+  src/ui/script_runner.cpp
   src/ui/session.cpp
 )
 add_library(donkey::session ALIAS donkey_session)
@@ -264,7 +287,7 @@ target_include_directories(donkey_session
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/ui>
 )
-target_link_libraries(donkey_session PUBLIC donkey::analysis donkey::project)
+target_link_libraries(donkey_session PUBLIC donkey::analysis donkey::project donkey::rpc)
 target_compile_features(donkey_session PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_session)
 
@@ -303,6 +326,7 @@ if(DONKEY_BUILD_UI)
     src/ui/graph_view.cpp
     src/ui/hex_view.cpp
     src/ui/panels_view.cpp
+    src/ui/script_console_view.cpp
     src/ui/search_view.cpp
     src/ui/symbols_view.cpp
     src/ui/xref_graph_view.cpp
@@ -359,7 +383,7 @@ if(DONKEY_BUILD_FUZZERS)
   target_link_options(fuzz_inflate PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_rpc fuzz/fuzz_rpc.cpp apps/donkey-cli/serve.cpp apps/donkey-cli/commands.cpp)
   target_include_directories(fuzz_rpc PRIVATE ${PROJECT_SOURCE_DIR}/apps/donkey-cli)
-  target_link_libraries(fuzz_rpc PRIVATE donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)
+  target_link_libraries(fuzz_rpc PRIVATE donkey::rpc donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)
   target_compile_features(fuzz_rpc PRIVATE cxx_std_20)
   target_compile_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})

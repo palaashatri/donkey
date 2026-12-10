@@ -3,7 +3,7 @@
 
 set(DONKEY_CORE_TARGETS
   donkey_foundation donkey_binary donkey_decode donkey_analysis donkey_ir
-  donkey_project donkey_debug donkey_patch donkey_plugin donkey_session donkey-cli)
+  donkey_project donkey_debug donkey_patch donkey_plugin donkey_rpc donkey_session donkey-cli)
 
 function(_donkey_collect_links target out_var)
   set(seen "")

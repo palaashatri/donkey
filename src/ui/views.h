@@ -65,5 +65,8 @@ void symbols(const Document& document, UiState& state);
 [[nodiscard]] std::string symbol_shown_name(UiState& state, const Symbol& symbol);
 /// The Search window (G17): byte, immediate and regular expression searches of the open document.
 void search(const Document& document, UiState& state);
+/// The Script Console window (G31-T2): one JSON-RPC request per line against
+/// the live session, run on the runner's worker thread.
+void script_console(UiState& state);
 
 }  // namespace donkey::ui::views

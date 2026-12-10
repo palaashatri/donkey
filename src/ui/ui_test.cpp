@@ -1110,6 +1110,65 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "script_line") {
+    // script_line JSON: submit one JSON-RPC request line to the in-app
+    // script runner (G31-T2). The rest of the line is the request verbatim.
+    const auto runner = workspace.script_runner();
+    if (!runner) {
+      fail(c, "there is no script runner");
+    } else if (c.rest.empty()) {
+      fail(c, "script_line needs a JSON-RPC request");
+    } else {
+      runner->submit_line(c.rest);
+    }
+    return true;
+  }
+  if (c.name == "script_file") {
+    const auto runner = workspace.script_runner();
+    if (!runner) {
+      fail(c, "there is no script runner");
+    } else {
+      runner->submit_file(c.rest);
+    }
+    return true;
+  }
+  if (c.name == "script_stop") {
+    if (const auto runner = workspace.script_runner()) {
+      runner->stop();
+    }
+    return true;
+  }
+  if (c.name == "wait_script") {
+    // Yield frames until the runner is idle (its worker runs freely while
+    // frames pass, which is also what applies any queued ui.* actions).
+    waiting_script_ = true;
+    waiting_script_command_ = &c;
+    script_wait_deadline_ = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
+    return false;
+  }
+  if (c.name == "assert_script_output") {
+    // assert_script_output TEXT: some console line contains TEXT.
+    const auto runner = workspace.script_runner();
+    std::string joined;
+    if (runner) {
+      for (const std::string& line : runner->output()) {
+        joined += line;
+        joined += '\n';
+      }
+    }
+    if (c.rest.empty() || joined.find(c.rest) == std::string::npos) {
+      fail(c, "the script console output does not contain '" + c.rest + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_script_idle") {
+    const auto runner = workspace.script_runner();
+    if (!runner || runner->running()) {
+      fail(c, "the script runner is still running");
+    }
+    return true;
+  }
   if (c.name == "assert_no_error") {
     if (auto error = session.take_error(); error.has_value()) {
       fail(c, "session error: " + *error);
@@ -1221,6 +1280,17 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
     } else if (std::chrono::steady_clock::now() > pseudocode_deadline_) {
       fail(*pseudocode_command_, "the pseudocode did not finish at the deadline");
       waiting_pseudocode_ = false;
+    } else {
+      return;
+    }
+  }
+  if (waiting_script_) {
+    const auto runner = host.workspace->script_runner();
+    if (!runner || !runner->running()) {
+      waiting_script_ = false;
+    } else if (std::chrono::steady_clock::now() > script_wait_deadline_) {
+      fail(*waiting_script_command_, "the script runner is still running at the deadline");
+      waiting_script_ = false;
     } else {
       return;
     }

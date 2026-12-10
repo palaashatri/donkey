@@ -189,7 +189,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -4693,6 +4693,46 @@ the client gained `project`/`allow_write` and a wrapper per method). Remaining f
 rows 13 and 16 are Missing in CLI `serve` by design (live-only, T2), row 1 has no runtime project
 attach (batch projects are T4), row 4's IR/line map is T3, row 15 has no RPC type-add, and row 17's
 cancel half is live-only. T2 (in-app runner, shared dispatch extraction) untouched, as planned.
+
+**G31-T2 status (2026-12-10): PARTIAL, the runner slice done.** The dispatch moved out of
+`apps/donkey-cli/serve.cpp` into a new core library, `donkey_rpc` (`include/donkey/rpc/rpc.h`,
+`src/rpc/rpc.cpp`), behind a backend interface that speaks in core types only: immutable
+snapshots for reads (with a generation the backend can declare superseded), store operations
+for writes, the project type store, and the patch state both transports share. `serve.cpp`
+is now the CLI backend (`CliBackend`: project-backed, analysis cached and rebuilt from the
+project's annotations after boundary writes, exactly as T1 left it) plus the stdin/stdout
+transport and batch; `serve_text` and every CLI message are unchanged (`cli.serve_*`,
+`cli.batch_script`, `cli.local_names` green). The live backend
+(`src/ui/rpc_live_session.cpp`, in the headless `donkey_session`) implements the same
+interface over `ui::Session`: reads take its immutable document/annotation snapshots, writes
+go through `Session::set_annotation`/`set_local_name` (undoable, dirty until Save Project,
+boundary edits re-analyse on the session worker; the backend runs the deferred-reanalysis
+retry itself, which in the app the workspace frame loop also does), and `open` returns once
+the worker publishes. The Script Console (`src/ui/script_runner.*` on a `JobScheduler`
+worker, `src/ui/script_console_view.cpp` in `donkey_ui`, a View-menu/palette window) runs
+one JSON-RPC request per line — typed or from a file — sequentially off the render thread and
+streams the responses; Stop cancels the run token and bumps the runner generation, and a
+superseded or cancelled slow result (the `decompile` lift, the searches, which take the
+token) is dropped (`rpc.superseded`, new `-32012`) instead of published. Live-only methods
+exist only in the app's `hello`: `ui.navigate`/`ui.back`/`ui.forward` queue pending actions
+that `Workspace::draw` applies at the top of the next frame, and `debug.*`
+(`debug.status`, `debug.launch`, continue/step/pause/terminate/detach, `debug.breakpoint`,
+`debug.memory`) are enqueue-only through the same pending queue — `debug.launch` only ever
+raises the existing consent modal (the `DebugController` itself is shared with the runner
+for snapshot reads under `UiState`'s own lock; launching stays a render-thread UI act). No
+interpreter is embedded: scripts are request lines, and Python remains the external client.
+Tests: `RpcBackend.ServeAndLiveBackendsAgreeOnReadMethods` (the same read requests over both
+backends give the same result keys and values), `RpcBackend.LiveWritesGoThroughSessionAndUndo`,
+`RpcBackend.LiveBoundaryWriteReanalysesInSameSession`,
+`RpcBackend.LiveOnlyMethodsQueueAndCliRefuses`, `ScriptRunner.RunsFileAgainstLiveSession`,
+`ScriptRunner.StopDropsSupersededResult`, and `ui.script_script_console` (hello, rename,
+decompile, navigate and launch-consent queue against the live session in the running app).
+Remaining for T2 to close: the type-store methods refuse `rpc.no_project` live (the session
+holds no in-memory type store); script-staged patches live in the script session's patch
+manager, not the Hex editor's; a `debug.launch` reply completes at queue time (consent
+required) rather than waiting for the modal outcome; and the runner core sits in
+`donkey_session` rather than `donkey_ui` so it is unit-testable headless (the console view
+is in `donkey_ui`, as planned). T3 (the IR JSON method) and T4 (directory batch) untouched.
 
 ### G32 Collaboration (P3) [owner decision]
 

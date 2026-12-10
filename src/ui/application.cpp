@@ -516,6 +516,11 @@ int run(const AppOptions& options) {
     }
   }
 
+  // Stop any running script before teardown; the workspace destructor
+  // then destroys the runner while the session it uses is still alive
+  // (the session is declared before the workspace in AppState).
+  state.workspace.stop_script_runner();
+
   if (scripted) {
     if (!options.ui_report.empty() && !script.write_report(options.ui_report, host)) {
       std::fprintf(stderr, "donkey: cannot write UI report %s\n", options.ui_report.c_str());

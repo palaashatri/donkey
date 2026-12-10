@@ -20,7 +20,10 @@
 #include "donkey/ir/ir.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/patch/patch.h"
+#include "donkey/rpc/rpc.h"
 #include "imgui.h"
+#include "rpc_live_session.h"
+#include "script_runner.h"
 #include "session.h"
 
 namespace donkey::ui {
@@ -352,22 +355,61 @@ struct UiState {
 
   // --- Debugger state -------------------------------------------------------
   // The controller runs the adapter on its own thread; the render thread only
-  // enqueues commands and draws the latest published snapshot.
-  std::unique_ptr<debug::DebugController> debug_controller;
+  // enqueues commands and draws the latest published snapshot. The script
+  // runner's live backend may copy the shared pointer to read a snapshot
+  // from its own thread, so creation and replacement go through the locked
+  // helpers below; a copied pointer keeps its controller alive for the call.
+  mutable std::mutex debug_mutex;
+  std::shared_ptr<debug::DebugController> debug_controller;
+  debug::DebugController& ensure_debug_controller() {
+    std::lock_guard<std::mutex> lock(debug_mutex);
+    if (debug_controller == nullptr) {
+      debug_controller = std::make_shared<debug::DebugController>(debug_simulation);
+    }
+    return *debug_controller;
+  }
+  [[nodiscard]] std::shared_ptr<debug::DebugController> existing_debug_controller() const {
+    std::lock_guard<std::mutex> lock(debug_mutex);
+    return debug_controller;
+  }
+  void reset_debug_controller() {
+    std::lock_guard<std::mutex> lock(debug_mutex);
+    debug_controller.reset();
+  }
   bool debug_simulation = false;      ///< controller uses the mock, by explicit choice
   bool debug_confirm_launch = false;  ///< launch modal requested
   char debug_arguments[512] = {};
   std::uint64_t debug_followed_revision = 0;  ///< last stop the code views jumped to
   char debug_memory_address[32] = {};
+
+  // --- Script console (G31-T2) ------------------------------------------------
+  // The runner lives here so the console view, the UI tests and the
+  // workspace lifetime (stopped before the session, which outlives the
+  // workspace) all share one object. It runs on a scheduler worker against
+  // the workspace's live RPC backend, never on this (render) thread.
+  std::shared_ptr<ScriptRunner> script_runner;
+  char script_line_input[1024] = {};
+  char script_file_input[1024] = {};
+  std::vector<std::string> script_output_cache;
+  std::uint64_t script_output_version = 0;
 };
 
 class Workspace {
  public:
   explicit Workspace(Session& session);
+  ~Workspace();
 
   /// Draw one frame: menu bar, dockspace and all panels. Sets `quit` when the
   /// user asks to close the application.
   void draw(bool& quit);
+
+  /// The in-app script runner (G31-T2), or null after `stop_script_runner`
+  /// has torn it down at shutdown.
+  [[nodiscard]] std::shared_ptr<ScriptRunner> script_runner() { return state_.script_runner; }
+  /// Cancel any running script and drop queued ones. The runner object
+  /// itself is destroyed by the workspace destructor, before the backend
+  /// and session it references.
+  void stop_script_runner();
 
   /// Installs the native file-picker callback. Optional; without it the menu
   /// only offers the manual path entry box.
@@ -456,6 +498,9 @@ class Workspace {
   };
 
   void draw_menu_bar(bool& quit);
+  /// Apply the script runner's queued navigation/debugger actions on this
+  /// (render) thread. Runs at the top of every frame.
+  void drain_pending_ui_actions();
   void draw_command_palette();
   [[nodiscard]] std::vector<PaletteEntry> palette_entries();
   void draw_dockspace();
@@ -464,6 +509,10 @@ class Workspace {
   void open_annotation_editor(AnnotationKind kind, std::uint64_t address);
 
   Session& session_;
+  /// Queued render-thread actions from scripts (G31-T2), shared with the
+  /// live RPC backend and drained at the top of `draw`.
+  std::shared_ptr<rpc::PendingUiActions> pending_ui_actions_;
+  std::unique_ptr<LiveRpcBackend> rpc_backend_;
   const Document* last_document_ = nullptr;
   /// The file the last shown document was made from. A new document of the same file keeps the
   /// selection; see draw_panels.
@@ -485,6 +534,7 @@ class Workspace {
   bool show_diagnostics_ = true;
   bool show_classes_ = true;
   bool show_search_ = true;
+  bool show_script_console_ = true;
   bool show_symbols_ = true;
   bool show_xref_graph_ = true;
   bool show_about_ = false;

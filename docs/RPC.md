@@ -1,10 +1,13 @@
 # `donkey-cli serve`: JSON-RPC protocol (`donkey.rpc.v1`)
 
 Status: **implemented** for the G11-T1 method set plus the G31-T1 coverage methods below (31
-methods in all). Every method in the table below works and is tested (`cli.serve_session`,
-`cli.serve_project`, and the Python client's `python.rpc_client`); the write methods run only when
-the server is started with a project and `--allow-write`. Fuzzed with `fuzz_rpc`, which runs the
-request handling on arbitrary bytes. See `docs/IDA_GAP_LEDGER.md` G11 and G31.
+methods in all), and, in the desktop app, the G31-T2 live-only methods. Every `serve` method in
+the table below works and is tested (`cli.serve_session`, `cli.serve_project`, and the Python
+client's `python.rpc_client`); the write methods run only when the server is started with a
+project and `--allow-write`. Fuzzed with `fuzz_rpc`, which runs the request handling on arbitrary
+bytes. See `docs/IDA_GAP_LEDGER.md` G11 and G31. The dispatch itself is shared code
+(`donkey_rpc`): `donkey-cli serve` and the desktop Script Console run the identical methods over
+different backends (see *In-app script runner* below).
 
 ## Running it
 
@@ -100,8 +103,10 @@ write addresses as hexadecimal strings.
 Methods that need an open binary return `rpc.no_image` until `open` succeeds. `disasm` returns
 `rpc.not_found` when no decoded instruction starts at the address. `decompile` returns
 `rpc.unknown_function` when no function starts at the address. The live-only namespaces are not
-registered here: `ui.*` (navigation) and `debug.*` (the debugger) return `rpc.method_not_found`
-from this transport and are not listed in `hello.methods` (G31-T2).
+registered in this transport: `ui.*` (navigation) and `debug.*` (the debugger) return
+`rpc.method_not_found` from `donkey-cli serve` and are not listed in its `hello.methods`; they
+exist in the desktop app's Script Console (G31-T2, below), whose `hello` lists them and reports
+`"tool": "donkey"`, `writes: "enabled"`.
 
 ### Writes
 
@@ -136,11 +141,11 @@ session owns it; G31-T2).
 | 10 | Rename a local | `local_rename` (read back through `decompile`) | Covered |
 | 11 | Bookmark set/clear | `bookmark` | Covered |
 | 12 | Patch bytes; read bytes; export | `bytes`, `patch.stage`, `patch.list`, `patch.export` | Covered |
-| 13 | Navigate (go-to, back/forward) | — | Missing (live-only; render-thread state) |
+| 13 | Navigate (go-to, back/forward) | `ui.navigate`, `ui.back`, `ui.forward` in the desktop Script Console (queued to the render thread); `rpc.method_not_found` here | Covered live-only (G31-T2) |
 | 14 | Search bytes / immediate / regex | `search.bytes`, `search.immediate`, `search.text` | Covered |
 | 15 | Types: list, add, apply, read back, clear | `types.list`, `type.apply`, `type.applications` | Partial (adding types is `donkey-cli project type add`; no RPC method) |
-| 16 | Debugger control | — | Missing (live-only; no debuggee in this transport) |
-| 17 | Analysis control: re-run with user edits, cancel, options | `analyze`; boundary writes re-analyse on the next read | Partial (cancelling an in-flight analysis is a live-session action; this sequential loop cannot cancel its own request) |
+| 16 | Debugger control | `debug.*` in the desktop Script Console (enqueue-only; `debug.launch` raises the consent modal); `rpc.method_not_found` here | Covered live-only (G31-T2) |
+| 17 | Analysis control: re-run with user edits, cancel, options | `analyze`; boundary writes re-analyse on the next read; in the desktop, the Script Console's Stop cancels the running request's token | Partial (cancelling an in-flight analysis is a live-session action; this sequential loop cannot cancel its own request) |
 
 ## Batch mode
 
@@ -153,6 +158,53 @@ JSON, or is not an array, and 2 for a usage error.
 ```bash
 donkey-cli batch session.json
 ```
+
+## In-app script runner (desktop, G31-T2)
+
+The desktop app's **Script Console** panel (View menu, or the command palette) runs the same
+protocol against the **live session**, through the same `donkey_rpc` dispatch the CLI transport
+uses. There is no embedded interpreter: a script is one JSON-RPC request per line — typed into
+the console one at a time, or a whole file run with *Run file* — exactly the wire format an
+external Python script sends to `donkey-cli serve`. Python stays optional and external.
+
+- **Threading.** Requests run one at a time, in order, on a scheduler worker thread, never on
+  the render thread; the console streams each request echo and response line as it finishes.
+  *Stop* cancels the running request's token and drops queued ones. A result computed for a
+  generation a newer open or boundary edit superseded is not published: the slow methods
+  (the `decompile` lift, the searches) answer `rpc.superseded` instead, and a stopped script's
+  late result is dropped with a note in the console. Reads take the session's immutable
+  document/annotation snapshots, so a reply never mixes two documents.
+- **Writes** go through the session's own annotation edits, never to SQLite directly: they
+  are undoable (Ctrl+Z), mark the project dirty, and persist only on the next explicit Save
+  Project — the desktop's semantics, for scripted edits too. `hello.writes` is therefore
+  always `"enabled"` live. Boundary writes re-analyse as they do in the UI; a read that
+  needs the new analysis waits for the session worker (running a deferred re-analysis
+  first), and `open` returns once the worker has published the document. Two CLI behaviours
+  differ live: the type-store methods (`types.list`, `type.applications`, `type.apply`)
+  refuse `rpc.no_project`, because the live session holds no type store in memory (types
+  persist with Save Project); and script-staged patches (`patch.stage`/`patch.export`) live
+  in the script session's patch manager, separate from the Hex editor's staged patches —
+  `patch.export` still writes only its destination file.
+- **Live-only methods** (not listed by `donkey-cli serve`, which answers
+  `rpc.method_not_found`):
+
+  | Method | Parameters | Result |
+  |---|---|---|
+  | `ui.navigate` | `address` (required) | `method`, `address`, `queued: true`. Queued and applied on the render thread at the next frame, so the reply precedes the move |
+  | `ui.back` / `ui.forward` | none | `method`, `queued: true` (the same drain) |
+  | `debug.status` | none | `method`, `state`, `revision`, `busy`, `static_pc`, `message`, `breakpoints`, `capabilities`. The disconnected view until a controller exists |
+  | `debug.launch` | `arguments` (optional string, whitespace-split, or array of strings) | `method`, `queued: true`, `consent: "required"`, plus the status fields when a controller exists. Queues a request that raises the existing launch-consent modal on the render thread; launching happens only if the user confirms there. A script can never launch a program by itself |
+  | `debug.continue`, `debug.step_into`, `debug.step_over`, `debug.step_out`, `debug.pause`, `debug.terminate`, `debug.detach` | none | `method`, `queued: true`, plus `state`/`revision`/`busy` when a controller exists. Queued and applied on the render thread through the controller's enqueue-only API |
+  | `debug.breakpoint` | `address` (required) | as the other `debug.*` commands (toggles the breakpoint) |
+  | `debug.memory` | `address` (required, a runtime address), `count` (1 to 4096, default 256) | as the other `debug.*` commands (queues the read; the bytes are shown in the Debugger panel's Memory tab, not this reply) |
+
+  A script file is capped at 16 MiB and the console keeps its last 1,000 output lines.
+  Stopping the runner at shutdown joins its worker before the session goes away.
+
+The equivalence of the two backends is tested (`RpcBackend.*` in the unit tests: the same
+read requests over the CLI and live backends give the same result shapes and values), as is
+the runner itself in the app (`ui.script_script_console`: rename + decompile + navigate +
+launch-consent queue against the live session).
 
 ## Errors
 
@@ -177,6 +229,7 @@ are stable; the messages are for people and may change.
 | -32009 | `rpc.project_failed` | The project refused the read or the write. The message carries its code (for example `project.type_not_found`) |
 | -32010 | `rpc.image_not_in_project` | The open binary has not been saved in the project |
 | -32011 | `rpc.patch_failed` | A patch stage or export refused (original-byte mismatch, overlap, overwriting the source without `force`, an out-of-bounds offset). The message carries its code (`patch.*`) |
+| -32012 | `rpc.superseded` | A slow method (a lift or a search) finished for a document generation that a newer open or boundary edit superseded; its result was dropped and the request must be retried. In-app runner only |
 
 ## Example
 
