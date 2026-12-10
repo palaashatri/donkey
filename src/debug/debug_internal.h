@@ -57,8 +57,9 @@ class MockDebugAdapter : public DebugAdapter {
 };
 
 /// Native OS debugger for the host. Real execution control exists on Linux
-/// (ptrace; x86-64 and AArch64) and Windows (Win32 debug API; x64). On other
-/// hosts every operation fails with `debug.unsupported_platform` and
+/// (ptrace; x86-64 and AArch64), Windows (Win32 debug API; x64) and macOS
+/// (Mach task ports plus BSD ptrace; x86-64 and AArch64, G14-T3 partial). On
+/// other hosts every operation fails with `debug.unsupported_platform` and
 /// `capabilities()` reports nothing; it never fabricates success.
 ///
 /// Thread affinity: ptrace and the Win32 debug API bind a debuggee to the OS

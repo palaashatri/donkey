@@ -53,6 +53,14 @@ struct StaticImage {
       if (segment.virtual_size == 0) {
         continue;
       }
+      // A fileless segment at address 0 (Mach-O __PAGEZERO: a PROT_NONE
+      // reservation below __TEXT) is not a mapped segment; counting its 0
+      // would drag `lowest` to 0 and break base translation, whose static
+      // base must be the VA corresponding to the runtime mapping of file
+      // offset 0.
+      if (segment.virtual_address == 0 && segment.file_size == 0) {
+        continue;
+      }
       const std::uint64_t start = segment.virtual_address & ~(page_size - 1);
       const std::uint64_t end = segment.virtual_address + segment.virtual_size;
       if (first || start < lowest) {

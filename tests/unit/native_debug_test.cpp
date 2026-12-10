@@ -561,6 +561,15 @@ TEST(NativeDebug, RefusedAttachExplainsItselfAndNothingElseBreaks) {
   if (refused.diagnostic().status == donkey::Status::PermissionDenied) {
     EXPECT_EQ(refused.diagnostic().code, "debug.permission_denied");
   }
+#elif defined(__APPLE__)
+  // As on Windows above, the remedy is platform-specific; on macOS it is the
+  // debugger entitlement or root, not ptrace_scope.
+  EXPECT_EQ(refused.diagnostic().status, donkey::Status::PermissionDenied);
+  EXPECT_EQ(refused.diagnostic().code, "debug.permission_denied");
+  EXPECT_NE(refused.diagnostic().message.find("com.apple.security.cs.debugger"), std::string::npos)
+      << "the message must say what to change: " << refused.diagnostic().message;
+  EXPECT_NE(refused.diagnostic().message.find("root"), std::string::npos)
+      << "the message must say what to change: " << refused.diagnostic().message;
 #else
   EXPECT_EQ(refused.diagnostic().status, donkey::Status::PermissionDenied);
   EXPECT_EQ(refused.diagnostic().code, "debug.permission_denied");
