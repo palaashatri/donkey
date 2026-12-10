@@ -412,7 +412,11 @@ std::uint8_t register_width(const std::string& name) {
   if (found != kWidths.end()) {
     return found->second;
   }
-  // An XMM register is modelled by its low 8 bytes (the scalar lane).
+  // An XMM register is modelled by its low 8 bytes (the scalar lane); a
+  // YMM register is a whole 256-bit value (G08-T3 stage 4).
+  if (name.rfind("ymm", 0) == 0) {
+    return 32;
+  }
   return name.rfind("xmm", 0) == 0 ? 8 : 0;
 }
 
@@ -732,6 +736,32 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
       "paddq",    "psubb",    "psubw",     "psubd",     "psubq",    "movq",     "movd",
       "movlps",   "movhps",   "movlpd",    "movhpd",    "movlhps",  "movhlps",
+      // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
+      // 256-bit and 128-bit forms of the packed arithmetic and moves
+      // above, and vzeroupper. Every other VEX form stays Unsupported.
+      "vaddps",
+      "vaddpd",
+      "vsubps",
+      "vsubpd",
+      "vmulps",
+      "vmulpd",
+      "vdivps",
+      "vdivpd",
+      "vpaddb",
+      "vpaddw",
+      "vpaddd",
+      "vpaddq",
+      "vpsubb",
+      "vpsubw",
+      "vpsubd",
+      "vpsubq",
+      "vmovaps",
+      "vmovapd",
+      "vmovups",
+      "vmovupd",
+      "vmovdqa",
+      "vmovdqu",
+      "vzeroupper",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
 }
@@ -1231,10 +1261,11 @@ struct Lifter {
       if (operand.kind == IrOperandKind::None || operand.kind == IrOperandKind::Block) {
         return false;
       }
-      // Width 16 is a modelled width (G08-T3 stages 1 and 3); the verifier
-      // confines it to the moves and packed arithmetic that may use it.
+      // Widths 16 and 32 are modelled widths (G08-T3 stages 1, 3 and 4);
+      // the verifier confines them to the moves and packed arithmetic that
+      // may use them.
       return operand.width != 1 && operand.width != 2 && operand.width != 4 && operand.width != 8 &&
-             operand.width != 16;
+             operand.width != 16 && operand.width != 32;
     };
     if (bad_width(statement.dest) || bad_width(statement.a) || bad_width(statement.b)) {
       const std::uint64_t address = statement.source_address;
@@ -2220,6 +2251,18 @@ struct Lifter {
     return operand.kind == OperandKind::Register && operand.reg.rfind("xmm", 0) == 0;
   }
 
+  static bool is_ymm(const Operand& operand) {
+    return operand.kind == OperandKind::Register && operand.reg.rfind("ymm", 0) == 0;
+  }
+
+  /// An XMM or YMM register (the VEX forms name their width that way).
+  static bool is_vector_register(const Operand& operand) {
+    return is_xmm(operand) || is_ymm(operand);
+  }
+
+  /// The whole width of a vector register operand: 32 for YMM, 16 for XMM.
+  static std::uint8_t vector_width(const Operand& operand) { return is_ymm(operand) ? 32 : 16; }
+
   IrStatement statement_of(IrOp op, IrOperand dest, IrOperand a, IrOperand b, std::uint8_t width,
                            const Instruction& instruction) const {
     IrStatement statement;
@@ -2232,11 +2275,11 @@ struct Lifter {
     return statement;
   }
 
-  /// A source operand of `width` bytes: an XMM register, or a memory operand loaded
+  /// A source operand of `width` bytes: a vector register, or a memory operand loaded
   /// into a temporary. Returns nullopt for anything else.
   std::optional<IrOperand> sse_source(IrBlock& block, const Instruction& instruction,
                                       const Operand& operand, std::uint8_t width) {
-    if (is_xmm(operand)) {
+    if (is_vector_register(operand)) {
       return IrOperand::register_ref(operand.reg, width);
     }
     if (operand.kind != OperandKind::Memory) {
@@ -2352,9 +2395,13 @@ struct Lifter {
     // A width-16 write names the whole cell, so it writes each 8-byte view of
     // it (G08-T3 stage 3): `xmm0` at width 16 writes `xmm0_hi` too.
     const auto cell_of = [](const std::string& view) {
-      return view.size() > 3 && view.compare(view.size() - 3, 3, "_hi") == 0
-                 ? view.substr(0, view.size() - 3)
-                 : view;
+      std::string base = view.size() > 3 && view.compare(view.size() - 3, 3, "_hi") == 0
+                             ? view.substr(0, view.size() - 3)
+                             : view;
+      if (base.size() > 3 && base.rfind("ymm", 0) == 0) {
+        base = "xmm" + base.substr(3);  // one cell: ymmN and xmmN (stage 4)
+      }
+      return base;
     };
     const auto written_in = [&name, &cell_of](const IrBlock& candidate) {
       for (const IrStatement& statement : candidate.statements) {
@@ -2362,7 +2409,7 @@ struct Lifter {
           continue;
         }
         if (statement.dest.reg == name ||
-            (statement.dest.width == 16 && cell_of(statement.dest.reg) == cell_of(name))) {
+            (statement.dest.width >= 16 && cell_of(statement.dest.reg) == cell_of(name))) {
           return true;
         }
       }
@@ -2413,8 +2460,112 @@ struct Lifter {
   bool lift_scalar_sse(IrBlock& block, const Instruction& instruction) {
     const std::string& m = instruction.mnemonic;
     const std::vector<Operand>& ops = instruction.structured_operands;
-    if (ops.size() != 2) {
+    // The VEX packed forms take a third operand (the first source), and
+    // vzeroupper takes none.
+    const bool vex = !m.empty() && m.front() == 'v';
+    if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3)) {
       return false;
+    }
+
+    // VEX-encoded forms (G08-T3 stage 4), three operands: dest, src1, src2.
+    // A YMM operand makes the whole statement width 32 (two 128-bit lanes,
+    // each lane the stage 3 operation); an XMM operand makes it width 16,
+    // and the interpreter's width-16 write zeroes bits 255:128, as VEX.128
+    // requires. A memory source is loaded whole before the write. Every
+    // other VEX form stays Unsupported.
+    if (vex) {
+      if (m == "vzeroupper") {
+        // Modelled as a no-op on values (the stage 4 definition): compiled
+        // code emits it after the last 256-bit use, where the upper bits
+        // it zeroes are dead, and the 128-bit values are untouched. A
+        // 256-bit read after a vzeroupper without a rewrite is not
+        // modelled.
+        IrStatement statement;
+        statement.op = IrOp::Nop;
+        statement.source_address = instruction.address;
+        push(block, std::move(statement));
+        return true;
+      }
+      static const char* const kVexPackedFp[] = {"vaddps", "vaddpd", "vsubps", "vsubpd",
+                                                 "vmulps", "vmulpd", "vdivps", "vdivpd"};
+      if (std::find(std::begin(kVexPackedFp), std::end(kVexPackedFp), m) !=
+          std::end(kVexPackedFp)) {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        IrOp op = IrOp::FAdd;
+        if (m.rfind("vsub", 0) == 0) op = IrOp::FSub;
+        if (m.rfind("vmul", 0) == 0) op = IrOp::FMul;
+        if (m.rfind("vdiv", 0) == 0) op = IrOp::FDiv;
+        mark_rounding_dependent();
+        IrStatement statement =
+            statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.lane_width = m.compare(m.size() - 2, 2, "ps") == 0 ? 4 : 8;
+        statement.float_model = IrFloatModel::X86;
+        push(block, std::move(statement));
+        return true;
+      }
+      static const char* const kVexPackedInt[] = {"vpaddb", "vpaddw", "vpaddd", "vpaddq",
+                                                  "vpsubb", "vpsubw", "vpsubd", "vpsubq"};
+      if (std::find(std::begin(kVexPackedInt), std::end(kVexPackedInt), m) !=
+          std::end(kVexPackedInt)) {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        const IrOp op = m[2] == 'a' ? IrOp::Add : IrOp::Sub;
+        const std::uint8_t lane_width = m.back() == 'b'   ? 1
+                                        : m.back() == 'w' ? 2
+                                        : m.back() == 'd' ? 4
+                                                          : 8;
+        IrStatement statement =
+            statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.lane_width = lane_width;
+        push(block, std::move(statement));
+        return true;
+      }
+      if (m == "vmovaps" || m == "vmovapd" || m == "vmovups" || m == "vmovupd" || m == "vmovdqa" ||
+          m == "vmovdqu") {
+        if (is_vector_register(ops[0]) && is_vector_register(ops[1]) &&
+            vector_width(ops[1]) == vector_width(ops[0])) {
+          const std::uint8_t width = vector_width(ops[0]);
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, width),
+                                   IrOperand::register_ref(ops[1].reg, width), IrOperand::none(),
+                                   width, instruction));
+          return true;
+        }
+        if (is_vector_register(ops[0]) && ops[1].kind == OperandKind::Memory) {
+          const std::uint8_t width = vector_width(ops[0]);
+          IrOperand address = memory_operand(ops[1], instruction);
+          address.width = width;
+          push(block, statement_of(IrOp::Load, IrOperand::register_ref(ops[0].reg, width), address,
+                                   IrOperand::none(), width, instruction));
+          return true;
+        }
+        if (ops[0].kind == OperandKind::Memory && is_vector_register(ops[1])) {
+          const std::uint8_t width = vector_width(ops[1]);
+          IrOperand address = memory_operand(ops[0], instruction);
+          address.width = width;
+          push(block, statement_of(IrOp::Store, IrOperand::none(), address,
+                                   IrOperand::register_ref(ops[1].reg, width), width, instruction));
+          return true;
+        }
+        return false;
+      }
+      return false;  // every other VEX form stays Unsupported
     }
     const bool single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ss") == 0;
 
@@ -2564,9 +2715,8 @@ struct Lifter {
     // 128 bits as one width-16 assign, load or store (one 16-byte memory
     // access, as modelled since stage 1). Only the forms the instruction
     // encodes (XMM register and 128-bit memory) are modelled. The
-    // packed-store high-lane guard (note_high_lane_read) applies to these
-    // integer stores as it does to the FP ones: a high lane nothing wrote is
-    // still not seeded whole by the evaluator.
+    // A whole-width store of an unwritten vector argument is sound since
+    // G08-T3 stage 4: the evaluator seeds vector arguments whole.
     if (m == "movaps" || m == "movapd" || m == "movups" || m == "movupd" || m == "movdqa" ||
         m == "movdqu") {
       if (is_xmm(ops[0]) && is_xmm(ops[1])) {
@@ -2583,7 +2733,6 @@ struct Lifter {
         return true;
       }
       if (ops[0].kind == OperandKind::Memory && is_xmm(ops[1])) {
-        note_high_lane_read(block, ops[1].reg);
         IrOperand address = memory_operand(ops[0], instruction);
         address.width = 16;
         push(block, statement_of(IrOp::Store, IrOperand::none(), address,
@@ -3276,7 +3425,10 @@ struct ReturnRegisters {
 /// The name the IR uses for the floating-point return register at `width` bytes.
 std::string float_return_name(const ReturnRegisters& regs, std::uint8_t width) {
   if (!regs.aarch64) {
-    return "xmm0";
+    return width == 32 ? "ymm0" : "xmm0";  // a 256-bit result (G08-T3 stage 4)
+  }
+  if (width == 16) {
+    return "v0";
   }
   return width == 4 ? "s0" : "d0";
 }
@@ -3470,11 +3622,16 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
             "the returned register is not determined by the definitions that reach the return; " +
             regs.integer_family + " is assumed");
       } else if (found.float_value) {
-        // A width-16 definition (a packed move or packed arithmetic,
-        // G08-T3 stage 3) does not make a 16-byte return operand, which the
-        // verifier rejects: vector results are a later stage. The return
-        // spells the low half at width 8, as the width-8 half writes did.
-        const std::uint8_t width = found.width > 8 ? 8 : found.width;
+        // A definition at a vector register's whole width (a packed move
+        // or packed arithmetic, G08-T3 stages 3 and 4) makes a vector
+        // return operand of that width, read back whole; any other wide
+        // definition spells the low half at width 8, as the width-8 half
+        // writes did.
+        std::uint8_t width = found.width;
+        const bool vector_width = regs.aarch64 ? width == 16 : (width == 16 || width == 32);
+        if (width > 8 && !vector_width) {
+          width = 8;
+        }
         statement.a = IrOperand::register_ref(float_return_name(regs, width), width);
       }
     }

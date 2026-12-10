@@ -672,14 +672,16 @@ compare, because GCC's table code overwrites `x0`.
   copy (`Ir.Wide16LoadAssignStoreCopiesSixteenBytes`,
   `Ir.WideMemoryAccess16RoundTripsAndChecksBounds`), while every other
   width-16 statement then (stage 3 below admits packed arithmetic with a lane
-  width) and a 16-byte constant, parameter or return stays
-  rejected or unsupported (`Ir.Wide16OutsideLoadAssignStoreStaysRejected`).
+  width) and a 16-byte constant stay rejected or unsupported, while a
+  16-byte parameter on an XMM register and a 16-byte return operand are
+  admitted since stage 4 (`Ir.Wide16OutsideLoadAssignStoreStaysRejected`).
   Stage 2 of G08-T3 (the register file) holds a 16-byte register whole in the
   interpreter: one 128-bit cell whose 8-byte views are its halves (`xmm0`
   low, `xmm0_hi` high), with the passes tracking both halves at width 16 and
   signature inference keeping a width-16-read register an 8-byte `Partial`
-  parameter until vector arguments are seeded whole
-  (`Ir.Wide16RegisterFile*`, `Ir.Wide16ArgumentReadStaysAnEightBytePartialParameter`).
+  parameter until vector arguments were seeded whole in stage 4
+  (`Ir.Wide16RegisterFile*`; the stage-2 parameter expectation is now
+  `Ir.Wide16ArgumentReadIsSeededWholeAsVectorParameter`).
   At stage 2 no lifter emitted width 16, so no corpus result changed then.
   Stage 3 of G08-T3 (printing) lifts the packed FP arithmetic, the packed
   integer wrap-around add/subtract and the packed moves as whole width-16
@@ -698,20 +700,58 @@ compare, because GCC's table code overwrites `x0`.
   integer forms stay Complete, and the frame check's conservative 64-bit
   following accepts a width-16 pointer copy callee and rejects an entry-XMM
   result stored to memory (`Ir.Wide16FrameCheckFollowsTheLowHalfConservatively`).
-  One narrowing: a bare packed copy from an unwritten XMM argument (no load
-  first) is Partial under the stage-2 wide-argument rule, its high lane not
-  being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).
+  Stage 3 narrowed one case (a bare packed copy from an unwritten XMM
+  argument was Partial under the stage-2 wide-argument rule, its high lane
+  not seeded whole); stage 4 lifts that narrowing, below. Stage 4 of
+  G08-T3 (VEX 256-bit forms and whole vector arguments/results) lifts the
+  VEX-encoded three-operand forms of the same packed FP arithmetic and
+  packed integer wrap-around add/subtract, and the VEX packed moves
+  (`vmovaps`/`vmovapd`/`vmovups`/`vmovupd`/`vmovdqa`/`vmovdqu`), at YMM
+  width 32 (two 128-bit lanes, one 32-byte statement, one region-checked
+  32-byte memory access through `read_wide32`/`write_wide32`) and at XMM
+  width 16, printing over a `__m256` type at width 32; every other
+  statement kind at width 32 stays rejected
+  (`Ir.Wide32BoundariesStayRejected`, `Ir.WideMemoryAccess32RoundTripsAndChecksBounds`).
+  A VEX.128 write zeroes bits 255:128 of its destination (a width-16 write
+  zeroes the cell's upper quarters; for a legacy SSE write those bits are
+  unspecified, so the modelled zero claims nothing observable), checked
+  against the native instructions bit for bit
+  (`Ir.Wide32VexPackedFormsMatchNativeLanes`,
+  `Ir.Wide32Vex128WritesZeroTheUpperLane`), FP forms Partial for MXCSR as
+  before and the integer forms Complete. `vzeroupper` lifts as a no-op on
+  values, as compiled code emits it after the last 256-bit use; a 256-bit
+  read after one without a rewrite is not modelled. `__m128` and `__m256`
+  arguments and results by value are seeded and read back whole:
+  signature inference keeps a register read at its whole vector width a
+  whole parameter (16 bytes on XMM/`v`, 32 on YMM; any other register
+  keeps the 8-byte Partial parameter), the evaluator seeds it from one
+  64-bit chunk per 8 bytes of parameter and returns a vector result whole
+  (`Ir.Wide32VectorArgumentsAndResultsSeedAndReadBackWhole`,
+  `Ir.Wide16ArgumentReadIsSeededWholeAsVectorParameter`,
+  `Ir.X86MovapsCopiesBothLanesFromAVectorArgument`, now Complete), and
+  the 26 packed corpus functions keep their stage 3 statuses on the
+  Windows GCC host. Resolved calls passing vector arguments or results
+  are not modelled (call arguments stay at most 8 bytes, and the frame
+  check follows only the low 64 bits,
+  `Ir.Wide32FrameCheckFollowsTheLowHalfConservatively`), nor are vector
+  arguments past the ABI model's eight System V vector registers
+  (`xmm0`-`xmm7`/`ymm0`-`ymm7`) or the four Win64 position registers.
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
-  with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
+  with a memory source (register forms are modelled), other packed forms, the VEX forms
+  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,
   `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
   fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (the packed
   moves and arithmetic write the whole cell as one width-16 statement since G08-T3
-  stage 3; a width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument
-  by value is not seeded above its low lane by the evaluator, so a packed store of an
-  unwritten high lane is Partial. The scalar view of a
+  stage 3; a width-16 move reads and writes the whole register cell, G08-T3 stage 2, and a
+  width-32 move the whole 256-bit cell since stage 4, `ymmN` being the same cell as `xmmN`).
+  A vector argument by value is seeded whole by the evaluator since stage 4 (one 64-bit
+  chunk per 8 bytes over the ABI model's vector registers), so a packed store of an
+  unwritten vector argument stores the caller's bytes; a store through an 8-byte lane
+  view (`movhps`/`movhpd` of `xmmN_hi`) nothing wrote is still Partial for that reason.
+  The scalar view of a
   SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against
   native execution (G01-T1, and the packed lanes in G08-T1).
 - Calls: a function that calls is Partial. Its call is rendered, and the

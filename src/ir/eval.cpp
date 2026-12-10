@@ -153,31 +153,59 @@ std::uint64_t fp_binary(IrOp op, std::uint64_t x, std::uint64_t y, std::uint8_t 
   return std::isnan(r) ? fp_default_nan(model, 8) : std::bit_cast<std::uint64_t>(r);
 }
 
-/// One lane of a 16-byte value (G08-T3 stage 3): lane `lane` of `lane_width`
-/// bytes, counted from the low byte. A lane never straddles the halves,
-/// because every lane width divides 8.
+/// Quarter `index` (0 to 3) of a wide value: its 8-byte quarters from the
+/// low byte. A 16-byte value uses quarters 0 and 1 (`low` and `high`).
+std::uint64_t wide_quarter(const IrWideValue& value, unsigned index) {
+  switch (index) {
+    case 0:
+      return value.low;
+    case 1:
+      return value.high;
+    case 2:
+      return value.upper_low;
+    default:
+      return value.upper_high;
+  }
+}
+
+std::uint64_t& wide_quarter_mut(IrWideValue& value, unsigned index) {
+  switch (index) {
+    case 0:
+      return value.low;
+    case 1:
+      return value.high;
+    case 2:
+      return value.upper_low;
+    default:
+      return value.upper_high;
+  }
+}
+
+/// One lane of a wide value (G08-T3 stages 3 and 4): lane `lane` of
+/// `lane_width` bytes, counted from the low byte. A lane never straddles a
+/// quarter, because every lane width divides 8.
 std::uint64_t wide_lane(const IrWideValue& value, unsigned lane, std::uint8_t lane_width) {
   const unsigned bit = lane * static_cast<unsigned>(lane_width) * 8U;
-  const std::uint64_t half = bit < 64U ? value.low : value.high;
-  return (half >> (bit % 64U)) & mask(lane_width);
+  return (wide_quarter(value, bit / 64U) >> (bit % 64U)) & mask(lane_width);
 }
 
 void put_wide_lane(IrWideValue& value, unsigned lane, std::uint8_t lane_width, std::uint64_t bits) {
   const unsigned bit = lane * static_cast<unsigned>(lane_width) * 8U;
-  std::uint64_t& half = bit < 64U ? value.low : value.high;
+  std::uint64_t& quarter = wide_quarter_mut(value, bit / 64U);
   const unsigned shift = bit % 64U;
   const std::uint64_t field = mask(lane_width) << shift;
-  half = (half & ~field) | ((bits & mask(lane_width)) << shift);
+  quarter = (quarter & ~field) | ((bits & mask(lane_width)) << shift);
 }
 
-/// A packed floating-point operation on whole 16-byte values (G08-T3 stage 3):
-/// each lane is the scalar operation of the lane width, with the scalar
-/// operation's per-lane NaN and rounding rules — exactly the G08-T1 lane
-/// decomposition, evaluated inside one statement.
+/// A packed floating-point operation on a whole 16- or 32-byte value
+/// (G08-T3 stages 3 and 4): each lane is the scalar operation of the lane
+/// width, with the scalar operation's per-lane NaN and rounding rules --
+/// exactly the G08-T1 lane decomposition, evaluated inside one statement
+/// (two 128-bit lanes for a 256-bit value).
 IrWideValue packed_fp_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
-                           std::uint8_t lane_width, IrFloatModel model) {
+                           std::uint8_t lane_width, unsigned total_bytes, IrFloatModel model) {
   IrWideValue out;
-  for (unsigned lane = 0; lane < 16U / lane_width; ++lane) {
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
     put_wide_lane(out, lane, lane_width,
                   fp_binary(op, wide_lane(x, lane, lane_width), wide_lane(y, lane, lane_width),
                             lane_width, model));
@@ -185,13 +213,14 @@ IrWideValue packed_fp_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
   return out;
 }
 
-/// A packed integer add or subtract on whole 16-byte values (G08-T3 stage 3):
-/// each lane wraps at the lane width, with no carry into the next lane —
-/// exactly the G08-T2 lane decomposition, evaluated inside one statement.
+/// A packed integer add or subtract on a whole 16- or 32-byte value (G08-T3
+/// stages 3 and 4): each lane wraps at the lane width, with no carry into
+/// the next lane -- exactly the G08-T2 lane decomposition, evaluated inside
+/// one statement.
 IrWideValue packed_int_wide(bool add, const IrWideValue& x, const IrWideValue& y,
-                            std::uint8_t lane_width) {
+                            std::uint8_t lane_width, unsigned total_bytes) {
   IrWideValue out;
-  for (unsigned lane = 0; lane < 16U / lane_width; ++lane) {
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
     const std::uint64_t a = wide_lane(x, lane, lane_width);
     const std::uint64_t b = wide_lane(y, lane, lane_width);
     put_wide_lane(out, lane, lane_width, (add ? a + b : a - b) & mask(lane_width));
@@ -550,6 +579,10 @@ Slot x86_slot(const std::string& name) {
   if (const std::string base = high_half_base(name, false); !base.empty()) {
     return Slot{base, 0, false, true};  // xmmN_hi is the high half of xmmN
   }
+  if (name.size() > 3 && name.rfind("ymm", 0) == 0 &&
+      name.find_first_not_of("0123456789", 3) == std::string::npos) {
+    return Slot{"xmm" + name.substr(3), 0, false};  // ymmN is the 256-bit view of xmmN
+  }
   return Slot{name, 0, false};  // temporaries, flags
 }
 
@@ -588,6 +621,9 @@ class Machine {
 
   std::optional<std::string> error_code;
   std::string error_message;
+  /// The whole vector a Return statement handed back, when it returned one
+  /// at width 16 or 32 (G08-T3 stage 4).
+  std::optional<IrWideValue> wide_return;
 
   Slot slot(const std::string& name) const {
     return aarch64_ ? aarch64_slot(name) : x86_slot(name);
@@ -661,12 +697,16 @@ class Machine {
     return address;
   }
 
-  /// The 16-byte value a wide move reads or writes (G08-T3 stage 2): the
-  /// register file holds each cell whole, so a width-16 read or write names
-  /// the cell whatever view the operand spells (`xmm0` and `xmm0_hi` are the
-  /// same cell; an 8-byte read of either name sees its half, above). A memory
-  /// operand is one 16-byte access. Anything else (a constant, a width other
-  /// than 16) has no 16-byte value here.
+  /// The wide value a wide move reads or writes (G08-T3 stages 2 and 4):
+  /// the register file holds each cell whole (256 bits), so a width-16 read
+  /// or write names the cell's low 128 bits whatever view the operand
+  /// spells (`xmm0` and `xmm0_hi` are the same cell; an 8-byte read of
+  /// either name sees its half, above) and a width-32 read or write names
+  /// the whole cell (`ymm0` is the same cell as `xmm0`). A width-16 write
+  /// zeroes the upper 128 bits: that is the VEX.128 rule, and for a legacy
+  /// SSE write the upper bits are unspecified, so zeroing them claims
+  /// nothing a compiled program can observe there. A memory operand is one
+  /// region-checked access of the operand's width.
   IrWideValue read_wide_register(const std::string& name) {
     const Slot s = slot(name);
     if (s.zero) {
@@ -675,51 +715,64 @@ class Machine {
     return registers_[s.canonical];
   }
 
-  void write_wide_register(const std::string& name, IrWideValue value) {
+  void write_wide_register(const std::string& name, IrWideValue value, std::uint8_t width) {
     const Slot s = slot(name);
     if (s.zero) {
       return;
+    }
+    if (width == 16) {
+      value.upper_low = 0;
+      value.upper_high = 0;  // a VEX.128 (or legacy) write zeroes bits 255:128
     }
     registers_[s.canonical] = value;
   }
 
   std::optional<IrWideValue> value_of_wide(const IrOperand& operand) {
-    if (operand.width != 16) {
-      fail("ir.eval_unsupported", "a wide move reads a 16-byte operand");
+    if (operand.width != 16 && operand.width != 32) {
+      fail("ir.eval_unsupported", "a wide move reads a 16- or 32-byte operand");
       return std::nullopt;
     }
     if (operand.kind == IrOperandKind::Register) {
       if (operand.reg == "__stack_chk_guard") {
-        fail("ir.eval_unsupported", "the stack-protector canary has no 16-byte value");
+        fail("ir.eval_unsupported", "the stack-protector canary has no wide value");
         return std::nullopt;
       }
-      return read_wide_register(operand.reg);
+      IrWideValue value = read_wide_register(operand.reg);
+      if (operand.width == 16) {
+        value.upper_low = 0;
+        value.upper_high = 0;
+      }
+      return value;
     }
     if (operand.kind == IrOperandKind::Memory) {
       const auto address = address_of(operand);
       IrWideValue value;
-      if (!address || !memory_.read_wide(*address, value)) {
+      const bool read = address && (operand.width == 16 ? memory_.read_wide(*address, value)
+                                                        : memory_.read_wide32(*address, value));
+      if (!read) {
         fail("ir.eval_memory", "read outside mapped memory");
         return std::nullopt;
       }
       return value;
     }
-    fail("ir.eval_operand", "operand has no 16-byte value");
+    fail("ir.eval_operand", "operand has no wide value");
     return std::nullopt;
   }
 
   bool assign_wide(const IrOperand& dest, IrWideValue value) {
-    if (dest.width != 16) {
-      fail("ir.eval_unsupported", "a wide move writes a 16-byte operand");
+    if (dest.width != 16 && dest.width != 32) {
+      fail("ir.eval_unsupported", "a wide move writes a 16- or 32-byte operand");
       return false;
     }
     if (dest.kind == IrOperandKind::Register) {
-      write_wide_register(dest.reg, value);
+      write_wide_register(dest.reg, value, dest.width);
       return true;
     }
     if (dest.kind == IrOperandKind::Memory) {
       const auto address = address_of(dest);
-      if (!address || !memory_.write_wide(*address, value)) {
+      const bool written = address && (dest.width == 16 ? memory_.write_wide(*address, value)
+                                                        : memory_.write_wide32(*address, value));
+      if (!written) {
         fail("ir.eval_memory", "write outside writable memory");
         return false;
       }
@@ -1013,21 +1066,22 @@ class Machine {
         }
         steps_ = steps;
         const std::uint8_t w = s.width == 0 ? 8 : s.width;
-        // G08-T3 stages 1 and 3: a 16-byte statement is modelled only as a
-        // move (assign, load, store) or as packed arithmetic with a lane
-        // width. Computing anything else at 64 bits would be a wrong result
-        // rather than an honest failure.
-        if (w == 16 && s.op != IrOp::Assign && s.op != IrOp::Load && s.op != IrOp::Store) {
+        // G08-T3 stages 1, 3 and 4: a 16- or 32-byte statement is modelled
+        // only as a move (assign, load, store), as packed arithmetic with a
+        // lane width, or as a vector return. Computing anything else at 64
+        // bits would be a wrong result rather than an honest failure.
+        if (w >= 16 && s.op != IrOp::Assign && s.op != IrOp::Load && s.op != IrOp::Store) {
           const bool packed_fp = (s.op == IrOp::FAdd || s.op == IrOp::FSub || s.op == IrOp::FMul ||
                                   s.op == IrOp::FDiv) &&
                                  (s.lane_width == 4 || s.lane_width == 8);
           const bool packed_int =
               (s.op == IrOp::Add || s.op == IrOp::Sub) &&
               (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 || s.lane_width == 8);
-          if (!packed_fp && !packed_int) {
+          const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
+          if (!packed_fp && !packed_int && !vector_return) {
             fail("ir.eval_unsupported",
-                 "a 16-byte statement other than a move or packed arithmetic with a lane width "
-                 "is not modelled");
+                 "a wide statement other than a move, packed arithmetic with a lane width or "
+                 "a vector return is not modelled");
             return std::nullopt;
           }
         }
@@ -1046,7 +1100,7 @@ class Machine {
           case IrOp::Nop:
             break;
           case IrOp::Assign: {
-            if (w == 16) {
+            if (w >= 16) {
               const auto v = value_of_wide(s.a);
               ok = v.has_value() && assign_wide(s.dest, *v);
               break;
@@ -1056,7 +1110,7 @@ class Machine {
             break;
           }
           case IrOp::Load: {
-            if (w == 16) {
+            if (w >= 16) {
               const auto v = value_of_wide(s.a);
               ok = v.has_value() && assign_wide(s.dest, *v);
               break;
@@ -1066,7 +1120,7 @@ class Machine {
             break;
           }
           case IrOp::Store: {
-            if (w == 16) {
+            if (w >= 16) {
               const auto v = value_of_wide(s.b);
               ok = v.has_value() && assign_wide(s.a, *v);
               break;
@@ -1085,11 +1139,11 @@ class Machine {
             // A width-16 packed integer add/subtract (G08-T3 stage 3) wraps
             // per lane; both operands are read whole before the write, so a
             // destination that is also a source is snapshotted correctly.
-            if (w == 16) {
+            if (w >= 16) {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_int_wide(s.op == IrOp::Add, *x, *y, s.lane_width));
+                   assign_wide(s.dest, packed_int_wide(s.op == IrOp::Add, *x, *y, s.lane_width, w));
             } else {
               ok = binary([add = s.op == IrOp::Add](std::uint64_t x, std::uint64_t y) {
                 return add ? x + y : x - y;
@@ -1196,6 +1250,16 @@ class Machine {
           case IrOp::Return:
             if (s.a.kind == IrOperandKind::None) {
               return 0;
+            }
+            if (s.a.width >= 16) {
+              // A vector result (G08-T3 stage 4) is read back whole; the
+              // scalar result channel carries its low 64 bits.
+              const auto wide = value_of_wide(s.a);
+              if (!wide) {
+                return std::nullopt;
+              }
+              wide_return = *wide;
+              return wide->low;
             }
             return value_of(s.a);
           case IrOp::Call: {
@@ -1353,11 +1417,12 @@ class Machine {
             // A width-16 packed FP operation (G08-T3 stage 3) applies the
             // scalar operation lane by lane; both operands are read whole
             // before the write.
-            if (w == 16) {
+            if (w >= 16) {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
-              ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_fp_wide(s.op, *x, *y, s.lane_width, s.float_model));
+              ok =
+                  x.has_value() && y.has_value() &&
+                  assign_wide(s.dest, packed_fp_wide(s.op, *x, *y, s.lane_width, w, s.float_model));
               break;
             }
             const auto x = value_of(s.a);
@@ -1500,9 +1565,10 @@ class Machine {
   }
 
   std::size_t steps_ = 0;
-  /// The register file (G08-T3 stage 2): one whole 128-bit cell per canonical
-  /// register. General registers use only the low half; `xmmN`/`vN` cells use
-  /// both, through their low and `_hi` views.
+  /// The register file (G08-T3 stages 2 and 4): one whole 256-bit cell per
+  /// canonical register. General registers use only the low quarter;
+  /// `xmmN`/`ymmN` (one cell) and `vN` cells use more, through their
+  /// 8-byte views.
   std::unordered_map<std::string, IrWideValue> registers_;
 
  private:
@@ -1621,6 +1687,33 @@ bool IrEvalMemory::write_wide(std::uint64_t address, IrWideValue value) {
   return true;
 }
 
+bool IrEvalMemory::read_wide32(std::uint64_t address, IrWideValue& value) const {
+  const Region* r = find(address, 32);
+  if (r == nullptr) {
+    return false;
+  }
+  value = {};
+  std::uint64_t* quarters[] = {&value.low, &value.high, &value.upper_low, &value.upper_high};
+  for (std::size_t i = 0; i < 32; ++i) {
+    const std::uint64_t byte = r->bytes[static_cast<std::size_t>(address - r->base) + i];
+    *quarters[i / 8] |= byte << (8U * (i % 8));
+  }
+  return true;
+}
+
+bool IrEvalMemory::write_wide32(std::uint64_t address, IrWideValue value) {
+  Region* r = const_cast<Region*>(find(address, 32));
+  if (r == nullptr || !r->writable) {
+    return false;
+  }
+  const std::uint64_t quarters[] = {value.low, value.high, value.upper_low, value.upper_high};
+  for (std::size_t i = 0; i < 32; ++i) {
+    r->bytes[static_cast<std::size_t>(address - r->base) + i] =
+        static_cast<std::uint8_t>(quarters[i / 8] >> (8U * (i % 8)));
+  }
+  return true;
+}
+
 const std::vector<std::uint8_t>* IrEvalMemory::region(std::uint64_t base) const {
   for (const Region& r : regions_) {
     if (r.base == base) {
@@ -1677,7 +1770,7 @@ Result<IrEvalResult> evaluate_ir(const IrFunction& function,
   // read from: an XMM or SIMD&FP register is not a positional integer register.
   const bool named_parameters =
       std::any_of(function.parameters.begin(), function.parameters.end(), [](const IrParameter& p) {
-        return p.abi_register.rfind("xmm", 0) == 0 ||
+        return p.abi_register.rfind("xmm", 0) == 0 || p.abi_register.rfind("ymm", 0) == 0 ||
                internal::scalar_fp_width(p.abi_register) != 0 ||
                internal::is_simd_register(p.abi_register);
       });
@@ -1685,12 +1778,29 @@ Result<IrEvalResult> evaluate_ir(const IrFunction& function,
                                    options.convention == IrCallingConvention::Win64 ||
                                    options.convention == IrCallingConvention::Aapcs64;
   if (named_parameters && register_convention) {
-    in_registers = std::min<std::size_t>(arguments.size(), function.parameters.size());
-    for (std::size_t i = 0; i < in_registers; ++i) {
-      const IrParameter& parameter = function.parameters[i];
-      machine.write_register(parameter.abi_register, parameter.width == 0 ? 8 : parameter.width,
-                             arguments[i]);
+    // A vector parameter is seeded whole (G08-T3 stage 4): it consumes one
+    // 64-bit chunk per 8 bytes from `arguments`, in parameter order. A
+    // chunk past the end of the span seeds zero, as a missing scalar
+    // argument did before.
+    std::size_t cursor = 0;
+    for (const IrParameter& parameter : function.parameters) {
+      const std::uint8_t width = parameter.width == 0 ? 8 : parameter.width;
+      const std::size_t chunks = width >= 16 ? width / 8 : 1;
+      if (width >= 16) {
+        IrWideValue value;
+        std::uint64_t* quarters[] = {&value.low, &value.high, &value.upper_low, &value.upper_high};
+        for (std::size_t chunk = 0; chunk < chunks && chunk < 4; ++chunk) {
+          if (cursor + chunk < arguments.size()) {
+            *quarters[chunk] = arguments[cursor + chunk];
+          }
+        }
+        machine.write_wide_register(parameter.abi_register, value, width);
+      } else if (cursor < arguments.size()) {
+        machine.write_register(parameter.abi_register, width, arguments[cursor]);
+      }
+      cursor += chunks;
     }
+    in_registers = cursor;
     switch (options.convention) {
       case IrCallingConvention::SysV64:
         stack_args = sp + 8;
@@ -1749,7 +1859,12 @@ Result<IrEvalResult> evaluate_ir(const IrFunction& function,
     return make_error<IrEvalResult>(
         Status::Unsupported, machine.error_code.value_or("ir.eval_failed"), machine.error_message);
   }
-  return IrEvalResult{*value, machine.steps_};
+  IrEvalResult result{*value, machine.steps_, {}, false};
+  if (machine.wide_return) {
+    result.wide_return_value = *machine.wide_return;
+    result.has_wide_return = true;
+  }
+  return result;
 }
 
 }  // namespace donkey

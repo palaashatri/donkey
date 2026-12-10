@@ -86,6 +86,12 @@ struct Canonicaliser {
     if (name == "sp") {
       return "rsp";
     }
+    // A 256-bit register keeps its `ymm` spelling (it names the width in
+    // prints); its family is the xmm register of the same number, which
+    // register_family reports and the passes key on (G08-T3 stage 4).
+    if (name.size() > 3 && name.rfind("ymm", 0) == 0) {
+      return name;
+    }
     return register_family(name);
   }
 
