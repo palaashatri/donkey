@@ -83,18 +83,33 @@ bool is_zerofill(std::uint32_t flags) noexcept {
   return type == 0x1U || type == 0xCU || type == 0x12U;
 }
 
-Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t base, bool is_64,
-                        bool is_fat) {
+Result<void> parse_thin(ByteReader reader, BinaryImage& image, const MachoContainerContext& context,
+                        bool is_64, bool is_fat) {
+  // Declared offsets in the image are relative to its header; the header sits at
+  // `origin` in this reader (0 for thin and fat slices, the cache offset for a dyld
+  // cache image). Stored offsets add `storage_base` instead (the fat slice offset,
+  // or the same cache offset). Bounds are checked against the image-relative limit.
+  const std::uint64_t origin = context.header_offset;
+  const std::uint64_t read_limit = context.read_limit != 0 ? context.read_limit : reader.size();
+  if (origin > reader.size() || read_limit > reader.size() || read_limit < origin) {
+    return macho_error(Status::InternalError, "macho.bad_container_context",
+                       "the Mach-O container context lies outside the reader", origin);
+  }
+  const std::uint64_t rel_limit = read_limit - origin;
+  const auto stored = [&context](std::uint64_t relative) -> std::optional<std::uint64_t> {
+    return checked::add(context.storage_base, relative);
+  };
+
   const std::uint64_t header_size = is_64 ? 32 : 28;
-  auto cputype = reader.u32(4, image.endian);
+  auto cputype = reader.u32(origin + 4, image.endian);
   if (!cputype) return cputype.diagnostic();
-  auto filetype = reader.u32(12, image.endian);
+  auto filetype = reader.u32(origin + 12, image.endian);
   if (!filetype) return filetype.diagnostic();
-  auto command_count = reader.u32(16, image.endian);
+  auto command_count = reader.u32(origin + 16, image.endian);
   if (!command_count) return command_count.diagnostic();
-  auto command_bytes = reader.u32(20, image.endian);
+  auto command_bytes = reader.u32(origin + 20, image.endian);
   if (!command_bytes) return command_bytes.diagnostic();
-  auto flags = reader.u32(24, image.endian);
+  auto flags = reader.u32(origin + 24, image.endian);
   if (!flags) return flags.diagnostic();
 
   image.architecture = cpu_to_architecture(cputype.value());
@@ -104,11 +119,11 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
 
   if (command_count.value() > kMaxLoadCommands) {
     return macho_error(Status::ResourceLimit, "macho.too_many_load_commands",
-                       "load command count exceeds the limit", 16);
+                       "load command count exceeds the limit", origin + 16);
   }
-  if (!checked::in_range(header_size, command_bytes.value(), reader.size())) {
+  if (!checked::in_range(header_size, command_bytes.value(), rel_limit)) {
     return macho_error(Status::InvalidInput, "macho.load_commands_out_of_bounds",
-                       "load commands extend past end of file", 20);
+                       "load commands extend past end of file", origin + 20);
   }
 
   struct SymbolTable {
@@ -121,8 +136,11 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
   std::optional<std::uint64_t> entry_offset;
   std::optional<std::uint64_t> thread_entry_va;
 
-  std::uint64_t command_offset = header_size;
-  const std::uint64_t command_limit = header_size + command_bytes.value();
+  // `command_offset` walks reader coordinates (origin + the relative offset), so the
+  // load-command reads and their diagnostics need no per-site adjustment; values read
+  // out of the commands themselves (segment fileoff, symtab offsets, ...) stay relative.
+  std::uint64_t command_offset = origin + header_size;
+  const std::uint64_t command_limit = command_offset + command_bytes.value();
   for (std::uint64_t i = 0; i < command_count.value(); ++i) {
     auto command_header = reader.slice(command_offset, 8);
     if (!command_header) {
@@ -192,15 +210,48 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
                            "segment section list exceeds the load command", command_offset);
       }
       if (filesize.value() != 0 &&
-          !checked::in_range(fileoff.value(), filesize.value(), reader.size())) {
+          !checked::in_range(fileoff.value(), filesize.value(), rel_limit)) {
         return macho_error(Status::InvalidInput, "macho.segment_out_of_bounds",
-                           "segment extends past end of file", fileoff.value());
+                           "segment extends past end of file", origin + fileoff.value());
+      }
+      const auto segment_stored = stored(fileoff.value());
+      if (!segment_stored.has_value()) {
+        return macho_error(Status::InvalidInput, "macho.segment_out_of_bounds",
+                           "segment file offset overflows the container", origin + fileoff.value());
+      }
+      if (context.cache_mappings != nullptr && filesize.value() != 0) {
+        // G30-T2: a cache image's segment must lie within one cache mapping, and the
+        // mapping translation of its vmaddr must be exactly where its declared fileoff
+        // lands it. Anything else is a header whose fileoff convention disagrees with
+        // the cache; refuse it instead of silently shifting the image.
+        bool agrees = false;
+        for (const DyldCacheMapping& mapping : *context.cache_mappings) {
+          if (vmaddr.value() < mapping.address) {
+            continue;
+          }
+          const std::uint64_t within = vmaddr.value() - mapping.address;
+          if (within >= mapping.size) {
+            continue;
+          }
+          std::uint64_t within_end = 0;
+          agrees = !checked::add_overflow(within, filesize.value(), within_end) &&
+                   within_end <= mapping.size &&
+                   mapping.file_offset + within == segment_stored.value();
+          break;
+        }
+        if (!agrees) {
+          return macho_error(Status::InvalidInput, "dyld_cache.image_inconsistent",
+                             "segment '" + sanitize_name(segment_name) +
+                                 "' lies outside the cache mappings or its fileoff "
+                                 "disagrees with the mapping translation",
+                             command_offset);
+        }
       }
 
       Segment parsed_segment;
       parsed_segment.index = static_cast<std::uint32_t>(image.segments.size());
       parsed_segment.name = sanitize_name(segment_name);
-      parsed_segment.file_offset = base + fileoff.value();
+      parsed_segment.file_offset = segment_stored.value();
       parsed_segment.file_size = filesize.value();
       parsed_segment.virtual_address = vmaddr.value();
       parsed_segment.virtual_size = vmsize.value();
@@ -240,7 +291,16 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
         const bool zerofill = is_zerofill(section_flags.value());
         parsed_section.has_file_data = !zerofill;
         parsed_section.file_size = zerofill ? 0 : section_size.value();
-        parsed_section.file_offset = zerofill ? 0 : base + file_offset.value();
+        if (zerofill) {
+          parsed_section.file_offset = 0;
+        } else {
+          const auto section_stored = stored(file_offset.value());
+          if (!section_stored.has_value()) {
+            return macho_error(Status::InvalidInput, "macho.section_out_of_bounds",
+                               "section file offset overflows the container", command_offset + at);
+          }
+          parsed_section.file_offset = section_stored.value();
+        }
         parsed_section.alignment = alignment.value();
         parsed_section.executable = (section_flags.value() & 0x80000000U) != 0 ||
                                     (section_flags.value() & 0x00000400U) != 0;
@@ -307,11 +367,16 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
         return macho_error(Status::InternalError, "macho.function_starts_read",
                            "failed to read a validated LC_FUNCTION_STARTS", command_offset);
       }
-      if (!checked::in_range(data_offset.value(), data_size.value(), reader.size())) {
+      if (!checked::in_range(data_offset.value(), data_size.value(), rel_limit)) {
         return macho_error(Status::InvalidInput, "macho.bad_function_starts",
                            "the LC_FUNCTION_STARTS table lies outside the file", command_offset);
       }
-      image.function_starts_offset = base + data_offset.value();
+      const auto function_starts_stored = stored(data_offset.value());
+      if (!function_starts_stored.has_value()) {
+        return macho_error(Status::InvalidInput, "macho.bad_function_starts",
+                           "the LC_FUNCTION_STARTS offset overflows the container", command_offset);
+      }
+      image.function_starts_offset = function_starts_stored.value();
       image.function_starts_size = data_size.value();
     } else if (command.value() == kLcSymtab) {
       if (size.value() < 24) {
@@ -331,6 +396,40 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
     }
 
     command_offset += size.value();
+  }
+
+  if (context.cache_mappings != nullptr) {
+    // G30-T2: the cache image-info address is this header's virtual address. It must
+    // lie inside the file-backed __TEXT segment the header declares, and the mapping
+    // translation of that address must be where the header actually was found.
+    const std::uint64_t header_address = context.cache_image_address;
+    const Segment* containing = nullptr;
+    for (const Segment& segment : image.segments) {
+      if (header_address >= segment.virtual_address &&
+          header_address - segment.virtual_address < segment.virtual_size) {
+        containing = &segment;
+        break;
+      }
+    }
+    bool translates = false;
+    for (const DyldCacheMapping& mapping : *context.cache_mappings) {
+      if (header_address < mapping.address) {
+        continue;
+      }
+      const std::uint64_t within = header_address - mapping.address;
+      if (within >= mapping.size) {
+        continue;
+      }
+      translates = mapping.file_offset + within == origin;
+      break;
+    }
+    if (containing == nullptr || containing->name != "__TEXT" || containing->file_size == 0 ||
+        !translates) {
+      return macho_error(Status::InvalidInput, "dyld_cache.image_inconsistent",
+                         "the cache image address is not the header of the __TEXT segment "
+                         "the header declares, or does not translate to the header offset",
+                         origin);
+    }
   }
 
   // Preferred image base is the lowest file-backed segment address. Skip
@@ -358,7 +457,7 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
       }
     }
     if (text != nullptr) {
-      auto text_fileoff = text->file_offset - base;
+      auto text_fileoff = text->file_offset - context.storage_base;
       if (entry_offset.value() >= text_fileoff) {
         image.entry_point = text->virtual_address + (entry_offset.value() - text_fileoff);
       }
@@ -376,16 +475,16 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
     const std::uint64_t nlist_size = is_64 ? 16 : 12;
     if (symtab.symbol_count > kMaxSymbols) {
       return macho_error(Status::ResourceLimit, "macho.too_many_symbols",
-                         "symbol count exceeds the limit", symtab.symbol_offset);
+                         "symbol count exceeds the limit", origin + symtab.symbol_offset);
     }
     if (!checked::in_range(symtab.symbol_offset,
                            static_cast<std::uint64_t>(symtab.symbol_count) * nlist_size,
-                           reader.size()) ||
-        !checked::in_range(symtab.string_offset, symtab.string_size, reader.size())) {
+                           rel_limit) ||
+        !checked::in_range(symtab.string_offset, symtab.string_size, rel_limit)) {
       return macho_error(Status::InvalidInput, "macho.symbol_table_out_of_bounds",
-                         "symbol table extends past end of file", symtab.symbol_offset);
+                         "symbol table extends past end of file", origin + symtab.symbol_offset);
     }
-    auto strings = reader.slice(symtab.string_offset, symtab.string_size);
+    auto strings = reader.slice(origin + symtab.string_offset, symtab.string_size);
     if (!strings) {
       return strings.diagnostic();
     }
@@ -395,7 +494,7 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
     using Key = std::tuple<std::string, std::uint64_t, std::uint8_t>;
     std::set<Key> seen;
     for (std::uint64_t i = 0; i < symtab.symbol_count; ++i) {
-      const std::uint64_t at = symtab.symbol_offset + i * nlist_size;
+      const std::uint64_t at = origin + symtab.symbol_offset + i * nlist_size;
       auto string_index = reader.u32(at, image.endian);
       auto type = reader.u8(at + 4);
       auto section_index = reader.u8(at + 5);
@@ -476,11 +575,11 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
 
   if (thin64_little || thin64_big) {
     image.endian = thin64_little ? Endian::Little : Endian::Big;
-    return parse_thin(reader, image, 0, true, false);
+    return parse_thin(reader, image, MachoContainerContext{}, true, false);
   }
   if (thin32_little || thin32_big) {
     image.endian = thin32_little ? Endian::Little : Endian::Big;
-    return parse_thin(reader, image, 0, false, false);
+    return parse_thin(reader, image, MachoContainerContext{}, false, false);
   }
 
   if (!fat_big && !fat_little) {
@@ -583,7 +682,39 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
     return macho_error(Status::Unsupported, "macho.unsupported_slice",
                        "selected fat slice is not a supported Mach-O image", chosen->offset);
   }
-  return parse_thin(thin, image, chosen->offset, slice_is_64, true);
+  MachoContainerContext slice_context;
+  slice_context.header_offset = 0;
+  slice_context.storage_base = chosen->offset;
+  slice_context.read_limit = thin.size();
+  return parse_thin(thin, image, slice_context, slice_is_64, true);
+}
+
+Result<void> parse_macho_at(ByteReader reader, BinaryImage& image,
+                            const MachoContainerContext& context) {
+  const std::uint64_t at = context.header_offset;
+  const auto little = reader.u32(at, Endian::Little);
+  const auto big = reader.u32(at, Endian::Big);
+  if (!little || !big) {
+    return macho_error(Status::InvalidInput, "macho.truncated_header", "Mach-O header is truncated",
+                       at);
+  }
+  if (little.value() == 0xFEEDFACFU) {
+    image.endian = Endian::Little;
+    return parse_thin(reader, image, context, true, false);
+  }
+  if (big.value() == 0xFEEDFACFU) {
+    image.endian = Endian::Big;
+    return parse_thin(reader, image, context, true, false);
+  }
+  if (little.value() == 0xFEEDFACEU) {
+    image.endian = Endian::Little;
+    return parse_thin(reader, image, context, false, false);
+  }
+  if (big.value() == 0xFEEDFACEU) {
+    image.endian = Endian::Big;
+    return parse_thin(reader, image, context, false, false);
+  }
+  return macho_error(Status::InvalidInput, "macho.bad_magic", "unrecognized Mach-O magic", at);
 }
 
 }  // namespace donkey::binary::detail

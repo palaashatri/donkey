@@ -155,6 +155,7 @@ endif()
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
+  unit/dyld_cache_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
@@ -1262,6 +1263,24 @@ set_tests_properties(cli.archive_list_gnu PROPERTIES
 add_test(NAME cli.archive_rejects_a_non_archive
          COMMAND donkey-cli archive list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h)
 set_tests_properties(cli.archive_rejects_a_non_archive PROPERTIES WILL_FAIL TRUE)
+
+# Dyld shared cache (G30-T2): the synthetic cache lists both images and its one
+# subcache; one image opens by selector, and the cache without one is refused.
+add_test(NAME cli.dyld_list
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_list PROPERTIES
+  PASS_REGULAR_EXPRESSION "2 images, 2 mappings.*#1 0x100011000 0x12000 /usr/lib/libBeta\\.dylib")
+add_test(NAME cli.dyld_list_json
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --json)
+set_tests_properties(cli.dyld_list_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"slide_info_present\": true.*\"path\": \"/usr/lib/libBeta\\.dylib\".*\"extension\": \"\\.test\\.data\"")
+add_test(NAME cli.dyld_image_info
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --dyld-image "#1")
+set_tests_properties(cli.dyld_image_info PROPERTIES
+  PASS_REGULAR_EXPRESSION "_beta_func")
+add_test(NAME cli.dyld_without_image_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_without_image_is_refused PROPERTIES WILL_FAIL TRUE)
 # Signature generation (G09-T2): the fixture archive gives five functions (four global, one static),
 # with no skips and no partial reading.
 add_test(NAME cli.sig_make_writes_a_set_from_an_archive
