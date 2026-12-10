@@ -1,0 +1,1609 @@
+// Native macOS debugger: Mach task ports plus BSD ptrace, for x86-64 and
+// AArch64.
+//
+// Model, mirroring native_linux.cpp: the debugger owns a waitpid event loop
+// for one traced process. ptrace supplies execution control and stop
+// notification for a traced child (ptrace(2): PT_TRACE_ME stops the child at
+// exec, PT_CONTINUE and PT_STEP resume it, and signal stops arrive through
+// waitpid). Everything ptrace cannot do on Darwin comes from Mach: the task
+// port from task_for_pid, mach_vm_read/write for memory, task_threads and
+// thread_get_state/set_state for threads and registers, and mach_vm_region
+// plus proc_regionfilename for the module map.
+//
+// Why not a Mach exception server, as the G14-T3 sketch first described?
+// That additionally needs MIG-generated server stubs (not shipped in the SDK
+// headers) and PT_THUPDATE forwarding for every Unix signal, while giving
+// callers the same DebugAdapter contract. The ptrace stop model is the one
+// ptrace(2) documents for traced children and is what keeps launch, attach,
+// breakpoints, stepping and pause on one waitpid loop here. Attach uses
+// PT_ATTACH (deprecated in favour of PT_ATTACHEXC, which delivers stops as
+// Mach exceptions instead of waitpid statuses) for the same reason.
+//
+// task_for_pid needs the com.apple.security.cs.debugger entitlement (with
+// Developer Tools permission) or root; see docs/USER_GUIDE.md. CI runs the
+// NativeDebug tests with sudo. While the target is stopped the task is
+// task_suspend()ed as well, so register and memory access never races a
+// running thread; the suspend is balanced before every ptrace resume.
+
+#if defined(__APPLE__) && (defined(__x86_64__) || defined(__arm64__) || defined(__aarch64__))
+
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
+#include <signal.h>
+#include <sys/ptrace.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "debug_internal.h"
+#include "donkey/decode/decode.h"
+#include "native_common.h"
+
+extern "C" char** environ;
+
+namespace donkey::debug {
+
+namespace {
+
+using native::SoftwareBreakpoint;
+
+#if defined(__x86_64__)
+using NativeRegs = x86_thread_state64_t;
+constexpr std::array<std::byte, 1> kTrap{std::byte{0xcc}};
+constexpr Architecture kHostArch = Architecture::X86_64;
+constexpr thread_state_flavor_t kStateFlavor = x86_THREAD_STATE64;
+constexpr mach_msg_type_number_t kStateCount = x86_THREAD_STATE64_COUNT;
+#else
+using NativeRegs = arm_thread_state64_t;
+// BRK #0, little endian.
+constexpr std::array<std::byte, 4> kTrap{std::byte{0x00}, std::byte{0x00}, std::byte{0x20},
+                                         std::byte{0xd4}};
+constexpr Architecture kHostArch = Architecture::AArch64;
+constexpr thread_state_flavor_t kStateFlavor = ARM_THREAD_STATE64;
+constexpr mach_msg_type_number_t kStateCount = ARM_THREAD_STATE64_COUNT;
+#endif
+
+constexpr int kStepTimeoutMs = 2000;
+constexpr int kEntryTimeoutMs = 10000;
+constexpr std::size_t kMaxFrames = 64;
+constexpr std::size_t kMaxRead = 16 * 1024 * 1024;
+constexpr int kMaxMappings = 100000;
+
+std::uint64_t& reg_pc(NativeRegs& regs) {
+#if defined(__x86_64__)
+  return regs.__rip;
+#else
+  return regs.__pc;
+#endif
+}
+std::uint64_t reg_pc(const NativeRegs& regs) {
+#if defined(__x86_64__)
+  return regs.__rip;
+#else
+  return regs.__pc;
+#endif
+}
+std::uint64_t reg_sp(const NativeRegs& regs) {
+#if defined(__x86_64__)
+  return regs.__rsp;
+#else
+  return regs.__sp;
+#endif
+}
+std::uint64_t reg_fp(const NativeRegs& regs) {
+#if defined(__x86_64__)
+  return regs.__rbp;
+#else
+  return regs.__fp;
+#endif
+}
+
+#if defined(__x86_64__)
+struct RegisterSlot {
+  const char* name;
+  std::uint64_t NativeRegs::* field;
+};
+
+constexpr RegisterSlot kRegisterSlots[] = {
+    {"rax", &NativeRegs::__rax}, {"rbx", &NativeRegs::__rbx}, {"rcx", &NativeRegs::__rcx},
+    {"rdx", &NativeRegs::__rdx}, {"rdi", &NativeRegs::__rdi}, {"rsi", &NativeRegs::__rsi},
+    {"rbp", &NativeRegs::__rbp}, {"rsp", &NativeRegs::__rsp}, {"r8", &NativeRegs::__r8},
+    {"r9", &NativeRegs::__r9},   {"r10", &NativeRegs::__r10}, {"r11", &NativeRegs::__r11},
+    {"r12", &NativeRegs::__r12}, {"r13", &NativeRegs::__r13}, {"r14", &NativeRegs::__r14},
+    {"r15", &NativeRegs::__r15}, {"rip", &NativeRegs::__rip}, {"rflags", &NativeRegs::__rflags},
+    {"cs", &NativeRegs::__cs},   {"fs", &NativeRegs::__fs},   {"gs", &NativeRegs::__gs},
+};
+#endif
+
+Result<bool> unsupported(const std::string& what) {
+  return make_error<bool>(Status::Unsupported, "debug.unsupported", what);
+}
+
+Result<bool> errno_error(const std::string& code, const std::string& what) {
+  const int saved = errno;
+  const Status status =
+      (saved == EPERM || saved == EACCES) ? Status::PermissionDenied : Status::InternalError;
+  return make_error<bool>(status, code, what + ": " + std::strerror(saved));
+}
+
+std::string canonical_or_self(const std::string& path) {
+  std::error_code ec;
+  auto canonical = std::filesystem::canonical(path, ec);
+  return ec ? path : canonical.string();
+}
+
+struct Mapping {
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;
+  bool executable = false;
+  int protection = 0;
+  std::string path;
+};
+
+}  // namespace
+
+struct LocalDebugAdapter::Impl {
+  SessionState state = SessionState::Disconnected;
+  AddressTranslator translator;
+  pid_t pid = -1;
+  mach_port_t task = MACH_PORT_NULL;
+  bool launched = false;  ///< we own the process: kill it on teardown
+  std::string executable;
+  native::StaticImage image;
+  std::vector<SoftwareBreakpoint> breakpoints;
+  std::uint64_t next_breakpoint_id = 1;
+  StopInfo stop;
+  int pending_signal = 0;  ///< signal to deliver to the target on resume
+  bool pause_requested = false;
+  bool stepping = false;
+  bool task_suspended = false;  ///< our task_suspend() is in effect while stopped
+  std::uint64_t page_size = 4096;
+
+  // Threads come from task_threads(). Mach reports a trapping thread by port
+  // where ptrace reports only the process, so the trapping thread is the one
+  // whose PC is on a breakpoint (or the stepping thread). The main thread is
+  // reported with the pid, as on Linux where the leader's tid is the pid;
+  // other threads get synthetic ids stable while they live.
+  mach_port_t main_thread = MACH_PORT_NULL;
+  mach_port_t current_thread = MACH_PORT_NULL;
+  mach_port_t stepping_thread = MACH_PORT_NULL;
+  std::set<mach_port_t> thread_ports;               ///< send rights we retain
+  std::map<mach_port_t, std::uint64_t> thread_ids;  ///< synthetic ids, worker threads
+  std::uint64_t next_thread_id = 0;
+
+  Impl() {
+    const long conf = ::sysconf(_SC_PAGESIZE);
+    if (conf > 0) {
+      page_size = static_cast<std::uint64_t>(conf);
+    }
+    mach_vm_size_t host_page = 0;
+    if (::host_page_size(mach_host_self(), &host_page) == KERN_SUCCESS && host_page > 0) {
+      page_size = host_page;
+    }
+  }
+
+  ~Impl() { teardown(); }
+
+  // ---- task and threads ----------------------------------------------------
+
+  /// task_for_pid for `pid`. The refusal is a PermissionDenied that names the
+  /// remedy, because on macOS that (not a generic Mach failure) is the fix.
+  Result<bool> acquire_task() {
+    kern_return_t kr = ::task_for_pid(mach_task_self(), pid, &task);
+    if (kr != KERN_SUCCESS) {
+      task = MACH_PORT_NULL;
+      return make_error<bool>(
+          Status::PermissionDenied, "debug.permission_denied",
+          "task_for_pid was refused for pid " + std::to_string(pid) +
+              "; macOS debugging needs the com.apple.security.cs.debugger entitlement "
+              "(signed debugger plus Developer Tools permission) or root: run the "
+              "debugger with sudo");
+    }
+    return true;
+  }
+
+  void suspend_task() {
+    if (task != MACH_PORT_NULL && !task_suspended && ::task_suspend(task) == KERN_SUCCESS) {
+      task_suspended = true;
+    }
+  }
+
+  void resume_task() {
+    if (task_suspended) {
+      (void)::task_resume(task);
+      task_suspended = false;
+    }
+  }
+
+  void release_thread(mach_port_t thread) {
+    thread_ports.erase(thread);
+    thread_ids.erase(thread);
+    if (main_thread == thread) {
+      main_thread = MACH_PORT_NULL;
+    }
+    if (current_thread == thread) {
+      current_thread = MACH_PORT_NULL;
+    }
+    if (stepping_thread == thread) {
+      stepping_thread = MACH_PORT_NULL;
+    }
+    (void)::mach_port_deallocate(mach_task_self(), thread);
+  }
+
+  /// The task's thread ports, retaining a send right to each so later calls
+  /// keep working, and releasing rights to threads that have gone.
+  std::vector<mach_port_t> refresh_threads() {
+    std::vector<mach_port_t> now;
+    if (task == MACH_PORT_NULL) {
+      return now;
+    }
+    thread_act_t* list = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (::task_threads(task, &list, &count) != KERN_SUCCESS) {
+      return now;
+    }
+    now.assign(list, list + count);
+    (void)::vm_deallocate(mach_task_self(),
+                          reinterpret_cast<vm_address_t>(reinterpret_cast<std::uintptr_t>(list)),
+                          count * sizeof(thread_act_t));
+    for (mach_port_t owned : std::vector<mach_port_t>(thread_ports.begin(), thread_ports.end())) {
+      if (std::find(now.begin(), now.end(), owned) == now.end()) {
+        release_thread(owned);
+      }
+    }
+    if (next_thread_id == 0 && pid > 0) {
+      next_thread_id = static_cast<std::uint64_t>(pid) + 1;
+    }
+    for (mach_port_t thread : now) {
+      thread_ports.insert(thread);
+      if (thread != main_thread && thread_ids.count(thread) == 0) {
+        thread_ids[thread] = next_thread_id++;
+      }
+    }
+    return now;
+  }
+
+  [[nodiscard]] std::uint64_t thread_public_id(mach_port_t thread) const {
+    if (thread == MACH_PORT_NULL) {
+      return 0;
+    }
+    if (thread == main_thread) {
+      return pid > 0 ? static_cast<std::uint64_t>(pid) : 0;
+    }
+    const auto it = thread_ids.find(thread);
+    return it != thread_ids.end() ? it->second : static_cast<std::uint64_t>(thread);
+  }
+
+  // ---- registers -------------------------------------------------------------
+
+  static bool get_regs_of(mach_port_t thread, NativeRegs& regs) {
+    if (thread == MACH_PORT_NULL) {
+      return false;
+    }
+    mach_msg_type_number_t count = kStateCount;
+    return ::thread_get_state(thread, kStateFlavor, reinterpret_cast<thread_state_t>(&regs),
+                              &count) == KERN_SUCCESS;
+  }
+
+  static bool set_regs_of(mach_port_t thread, NativeRegs& regs) {
+    if (thread == MACH_PORT_NULL) {
+      return false;
+    }
+    return ::thread_set_state(thread, kStateFlavor, reinterpret_cast<thread_state_t>(&regs),
+                              kStateCount) == KERN_SUCCESS;
+  }
+
+  bool get_regs(NativeRegs& regs) const { return get_regs_of(current_thread, regs); }
+  bool set_regs(NativeRegs& regs) const { return set_regs_of(current_thread, regs); }
+
+  std::optional<std::uint64_t> pc() const {
+    NativeRegs regs{};
+    if (!get_regs(regs)) {
+      return std::nullopt;
+    }
+    return reg_pc(regs);
+  }
+
+  std::optional<std::uint64_t> pc_of(mach_port_t thread) const {
+    NativeRegs regs{};
+    if (!get_regs_of(thread, regs)) {
+      return std::nullopt;
+    }
+    return reg_pc(regs);
+  }
+
+  // ---- mappings --------------------------------------------------------------
+
+  /// Every VM region of the target, in address order, with the file behind it
+  /// from proc_regionfilename (empty for anonymous regions).
+  std::vector<Mapping> regions() const {
+    std::vector<Mapping> maps;
+    if (task == MACH_PORT_NULL || pid <= 0) {
+      return maps;
+    }
+    mach_vm_address_t address = 0;
+    for (int index = 0; index < kMaxMappings; ++index) {
+      mach_vm_address_t start = address;
+      mach_vm_size_t size = 0;
+      vm_region_basic_info_data_64 info{};
+      mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t object_name = MACH_PORT_NULL;
+      const kern_return_t kr =
+          ::mach_vm_region(task, &start, &size, VM_REGION_BASIC_INFO_64,
+                           reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+      if (object_name != MACH_PORT_NULL) {
+        (void)::mach_port_deallocate(mach_task_self(), object_name);
+      }
+      if (kr != KERN_SUCCESS || size == 0) {
+        break;
+      }
+      Mapping mapping;
+      mapping.start = start;
+      mapping.end = start + size;
+      mapping.protection = info.protection;
+      mapping.executable = (info.protection & VM_PROT_EXECUTE) != 0;
+      char path[PATH_MAX] = {};
+      const int length = ::proc_regionfilename(pid, start, path, sizeof(path));
+      if (length > 0) {
+        mapping.path.assign(path, static_cast<std::size_t>(length < PATH_MAX ? length : 0));
+      }
+      maps.push_back(std::move(mapping));
+      if (mapping.end <= start) {
+        break;
+      }
+      address = mapping.end;
+    }
+    return maps;
+  }
+
+  /// Protection of the region containing `address`, or -1 when unmapped.
+  int protection_at(std::uint64_t address) const {
+    if (task == MACH_PORT_NULL) {
+      return -1;
+    }
+    mach_vm_address_t start = address;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64 info{};
+    mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    const kern_return_t kr =
+        ::mach_vm_region(task, &start, &size, VM_REGION_BASIC_INFO_64,
+                         reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+    if (object_name != MACH_PORT_NULL) {
+      (void)::mach_port_deallocate(mach_task_self(), object_name);
+    }
+    if (kr != KERN_SUCCESS || address < start || address - start >= size) {
+      return -1;
+    }
+    return info.protection;
+  }
+
+  bool is_code_address(std::uint64_t address) const {
+    for (const Mapping& mapping : regions()) {
+      if (address >= mapping.start && address < mapping.end) {
+        return mapping.executable;
+      }
+    }
+    return false;
+  }
+
+  /// Runtime base = start of the executable's mapping of file offset 0;
+  /// static base = page-aligned lowest segment address of the file.
+  void update_translator() {
+    translator = AddressTranslator{};
+    if (!image.image || pid <= 0) {
+      return;
+    }
+    const std::string exe = canonical_or_self(executable);
+    std::optional<std::uint64_t> runtime_base;
+    std::uint64_t runtime_end = 0;
+    for (const Mapping& mapping : regions()) {
+      if (mapping.path.empty() || canonical_or_self(mapping.path) != exe) {
+        continue;
+      }
+      if (!runtime_base || mapping.start < *runtime_base) {
+        runtime_base = mapping.start;
+      }
+      runtime_end = std::max(runtime_end, mapping.end);
+    }
+    if (!runtime_base) {
+      return;
+    }
+    translator.runtime_base = *runtime_base;
+    translator.static_base = image.lowest;
+    translator.size =
+        std::max<std::uint64_t>(image.highest - image.lowest, runtime_end - *runtime_base);
+  }
+
+  // ---- memory ------------------------------------------------------------------
+
+  bool raw_read(std::uint64_t address, void* out, std::size_t size) const {
+    if (task == MACH_PORT_NULL || size == 0) {
+      return size == 0;
+    }
+    mach_msg_type_number_t got = 0;
+    const kern_return_t kr = ::mach_vm_read_overwrite(
+        task, address, size,
+        reinterpret_cast<mach_vm_address_t>(reinterpret_cast<std::uintptr_t>(out)), &got);
+    return kr == KERN_SUCCESS && got == size;
+  }
+
+  bool raw_write(std::uint64_t address, const void* data, std::size_t size) const {
+    if (task == MACH_PORT_NULL || size == 0) {
+      return size == 0;
+    }
+    if (address + size < address) {
+      return false;
+    }
+    // Text pages are read/execute only: make the covering pages writable (a
+    // copy, so the file mapping is not written through), write, then put the
+    // original protection back. Restoring execute protection is also the
+    // point at which the kernel maintains the instruction cache for the
+    // pages being patched.
+    const int protection = protection_at(address);
+    const bool need_protect = protection >= 0 && (protection & VM_PROT_WRITE) == 0;
+    const std::uint64_t first_page = address & ~(page_size - 1);
+    const std::uint64_t past_end = (address + size + page_size - 1) & ~(page_size - 1);
+    if (need_protect &&
+        ::mach_vm_protect(task, first_page, past_end - first_page, FALSE,
+                          VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+      return false;
+    }
+    const kern_return_t kr = ::mach_vm_write(
+        task, address, reinterpret_cast<vm_offset_t>(reinterpret_cast<std::uintptr_t>(data)), size);
+    if (need_protect) {
+      (void)::mach_vm_protect(task, first_page, past_end - first_page, FALSE,
+                              static_cast<vm_prot_t>(protection));
+    }
+    return kr == KERN_SUCCESS;
+  }
+
+  bool insert(SoftwareBreakpoint& bp) {
+    if (bp.inserted) {
+      return true;
+    }
+    bp.original.assign(kTrap.size(), std::byte{0});
+    if (!raw_read(bp.info.address, bp.original.data(), bp.original.size()) ||
+        !raw_write(bp.info.address, kTrap.data(), kTrap.size())) {
+      return false;
+    }
+    bp.inserted = true;
+    return true;
+  }
+
+  bool uninsert(SoftwareBreakpoint& bp) {
+    if (!bp.inserted) {
+      return true;
+    }
+    if (!raw_write(bp.info.address, bp.original.data(), bp.original.size())) {
+      return false;
+    }
+    bp.inserted = false;
+    return true;
+  }
+
+  SoftwareBreakpoint* breakpoint_at(std::uint64_t address) {
+    for (auto& bp : breakpoints) {
+      if (bp.info.address == address && bp.inserted) {
+        return &bp;
+      }
+    }
+    return nullptr;
+  }
+
+  /// Remove temporary breakpoints. A user breakpoint at the same address
+  /// shared the patched bytes, so it is re-armed afterwards.
+  void drop_internal_breakpoints() {
+    std::vector<std::uint64_t> freed;
+    for (auto it = breakpoints.begin(); it != breakpoints.end();) {
+      if (it->internal) {
+        uninsert(*it);
+        freed.push_back(it->info.address);
+        it = breakpoints.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto& bp : breakpoints) {
+      if (std::find(freed.begin(), freed.end(), bp.info.address) != freed.end()) {
+        bp.inserted = false;
+      }
+      if (bp.info.enabled) {
+        insert(bp);
+      }
+    }
+  }
+
+  void reinsert_enabled() {
+    for (auto& candidate : breakpoints) {
+      if (candidate.info.enabled && !candidate.inserted) {
+        insert(candidate);
+      }
+    }
+  }
+
+  void forget_process() {
+    for (mach_port_t thread : std::vector<mach_port_t>(thread_ports.begin(), thread_ports.end())) {
+      (void)::mach_port_deallocate(mach_task_self(), thread);
+    }
+    thread_ports.clear();
+    thread_ids.clear();
+    next_thread_id = 0;
+    main_thread = MACH_PORT_NULL;
+    current_thread = MACH_PORT_NULL;
+    stepping_thread = MACH_PORT_NULL;
+    if (task != MACH_PORT_NULL) {
+      (void)::mach_port_deallocate(mach_task_self(), task);
+      task = MACH_PORT_NULL;
+    }
+    pid = -1;
+    launched = false;
+    task_suspended = false;
+    stepping = false;
+    pause_requested = false;
+    pending_signal = 0;
+    breakpoints.erase(std::remove_if(breakpoints.begin(), breakpoints.end(),
+                                     [](const SoftwareBreakpoint& bp) { return bp.internal; }),
+                      breakpoints.end());
+    for (auto& bp : breakpoints) {
+      bp.inserted = false;
+    }
+  }
+
+  void teardown() {
+    if (pid > 0 && launched) {
+      ::kill(pid, SIGKILL);
+      int status = 0;
+      while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+      }
+    } else if (pid > 0) {
+      (void)detach_now();
+    }
+    forget_process();
+  }
+
+  // ---- waiting -------------------------------------------------------------------
+
+  /// The thread a SIGTRAP stop belongs to: the stepping thread while stepping,
+  /// else the thread whose PC is on an inserted breakpoint, else the current
+  /// thread. Scanning is needed because waitpid reports the process, and on
+  /// macOS the thread that traps is not necessarily the main thread.
+  mach_port_t identify_trap_thread(bool was_stepping) {
+    const std::vector<mach_port_t> ports = refresh_threads();
+    if (was_stepping && stepping_thread != MACH_PORT_NULL &&
+        thread_ports.count(stepping_thread) != 0) {
+      return stepping_thread;
+    }
+    for (mach_port_t thread : ports) {
+      const auto at = pc_of(thread);
+      if (!at) {
+        continue;
+      }
+      const std::uint64_t trap_address = kTrap.size() == 1 ? (*at > 0 ? *at - 1 : 0) : *at;
+      if (breakpoint_at(trap_address) != nullptr) {
+        return thread;
+      }
+    }
+    if (was_stepping && stepping_thread != MACH_PORT_NULL) {
+      return stepping_thread;
+    }
+    if (current_thread != MACH_PORT_NULL) {
+      return current_thread;
+    }
+    return ports.empty() ? MACH_PORT_NULL : ports.front();
+  }
+
+  /// One waitpid status. Returns true when the session stopped or ended (and
+  /// `stop` says why).
+  bool handle_stop(int status) {
+    state = SessionState::Stopped;
+    suspend_task();
+    const int sig = WSTOPSIG(status);
+    const bool was_stepping = stepping;
+    stepping = false;
+    if (sig == SIGTRAP) {
+      const mach_port_t trap_thread = identify_trap_thread(was_stepping);
+      if (trap_thread != MACH_PORT_NULL) {
+        current_thread = trap_thread;
+      }
+      NativeRegs regs{};
+      const bool have_regs = get_regs(regs);
+      std::uint64_t at = have_regs ? reg_pc(regs) : 0;
+      // A software breakpoint traps after the int3 on x86-64 and at the BRK
+      // on AArch64.
+      const std::uint64_t trap_address = kTrap.size() == 1 ? (at > 0 ? at - 1 : 0) : at;
+      SoftwareBreakpoint* bp = breakpoint_at(trap_address);
+      if (bp != nullptr && !was_stepping) {
+        if (have_regs && trap_address != at) {
+          reg_pc(regs) = trap_address;
+          set_regs(regs);
+        }
+        at = trap_address;
+        const SoftwareBreakpoint* internal_here = nullptr;
+        for (const auto& candidate : breakpoints) {
+          if (candidate.info.address == at && candidate.internal) {
+            internal_here = &candidate;
+            break;
+          }
+        }
+        bool user_hit = false;
+        for (auto& candidate : breakpoints) {
+          if (candidate.info.address == at && !candidate.internal) {
+            ++candidate.info.hit_count;
+            user_hit = true;
+          }
+        }
+        StopReason reason = StopReason::Breakpoint;
+        std::string description = "breakpoint hit";
+        if (!user_hit && internal_here != nullptr) {
+          reason = internal_here->tag == "entry" ? StopReason::Entrypoint : StopReason::SingleStep;
+          description =
+              internal_here->tag == "entry" ? "stopped at program entry" : "step completed";
+        }
+        drop_internal_breakpoints();
+        stop = StopInfo{reason, thread_public_id(current_thread), at, description, 0};
+        return true;
+      }
+      if (was_stepping) {
+        stop = StopInfo{StopReason::SingleStep, thread_public_id(current_thread), at, "single step",
+                        0};
+        return true;
+      }
+      stop = StopInfo{StopReason::Signal, thread_public_id(current_thread), at, "SIGTRAP", 0};
+      return true;
+    }
+    const auto at = pc().value_or(0);
+    if (sig == SIGSTOP && pause_requested) {
+      pause_requested = false;
+      stop = StopInfo{StopReason::UserPause, thread_public_id(current_thread), at, "paused", 0};
+      return true;
+    }
+    // Any other signal belongs to the target; deliver it when resumed.
+    pending_signal = sig;
+    stop = StopInfo{StopReason::Signal, thread_public_id(current_thread), at,
+                    std::string("signal ") + strsignal(sig), sig};
+    return true;
+  }
+
+  void handle_exit(int status) {
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    const std::string description =
+        WIFEXITED(status) ? "process exited with code " + std::to_string(code)
+                          : std::string("process killed by signal ") + strsignal(WTERMSIG(status));
+    stop = StopInfo{StopReason::Exited, thread_public_id(current_thread), 0, description, code};
+    state = SessionState::Exited;
+    forget_process();
+  }
+
+  /// Wait up to `timeout_ms` (negative: forever) for the traced process to
+  /// stop or exit. Returns false on timeout.
+  bool wait(int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+      if (pid <= 0) {
+        return true;
+      }
+      int status = 0;
+      const pid_t result = ::waitpid(pid, &status, WNOHANG);
+      if (result == pid) {
+        if (WIFEXITED(status) || WIFSIGNALED(status)) {
+          handle_exit(status);
+          return true;
+        }
+        if (WIFSTOPPED(status)) {
+          return handle_stop(status);
+        }
+        continue;
+      }
+      if (result < 0 && errno != EINTR) {
+        stop = StopInfo{StopReason::Exited, 0, 0,
+                        std::string("lost the target: ") + std::strerror(errno), 0};
+        state = SessionState::Exited;
+        forget_process();
+        return true;
+      }
+      if (timeout_ms >= 0 && std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+  }
+
+  // ---- execution control ---------------------------------------------------------
+
+  /// Execute exactly one instruction from the current PC, stepping over a
+  /// breakpoint that sits there. Leaves `stop` describing the result.
+  bool single_step(int timeout_ms) {
+    auto here = pc();
+    if (!here) {
+      return false;
+    }
+    if (SoftwareBreakpoint* bp = breakpoint_at(*here)) {
+      uninsert(*bp);
+    }
+    stepping = true;
+    stepping_thread = current_thread;
+    resume_task();
+    if (::ptrace(PT_STEP, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
+      stepping = false;
+      stepping_thread = MACH_PORT_NULL;
+      suspend_task();
+      return false;
+    }
+    pending_signal = 0;
+    state = SessionState::Running;
+    const bool finished = wait(timeout_ms);
+    if (pid > 0 && state == SessionState::Stopped) {
+      reinsert_enabled();
+    }
+    return finished;
+  }
+
+  Result<bool> continue_running() {
+    auto here = pc();
+    if (here && breakpoint_at(*here) != nullptr) {
+      // Step off the breakpoint first so it stays armed for the next pass.
+      single_step(kStepTimeoutMs);
+      if (pid <= 0 || state != SessionState::Stopped) {
+        return true;  // exited or still running the stepped instruction
+      }
+      if (stop.reason == StopReason::Breakpoint || stop.reason == StopReason::Signal ||
+          stop.reason == StopReason::Exception) {
+        return true;  // something more interesting happened during the step
+      }
+    }
+    resume_task();
+    if (::ptrace(PT_CONTINUE, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
+      return errno_error("debug.resume_failed", "could not resume the target");
+    }
+    pending_signal = 0;
+    state = SessionState::Running;
+    stop = StopInfo{};
+    return true;
+  }
+
+  Result<bool> run_to(std::uint64_t address, const char* tag, int timeout_ms) {
+    SoftwareBreakpoint temp;
+    temp.info.address = address;
+    temp.internal = true;
+    temp.tag = tag;
+    if (SoftwareBreakpoint* existing = breakpoint_at(address)) {
+      // Share the user's trap; its saved bytes are the real originals.
+      temp.original = existing->original;
+      temp.inserted = true;
+      breakpoints.push_back(temp);
+    } else {
+      breakpoints.push_back(temp);
+      if (!insert(breakpoints.back())) {
+        breakpoints.pop_back();
+        return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
+                                "could not place a temporary breakpoint");
+      }
+    }
+    auto resumed = continue_running();
+    if (!resumed) {
+      drop_internal_breakpoints();
+      return resumed;
+    }
+    if (state == SessionState::Running) {
+      wait(timeout_ms);
+    }
+    return true;
+  }
+
+  Result<bool> detach_now() {
+    if (pid <= 0) {
+      return true;
+    }
+    if (state == SessionState::Running) {
+      pause_requested = true;
+      ::kill(pid, SIGSTOP);
+      if (!wait(kStepTimeoutMs) || pid <= 0) {
+        return pid <= 0 ? Result<bool>(true)
+                        : make_error<bool>(Status::InternalError, "debug.detach_failed",
+                                           "target did not stop for detach");
+      }
+    }
+    for (auto& bp : breakpoints) {
+      uninsert(bp);
+    }
+    resume_task();
+    if (::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0) != 0) {
+      return errno_error("debug.detach_failed", "could not detach from the target");
+    }
+    forget_process();
+    return true;
+  }
+
+  /// If the PC is inside its function's prologue, before the frame pointer
+  /// has been set up, find the return address from the stack pointer by
+  /// replaying the prologue instructions already executed. Returns nullopt
+  /// when the frame pointer is already established (or nothing is known).
+  std::optional<std::uint64_t> prologue_return_address(NativeRegs& regs) const {
+    const std::uint64_t here = reg_pc(regs);
+    const std::uint64_t static_pc = translator.runtime_to_static(here);
+    if (static_pc == here && translator.runtime_base != translator.static_base) {
+      return std::nullopt;
+    }
+    const auto start_static = image.function_start(static_pc);
+    if (!start_static || static_pc - *start_static > 64) {
+      return std::nullopt;
+    }
+    const std::uint64_t start = translator.static_to_runtime(*start_static);
+    std::vector<std::byte> code(static_cast<std::size_t>(here - start));
+    if (!code.empty() && !raw_read(start, code.data(), code.size())) {
+      return std::nullopt;
+    }
+    native::hide_breakpoints(breakpoints, start, code);
+    auto decoder = Decoder::create(kHostArch, Endian::Little);
+    if (!decoder) {
+      return std::nullopt;
+    }
+#if defined(__x86_64__)
+    std::uint64_t sp_delta = 0;  // bytes pushed since entry
+#else
+    bool saved_link = false;  // x30 stored at [sp + 8] by the pre-indexed stp
+#endif
+    std::size_t offset = 0;
+    while (offset < code.size()) {
+      auto insn = decoder.value().decode_one(std::span<const std::byte>(code).subspan(offset),
+                                             start + offset);
+      if (!insn || insn.value().length == 0) {
+        return std::nullopt;
+      }
+      const auto& i = insn.value();
+      const auto& ops = i.structured_operands;
+#if defined(__x86_64__)
+      if (i.mnemonic == "push") {
+        sp_delta += 8;
+      } else if (i.mnemonic == "sub" && ops.size() == 2 && ops[0].reg == "rsp" &&
+                 ops[1].kind == OperandKind::Immediate) {
+        sp_delta += static_cast<std::uint64_t>(ops[1].immediate);
+      } else if (i.mnemonic == "mov" && ops.size() == 2 && ops[0].reg == "rbp" &&
+                 ops[1].reg == "rsp") {
+        return std::nullopt;  // frame established: [rbp + 8] is right
+      }
+#else
+      if (i.mnemonic == "stp" && ops.size() >= 3 && ops[0].reg == "x29" && ops[1].reg == "x30" &&
+          ops[2].kind == OperandKind::Memory && ops[2].memory.base == "sp") {
+        saved_link = true;
+      } else if (i.mnemonic == "mov" && i.operands.find("x29, sp") != std::string::npos) {
+        return std::nullopt;
+      }
+#endif
+      offset += i.length;
+    }
+    std::uint64_t value = 0;
+#if defined(__x86_64__)
+    if (!raw_read(reg_sp(regs) + sp_delta, &value, sizeof(value))) {
+      return std::nullopt;
+    }
+#else
+    if (saved_link) {
+      if (!raw_read(reg_sp(regs) + 8, &value, sizeof(value))) {
+        return std::nullopt;
+      }
+    } else {
+      value = regs.__lr;
+    }
+#endif
+    // Process entry points (_start) have no caller: what sits at [sp] is argc.
+    return is_code_address(value) ? std::optional<std::uint64_t>(value) : std::nullopt;
+  }
+
+  /// Where the current function returns to: from the prologue replay when
+  /// the frame is not set up yet, else [fp + 8] (both ABIs). Code without
+  /// frame pointers has no reliable answer.
+  std::optional<std::uint64_t> return_address(NativeRegs& regs) const {
+    if (auto early = prologue_return_address(regs)) {
+      return early;
+    }
+    std::uint64_t value = 0;
+    const std::uint64_t fp = reg_fp(regs);
+    if (fp == 0 || !raw_read(fp + 8, &value, sizeof(value)) || !is_code_address(value)) {
+      return std::nullopt;
+    }
+    return value;
+  }
+
+  Result<bool> require_stopped(const char* action) const {
+    if (pid <= 0 || state != SessionState::Stopped) {
+      return native::invalid_state(std::string("cannot ") + action +
+                                   " unless the target is stopped");
+    }
+    return true;
+  }
+};
+
+LocalDebugAdapter::LocalDebugAdapter() : impl_(std::make_unique<Impl>()) {}
+LocalDebugAdapter::~LocalDebugAdapter() = default;
+
+SessionState LocalDebugAdapter::state() const noexcept {
+  return impl_->state;
+}
+
+const AddressTranslator& LocalDebugAdapter::address_translator() const noexcept {
+  return impl_->translator;
+}
+
+DebugCapabilities LocalDebugAdapter::capabilities() const noexcept {
+  DebugCapabilities caps;
+  caps.can_launch = true;
+  caps.can_attach = true;
+  caps.can_step = true;
+  caps.can_read_memory = true;
+  caps.can_write_memory = true;
+  caps.can_software_breakpoints = true;
+  caps.can_hardware_breakpoints = false;
+  caps.can_hardware_watchpoints = false;
+  return caps;
+}
+
+Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
+  Impl& d = *impl_;
+  d.teardown();
+  d.stop = StopInfo{};
+  if (config.binary_path.empty()) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_path",
+                            "binary path cannot be empty");
+  }
+  if (::access(config.binary_path.c_str(), X_OK) != 0) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.file_not_executable",
+                            "binary file not found or not executable: " + config.binary_path);
+  }
+  d.image.load(config.binary_path, d.page_size);
+  if (d.image.image && d.image.image->architecture != kHostArch) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::Unsupported, "debug.architecture_mismatch",
+                            "the binary's architecture does not match this host");
+  }
+
+  // Everything the child needs is prepared before fork(): after it only
+  // async-signal-safe calls are allowed.
+  std::vector<std::string> env_storage;
+  for (const auto& [key, value] : config.environment) {
+    env_storage.push_back(key + "=" + value);
+  }
+  std::vector<char*> argv;
+  argv.push_back(const_cast<char*>(config.binary_path.c_str()));
+  for (const auto& arg : config.arguments) {
+    argv.push_back(const_cast<char*>(arg.c_str()));
+  }
+  argv.push_back(nullptr);
+  std::vector<char*> envp;
+  for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
+    envp.push_back(*e);
+  }
+  for (auto& entry : env_storage) {
+    envp.push_back(entry.data());
+  }
+  envp.push_back(nullptr);
+  const char* cwd = config.working_directory.empty() ? nullptr : config.working_directory.c_str();
+
+  d.state = SessionState::Launching;
+  const pid_t child = ::fork();
+  if (child < 0) {
+    d.state = SessionState::Error;
+    return errno_error("debug.fork_failed", "could not fork");
+  }
+  if (child == 0) {
+    if (::ptrace(PT_TRACE_ME, 0, nullptr, 0) != 0) {
+      ::_exit(126);
+    }
+    if (cwd != nullptr && ::chdir(cwd) != 0) {
+      ::_exit(126);
+    }
+    ::execve(argv[0], argv.data(), envp.data());
+    ::_exit(127);
+  }
+
+  d.pid = child;
+  d.launched = true;
+  d.executable = config.binary_path;
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+  }
+  if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP) {
+    // The child exited before the exec stop (for example execve failed).
+    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    d.pid = -1;
+    d.launched = false;
+    d.state = SessionState::Error;
+    return make_error<bool>(
+        Status::InternalError, "debug.launch_failed",
+        "the target did not reach exec (exit status " + std::to_string(code) + ")");
+  }
+  // PT_TRACE_ME stops the child before the new image's first instruction
+  // (in dyld), already mapped. The Mach task port is what lets us read,
+  // patch and inspect it from here on.
+  if (auto acquired = d.acquire_task(); !acquired) {
+    ::kill(child, SIGKILL);
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+    d.pid = -1;
+    d.launched = false;
+    d.state = SessionState::Error;
+    return Result<bool>(acquired.diagnostic());
+  }
+  d.state = SessionState::Stopped;
+  d.suspend_task();
+  const std::vector<mach_port_t> threads = d.refresh_threads();
+  if (!threads.empty()) {
+    d.main_thread = threads.front();
+    d.current_thread = threads.front();
+  }
+  d.update_translator();
+
+  const std::uint64_t entry = d.image.image && d.image.image->has_entry_point()
+                                  ? d.translator.static_to_runtime(d.image.image->entry_point)
+                                  : 0;
+  if (entry == 0) {
+    // Without a known entry, stop where exec left us (in dyld).
+    d.stop = StopInfo{StopReason::Entrypoint, d.thread_public_id(d.current_thread),
+                      d.pc().value_or(0), "stopped after exec (program entry unknown)", 0};
+    if (!config.stop_at_entry) {
+      return d.continue_running();
+    }
+    return true;
+  }
+  if (const auto exec_pc = d.pc(); exec_pc && *exec_pc == entry) {
+    // exec stopped already at the program entry: that is the entry stop.
+    d.stop = StopInfo{StopReason::Entrypoint, d.thread_public_id(d.current_thread), entry,
+                      "stopped at program entry", 0};
+    if (!config.stop_at_entry) {
+      return d.continue_running();
+    }
+    return true;
+  }
+  if (!config.stop_at_entry) {
+    return d.continue_running();
+  }
+  auto ran = d.run_to(entry, "entry", kEntryTimeoutMs);
+  if (!ran) {
+    return ran;
+  }
+  if (d.state == SessionState::Running) {
+    return make_error<bool>(Status::InternalError, "debug.entry_timeout",
+                            "the target did not reach its entry point; it is still running");
+  }
+  if (d.state == SessionState::Exited) {
+    return make_error<bool>(
+        Status::InternalError, "debug.exited_before_entry",
+        "the target exited before reaching its entry point: " + d.stop.description);
+  }
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
+  Impl& d = *impl_;
+  d.teardown();
+  d.stop = StopInfo{};
+  if (pid == 0) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_pid", "cannot attach to pid 0");
+  }
+  if (static_cast<pid_t>(pid) == ::getpid()) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InvalidInput, "debug.invalid_pid",
+                            "cannot attach to the debugger itself");
+  }
+  d.state = SessionState::Attaching;
+  d.pid = static_cast<pid_t>(pid);
+  if (auto acquired = d.acquire_task(); !acquired) {
+    d.pid = -1;
+    d.state = SessionState::Error;
+    return Result<bool>(acquired.diagnostic());
+  }
+  d.launched = false;
+  d.pause_requested = true;  // PT_ATTACH stops the target with SIGSTOP
+  int attach_result = 0;
+  {
+    // PT_ATTACH is deprecated in favour of PT_ATTACHEXC, which delivers stops
+    // as Mach exceptions; this backend consumes waitpid stops (see the file
+    // header), so the deprecated request is used deliberately here.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    attach_result = ::ptrace(PT_ATTACH, d.pid, nullptr, 0);
+#pragma clang diagnostic pop
+  }
+  if (attach_result != 0) {
+    const int saved = errno;
+    (void)::mach_port_deallocate(mach_task_self(), d.task);
+    d.task = MACH_PORT_NULL;
+    d.pid = -1;
+    d.pause_requested = false;
+    d.state = SessionState::Error;
+    if (saved == EPERM || saved == EACCES) {
+      return make_error<bool>(
+          Status::PermissionDenied, "debug.permission_denied",
+          "ptrace attach was refused; attaching on macOS needs the same user id and "
+          "the com.apple.security.cs.debugger entitlement or root (sudo)");
+    }
+    errno = saved;
+    return errno_error("debug.attach_failed", "could not attach");
+  }
+  if (!d.wait(kEntryTimeoutMs) || d.pid <= 0) {
+    d.state = SessionState::Error;
+    return make_error<bool>(Status::InternalError, "debug.attach_failed",
+                            "the target did not stop after attach");
+  }
+  // The main thread cannot be told from the others through Mach alone; the
+  // first port task_threads returns stands in for it (at launch by exec there
+  // is only the main thread, so this only affects attach).
+  const std::vector<mach_port_t> threads = d.refresh_threads();
+  if (!threads.empty()) {
+    d.main_thread = threads.front();
+    if (d.current_thread == MACH_PORT_NULL) {
+      d.current_thread = threads.front();
+    }
+  }
+  char path[PATH_MAX] = {};
+  if (::proc_pidpath(d.pid, path, sizeof(path)) > 0) {
+    d.executable = path;
+  }
+  if (!d.executable.empty()) {
+    d.image.load(d.executable, d.page_size);
+  }
+  d.update_translator();
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::detach() {
+  Impl& d = *impl_;
+  if (d.pid <= 0) {
+    d.state = SessionState::Detached;
+    return true;
+  }
+  auto detached = d.detach_now();
+  if (!detached) {
+    return detached;
+  }
+  d.state = SessionState::Detached;
+  d.stop = StopInfo{};
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::terminate() {
+  Impl& d = *impl_;
+  if (d.pid > 0) {
+    d.state = SessionState::Terminating;
+    ::kill(d.pid, SIGKILL);
+    while (d.pid > 0) {
+      d.wait(-1);
+    }
+  }
+  d.state = SessionState::Exited;
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::resume() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("resume"); !ok) {
+    return ok;
+  }
+  return d.continue_running();
+}
+
+Result<bool> LocalDebugAdapter::pause() {
+  Impl& d = *impl_;
+  if (d.pid <= 0 || d.state != SessionState::Running) {
+    return native::invalid_state("cannot pause unless the target is running");
+  }
+  d.pause_requested = true;
+  if (::kill(d.pid, SIGSTOP) != 0) {
+    d.pause_requested = false;
+    return errno_error("debug.pause_failed", "could not stop the target");
+  }
+  d.wait(kStepTimeoutMs);
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::step_into() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("step"); !ok) {
+    return ok;
+  }
+  if (!d.single_step(kStepTimeoutMs) && d.pid > 0 && d.state != SessionState::Running) {
+    return errno_error("debug.step_failed", "could not single-step the target");
+  }
+  return true;
+}
+
+Result<bool> LocalDebugAdapter::step_over() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("step"); !ok) {
+    return ok;
+  }
+  const auto here = d.pc();
+  if (!here) {
+    return errno_error("debug.step_failed", "could not read the program counter");
+  }
+  std::array<std::byte, 16> bytes{};
+  if (!d.raw_read(*here, bytes.data(), bytes.size())) {
+    return step_into();
+  }
+  std::vector<std::byte> visible(bytes.begin(), bytes.end());
+  native::hide_breakpoints(d.breakpoints, *here, visible);
+  auto decoder = Decoder::create(kHostArch, Endian::Little);
+  if (!decoder) {
+    return step_into();
+  }
+  auto instruction = decoder.value().decode_one(visible, *here);
+  if (!instruction || instruction.value().classification != InstructionClass::Call) {
+    return step_into();
+  }
+  return d.run_to(*here + instruction.value().length, "step", kStepTimeoutMs);
+}
+
+Result<bool> LocalDebugAdapter::step_out() {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("step out"); !ok) {
+    return ok;
+  }
+  NativeRegs regs{};
+  if (!d.get_regs(regs)) {
+    return errno_error("debug.step_failed", "could not read registers");
+  }
+  auto return_address = d.return_address(regs);
+  if (!return_address) {
+    return unsupported("step out needs a frame pointer chain; none was found at this location");
+  }
+  return d.run_to(*return_address, "step", kStepTimeoutMs);
+}
+
+Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
+  Impl& d = *impl_;
+  for (const auto& bp : d.breakpoints) {
+    if (!bp.internal && bp.info.address == address) {
+      return bp.info;
+    }
+  }
+  if (d.pid <= 0) {
+    return make_error<Breakpoint>(Status::InvalidInput, "debug.invalid_state",
+                                  "no target is running; launch or attach first");
+  }
+  SoftwareBreakpoint bp;
+  bp.info.id = d.next_breakpoint_id++;
+  bp.info.address = address;
+  bp.info.enabled = true;
+  // An internal breakpoint may already have patched this address.
+  SoftwareBreakpoint* existing = d.breakpoint_at(address);
+  if (existing != nullptr) {
+    bp.original = existing->original;
+    bp.inserted = true;
+  } else if (!d.insert(bp)) {
+    return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
+                                  "could not write a breakpoint at that address (unmapped?)");
+  }
+  d.breakpoints.push_back(bp);
+  return bp.info;
+}
+
+Result<bool> LocalDebugAdapter::remove_breakpoint(std::uint64_t id_or_address) {
+  Impl& d = *impl_;
+  for (auto it = d.breakpoints.begin(); it != d.breakpoints.end(); ++it) {
+    if (it->internal || (it->info.id != id_or_address && it->info.address != id_or_address)) {
+      continue;
+    }
+    const std::uint64_t address = it->info.address;
+    bool shared = false;
+    for (const auto& other : d.breakpoints) {
+      if (&other != &*it && other.info.address == address && other.inserted) {
+        shared = true;
+      }
+    }
+    if (!shared && d.pid > 0 && !d.uninsert(*it)) {
+      return errno_error("debug.breakpoint_failed", "could not restore the original bytes");
+    }
+    d.breakpoints.erase(it);
+    return true;
+  }
+  return make_error<bool>(Status::InvalidInput, "debug.breakpoint_not_found",
+                          "breakpoint does not exist");
+}
+
+Result<std::vector<std::byte>> LocalDebugAdapter::read_memory(std::uint64_t address,
+                                                              std::size_t size) {
+  Impl& d = *impl_;
+  if (d.pid <= 0 || d.state != SessionState::Stopped) {
+    return make_error<std::vector<std::byte>>(Status::InvalidInput, "debug.invalid_state",
+                                              "memory can only be read while stopped");
+  }
+  if (size > kMaxRead) {
+    return make_error<std::vector<std::byte>>(Status::ResourceLimit, "debug.read_too_large",
+                                              "memory reads are limited to 16 MiB");
+  }
+  std::vector<std::byte> bytes(size);
+  if (size != 0 && !d.raw_read(address, bytes.data(), size)) {
+    return make_error<std::vector<std::byte>>(Status::InvalidInput, "debug.memory_unreadable",
+                                              "the address range is not readable in the target");
+  }
+  native::hide_breakpoints(d.breakpoints, address, bytes);
+  return bytes;
+}
+
+Result<std::size_t> LocalDebugAdapter::write_memory(std::uint64_t address,
+                                                    std::span<const std::byte> data) {
+  Impl& d = *impl_;
+  if (d.pid <= 0 || d.state != SessionState::Stopped) {
+    return make_error<std::size_t>(Status::InvalidInput, "debug.invalid_state",
+                                   "memory can only be written while stopped");
+  }
+  if (!d.raw_write(address, data.data(), data.size())) {
+    return make_error<std::size_t>(Status::InvalidInput, "debug.memory_unwritable",
+                                   "the address range is not writable in the target");
+  }
+  const std::vector<std::byte> written(data.begin(), data.end());
+  for (std::size_t index : native::absorb_write(d.breakpoints, address, written)) {
+    d.raw_write(d.breakpoints[index].info.address, kTrap.data(), kTrap.size());
+  }
+  return data.size();
+}
+
+Result<std::vector<RegisterValue>> LocalDebugAdapter::read_registers() {
+  Impl& d = *impl_;
+  if (d.pid <= 0 || d.state != SessionState::Stopped) {
+    return make_error<std::vector<RegisterValue>>(Status::InvalidInput, "debug.invalid_state",
+                                                  "registers can only be read while stopped");
+  }
+  NativeRegs regs{};
+  if (!d.get_regs(regs)) {
+    return make_error<std::vector<RegisterValue>>(Status::InternalError, "debug.registers_failed",
+                                                  "thread_get_state failed");
+  }
+  std::vector<RegisterValue> out;
+#if defined(__x86_64__)
+  for (const RegisterSlot& slot : kRegisterSlots) {
+    out.push_back(RegisterValue{slot.name, regs.*slot.field, 8});
+  }
+#else
+  for (int i = 0; i < 29; ++i) {
+    out.push_back(RegisterValue{"x" + std::to_string(i), regs.__x[i], 8});
+  }
+  out.push_back(RegisterValue{"x29", regs.__fp, 8});
+  out.push_back(RegisterValue{"x30", regs.__lr, 8});
+  out.push_back(RegisterValue{"sp", regs.__sp, 8});
+  out.push_back(RegisterValue{"pc", regs.__pc, 8});
+  // Mach calls this field cpsr; the Linux backend reports it as pstate.
+  out.push_back(RegisterValue{"pstate", regs.__cpsr, 8});
+#endif
+  return out;
+}
+
+Result<bool> LocalDebugAdapter::write_register(const std::string& name, std::uint64_t value) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("write registers"); !ok) {
+    return ok;
+  }
+  NativeRegs regs{};
+  if (!d.get_regs(regs)) {
+    return make_error<bool>(Status::InternalError, "debug.registers_failed",
+                            "thread_get_state failed");
+  }
+  bool found = false;
+#if defined(__x86_64__)
+  for (const RegisterSlot& slot : kRegisterSlots) {
+    if (name == slot.name) {
+      regs.*slot.field = value;
+      found = true;
+    }
+  }
+#else
+  if (name == "sp") {
+    regs.__sp = value;
+    found = true;
+  } else if (name == "pc") {
+    regs.__pc = value;
+    found = true;
+  } else if (name == "pstate") {
+    regs.__cpsr = value;
+    found = true;
+  } else if (name == "x29") {
+    regs.__fp = value;
+    found = true;
+  } else if (name == "x30") {
+    regs.__lr = value;
+    found = true;
+  } else if (name.size() >= 2 && name[0] == 'x') {
+    const int index = std::atoi(name.c_str() + 1);
+    if (index >= 0 && index < 29 && name == "x" + std::to_string(index)) {
+      regs.__x[index] = value;
+      found = true;
+    }
+  }
+#endif
+  if (!found) {
+    return make_error<bool>(Status::InvalidInput, "debug.unknown_register",
+                            "unknown register '" + name + "'");
+  }
+  if (!d.set_regs(regs)) {
+    return make_error<bool>(Status::InternalError, "debug.registers_failed",
+                            "thread_set_state failed");
+  }
+  return true;
+}
+
+Result<std::vector<StackFrame>> LocalDebugAdapter::call_stack() {
+  Impl& d = *impl_;
+  if (d.pid <= 0 || d.state != SessionState::Stopped) {
+    return make_error<std::vector<StackFrame>>(Status::InvalidInput, "debug.invalid_state",
+                                               "the call stack can only be read while stopped");
+  }
+  NativeRegs regs{};
+  if (!d.get_regs(regs)) {
+    return make_error<std::vector<StackFrame>>(Status::InternalError, "debug.registers_failed",
+                                               "thread_get_state failed");
+  }
+  const auto maps = d.regions();
+  auto module_of = [&](std::uint64_t address) {
+    for (const Mapping& mapping : maps) {
+      if (address >= mapping.start && address < mapping.end) {
+        return std::filesystem::path(mapping.path).filename().string();
+      }
+    }
+    return std::string();
+  };
+  auto make_frame = [&](std::uint32_t index, std::uint64_t ip, std::uint64_t sp, std::uint64_t fp) {
+    StackFrame frame;
+    frame.index = index;
+    frame.instruction_pointer = ip;
+    frame.stack_pointer = sp;
+    frame.frame_pointer = fp;
+    frame.module_name = module_of(ip);
+    frame.static_address = d.translator.runtime_to_static(ip);
+    if (frame.static_address != ip || d.translator.runtime_base == d.translator.static_base) {
+      frame.function_name = d.image.function_at(frame.static_address);
+    } else if (auto resolved = resolve_address(ip)) {
+      // A shared library (also one loaded with dlopen after launch): name the
+      // frame from that library's own symbols.
+      frame.static_address = resolved.value().static_address;
+      frame.function_name = resolved.value().function_name;
+    }
+    return frame;
+  };
+
+  std::vector<StackFrame> frames;
+  std::uint64_t fp = reg_fp(regs);
+  frames.push_back(make_frame(0, reg_pc(regs), reg_sp(regs), fp));
+  if (auto caller = d.prologue_return_address(regs)) {
+    // No frame of its own yet: the caller's return address comes first and
+    // the frame pointer still describes the caller.
+    frames.push_back(make_frame(1, *caller, reg_sp(regs), fp));
+  }
+  // Frame-pointer walk: [fp] = caller's fp, [fp + 8] = return address (the
+  // AArch64 stp x29, x30 layout and the x86-64 push rbp layout). Stops at a
+  // null or non-increasing fp, an unreadable frame or kMaxFrames.
+  while (fp != 0 && frames.size() < kMaxFrames) {
+    std::uint64_t pair[2] = {0, 0};
+    if (!d.raw_read(fp, pair, sizeof(pair)) || !d.is_code_address(pair[1])) {
+      break;
+    }
+    frames.push_back(
+        make_frame(static_cast<std::uint32_t>(frames.size()), pair[1], fp + 16, pair[0]));
+    if (pair[0] <= fp) {
+      break;
+    }
+    fp = pair[0];
+  }
+  return frames;
+}
+
+Result<std::vector<DebugThread>> LocalDebugAdapter::threads() {
+  Impl& d = *impl_;
+  std::vector<DebugThread> list;
+  if (d.pid <= 0) {
+    return list;
+  }
+  for (mach_port_t thread : d.refresh_threads()) {
+    DebugThread info;
+    info.id = d.thread_public_id(thread);
+    info.name = "thread " + std::to_string(info.id);
+    info.is_current = thread == d.current_thread;
+    info.stop_reason = info.is_current ? d.stop.reason : StopReason::None;
+    list.push_back(info);
+  }
+  if (list.empty() && d.main_thread != MACH_PORT_NULL) {
+    DebugThread info;
+    info.id = d.thread_public_id(d.main_thread);
+    info.name = "thread " + std::to_string(info.id);
+    info.is_current = d.main_thread == d.current_thread;
+    info.stop_reason = info.is_current ? d.stop.reason : StopReason::None;
+    list.push_back(info);
+  }
+  // The main thread (id == pid) first, then the rest by id, as on Linux
+  // where the leader sorts first among the tids a caller sees.
+  std::sort(list.begin(), list.end(), [&](const DebugThread& a, const DebugThread& b) {
+    const bool a_main = a.id == static_cast<std::uint64_t>(d.pid);
+    const bool b_main = b.id == static_cast<std::uint64_t>(d.pid);
+    if (a_main != b_main) {
+      return a_main;
+    }
+    return a.id < b.id;
+  });
+  return list;
+}
+
+Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
+  Impl& d = *impl_;
+  std::vector<DebugModule> list;
+  if (d.pid <= 0) {
+    return list;
+  }
+  std::map<std::string, DebugModule> by_path;
+  for (const Mapping& mapping : d.regions()) {
+    if (mapping.path.empty() || mapping.path.front() != '/') {
+      continue;
+    }
+    // Libraries in the dyld shared cache have no standalone file image to
+    // resolve addresses against; they are not reported as modules.
+    if (mapping.path.find("dyld_shared_cache") != std::string::npos) {
+      continue;
+    }
+    auto [it, inserted] = by_path.try_emplace(mapping.path);
+    DebugModule& module = it->second;
+    if (inserted) {
+      module.path = mapping.path;
+      module.name = std::filesystem::path(mapping.path).filename().string();
+      module.base_address = mapping.start;
+      module.size = mapping.end - mapping.start;
+    } else {
+      const std::uint64_t end = std::max(module.base_address + module.size, mapping.end);
+      module.base_address = std::min(module.base_address, mapping.start);
+      module.size = end - module.base_address;
+    }
+  }
+  for (auto& entry : by_path) {
+    list.push_back(entry.second);
+  }
+  std::sort(list.begin(), list.end(), [](const DebugModule& a, const DebugModule& b) {
+    return a.base_address < b.base_address;
+  });
+  return list;
+}
+
+Result<StopInfo> LocalDebugAdapter::poll_events() {
+  Impl& d = *impl_;
+  if (d.pid > 0 && d.state == SessionState::Running) {
+    if (!d.wait(0)) {
+      return StopInfo{};
+    }
+  }
+  return d.stop;
+}
+
+Result<StopInfo> LocalDebugAdapter::wait_for_event(int timeout_ms) {
+  Impl& d = *impl_;
+  if (d.pid > 0 && d.state == SessionState::Running) {
+    if (!d.wait(timeout_ms)) {
+      return StopInfo{};
+    }
+  }
+  return d.stop;
+}
+
+}  // namespace donkey::debug
+
+#endif
