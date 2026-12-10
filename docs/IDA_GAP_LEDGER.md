@@ -185,7 +185,7 @@ P0 is the most important, P3 the least.
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 to T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
-| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). The image copy is read-only: no writable image, heap or import hooks (T2), no desktop panel (T3), no debugger-stop start (T4) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 to T4 TODO) |
+| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). An opt-in writable image copy (stores never touch the file bytes), a bounded free-less stub heap with deterministic bump addresses, and host import hooks (T2, partial: library API plus the CLI's `--writable-image`/`--heap-size`/return-only `--import-return`) extend it; an unhooked import still stops with `ir.eval_call`. No desktop panel (T3), no debugger-stop start (T4) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 PARTIAL 2026-12-10: writable image copy-on-write, stub heap and import hooks in the library and CLI (`Emulation.WritableImageWritesStayInTheCopy`, `Emulation.ImportHookSuppliesResultAndMemory`, `Emulation.DeclinedHookStopsAsIrEvalCall`, `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`, `Emulation.HookStepsAreChargedToTheBudget`, `cli.emulate_writable_image_json`, `cli.emulate_readonly_image_stops`, `cli.emulate_import_return_json`); T3 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
@@ -4778,7 +4778,30 @@ bytes (T1); the image copy is read-only.
   returning 43 through a resolved call and the tiny ELF `_start` stopping
   at its unmodelled call). T2 to T4 TODO.
 - **T2.** A memory model (sections copy-on-write, a stack, a stub heap) and
-  hooks for imported functions.
+  hooks for imported functions. **PARTIAL (library + CLI subset)
+  2026-12-10:** the opt-in writable image copy (`IrEvalMemory`'s
+  `writable_image` argument; the file span is copied and never written, the
+  read-only default is unchanged), a zero-filled free-less stub heap
+  (deterministic lowest-fit placement at or after the highest mapped region,
+  CLI default 1 MiB, at most 64 MiB counted in `emulation_memory_bounds`;
+  allocation past its end stops with `emulation.heap_exhausted`), and
+  `IrEvalOptions::import_hook` (tried after no-return, library models and
+  callee IR; the hook sees target, `call_names` name, argument values,
+  registers, the run's memory and `allocate`, and its return value, register
+  writes and charged steps flow back; a declined or absent hook stops with
+  `ir.eval_call` as before). The CLI exposes `--writable-image`,
+  `--heap-size N` and repeatable `--import-return NAME_OR_ADDRESS=VALUE`
+  (matched against `call_names`/unresolved calls and the analysis's import
+  names and addresses, unmatched specs refused before running; the heap base
+  and size are echoed in `inputs`). Evidence:
+  `Emulation.WritableImageWritesStayInTheCopy`,
+  `Emulation.ImportHookSuppliesResultAndMemory`,
+  `Emulation.DeclinedHookStopsAsIrEvalCall`,
+  `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`,
+  `Emulation.HookStepsAreChargedToTheBudget`, and `cli.emulate_*` (the
+  writable-image check script hashes the raw fixture before and after).
+  Partial because the CLI hook answers a fixed return value only and the
+  heap has no free (both as planned); T3/T4 remain TODO.
 - **T3.** In the desktop app: emulate a selection and keep the result as a
   comment or a data definition.
 - **T4.** Start from a debugger stop (registers and memory of the live

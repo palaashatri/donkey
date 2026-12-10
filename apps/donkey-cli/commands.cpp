@@ -923,6 +923,16 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
 /// register presets, extra mapped bytes, and the emulation bounds. The
 /// register width of a preset is derived from its name once the image's
 /// architecture is known (`eax` is 4 bytes, `rax` 8, `w3` 4, `x3` 8).
+/// One `--import-return` spec (G27-T2): a return value for the unresolved
+/// import named (or addressed) before the `=`, answered by the CLI's import
+/// hook. A spec that matches no call is a usage error before anything runs.
+struct EmulateImportReturn {
+  bool by_address = false;
+  std::uint64_t address = 0;
+  std::string name;
+  std::uint64_t value = 0;
+};
+
 struct EmulateOptions {
   std::string path;
   bool json = false;
@@ -930,8 +940,11 @@ struct EmulateOptions {
   std::vector<std::uint64_t> arguments;
   std::vector<std::pair<std::string, std::uint64_t>> registers;
   std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> maps;
+  std::vector<EmulateImportReturn> import_returns;
+  bool writable_image = false;
   std::size_t max_steps = 1'000'000;
   std::size_t stack_size = 64 * 1024;
+  std::size_t heap_size = 1024 * 1024;
   std::size_t max_instructions = 1'000'000;
   LoadOptions load_options;
 };
@@ -939,6 +952,7 @@ struct EmulateOptions {
 constexpr std::size_t kMaxEmulateSteps = 100'000'000;
 constexpr std::size_t kMinEmulateStack = 4 * 1024;
 constexpr std::size_t kMaxEmulateStack = 16 * 1024 * 1024;
+constexpr std::size_t kMaxEmulateHeap = 64 * 1024 * 1024;
 constexpr std::uint64_t kMaxMapBytesTotal = 16ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaxMapBytesOne = 1024 * 1024;
 
@@ -1115,7 +1129,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
-      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--max-instructions N] [--json]\n"
+      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
+      "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
       "--license L --out FILE [--json]\n"
@@ -2426,6 +2441,40 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
         return usage_error("invalid --stack-size value (expected 4096 to 16777216)");
       }
       request.stack_size = static_cast<std::size_t>(parsed);
+    } else if (argument == "--writable-image") {
+      request.writable_image = true;
+    } else if (argument == "--heap-size") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--heap-size needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed > kMaxEmulateHeap) {
+        return usage_error("invalid --heap-size value (expected 0 to 67108864)");
+      }
+      request.heap_size = static_cast<std::size_t>(parsed);
+    } else if (argument == "--import-return") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--import-return needs NAME_OR_ADDRESS=VALUE");
+      }
+      const std::size_t equal = value.find('=');
+      std::uint64_t parsed = 0;
+      if (equal == std::string_view::npos || equal == 0 ||
+          !parse_u64(value.substr(equal + 1), parsed)) {
+        return usage_error("invalid --import-return value (expected NAME_OR_ADDRESS=VALUE)");
+      }
+      EmulateImportReturn spec;
+      spec.value = parsed;
+      const std::string_view key = value.substr(0, equal);
+      std::uint64_t address = 0;
+      if (parse_u64(key, address)) {
+        spec.by_address = true;
+        spec.address = address;
+      } else {
+        spec.name = std::string(key);
+      }
+      request.import_returns.push_back(std::move(spec));
     } else if (argument == "--max-instructions") {
       std::string_view value;
       if (!take_value(arguments, i, value)) {
@@ -2479,8 +2528,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   }
 
   // The emulation memory bounds, computed before anything is copied.
-  if (const auto bounds = emulation_memory_bounds(loaded.image, request.stack_size,
-                                                  static_cast<std::size_t>(map_bytes_total));
+  if (const auto bounds =
+          emulation_memory_bounds(loaded.image, request.stack_size,
+                                  static_cast<std::size_t>(map_bytes_total), request.heap_size);
       !bounds) {
     return fail(bounds.diagnostic());
   }
@@ -2521,7 +2571,69 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
                          "the lifted IR does not verify: " + verified.diagnostic().message));
   }
 
-  IrEvalMemory memory(loaded.image, loaded.data);
+  // `--import-return` specs are matched against the lifted function's
+  // `call_names` (and its unresolved calls) and the analysis's import names
+  // and addresses, before anything runs: an unmatched or duplicated spec is
+  // a usage error listing the offenders, never a silently unused answer.
+  if (!request.import_returns.empty()) {
+    std::set<std::string> known_names;
+    std::set<std::uint64_t> known_addresses;
+    for (const auto& [address, name] : lifted.value().call_names) {
+      known_addresses.insert(address);
+      known_names.insert(name);
+    }
+    for (const IrUnresolvedCall& call : lifted.value().unresolved_calls) {
+      if (!call.name.empty()) {
+        known_names.insert(call.name);
+      }
+      if (call.target != 0) {
+        known_addresses.insert(call.target);
+      }
+    }
+    for (const Function& candidate : analysis.value().functions) {
+      if (!candidate.import_name.empty()) {
+        known_names.insert(candidate.import_name);
+        known_addresses.insert(candidate.address);
+      }
+      if (!candidate.stub_target.empty()) {
+        known_names.insert(candidate.stub_target);
+        known_addresses.insert(candidate.address);
+      }
+    }
+    for (const auto& [slot, name] : analysis.value().import_slots) {
+      known_addresses.insert(slot);
+      known_names.insert(name);
+    }
+    for (const auto& [address, bound] : analysis.value().c_library_imports) {
+      known_addresses.insert(address);
+      if (!bound.name.empty()) {
+        known_names.insert(bound.name);
+      }
+    }
+    std::set<std::string> seen;
+    std::string offenders;
+    for (const EmulateImportReturn& spec : request.import_returns) {
+      const std::string label = spec.by_address ? hex(spec.address) : spec.name;
+      const std::string seen_key =
+          spec.by_address ? "a:" + std::to_string(spec.address) : "n:" + spec.name;
+      const bool matched = spec.by_address ? known_addresses.count(spec.address) != 0
+                                           : known_names.count(spec.name) != 0;
+      if (!matched || seen.count(seen_key) != 0) {
+        if (!offenders.empty()) {
+          offenders += ", ";
+        }
+        offenders +=
+            label + (seen.count(seen_key) != 0 ? " (given twice)" : " (matches no import call)");
+      }
+      seen.insert(seen_key);
+    }
+    if (!offenders.empty()) {
+      std::fprintf(stderr, "donkey-cli: --import-return %s\n", offenders.c_str());
+      return kExitUsage;
+    }
+  }
+
+  IrEvalMemory memory(loaded.image, loaded.data, request.writable_image);
   for (const auto& [base, bytes] : request.maps) {
     if (!memory.add_region(base, bytes)) {
       return usage_error("--map region overlaps existing memory");
@@ -2533,7 +2645,26 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   emulate_options.eval.convention = emulate_convention(loaded.image);
   emulate_options.eval.max_steps = request.max_steps;
   emulate_options.eval.stack_size = request.stack_size;
+  emulate_options.eval.heap_size = request.heap_size;
   emulate_options.eval.callees = callees.get();
+  // The CLI's import hook (G27-T2): `--import-return` answers a call the
+  // library models and the callee IR did not, by name or by called/slot
+  // address. It invents nothing else: an unlisted import still stops the
+  // run with `ir.eval_call`.
+  IrImportHook import_return_hook;
+  if (!request.import_returns.empty()) {
+    import_return_hook = [&request](const IrImportHookContext& context) {
+      for (const EmulateImportReturn& spec : request.import_returns) {
+        const bool matches =
+            spec.by_address ? context.target == spec.address : context.name == spec.name;
+        if (matches) {
+          return std::optional<IrImportHookResult>(IrImportHookResult{spec.value, {}, 0});
+        }
+      }
+      return std::optional<IrImportHookResult>(std::nullopt);
+    };
+    emulate_options.eval.import_hook = &import_return_hook;
+  }
   for (const auto& [name, value] : request.registers) {
     emulate_options.initial_registers.push_back(
         IrRegisterValue{name, value, emulate_preset_width(name, loaded.image.architecture)});
@@ -2601,7 +2732,17 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       out += "{\"address\": " + quote(hex(request.maps[i].first)) +
              ", \"size\": " + std::to_string(request.maps[i].second.size()) + "}";
     }
-    out += "], \"stack_size\": " + std::to_string(request.stack_size) + "}\n";
+    out += "], \"stack_size\": " + std::to_string(request.stack_size) +
+           ", \"writable_image\": " + std::string(request.writable_image ? "true" : "false") +
+           ", \"heap_base\": " +
+           (result.heap_size != 0 ? quote(hex(result.heap_base)) : std::string("null")) +
+           ", \"heap_size\": " + std::to_string(result.heap_size) + ", \"import_returns\": [";
+    for (std::size_t i = 0; i < request.import_returns.size(); ++i) {
+      const EmulateImportReturn& spec = request.import_returns[i];
+      out += i == 0 ? "" : ", ";
+      out += quote((spec.by_address ? hex(spec.address) : spec.name) + "=" + hex(spec.value));
+    }
+    out += "]}\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
   } else {
@@ -2620,6 +2761,13 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       std::printf(" (block %zu, statement %zu)\n", result.block, result.statement);
     }
     std::printf("Steps:     %zu of %zu\n", result.steps, request.max_steps);
+    if (request.writable_image) {
+      std::printf("Writable:  image copy (the file is unchanged)\n");
+    }
+    if (result.heap_size != 0) {
+      std::printf("Heap:      %s (%zu bytes, %zu used)\n", hex(result.heap_base).c_str(),
+                  result.heap_size, result.heap_used);
+    }
     if (!result.registers.empty()) {
       std::printf("Registers:\n");
       for (const IrRegisterValue& reg : result.registers) {

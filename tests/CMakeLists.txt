@@ -827,6 +827,37 @@ add_test(NAME cli.emulate_help
 set_tests_properties(cli.emulate_help PROPERTIES
   PASS_REGULAR_EXPRESSION "donkey-cli emulate <binary> --function")
 
+# G27-T2: --writable-image stores land in the emulation copy of the raw
+# fixture (`writable-store`), are reported, and leave the file byte-identical
+# (the check script hashes it before and after). Without the flag the same
+# store stops with ir.eval_memory, the read-only oracle default.
+add_test(NAME cli.emulate_writable_image_json
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/writable-store-x86_64.raw
+                 -P ${PROJECT_SOURCE_DIR}/cmake/checks/check_emulate_writable.cmake)
+set_tests_properties(cli.emulate_writable_image_json PROPERTIES TIMEOUT 300)
+
+add_test(NAME cli.emulate_readonly_image_stops
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/writable-store-x86_64.raw
+                 --raw --arch x86_64 --base 0x1000 --entry 0x1000 --function 0x1000 --json)
+set_tests_properties(cli.emulate_readonly_image_stops PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"outcome\": \"stopped\".*\"code\": \"ir\\.eval_memory\".*\"writable_image\": false")
+
+# G27-T2: --import-return answers the two unresolved imports of consumer_fn
+# (0x1650 in the link fixture): 40 + 2 = 42, with the heap echoed in inputs.
+add_test(NAME cli.emulate_import_return_json
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/libconsumer.so
+                 --function 0x1650 --arg 5 --import-return provided_fn=40
+                 --import-return missing_fn=2 --heap-size 4096 --json)
+set_tests_properties(cli.emulate_import_return_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"outcome\": \"returned\".*\"return_value\": \"0x2a\".*\"heap_size\": 4096.*\"import_returns\": \\[\"provided_fn=0x28\", \"missing_fn=0x2\"\\]")
+
+add_test(NAME cli.emulate_import_return_unknown_rejected
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/libconsumer.so
+                 --function 0x1650 --import-return no_such_import=1 --json)
+set_tests_properties(cli.emulate_import_return_unknown_rejected PROPERTIES WILL_FAIL TRUE)
+
 # ---------------------------------------------------------------------------
 # Project persistence CLI.
 # ---------------------------------------------------------------------------

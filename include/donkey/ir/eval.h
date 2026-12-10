@@ -14,18 +14,42 @@
 
 namespace donkey {
 
-/// Byte-addressed memory for the IR interpreter: read-only image sections
-/// plus writable regions the caller adds (stack, argument buffers). Any
-/// access outside a region is an error, never an invented value.
+/// Byte-addressed memory for the IR interpreter: image sections (read-only
+/// by default, or an opt-in writable copy) plus writable regions the caller
+/// adds (stack, argument buffers, the stub heap). Any access outside a
+/// region is an error, never an invented value. The image constructor copies
+/// the file bytes, so a store to a writable image copy never touches the
+/// caller's file span (G27-T2 copy-on-write over a flat copy; there is no
+/// page tracking at these sizes).
 class IrEvalMemory {
  public:
   IrEvalMemory() = default;
-  /// Map the image's sections read-only (file bytes; zero for no-file data).
-  IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file);
+  /// Map the image's sections (file bytes; zero for no-file data). Sections
+  /// are read-only unless `writable_image` is set, in which case stores land
+  /// in this memory's copy and the file bytes are unchanged.
+  IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file,
+               bool writable_image = false);
 
   /// Add a writable region at `base` holding `bytes`. Returns false if it
   /// overlaps an existing region.
   bool add_region(std::uint64_t base, std::vector<std::uint8_t> bytes, bool writable = true);
+  /// Add the zero-filled stub heap of `size` bytes (G27-T2): deterministic
+  /// lowest fit at or after the end of the highest existing region, aligned
+  /// to 4 KiB, checked for overflow. Returns false when no such placement
+  /// fits (or a heap already exists); `base` then stays untouched.
+  bool add_heap_region(std::size_t size, std::uint64_t& base);
+  /// Bump-allocate `size` bytes at `alignment` (a power of two) from the
+  /// stub heap: free-less and deterministic, so successive allocations in
+  /// one run never reuse an earlier address. Returns nullopt when there is
+  /// no heap, the alignment is invalid, or the allocation would run past
+  /// the heap end (which also sets `heap_exhausted()`; it never wraps into
+  /// another region).
+  [[nodiscard]] std::optional<std::uint64_t> allocate_heap(std::size_t size, std::size_t alignment);
+  [[nodiscard]] bool has_heap() const;
+  [[nodiscard]] std::uint64_t heap_base() const;
+  [[nodiscard]] std::size_t heap_size() const;
+  [[nodiscard]] std::size_t heap_used() const;
+  [[nodiscard]] bool heap_exhausted() const;
   [[nodiscard]] bool read(std::uint64_t address, std::size_t size, std::uint64_t& value) const;
   [[nodiscard]] bool write(std::uint64_t address, std::size_t size, std::uint64_t value);
   /// Bytes of the region that starts at `base` (for checking stores).
@@ -51,6 +75,11 @@ class IrEvalMemory {
   };
   const Region* find(std::uint64_t address, std::size_t size) const;
   std::vector<Region> regions_;
+  std::uint64_t heap_base_ = 0;
+  std::size_t heap_size_ = 0;
+  std::size_t heap_used_ = 0;
+  bool heap_exhausted_ = false;
+  bool has_heap_ = false;
 };
 
 enum class IrCallingConvention : std::uint8_t {
@@ -59,6 +88,61 @@ enum class IrCallingConvention : std::uint8_t {
   Aapcs64,  ///< x0-x7, then the stack
   Cdecl32,  ///< every argument on the stack
 };
+
+/// One register input (or one row of a register snapshot), named by any alias
+/// (`eax` and `rax` are the same register at different widths).
+struct IrRegisterValue {
+  std::string name;
+  std::uint64_t value = 0;
+  /// Access width in bytes: 1, 2, 4 or 8. A 4-byte write zero-extends on
+  /// x86-64 and AArch64; narrower writes merge into the register.
+  std::uint8_t width = 8;
+};
+
+/// What an import hook (G27-T2) is told about one unresolved call, valid only
+/// for the duration of the hook call. `target` is the called address, or the
+/// GOT/IAT slot address for a call through a slot; `name` is that target's
+/// name from `IrFunction::call_names` (empty when the lifter named none).
+/// `arguments` are the call's argument operand values in ABI order — empty
+/// when the lifter resolved no signature for the call, as for most unresolved
+/// imports. `registers` is the canonical snapshot at the call (temporaries
+/// excluded). `memory` is the run's own memory, nothing wider: a write
+/// outside its regions fails instead of inventing bytes. `allocate` is the
+/// run's free-less stub heap (see `IrEvalMemory::allocate_heap`); an
+/// allocation past its end stops the run with `emulation.heap_exhausted`
+/// after the hook returns, never a wrapped address.
+struct IrImportHookContext {
+  explicit IrImportHookContext(IrEvalMemory& hook_memory) : memory(hook_memory) {}
+
+  std::uint64_t target = 0;
+  std::string name;
+  std::vector<std::uint64_t> arguments;
+  std::vector<IrRegisterValue> registers;
+  IrEvalMemory& memory;
+  /// Steps already charged to this run (including the call statement) and
+  /// the budget they are charged against.
+  std::size_t steps = 0;
+  std::size_t max_steps = 0;
+  std::function<std::optional<std::uint64_t>(std::size_t size, std::size_t alignment)> allocate;
+};
+
+/// What an import hook returns for one call: the value the call produces,
+/// register writes to apply at the call (named and widened as presets are),
+/// and the steps the hook's work charges to the same budget as statements,
+/// library models and callee IR. The value goes to the call's destination,
+/// or, for an unresolved call with none modelled, to the ABI return register
+/// (`rax`/`eax`/`x0`); the register writes apply after it. Returning nullopt
+/// declines the call: the hook has changed no register, and the call stops
+/// as it would with no hook (`ir.eval_call`) unless it allocated past the
+/// heap end.
+struct IrImportHookResult {
+  std::uint64_t return_value = 0;
+  std::vector<IrRegisterValue> registers;
+  std::size_t steps_used = 0;
+};
+
+/// A host-provided answer for one unresolved import call (G27-T2).
+using IrImportHook = std::function<std::optional<IrImportHookResult>(const IrImportHookContext&)>;
 
 struct IrEvalOptions {
   Architecture architecture = Architecture::X86_64;
@@ -69,10 +153,20 @@ struct IrEvalOptions {
   std::size_t max_steps = 1'000'000;
   std::uint64_t stack_top = 0x7fff'f000'0000ULL;
   std::size_t stack_size = 64 * 1024;
+  /// Size of the stub heap a top-level run adds before executing (G27-T2):
+  /// zero (the default, today's behaviour) adds none. A heap the caller
+  /// already added to the memory is used as it is. Capped at 64 MiB.
+  std::size_t heap_size = 0;
   /// The callee IR for a call to a function address, or null when the caller cannot provide it.
   /// A call with no callee, or nested deeper than the evaluator's call depth limit, fails with
   /// ir.eval_call. Set by the differential oracle (G21-T1).
   const std::function<const IrFunction*(std::uint64_t)>* callees = nullptr;
+  /// Host-provided import hooks (G27-T2), tried only after the no-return
+  /// check, a C library model and same-image callee IR, and only for a call
+  /// none of those answered. A hook that declines (nullopt) leaves the call
+  /// stopping with `ir.eval_call`, exactly as with no hook: no return value
+  /// is ever invented for an unanswered call.
+  const IrImportHook* import_hook = nullptr;
   /// Internal: the depth of this evaluation below the top-level call, and the stack pointer a
   /// nested call starts from (the caller's stack pointer minus a return address).
   unsigned call_depth = 0;
@@ -97,16 +191,6 @@ struct IrEvalResult {
                                                IrEvalMemory& memory,
                                                const IrEvalOptions& options = {});
 
-/// One register input (or one row of a register snapshot), named by any alias
-/// (`eax` and `rax` are the same register at different widths).
-struct IrRegisterValue {
-  std::string name;
-  std::uint64_t value = 0;
-  /// Access width in bytes: 1, 2, 4 or 8. A 4-byte write zero-extends on
-  /// x86-64 and AArch64; narrower writes merge into the register.
-  std::uint8_t width = 8;
-};
-
 /// How an emulation run stopped. `Returned` is the only stop that produced a
 /// value; every other stop carries the `ir.eval_*` code that produced it.
 enum class IrEmulationStop : std::uint8_t {
@@ -120,12 +204,13 @@ enum class IrEmulationStop : std::uint8_t {
   FellOff,
   Stack,
   Operand,
+  HeapExhausted,
   Other,
 };
 
 /// A stable name for a stop: "returned", "step_limit", "unsupported",
 /// "memory", "fault", "call", "no_return", "fell_off", "stack", "operand",
-/// "other".
+/// "heap_exhausted", "other".
 [[nodiscard]] const char* ir_emulation_stop_name(IrEmulationStop stop) noexcept;
 
 /// One contiguous run of changed bytes in a writable region.
@@ -164,6 +249,11 @@ struct IrEmulationOutcome {
   std::uint64_t source_address = 0;
   std::size_t block = 0;
   std::size_t statement = 0;
+  /// The stub heap the run used, when it had one: its base (0 when none),
+  /// its size, and how many bytes allocations bumped through it.
+  std::uint64_t heap_base = 0;
+  std::size_t heap_size = 0;
+  std::size_t heap_used = 0;
 };
 
 /// Emulate one lifted function over a copy of the image's bytes (G27-T1):
@@ -186,12 +276,17 @@ struct IrEmulationOutcome {
                                                     IrEvalMemory& memory,
                                                     const IrEmulationOptions& options = {});
 
-/// The emulation memory bounds (G27-T1), checked from the image headers
+/// The largest stub heap one emulation run may add (G27-T2).
+inline constexpr std::size_t kMaxEmulationHeapBytes = 64 * 1024 * 1024;
+
+/// The emulation memory bounds (G27-T1, heap in G27-T2), checked from the image headers
 /// before anything is copied: a section over 256 MiB is refused by name
 /// (`emulation.section_too_large`; the memory builder would skip it
-/// silently), and the mapped total — image sections plus `stack_size` plus
-/// `mapped_inputs` — over 512 MiB is refused (`emulation.memory_too_large`).
+/// silently), a heap over 64 MiB is refused (`emulation.heap_too_large`), and the mapped total —
+/// image sections plus `stack_size` plus `mapped_inputs` — over 512 MiB is refused
+/// (`emulation.memory_too_large`).
 [[nodiscard]] VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_size,
-                                                 std::size_t mapped_inputs);
+                                                 std::size_t mapped_inputs,
+                                                 std::size_t heap_size = 0);
 
 }  // namespace donkey

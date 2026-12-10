@@ -632,11 +632,12 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
-## Emulation (G27-T1)
+## Emulation (G27-T1, G27-T2 partial)
 
 `donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
-[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N]
-[--max-instructions N] [--json]` interprets one function's lifted, verified IR
+[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N] [--writable-image]
+[--heap-size N] [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N]
+[--json]` interprets one function's lifted, verified IR
 over a copy of the image's bytes (`emulate_ir` in `donkey/ir/eval.h`, the same
 machine as the corpus oracle `evaluate_ir`). It never executes native code and
 never writes the file. Arguments are placed by the image's convention (AAPCS64
@@ -648,7 +649,20 @@ oracle. Evidence: `Emulation.*` (x86-64 and AArch64 preset runs against
 left untouched), `DecompilerCorpus.EmulationMatchesTheOracle` (every corpus
 vector: same return value, steps and output regions as the oracle, or the same
 stop code), and `cli.emulate_*` (the calls fixture's `caller_add(40, 2)`
-returns 43; the tiny ELF `_start` stops at its unmodelled call).
+returns 43; the tiny ELF `_start` stops at its unmodelled call). G27-T2
+evidence: `Emulation.WritableImageWritesStayInTheCopy` (a store lands in the
+writable copy and loads back, the file bytes and the read-only default are
+unchanged), `Emulation.ImportHookSuppliesResultAndMemory` and
+`Emulation.DeclinedHookStopsAsIrEvalCall` (the hook sees the target, name and
+arguments, its return value, register writes and memory writes flow back, and
+a declined or absent hook stops with `ir.eval_call`),
+`Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt` (deterministic bump
+addresses across two runs; allocation past the heap end stops with
+`emulation.heap_exhausted`), `Emulation.HookStepsAreChargedToTheBudget`, and
+`cli.emulate_writable_image_json` (the check script hashes the raw fixture
+before and after), `cli.emulate_readonly_image_stops`,
+`cli.emulate_import_return_json` and
+`cli.emulate_import_return_unknown_rejected`.
 
 Bounds: `--max-steps` 1 to 100,000,000 (default 1,000,000 statements, calls and
 models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
@@ -656,13 +670,28 @@ models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
 image sections or the stack refused as a usage error; an image section over
 256 MiB refused by name (`emulation.section_too_large`) and the mapped total
 over 512 MiB refused, both computed before copying
-(`emulation_memory_bounds`). A run that starts and stops prints its outcome
+(`emulation_memory_bounds`, which also refuses a heap over 64 MiB as
+`emulation.heap_too_large` and counts it in the mapped total). G27-T2
+memory: `--writable-image` makes the image copies writable (the file span is
+copied, never written; without it a store to the image stops with
+`ir.eval_memory`); the stub heap (`--heap-size`, default 1 MiB, 0 to 64 MiB)
+is zero-filled, placed deterministically at or after the end of the highest
+mapped region (`emulation.no_heap_space` when nothing fits), and allocated
+bump-only by import hooks (free-less by design; the base, size and used bytes
+are in the outcome and the CLI's `inputs`). Import hooks run only after a
+no-return check, a C library model and same-image callee IR; the CLI's hook
+is `--import-return NAME_OR_ADDRESS=VALUE` (repeatable), matched against the
+lifted function's `call_names`/unresolved calls and the analysis's import
+names and addresses, with an unmatched or duplicated spec refused before
+running. A run that starts and stops prints its outcome
 registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
 1; precondition failures (an unknown register, two presets of one canonical
 register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
 past the registers with a caller-provided stack) are refused before anything
-runs. Not done (G27-T2 to T4): a writable image copy, a heap, import hooks, the
-desktop panel, and starting from a debugger stop.
+runs. Not done (G27-T3/T4): the desktop panel, and starting from a debugger
+stop. G27-T2 is partial in that the CLI hook answers a fixed return value
+only (general host callbacks are library-level `IrImportHook`s), and the heap
+has no free.
 
 ## Debugger
 
