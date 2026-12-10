@@ -632,7 +632,7 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
-## Emulation (G27-T1, G27-T2 and G27-T3 partial)
+## Emulation (G27-T1, G27-T2, G27-T3 and G27-T4a partial)
 
 `donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
 [--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N] [--writable-image]
@@ -722,7 +722,59 @@ comment is stored too). Partial because the script proves the comment
 round-trip only (the debuggee's written global is in `.bss`, so the
 file-backed data definition is implemented but not script-proven) and the
 panel has no positional arguments, mapped inputs or import returns.
-Not done (G27-T4): starting from a debugger stop. G27-T2 is partial in that
+
+Debugger-stop start (G27-T4a, partial; library and CLI): `emulate_from_stop`
+and `capture_emulation_from_stop` in `donkey/debug/emulate_start.h` convert a
+stopped target into `emulate_ir` inputs: registers canonicalized through the
+evaluator's own preset tables (`canonical_emulation_register`), the
+instruction pointer to a start address, `rflags` (accepted at size 4 or 8,
+the low 32 bits; the Linux adapter reports 8) or `pstate` to preset flag
+bits (`IrFlagBits`, consulted until the first flag-setting statement; the
+outcome exports the live bits), and a bounded copy of the stack range around
+the stack pointer (at most 16 MiB, default 64 KiB: grown outward from the
+pointer in chunks of at most 256 bytes, a refused chunk retried halved down
+to 8 bytes, trimmed to the contiguous readable run containing the pointer).
+Segment registers, the other architecture's flag register and unknown names
+are not preset but are named in `refused_registers`. The target is only
+read, while stopped: never written, never resumed, and the emulation runs
+over a copy of the image bytes plus the captured stack, with the caller's
+stack taken from the stop. A mid-function start is accepted only at a
+statement boundary (`emulation.start_not_at_statement_boundary`,
+`emulation.ambiguous_start` when several statements share the address), and
+nested callees still start at their own entries. Address spaces (M6): at a
+zero ASLR delta the run is over the static image; at a non-zero delta a
+function whose lifted IR contains an absolute in-image operand (a
+base/index-free memory operand at an in-image address, as the lifter folds
+RIP-relative operands, or a constant in-image operand) is refused with
+`emulation.address_space` -- operands are never guess-adjusted -- while
+register/stack code with no such operand runs in the runtime address space
+over image memory built at runtime bases. The CLI form is
+`donkey-cli debug launch <binary> [--emulate-at-stop] [--run] [--break ...]
+[--mock] [--json]`: at the entry stop and at each recorded breakpoint stop
+the first whose static PC is a statement boundary of a lifted, verified
+function is emulated (a stop in no function or at no boundary is passed
+over), and the outcome -- returned, stopped, refused, or no boundary stop --
+is nested under `emulation` in the debug document (with the refused
+registers, captured stack base/size, final registers, flags `cf`/`zf`/`sf`/
+`of`/`pf`/`nzcv`, and changed bytes); the target's lifecycle is exactly as
+without the flag. Evidence: `Emulation.StartsAtAStatementBoundaryWithPresetFlags`,
+`Emulation.RefusesAmbiguousAndNonBoundaryStarts`,
+`Emulation.FlagBitsAgreeWithConditionHolds` (random compare/test operands:
+exported bits reproduce every condition), `Emulation.FromMockStop` (the
+mock adapter's registers and planted stack qword return the hand-computed
+42, a direct `emulate_ir` over the same inputs agrees register for register,
+and the live mock is untouched), `Emulation.AddressSpaceRefusalAndRuntimeSpaceUnderDelta`
+(the M6 probe: fabricated delta, absolute operand refused, register-only
+code runs), `cli.debug_launch_emulate_mock_json` (the hand-built
+`debug-stop-x86_64.elf` fixture returns `0x706050403020100` from the mock
+entry stop), `cli.debug_native_emulate_at_stop_json` and
+`NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget` (a real
+breakpoint stop on the debuggee, behind the existing native host gating;
+under ASLR the run is the named `emulation.address_space` refusal and the
+target still exits 42). Partial because there is no desktop stop action
+(G27-T4b) and, under a non-zero delta, functions with absolute in-image
+operands are refused rather than rebased (a lifter change, not an emulation
+guess). G27-T2 is partial in that
 the CLI hook answers a fixed return value only (general host callbacks are
 library-level `IrImportHook`s), and the heap has no free.
 

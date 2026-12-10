@@ -1179,6 +1179,17 @@ add_test(NAME cli.debug_launch_mock_json
 set_tests_properties(cli.debug_launch_mock_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"state\": \"Stopped\".*\"stop_reason\": \"Entrypoint\".*\"frames\":")
 
+# G27-T4a: --emulate-at-stop against the mock adapter, whose entry stop
+# (static PC 0x100001000) is the debug-stop fixture's entry statement:
+# rax = [rsp] + rdi over the mock's registers and stack bytes returns
+# 0x0706050403020100, exactly as a direct `emulate` of the same inputs.
+add_test(NAME cli.debug_launch_emulate_mock_json
+         COMMAND donkey-cli debug launch
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/debug-stop-x86_64.elf
+                 --mock --emulate-at-stop --json)
+set_tests_properties(cli.debug_launch_emulate_mock_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"adapter\": \"mock\".*\"emulation\": \\{.*\"outcome\": \"returned\".*\"return_value\": \"0x706050403020100\".*\"exit_code\": null")
+
 # A malformed condition is refused before the target is started.
 add_test(NAME cli.debug_break_if_rejects_a_malformed_condition
          COMMAND donkey-cli debug launch ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
@@ -1198,6 +1209,16 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_6
                    --break donkey_debuggee_tick --run --json)
   set_tests_properties(cli.debug_native_run_json PROPERTIES
     PASS_REGULAR_EXPRESSION "\"adapter\": \"native\".*\"stop_reason\": \"Entrypoint\".*\"stops\": \\[.*\"Breakpoint\".*donkey_debuggee_tick.*\"Breakpoint\".*\"Breakpoint\".*\"exit_code\": 42")
+  # G27-T4a on a real target: the first stop at a statement boundary (the
+  # entry stop) is emulated from its live registers and stack -- refused
+  # with emulation.address_space under ASLR, as M6 requires -- and the
+  # target still runs through its breakpoints to its own exit code.
+  add_test(NAME cli.debug_native_emulate_at_stop_json
+           COMMAND donkey-cli debug launch $<TARGET_FILE:donkey_test_debuggee>
+                   --break donkey_debuggee_tick --run --json --emulate-at-stop)
+  set_tests_properties(cli.debug_native_emulate_at_stop_json PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"emulation\": \\{.*\"function\": \\{.*(\"code\": \"emulation\\.address_space\"|\"outcome\": \"(returned|stopped)\").*\"exit_code\": 42"
+    FAIL_REGULAR_EXPRESSION "\"outcome\": \"no_boundary_stop\"")
   # Hardware watchpoints from the command line (G14-T5): the debuggee writes its counter once per
   # tick, so the watch stops three times, then the program exits with its own code.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")

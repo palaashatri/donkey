@@ -48,6 +48,7 @@
 #include "donkey/core/version.h"
 #include "donkey/debug/condition.h"
 #include "donkey/debug/debug.h"
+#include "donkey/debug/emulate_start.h"
 #include "donkey/decode/decode.h"
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/eval.h"
@@ -1158,7 +1159,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli debug launch <binary> [--arg A]... [--break SYMBOL|ADDR]... [--break-if "
       "SYMBOL|ADDR CONDITION]... [--watch "
       "SYMBOL|ADDR[:LEN][:rw]]... [--watch-if SYMBOL|ADDR[:LEN][:rw] CONDITION]... [--run]"
-      " [--mock] [--json]\n"
+      " [--emulate-at-stop] [--mock] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
@@ -1180,7 +1181,9 @@ void print_usage(std::FILE* out) {
       "file's native code, and anything it cannot model stops the run with a diagnostic.\n"
       "`debug launch` runs the program under the native debugger (it stops at the\n"
       "entry point; --run continues through breakpoints and terminates the target\n"
-      "when done).\n",
+      "when done). --emulate-at-stop additionally emulates, over the lifted IR and a\n"
+      "copy of the stopped target's registers and stack, from the first stop at a\n"
+      "statement boundary; it reads the target while stopped and never resumes it.\n",
       std::string(version()).c_str());
 }
 
@@ -4489,6 +4492,89 @@ std::string json_stop(const DebugStopRecord& stop) {
          ", \"description\": " + quote(stop.info.description) + "}";
 }
 
+/// The `--emulate-at-stop` outcome of `debug launch` (G27-T4): decided once a
+/// stop whose static PC is a statement boundary of a lifted function has
+/// been emulated (or terminally refused there); until then each stop is
+/// tried in order and the last one's addresses are kept for the report.
+struct DebugEmulationReport {
+  bool decided = false;
+  bool refused = false;
+  std::string code;
+  std::string message;
+  std::uint64_t runtime_pc = 0;
+  std::uint64_t static_pc = 0;
+  std::uint64_t function_address = 0;
+  std::string function_name;
+  bool partial = false;
+  debug::StopEmulationCapture capture;
+  std::optional<IrEmulationOutcome> outcome;
+  bool ran_in_runtime_space = false;
+};
+
+std::string json_emulation(const DebugEmulationReport& report) {
+  std::string out = "{\"runtime_pc\": " + quote(hex(report.runtime_pc)) +
+                    ", \"static_pc\": " + quote(hex(report.static_pc));
+  if (!report.decided) {
+    return out +
+           ", \"outcome\": \"no_boundary_stop\", \"code\": null, \"message\": "
+           "\"no stopped PC was a statement boundary of a lifted function\"}";
+  }
+  out += ", \"function\": {\"address\": " + quote(hex(report.function_address)) +
+         ", \"name\": " + quote(report.function_name) + "}";
+  if (report.refused) {
+    return out + ", \"outcome\": \"refused\", \"code\": " + quote(report.code) +
+           ", \"message\": " + quote(report.message) +
+           ", \"return_value\": null, \"steps\": 0, \"registers\": [], \"memory_writes\": [], "
+           "\"memory_writes_truncated\": false}";
+  }
+  const IrEmulationOutcome& outcome = *report.outcome;
+  const bool returned = outcome.return_value.has_value();
+  out += std::string(", \"lift\": ") + quote(report.partial ? "Partial" : "Complete") +
+         ", \"outcome\": " + quote(returned ? "returned" : "stopped") +
+         ", \"code\": " + (returned ? std::string("null") : quote(outcome.code)) +
+         ", \"message\": " + (returned ? std::string("null") : quote(outcome.message)) +
+         ", \"ran_in_runtime_space\": " + (report.ran_in_runtime_space ? "true" : "false") +
+         ", \"refused_registers\": [";
+  for (std::size_t i = 0; i < report.capture.refused_registers.size(); ++i) {
+    out += (i == 0 ? "" : ", ") + quote(report.capture.refused_registers[i]);
+  }
+  out += "], \"stack_base\": " +
+         std::string(report.capture.has_stack ? quote(hex(report.capture.stack_base)) : "null") +
+         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size());
+  out += ", \"stop\": ";
+  if (returned) {
+    out += "null";
+  } else {
+    out += std::string("{\"code\": ") + quote(outcome.code) +
+           ", \"message\": " + quote(outcome.message) + ", \"source_address\": " +
+           (outcome.source_address != 0 ? quote(hex(outcome.source_address)) : "null") +
+           ", \"block\": " + std::to_string(outcome.block) +
+           ", \"statement\": " + std::to_string(outcome.statement) + "}";
+  }
+  out +=
+      ", \"return_value\": " + std::string(returned ? quote(hex(*outcome.return_value)) : "null") +
+      ", \"steps\": " + std::to_string(outcome.steps) + ", \"registers\": [";
+  for (std::size_t i = 0; i < outcome.registers.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"name\": " + quote(outcome.registers[i].name) +
+           ", \"value\": " + quote(hex(outcome.registers[i].value)) + "}";
+  }
+  out += "], \"memory_writes\": [";
+  for (std::size_t i = 0; i < outcome.memory_writes.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"address\": " + quote(hex(outcome.memory_writes[i].address)) +
+           ", \"bytes\": " + quote(bytes_hex(outcome.memory_writes[i].bytes)) + "}";
+  }
+  const auto boolean = [](bool value) { return value ? "true" : "false"; };
+  out += std::string("], \"memory_writes_truncated\": ") +
+         (outcome.memory_writes_truncated ? "true" : "false") +
+         ", \"flags\": {\"cf\": " + boolean(outcome.flags.cf) +
+         ", \"zf\": " + boolean(outcome.flags.zf) + ", \"sf\": " + boolean(outcome.flags.sf) +
+         ", \"of\": " + boolean(outcome.flags.of) + ", \"pf\": " + boolean(outcome.flags.pf) +
+         ", \"nzcv\": " + std::to_string(outcome.flags.nzcv) + "}}";
+  return out;
+}
+
 /// Resolve a breakpoint spec: a hex/decimal static address or a symbol name.
 bool resolve_breakpoint(const BinaryImage* image, std::string_view spec, std::uint64_t& out);
 
@@ -4603,6 +4689,7 @@ int command_debug(const std::vector<std::string_view>& arguments) {
   bool json = false;
   bool mock = false;
   bool run = false;
+  bool emulate_at_stop = false;
   std::string binary_path;
   std::vector<std::string> args;
   std::vector<std::string> break_specs;
@@ -4618,6 +4705,8 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       mock = true;
     } else if (arg == "--run") {
       run = true;
+    } else if (arg == "--emulate-at-stop") {
+      emulate_at_stop = true;
     } else if (arg == "--break-if") {
       std::string_view spec;
       std::string_view condition;
@@ -4761,12 +4850,109 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     return stop;
   };
 
+  // `--emulate-at-stop` (G27-T4): at the entry stop and at each recorded
+  // breakpoint stop, while the target is still stopped there, the first stop
+  // whose static PC is a statement boundary of a lifted function is
+  // emulated from that stop's registers and stack. The emulation only reads
+  // the target; it never resumes it, and the run loop below then continues
+  // exactly as it would without the flag. A stop in no function, or at no
+  // statement boundary, is passed over for the next stop.
+  DebugEmulationReport emulation;
+  std::optional<LoadedBinary> emulate_loaded;
+  std::optional<AnalysisResult> emulate_analysis;
+  auto emulate_summaries = std::make_shared<CallSummaryCache>();
+  auto try_emulate_at_stop = [&](std::uint64_t static_pc, std::uint64_t runtime_pc) {
+    if (!emulate_at_stop || emulation.decided) {
+      return;
+    }
+    emulation.runtime_pc = runtime_pc;
+    emulation.static_pc = static_pc;
+    const auto refuse = [&](const std::string& code, const std::string& message) {
+      emulation.decided = true;
+      emulation.refused = true;
+      emulation.code = code;
+      emulation.message = message;
+    };
+    if (!emulate_loaded.has_value()) {
+      auto loaded = load_binary(binary_path);
+      if (!loaded) {
+        refuse(loaded.diagnostic().code, loaded.diagnostic().message);
+        return;
+      }
+      emulate_loaded = std::move(loaded.value());
+    }
+    if (!emulate_analysis.has_value()) {
+      auto analyzed = analyze(emulate_loaded->image, emulate_loaded->data);
+      if (!analyzed) {
+        refuse(analyzed.diagnostic().code, analyzed.diagnostic().message);
+        return;
+      }
+      emulate_analysis = std::move(analyzed.value());
+    }
+    const Function* containing = nullptr;
+    for (const Function& candidate : emulate_analysis->functions) {
+      if (candidate.address <= static_pc && candidate.address != 0 &&
+          (containing == nullptr || candidate.address >= containing->address) &&
+          !(candidate.has_extent && static_pc >= candidate.end_address)) {
+        containing = &candidate;
+      }
+    }
+    if (containing == nullptr) {
+      return;
+    }
+    LiftOptions lift_options;
+    lift_options.call_summaries = emulate_summaries;
+    lift_options.file_bytes = emulate_loaded->data;
+    auto lifted =
+        lift_function(emulate_loaded->image, *emulate_analysis, *containing, lift_options);
+    if (!lifted) {
+      return;  // no lifted statements to be at a boundary of; try the next stop
+    }
+    bool boundary = false;
+    for (const IrBlock& block : lifted.value().blocks) {
+      for (const IrStatement& statement : block.statements) {
+        if (static_pc != 0 && statement.source_address == static_pc) {
+          boundary = true;
+        }
+      }
+    }
+    if (!boundary) {
+      return;
+    }
+    emulation.function_address = containing->address;
+    emulation.function_name = containing->name;
+    emulation.partial = lifted.value().partial;
+    if (const auto verified = verify_ir(lifted.value()); !verified) {
+      refuse("emulation.invalid_ir",
+             "the lifted IR does not verify: " + verified.diagnostic().message);
+      return;
+    }
+    EmulateCallees callees(emulate_loaded->image, *emulate_analysis, emulate_summaries,
+                           emulate_loaded->data);
+    debug::EmulateFromStopOptions options;
+    options.convention = emulate_convention(emulate_loaded->image);
+    options.callees = callees.get();
+    auto ran = debug::emulate_from_stop(*adapter, emulate_loaded->image, emulate_loaded->data,
+                                        lifted.value(), options);
+    emulation.decided = true;
+    if (!ran) {
+      emulation.refused = true;
+      emulation.code = ran.diagnostic().code;
+      emulation.message = ran.diagnostic().message;
+      return;
+    }
+    emulation.capture = std::move(ran.value().capture);
+    emulation.outcome = std::move(ran.value().outcome);
+    emulation.ran_in_runtime_space = ran.value().ran_in_runtime_space;
+  };
+
   auto entry_event = adapter->poll_events();
   const DebugStopRecord entry =
       record(entry_event.has_value() ? entry_event.value() : debug::StopInfo{});
   auto frames = adapter->call_stack();
   auto threads = adapter->threads();
   auto registers = adapter->read_registers();
+  try_emulate_at_stop(entry.static_address, entry.info.address);
 
   for (std::uint64_t address : static_breaks) {
     auto bp = adapter->set_breakpoint(translator.static_to_runtime(address));
@@ -4848,7 +5034,9 @@ int command_debug(const std::vector<std::string_view>& arguments) {
         exit_code = event.value().exit_code;
         break;
       }
-      stops.push_back(record(event.value()));
+      const DebugStopRecord stop_record = record(event.value());
+      stops.push_back(stop_record);
+      try_emulate_at_stop(stop_record.static_address, stop_record.info.address);
     }
   }
   const std::string final_state = debug::session_state_name(adapter->state());
@@ -4904,6 +5092,8 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       out += (i == 0 ? "\n    " : ",\n    ") + json_stop(stops[i]);
     }
     out += stops.empty() ? "],\n" : "\n  ],\n";
+    out += "  \"emulation\": " + std::string(emulate_at_stop ? json_emulation(emulation) : "null") +
+           ",\n";
     out += "  \"exit_code\": " + (exit_code ? std::to_string(*exit_code) : std::string("null")) +
            "\n}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
@@ -4931,6 +5121,20 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     std::printf("Stop: %s at %s (static %s) %s\n", debug::stop_reason_name(stop.info.reason),
                 hex(stop.info.address).c_str(), hex(stop.static_address).c_str(),
                 stop.function.c_str());
+  }
+  if (emulate_at_stop) {
+    if (!emulation.decided) {
+      std::printf("Emulation: no stopped PC was a statement boundary\n");
+    } else if (emulation.refused) {
+      std::printf("Emulation: refused (%s: %s)\n", emulation.code.c_str(),
+                  emulation.message.c_str());
+    } else if (emulation.outcome.has_value() && emulation.outcome->return_value.has_value()) {
+      std::printf("Emulation: returned %s (%zu steps)\n",
+                  hex(*emulation.outcome->return_value).c_str(), emulation.outcome->steps);
+    } else if (emulation.outcome.has_value()) {
+      std::printf("Emulation: stopped (%s: %s, %zu steps)\n", emulation.outcome->code.c_str(),
+                  emulation.outcome->message.c_str(), emulation.outcome->steps);
+    }
   }
   if (exit_code) {
     std::printf("Exited with code %d\n", *exit_code);
