@@ -185,7 +185,7 @@ P0 is the most important, P3 the least.
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | TODO |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
-| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | TODO |
+| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | TODO (after G09) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
@@ -4346,6 +4346,409 @@ tests only.
 
 **Pitfalls.** Emulation never runs native code. Opening a file still never
 executes it.
+
+#### G27-T0 task-level plan (written 2026-12-09, before any G27 code)
+
+Checked against: `include/donkey/ir/eval.h` and `src/ir/eval.cpp` (the whole
+interpreter), `include/donkey/ir/ir.h` (`IrFunction`, `IrStatement`,
+`IrParameter`), `include/donkey/ir/lift.h` and `src/ir/lift.cpp`,
+`include/donkey/ir/libc_models.h`, `include/donkey/binary/image.h`,
+`include/donkey/debug/debug.h` and `include/donkey/debug/controller.h`,
+`apps/donkey-cli/main.cpp`, `apps/donkey-cli/commands.h`,
+`apps/donkey-cli/commands.cpp` and `apps/donkey-cli/json.h`,
+`tests/unit/decompiler_corpus_test.cpp` and `tests/unit/ir_test.cpp` (how the
+tests drive the interpreter today), `src/ui/decompiler_view.cpp`,
+`src/ui/workspace.h`, `src/ui/session.h` and `src/ui/debugger_view.cpp`, and the
+source lists in `CMakeLists.txt` and `tests/CMakeLists.txt`.
+
+**The honesty rule, restated for every task below.** Emulation interprets the
+*lifted and verified* IR (`lift_function` then `verify_ir`) over a copy of the
+image's bytes. It never executes the file's native code, never launches the
+debugger, and opening a file still never executes it (`load_binary` is
+parse-only; the CLI usage footer says so). Anything the interpreter cannot model
+stops the run with a diagnostic; no register or memory value is invented to keep
+going. The JSON-RPC server (`serve`, `batch`) is out of scope: API coverage is
+G31's.
+
+**What exists today (`eval.h`/`eval.cpp`), exactly.** One entry point:
+
+- `IrEvalMemory(const BinaryImage&, std::span<const std::byte> file)` maps each
+  section with `virtual_size` in 1..256 MiB as a *read-only* flat copy (file
+  bytes zero-extended to `virtual_size`); a section over 256 MiB is *silently
+  skipped*. `add_region(base, std::vector<std::uint8_t>, writable = true)` adds
+  a caller-owned flat region (whole bytes copied in; overlap refused). `read`/
+  `write(address, size, value)` assemble little-endian integers of at most 8
+  bytes that must lie inside one region. `region(base)` returns the bytes of the
+  region starting *exactly* at `base`. There is no region enumeration, no dirty
+  tracking and no fault callback.
+- `IrEvalOptions`: `architecture`, `convention` (`SysV64`/`Win64`/`Aapcs64`/
+  `Cdecl32`), optional `thread_canary`, `max_steps` (default 1,000,000),
+  `stack_top` (default `0x7fff'f000'0000`), `stack_size` (default 64 KiB), the
+  callee resolver `callees` (a pointer to `std::function<const IrFunction*(uint64_t)>`),
+  and the internal `call_depth`/`call_stack_pointer`.
+- `evaluate_ir(const IrFunction&, std::span<const std::uint64_t> arguments,
+  IrEvalMemory&, const IrEvalOptions&)` returns `IrEvalResult{return_value,
+  steps}`. Arguments are positional integers placed by ABI (named FP register
+  parameters first, `evaluate_ir` in `eval.cpp`); the stack pointer is forced
+  to `stack_top - 1024`, a fake return address `0xdead0000` is written, and at
+  depth 0 a fresh `0xCC`-filled stack region is added to the caller's memory.
+- The machine (`Machine` in `src/ir/eval.cpp`) keeps registers in a private
+  `std::unordered_map<std::string, std::uint64_t>` keyed by *canonical* name
+  (alias tables for x86-64 and AArch64: `eax`->`rax`, `w8`->`x8`, `fp`->`x29`,
+  `lr`->`x30`, `sp` for `wsp`; `xzr`/`wzr` read 0). Flags are not a register:
+  they are `flags_a_/flags_b_/flags_width_/flags_test_`, an explicit NZCV, or an
+  FP-comparison triple, set only by executing `Compare`/`Test`/`CondCompare`/
+  `FCompare`. Execution walks `IrFunction::blocks` by index from block 0, counts
+  one step per statement, and stops with a `Result` error whose code the corpus
+  already pins: `ir.eval_unsupported` (an `IrOp::Unsupported` statement, or a
+  canary read with none given), `ir.eval_memory` (outside mapped/writable
+  memory), `ir.eval_step_limit`, `ir.eval_fault` (division), `ir.eval_fell_off`,
+  `ir.eval_call` (no callee IR, no modelled signature, or a model-less C call),
+  `ir.eval_no_return`, `ir.eval_stack`, `ir.eval_operand`. A `Call` runs a C
+  library model (`IrStatement::call_model`, `libc_models.h`: ten exact models
+  plus three sign-only x86-64 ones, charged to the same step budget), or same-image
+  callee IR through `callees` (depth at most 8, `signature_inferred` required).
+  On error the steps and all register state are discarded; only the caller's
+  `IrEvalMemory` (mutated in place) survives.
+
+**How the tests drive it today.** `decompiler_corpus_test.cpp` builds memory with
+`vector_memory(image, file, in)` (the image plus writable copies of the pointer
+arguments), lifts with `lift_function`, checks `verify_ir`, runs `evaluate_ir`
+with a `CalleeResolver` in `IrEvalOptions::callees`, and compares the return
+value and the output regions against the *compiled* corpus function (loaded with
+`dlopen`). `ir_test.cpp` drives it with synthetic instruction bytes and a
+hand-added region; `libc_models_test.cpp` and `no_return_test.cpp` likewise.
+That is a test oracle, not a user feature: there is no register preset, no
+register read-back, no mid-function start, and no CLI.
+
+**Missing pieces, named once and referenced by task.**
+
+- **M1 (T1): register preset, register read-back, and an outcome on stop.**
+  `evaluate_ir` can only set ABI argument registers (and then forces `sp`);
+  `Machine::registers_` never leaves `eval.cpp`. T1 adds (in `eval.h`, so the
+  corpus oracle and the new API share one machine): `IrRegisterValue{name,
+  value, width}` (deliberately not `debug::RegisterValue` — `donkey_ir` must
+  not depend on `donkey_debug`), `IrEmulationOptions` wrapping today's
+  `IrEvalOptions` plus `initial_registers` and a `caller_provided_stack` flag,
+  `IrEmulationOutcome{stop, code, message, return_value, steps, registers,
+  source_address, block, statement}` with `IrEmulationStop` (`Returned`,
+  `StepLimit`, `Unsupported`, `Memory`, `Fault`, `Call`, `NoReturn`, `FellOff`),
+  and `Result<IrEmulationOutcome> emulate_ir(function, arguments, memory,
+  options)`. Precondition failures (unknown or duplicate-canonical register —
+  `rax` and `eax` together — a width outside 1/2/4/8, a preset of
+  `__stack_chk_guard`, arguments past the registers with a caller stack) are
+  `Result` errors before anything runs; a stop during the run is an *outcome
+  value*, so the CLI can print the registers and memory of a stopped run.
+  `evaluate_ir` is reimplemented over the same core and maps every stop other
+  than `Returned` back to the existing `make_error` codes, byte-identical, so
+  the corpus oracle cannot drift. The snapshot holds canonical names, sorted,
+  excluding `var_*` temporaries; registers never preset and never written read
+  0 as today, and the snapshot says which are present rather than pretending a
+  full file was supplied. With `caller_provided_stack`, no stack region is
+  created, no fake return address is written and ABI stack arguments are not
+  placed (T4's live stack); otherwise today's behaviour is kept exactly.
+- **M2 (T1): listing what memory changed.** `IrEvalMemory` gains a const
+  region enumeration (`regions()`: base, bytes, writable) and `mapped_bytes()`;
+  the emulation layer diffs writable regions before/after within the output
+  cap below. The read-only image default is *not* changed (T2 opts in).
+- **M3 (T4): a start position and flag state.** `Machine::run` starts at block
+  0; `IrBlock::address` and `IrStatement::source_address` exist but the
+  evaluator ignores them for entry. T4 adds `start_block` /
+  `start_source_address` (accepted only at a statement boundary of verified IR;
+  an address shared by several statements is refused as ambiguous) and an
+  initial flag-bits state (`IrFlagBits{cf, zf, sf, of, pf, nzcv}`) that
+  `condition_holds` consults until the first flag-setting statement executes,
+  because a debugger stop's `rflags`/`pstate` cannot be reconstructed from the
+  compare-operand model. The outcome also exports the live flag bits.
+- **M4 (T2): writable image memory and a heap.** The image constructor copies
+  sections read-only by design (the oracle reports a store to `.data` instead
+  of diverging), so T2 adds an opt-in writable-image mode on the same flat
+  copies (the file bytes are a const span and are never written; "copy-on-write"
+  here means the in-memory copy, page tracking would buy nothing at these
+  sizes), plus an explicit heap region the layer adds before the run. There is
+  no lazy paging and no memory callback in T1/T2: memory is flat regions,
+  created up front under the caps below, which keeps every access check in the
+  existing `find()`.
+- **M5 (T2): a generic import hook.** Today only two call mechanisms exist
+  (library models and `callees`, the latter requiring `signature_inferred`);
+  an unresolved import call has empty `call_arguments` and stops with
+  `ir.eval_call`. T2 adds `IrEvalOptions::import_hook`, a pointer to a
+  function taking an `IrImportHookContext{target, name, arguments, registers,
+  memory, steps, max_steps, allocate}` and returning an optional result
+  (`return_value` plus register writes). The `Call` case order becomes:
+  no-return, library model, callee IR, import hook, else `ir.eval_call` as
+  today. `name` comes from `IrFunction::call_names`; `allocate(size, align)`
+  is a bump allocator over the T2 heap region owned by the run (a `free`-less
+  heap, stated as such; exhaustion is an outcome stop `emulation.heap_exhausted`,
+  never a wrap into the image). A hook that declines (`nullopt`) changes
+  nothing. Hook memory and step use is charged to the same budget.
+- **M6 (T4): two address spaces.** The lifter folds RIP-relative operands to
+  *static* addresses at lift time (`memory_operand` in `src/ir/lift.cpp`:
+  `instruction.address + length + displacement`), and a live stop gives
+  registers holding *runtime* pointers. T4 therefore starts with a probe (a
+  PIE fixture with a global access, emulated from a mock stop at a non-zero
+  ASLR delta) and a conservative default, recorded before T4 code: a run whose
+  translator delta is non-zero and whose lifted IR contains an absolute
+  in-image operand is refused with `emulation.address_space`; register/stack
+  code under a delta runs in the runtime address space (memory built at
+  runtime bases). Widening that is a lifter change (rebasing at lift time),
+  not something emulation may guess around.
+
+**Bounds (all tasks).** Steps: default 1,000,000 statements (today's
+`IrEvalOptions` default; nested calls and library models already charge the
+same budget), CLI `--max-steps` accepted in 1..100,000,000, refused above.
+Memory: an image section over 256 MiB (today silently skipped by
+`IrEvalMemory`) is a refusal in the emulation layer
+(`emulation.section_too_large`, listing the section), and the mapped total —
+image copies + stack (default 64 KiB, `--stack-size` 4 KiB..16 MiB) + `--map`
+inputs (at most 16 MiB in total, 1 MiB per region) + heap (T2, default 1 MiB,
+at most 64 MiB) — must stay within 512 MiB, computed *before* copying, never
+truncated into existence. Stop output is capped too: memory changes are
+reported up to 64 KiB in total (with a truncated flag), registers to the
+preset/canonical set. An unmodelled operation, a step-limit overrun, a memory
+access outside the regions, a declined/absent hook and a no-return call are
+all *stops with the existing `ir.eval_*` code* (plus the two new
+`emulation.*` refusals above), never a silent zero. There is no wall-clock
+bound in the core (the machine has no `CancellationToken`); the step cap is
+the bound, and the desktop (T3) can discard a superseded result but cannot
+cancel a run in flight — stated there, not hidden.
+
+**T1 — emulate one function from the CLI.** (depends: none)
+
+- **Files:** `include/donkey/ir/eval.h`, `src/ir/eval.cpp` (M1, M2; no new
+  core file, `donkey_ir`'s source list in `CMakeLists.txt` unchanged),
+  `apps/donkey-cli/commands.h` (`command_emulate` declaration),
+  `apps/donkey-cli/main.cpp` (one dispatch line beside `decompile`),
+  `apps/donkey-cli/commands.cpp` (option parsing in the `take_value`/
+  `parse_u64`/`try_parse_load_flag` style of `command_decompile`, the JSON and
+  human printers, one `print_usage` line and the footer sentence naming
+  `emulate` as interpreting lifted IR over a copy of the bytes),
+  `tests/unit/emulation_test.cpp` (new, added to the `donkey_unit_tests` list
+  in `tests/CMakeLists.txt`), `tests/unit/decompiler_corpus_test.cpp`
+  (differential addition, below), `tests/CMakeLists.txt` (`cli.emulate_*`
+  tests), and per ledger rule 7 `docs/SUPPORT_MATRIX.md`, `docs/DESIGN.md`
+  §17.2, the G27 row and `docs/PARITY.md` row 14 in the same PR.
+- **Flow** (mirrors `command_decompile`): `load` the binary, `analyze`, find
+  the one `Function` at `--function` (`cli.unknown_function` when absent,
+  exactly as `decompile` does), `lift_function` with a shared
+  `CallSummaryCache` and `file_bytes`, refuse unverified IR
+  (`verify_ir` must pass; the refusal wraps its diagnostic as
+  `emulation.invalid_ir`), build `IrEvalMemory` from the image and file bytes,
+  add each `--map` region (overlap is a usage error, never a partial map),
+  place `--arg` values through the existing ABI placement in `evaluate_ir`'s
+  path (so `--arg` and a positional `evaluate_ir` call mean the same thing),
+  apply `--register` presets after argument placement (an explicit register
+  wins, and the effective inputs are echoed in the output), then `emulate_ir`
+  with `architecture`/`convention` derived from the image as the lifter
+  derives it (`src/ir/lift.cpp`: AArch64 is `Aapcs64`, a PE x86-64 image is
+  `Win64`, x86-32 is `Cdecl32`, otherwise `SysV64`) — not the corpus tests'
+  `host_convention()`, which is host-based because it compares against native
+  execution on that host.
+- **CLI syntax (proposed, consistent with the existing commands):**
+
+  ```
+  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
+      [--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N]
+      [--max-instructions N] [--json] [load flags: --isolate --raw --arch --base --entry --bits --endian]
+  ```
+
+  `--function` is required and single (no whole-binary mode). Values are
+  `parse_u64` (decimal or `0x`). `--map` bytes are bare even-length hex.
+- **JSON output** (the existing envelope: `schema_version` from
+  `kJsonSchemaVersion` in `donkey/core/version.h`, `tool`, `tool_version`,
+  `quote`/`hex` from `json.h`, as in `json_info`/`command_decompile`):
+
+  ```json
+  {"schema_version": 1, "tool": "donkey-cli", "tool_version": "...",
+   "lift": "Complete"|"Partial",
+   "function": {"address": "0x..", "name": "..."},
+   "outcome": "returned"|"stopped",
+   "stop": null|{"code": "ir.eval_unsupported", "message": "...",
+                 "source_address": "0x..", "block": 0, "statement": 0},
+   "return_value": "0x.."|null, "steps": 12, "max_steps": 1000000,
+   "registers": [{"name": "rax", "value": "0x.."}],
+   "memory_writes": [{"address": "0x..", "bytes": "ab12"}],
+   "memory_writes_truncated": false,
+   "inputs": {"arguments": ["0x.."], "registers": ["rax=0x.."],
+              "maps": [{"address": "0x..", "size": 4}],
+              "stack_size": 65536}}
+  ```
+
+  Exit status: `returned` is 0; a run that started and stopped prints its
+  outcome document (stdout in JSON mode) and exits 1 (`kExitFailure`);
+  usage errors exit 2; load/analysis/lift/verify failures exit 1 through the
+  existing `fail()` on stderr with no outcome. Human output prints the same
+  fields as lines. `lift` is the lifted function's own state
+  (`IrFunction::partial`): a Partial function may be emulated, it is labelled
+  Partial, and if the run reaches the unmodelled part it stops — the word
+  Complete is never used for the emulation result itself.
+- **Tests:** `Emulation.ReturnsTheSameValueAndMemoryAsEvaluateIr` (synthetic
+  x86-64 and AArch64 bytes as in `ir_test.cpp`: preset registers, check the
+  return value, the final registers and a written region);
+  `Emulation.StoppedRunReportsItsRegistersAndStop` (an unsupported statement
+  and a step-limit loop: outcome fields, exact codes, no invented values);
+  `Emulation.RefusesBadPresetsBeforeRunning` (unknown register, `rax`+`eax`
+  together, width 3, `__stack_chk_guard` preset, section over the cap);
+  `Emulation.CallerStackIsNotOverwritten` (preset `sp` onto a caller region,
+  no fake return address); a **differential** test in
+  `decompiler_corpus_test.cpp` (`DecompilerCorpus.EmulationMatchesTheOracle`:
+  for the corpus vectors, preset the argument registers `evaluate_ir` would
+  place and assert `emulate_ir`'s return value, steps and output regions
+  equal the oracle's `evaluate_ir` run — the compiled-code comparison itself
+  stays with `CompleteResultsAgreeWithTheCompiledCode`); CLI tests
+  `cli.emulate_tiny_elf_json` (the `tiny-elf-x86_64` fixture's entry function:
+  `return_value`/`registers`/`steps` keys by regex), `cli.emulate_unknown_function`
+  (`WILL_FAIL`), `cli.emulate_step_limit_json` (a `--max-steps 1` run reports
+  `ir.eval_step_limit` in the document) and `cli.emulate_help` (usage lists the
+  command).
+- **Done when:** the tests above pass, `evaluate_ir`'s existing tests and the
+  corpus pass unchanged (the refactor is behaviour-preserving), the file on
+  disk is byte-identical after a run (image memory is a copy), and the
+  rule-7 docs say only what the evidence shows.
+
+**T2 — memory model and import hooks.** (depends: T1)
+
+- **Files:** `include/donkey/ir/eval.h`, `src/ir/eval.cpp` (M4, M5; the
+  opt-in writable-image constructor argument defaulting to today's read-only
+  behaviour, heap-region placement by lowest-fit gap reported through
+  `regions()`, the `Call` case order, the bump allocator), the CLI flag
+  additions in `apps/donkey-cli/commands.cpp` (`--writable-image`,
+  `--heap-size N`, `--import-return NAME_OR_ADDRESS=VALUE` repeatable —
+  matched against `call_names` and the analysis's import names; an unmatched
+  spec is a usage error, listed before running), `tests/unit/emulation_test.cpp`,
+  `tests/CMakeLists.txt` (`cli.emulate_writable_image_json`,
+  `cli.emulate_import_return_json`), rule-7 docs.
+- **Heap placement:** deterministic lowest fit at or after the end of the
+  highest image region (checked for overflow), else a refusal
+  (`emulation.no_heap_space`); zero-filled, bump-only. In the CLI the heap
+  base and size are echoed in `inputs`.
+- **Tests:** `Emulation.WritableImageWritesStayInTheCopy`
+  (a store into the image copy lands, the `LoadedBinary` bytes are unchanged,
+  and with the option off the same store stops `ir.eval_memory` — the oracle
+  default pinned); `Emulation.ImportHookSuppliesResultAndMemory`
+  (the hook writes through `memory`, returns a value, register writes apply);
+  `Emulation.DeclinedHookStopsAsIrEvalCall`;
+  `Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt`;
+  `Emulation.HookStepsAreChargedToTheBudget` (a hook burning steps stops the
+  run at the cap); CLI: a `--writable-image` run on a fixture whose function
+  transforms a data buffer shows the changed bytes in `memory_writes` and a
+  hash of the fixture file is unchanged, and `--import-return` makes a
+  function with an unresolved import return instead of stopping.
+- **Done when:** the above pass, the libc-model and callee paths are
+  regression-free (corpus green), and no hook can write outside the regions
+  the run was given (hooks receive the same `IrEvalMemory`, nothing wider).
+
+**T3 — desktop: emulate the selected function, keep the result.** (depends:
+T1, T2)
+
+- **Files:** `src/ui/workspace.h` (an `AsyncEmulateState` mirroring
+  `AsyncSearchState`: one `JobScheduler` thread, mutex, generation, running/
+  error/status/outcome snapshot; `UiState` gains the state pointer and the
+  input buffers), `src/ui/workspace.cpp` (menu and command-palette entries
+  through `draw_menu_bar`/`palette_entries` — enabled only with a document
+  and a selected function; the store-as-comment/data actions forward to the
+  session, as the annotation modals do), `src/ui/decompiler_view.cpp` (the
+  Emulate panel under the pseudocode: register inputs as `name=value` lines,
+  max-steps field, writable-image/heap controls from T2, Run, the result
+  registers and memory writes, and the two store buttons),
+  `src/ui/session.h`/`.cpp` only if a thin wrapper proves necessary — the
+  existing `Session::set_annotation` already stores a Comment or a DataRange
+  (text `<element>:<count>`, parsed by `parse_data_extent` in
+  `src/project/project.cpp`) as one undoable step, and changing a data range
+  re-runs analysis through the existing path; no schema change, no new
+  `.cpp` (the `donkey_ui` list in `CMakeLists.txt` is unchanged), rule-7 docs.
+- **Rules:** the selected function is `selected_function(document,
+  state.selected_address)` (the same resolution the pseudocode uses; a
+  selection inside a function emulates from its entry — a mid-function start
+  is T4, not this panel). Lifting and emulation run on the scheduler, never
+  on the render thread (the `lift_and_format` pattern); a newer run replaces
+  the generation and a stale result is discarded (a run in flight is not
+  cancellable — stated in the panel's status line). Store-as-comment writes
+  one comment at the function address (outcome, return value, steps and stop
+  code); define-data is offered only when the reported writes form one range
+  inside file-backed bytes, and writes `1:<count>` there. Both are ordinary
+  annotations: undoable, persisted by the project, and reanalysis follows
+  the existing data-range rules.
+- **Tests:** a scripted UI test `tests/ui/emulate.donkeyui` registered in
+  `docs/UI_TESTING.md` (open the rename fixture, select its function, run an
+  emulation with one preset register, store the comment, assert the
+  annotation — using the script vocabulary the existing scripts use), and
+  `Session` coverage is the existing annotation tests (no new session API is
+  expected; if the wrapper is added, its test rides with
+  `tests/unit/session_test.cpp`).
+- **Done when:** the scripted test passes under the UI smoke preset, a stored
+  comment survives save/reopen through the project tests' existing path, and
+  no emulation runs on the render thread (the scheduler state is the only
+  caller).
+
+**T4 — start from a debugger stop.** (depends: T1; the address-space probe
+is M6 and comes first inside the task. Split as T4a core+CLI and T4b desktop,
+two PRs, T4 stays open until both land.)
+
+- **Files (T4a):** `include/donkey/ir/eval.h`, `src/ir/eval.cpp` (M3:
+  start block/source address, `IrFlagBits` preset and export, outcome flag
+  bits); `include/donkey/debug/emulate_start.h` and
+  `src/debug/emulate_start.cpp` (new, added to the `donkey_debug` list in
+  `CMakeLists.txt`, which gains a private `donkey::ir` link — no cycle: `ir`
+  links `analysis` only): converts a stop into emulation inputs — canonical
+  register names through the evaluator's own tables, `rip`/`pc` to the start
+  address, `rflags` (size 4) / `pstate` to `IrFlagBits`, segment and unknown
+  registers refused by name, runtime addresses through
+  `AddressTranslator::runtime_to_static`, and a bounded live-memory copy
+  (the stack range around `sp`, capped with the T2 memory caps, read through
+  `DebugAdapter::read_memory` — the target is never written);
+  `apps/donkey-cli/commands.cpp` (`command_debug` gains `--emulate-at-stop`:
+  at the entry stop and at each recorded breakpoint stop the registers are
+  read *while stopped* — today they are read only at entry — and the first
+  stop whose static PC is a statement boundary of a lifted function is
+  emulated, its outcome nested in the existing debug JSON; the target is
+  terminated exactly as today, emulation never resumes it),
+  `tests/unit/emulation_test.cpp`, `tests/CMakeLists.txt`
+  (`cli.debug_launch_emulate_mock_json` against `--mock`, whose registers are
+  deterministic: `src/debug/mock_adapter.cpp`), rule-7 docs.
+  **Files (T4b):** `src/ui/debugger_view.cpp` (an "Emulate from stop" action
+  enabled only while `DebugSnapshot::state` is `Stopped`, using the
+  snapshot's already-published registers and a `DebugController::read_memory`
+  request for the stack range; the run itself goes through the T3 scheduler
+  state), `src/ui/workspace.cpp` (the action's plumbing, mirroring the
+  existing debug testing hooks).
+- **Tests:** `Emulation.StartsAtAStatementBoundaryWithPresetFlags`
+  (synthetic IR: a conditional branch consumed before any compare follows the
+  preset ZF/CF bits; the same bits exported in the outcome);
+  `Emulation.RefusesAmbiguousAndNonBoundaryStarts` (a PC between statements,
+  a PC shared by synthesized statements, a PC in no function);
+  `Emulation.FlagBitsAgreeWithConditionHolds` (for random compare operands,
+  the exported bits and each `IrCondition` agree with `condition_holds`);
+  `Emulation.FromMockStop` (the mock adapter's registers and stack memory,
+  through `emulate_start`, produce the hand-computed result; the M6 probe:
+  a non-zero delta with an absolute in-image operand refuses
+  `emulation.address_space`, a register-only function under the same delta
+  runs); `cli.debug_launch_emulate_mock_json`; a native test only behind the
+  existing host gating in `tests/unit/native_debug_test.cpp` (not a claim on
+  hosts without a debugger).
+- **Done when:** the mock CLI run starts from a real stop's registers and
+  memory and returns the expected outcome with the target untouched, the
+  native run passes where a native adapter exists, and every refusal above
+  (non-boundary PC, live flags with no preset support on that architecture,
+  non-zero delta with absolute operands) is a named diagnostic, not a guess.
+
+**Owner decisions.** None block T1–T3. Checked against `docs/PARITY.md`
+section 5: no emulation decision is listed there; the caps above are resource
+bounds proposed in this plan (revisable in review), not parity thresholds.
+Two points are flagged rather than decided here, per the ledger's rules:
+(1) T4's address-space scope (M6) — the plan's default is the conservative
+refusal; if the probe shows the lifter must rebase absolute operands, that is
+a lifter change to plan in its own task, and the choice is recorded in this
+ledger before T4 code. (2) T3 stores results through the existing annotation
+kinds (comment, data range), so no project schema decision is needed; if a
+reviewer wants emulation results as a first-class persisted record instead,
+that *is* an owner decision and T3 stops for it.
+
+**Order.** T1, then T2, then T3; T4a needs only T1 and may go before T3, but
+the ledger order (T3, then T4) is kept unless a PR description says why not.
+Each task updates its row in the summary table and in this section in its own
+PR; T0 changes no capability claim, so `docs/PARITY.md` row 14 and
+`docs/SUPPORT_MATRIX.md` are untouched by this plan.
 
 ### G28 Diffing and version tracking (P2)
 
