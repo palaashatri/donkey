@@ -5,11 +5,12 @@ and addresses as the CTest RPC check (cmake/checks/check_serve.cmake). The tool 
 $DONKEY_CLI, which CTest sets to the built binary.
 """
 
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from donkey import Client, RpcError
+from donkey import Client, RpcError, find_cli
 
 REPO = Path(__file__).resolve().parents[3]
 FIXTURE = REPO / "tests" / "fixtures" / "binaries" / "tiny-elf-x86_64"
@@ -113,6 +114,77 @@ def test_an_unknown_method_is_not_found(client):
     with pytest.raises(RpcError) as unknown:
         client.call("no.such.method")
     assert unknown.value.donkey_code == "rpc.method_not_found"
+
+
+def test_allow_write_needs_a_project():
+    with pytest.raises(ValueError):
+        Client(allow_write=True)
+
+
+def test_typed_wrappers_and_writes(tmp_path):
+    # A project-capable client (G31-T1): every typed wrapper against a server started with
+    # --project and --allow-write, with writes observable in the same session.
+    database = tmp_path / "project.db"
+    subprocess.run(
+        [find_cli(), "project", "save", str(database), str(FIXTURE), "--json"],
+        check=True,
+        capture_output=True,
+    )
+    patched = tmp_path / "patched.bin"
+    with Client(project=str(database), allow_write=True) as session:
+        assert session.hello()["writes"] == "enabled"
+        session.open(str(FIXTURE))
+
+        assert session.decompile(0x400100)["address"] == "0x400100"
+        assert session.bytes(0x400100, count=1)["hex"] == "55"
+        assert session.search_bytes("68 65 6c 6c 6f")["addresses"] == ["0x400180"]
+        assert session.search_immediate(0x400109)["addresses"] == ["0x400104"]
+        assert session.search_text("^call")["addresses"] == ["0x400104"]
+        analyzed = session.analyze()
+        assert analyzed["status"] == "Complete"
+        assert analyzed["functions"] == 2
+
+        # A boundary write changes the same session's answers: make the call a code start, then
+        # undefine it twice (clear the code start, then the instruction as data).
+        session.make_code(0x400104)
+        names = {function["address"] for function in session.functions()["functions"]}
+        assert "0x400104" in names
+        session.undefine(0x400104)
+        session.undefine(0x400104)
+        with pytest.raises(RpcError) as gone:
+            session.disasm(0x400104)
+        assert gone.value.donkey_code == "rpc.not_found"
+        session.undefine(0x400104)
+        assert session.disasm(0x400104, count=1)["instructions"][0]["bytes"] == "e800000000"
+
+        assert session.define_string(0x400180)["text"] == "string:12"
+        session.bookmark(0x400100, "entry point")
+        session.rename(0x400109, "helper")
+        annotations = session.annotations_list()["annotations"]
+        assert {"kind": "bookmark", "address": "0x400100", "text": "entry point"} in annotations
+        assert {"kind": "data", "address": "0x400180", "text": "string:12"} in annotations
+        renamed = {function["name"] for function in session.functions()["functions"]}
+        assert "helper" in renamed
+
+        with pytest.raises(RpcError) as keyword:
+            session.local_rename(0x400100, "arg:0", "int")
+        assert keyword.value.donkey_code == "rpc.invalid_params"
+
+        with pytest.raises(RpcError) as mismatch:
+            session.patch_stage(0x400100, "90", original="00")
+        assert mismatch.value.donkey_code == "rpc.patch_failed"
+        assert session.patch_stage(0x400100, "90")["applied"] is True
+        assert session.patch_list()["count"] == 1
+        with pytest.raises(RpcError) as overwrite:
+            session.patch_export(str(FIXTURE))
+        assert overwrite.value.donkey_code == "rpc.patch_failed"
+        session.patch_export(str(patched))
+        assert patched.read_bytes()[256] == 0x90
+        assert FIXTURE.read_bytes()[256] == 0x55
+
+        assert session.types_list()["count"] == 0
+        session.type_apply(0x400100, 0)
+        assert session.type_applications(0x400100)["count"] == 0
 
 
 def test_the_server_stops_cleanly_when_the_client_closes():

@@ -1,20 +1,27 @@
-// `donkey-cli serve`: JSON-RPC 2.0 over stdin and stdout (G11-T1). Framing is one request per
-// line and one response per line. Requests are read one at a time, so a slow analysis delays the
-// responses behind it but never corrupts them. The protocol, its methods and its error codes are in
-// docs/RPC.md. Only read methods are implemented; write methods are refused and say why.
+// `donkey-cli serve`: JSON-RPC 2.0 over stdin and stdout (G11-T1; write coverage in G31-T1).
+// Framing is one request per line and one response per line. Requests are read one at a time, so a
+// slow analysis delays the responses behind it but never corrupts them. The protocol, its methods
+// and its error codes are in docs/RPC.md. Write methods run only with a project and --allow-write;
+// an unprivileged server refuses them and says why. Writes go through the project API (the same
+// validation the desktop session persists through); a boundary write (code start, data range or
+// function start) drops the cached analysis, and the next read re-analyses with options derived
+// from the project's annotations, so a write is observable in the same session.
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "commands.h"
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/search.h"
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/rtti.h"
@@ -25,6 +32,8 @@
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/ir.h"
 #include "donkey/ir/lift.h"
+#include "donkey/ir/local_names.h"
+#include "donkey/patch/patch.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
 #include "json.h"
@@ -40,6 +49,12 @@ constexpr std::uint64_t kMaxListLimit = 100000;
 constexpr std::uint64_t kDefaultListLimit = 1000;
 constexpr std::uint64_t kMaxInstructions = 4096;
 constexpr std::uint64_t kDefaultInstructions = 64;
+constexpr std::uint64_t kMaxSearchLimit = 10000;
+constexpr std::uint64_t kDefaultSearchLimit = 1000;
+constexpr std::uint64_t kMaxBytesRead = 4096;
+constexpr std::uint64_t kDefaultBytesRead = 32;
+// The string scans of define_string/define_string16 stop here, as in the desktop session.
+constexpr std::uint64_t kMaxStringScan = 4096;
 
 // JSON-RPC 2.0 defines the first five codes; the rest are application codes.
 constexpr int kParseError = -32700;
@@ -55,6 +70,7 @@ constexpr int kImageNotInProject = -32010;
 constexpr int kWriteDisabled = -32003;
 constexpr int kAnalysisFailed = -32005;
 constexpr int kNotFound = -32006;
+constexpr int kPatchFailed = -32011;
 
 struct RpcError {
   int code = 0;
@@ -94,6 +110,11 @@ struct Session {
   std::string project_path;
   std::optional<Project> project;
   bool allow_write = false;
+  // G31-T1: patches staged in this session. The manager holds no image pointer (the load is
+  // replaced on `open`); `patch_bytes` is a mutable copy of the file made on the first stage, so
+  // `PatchManager::apply_patch` can check the original bytes and mark the patch applied.
+  PatchManager patches;
+  std::optional<std::vector<std::uint8_t>> patch_bytes;
 };
 
 // Quotes a string as JSON. Names taken from a binary can hold any bytes, so bytes that are not
@@ -200,6 +221,52 @@ std::string bytes_hex(const Instruction& instruction) {
   return out;
 }
 
+std::string raw_bytes_hex(std::span<const std::uint8_t> bytes) {
+  static constexpr char kDigits[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2);
+  for (const std::uint8_t byte : bytes) {
+    out.push_back(kDigits[byte >> 4U]);
+    out.push_back(kDigits[byte & 0x0fU]);
+  }
+  return out;
+}
+
+// Hex text as `patch.stage` takes it: pairs of hex digits, whitespace allowed between pairs
+// ("90 90" or "9090"). Empty or odd-length text and any other character refuse.
+bool parse_hex_bytes(std::string_view text, std::vector<std::uint8_t>& out) {
+  out.clear();
+  std::string digits;
+  for (const char c : text) {
+    if (c == ' ' || c == '\t') {
+      continue;
+    }
+    const bool hex_digit =
+        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    if (!hex_digit) {
+      return false;
+    }
+    digits.push_back(c);
+  }
+  if (digits.empty() || digits.size() % 2 != 0) {
+    return false;
+  }
+  const auto digit_value = [](char c) -> unsigned {
+    if (c >= '0' && c <= '9') {
+      return static_cast<unsigned>(c - '0');
+    }
+    if (c >= 'a' && c <= 'f') {
+      return static_cast<unsigned>(c - 'a') + 10U;
+    }
+    return static_cast<unsigned>(c - 'A') + 10U;
+  };
+  for (std::size_t i = 0; i < digits.size(); i += 2) {
+    out.push_back(
+        static_cast<std::uint8_t>((digit_value(digits[i]) << 4U) | digit_value(digits[i + 1])));
+  }
+  return true;
+}
+
 // Parses "0x..." (hex) or decimal digits into a 64-bit value; false on any other text or overflow.
 bool parse_address_text(std::string_view text, std::uint64_t& out) {
   unsigned base = 10;
@@ -285,17 +352,147 @@ std::optional<RpcError> require_image(const Session& session) {
   return std::nullopt;
 }
 
-// Runs the default analysis once per opened binary and keeps it for the following requests.
+// A required address parameter, named in the error after the key the caller used.
+std::optional<RpcError> address_param(const JsonValue& params, std::string_view key,
+                                      std::uint64_t& out) {
+  const JsonValue* member = params.find(key);
+  if (member == nullptr || !read_address(*member, out)) {
+    return RpcError{kInvalidParams, "rpc.invalid_params",
+                    std::string(key) + " is required and must be a number or a string"};
+  }
+  return std::nullopt;
+}
+
+// The project image that holds the open binary, matched by SHA-256 (defined below, after the
+// read methods that share it). Declared here so the analysis options can be built from the
+// project's annotations before the first analysis runs.
+std::optional<RpcError> project_image(Session& session, std::int64_t& image_id);
+
+// Analysis options with the project's boundary annotations applied: the same construction as the
+// desktop session's `analysis_options_for` (code starts; data ranges parsed by `parse_data_extent`,
+// capped by the project; function starts the user defined or removed), over the server's default
+// options. Without a project image of the open binary the defaults stand, as before G31-T1.
+std::optional<RpcError> analysis_options_for(Session& session, AnalysisOptions& options) {
+  options = AnalysisOptions{};
+  if (!session.project.has_value() || !session.open) {
+    return std::nullopt;
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    if (error->code == kNoProject || error->code == kImageNotInProject) {
+      return std::nullopt;
+    }
+    return error;
+  }
+  auto rows = session.project->annotations(image_id);
+  if (!rows) {
+    return RpcError{kProjectFailed, "rpc.project_failed",
+                    rows.diagnostic().code + ": " + rows.diagnostic().message};
+  }
+  for (const Annotation& row : rows.value()) {
+    if (row.kind == AnnotationKind::CodeStart && row.text == "code") {
+      options.user_code_starts.push_back(row.address);
+    } else if (row.kind == AnnotationKind::DataRange) {
+      std::uint64_t element_size = 0;
+      std::uint64_t count = 0;
+      StringEncoding encoding = StringEncoding::None;
+      if (parse_data_extent(row.text, element_size, count, encoding)) {
+        options.user_data_ranges.push_back(UserDataRange{row.address, element_size, count});
+      }
+    } else if (row.kind == AnnotationKind::FunctionStart) {
+      if (row.text == "define") {
+        options.user_function_starts.push_back(row.address);
+      } else if (row.text == "remove") {
+        options.removed_function_starts.push_back(row.address);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+struct ProjectAnnotations {
+  bool available = false;
+  std::int64_t image_id = 0;
+  std::vector<Annotation> rows;
+};
+
+// The open binary's project annotations, when a project holds it. Unavailable (no project, or the
+// binary was never saved in it) is not an error: read methods then answer from the binary alone,
+// as they did before G31-T1. A failed project read is.
+std::optional<RpcError> project_annotations(Session& session, ProjectAnnotations& out) {
+  out = ProjectAnnotations{};
+  if (!session.project.has_value()) {
+    return std::nullopt;
+  }
+  if (auto error = project_image(session, out.image_id)) {
+    if (error->code == kNoProject || error->code == kImageNotInProject) {
+      return std::nullopt;
+    }
+    return error;
+  }
+  auto rows = session.project->annotations(out.image_id);
+  if (!rows) {
+    return RpcError{kProjectFailed, "rpc.project_failed",
+                    rows.diagnostic().code + ": " + rows.diagnostic().message};
+  }
+  out.available = true;
+  out.rows = std::move(rows.value());
+  return std::nullopt;
+}
+
+// Runs the analysis once per opened binary and keeps it for the following requests. A boundary
+// write drops the cache, so the next read lands here and re-analyses with the project's edits.
 std::optional<RpcError> ensure_analysis(Session& session) {
   if (session.analysis.has_value()) {
     return std::nullopt;
   }
-  auto result = analyze(session.loaded.image, session.loaded.data, AnalysisOptions{});
+  AnalysisOptions options;
+  if (auto error = analysis_options_for(session, options)) {
+    return error;
+  }
+  auto result = analyze(session.loaded.image, session.loaded.data, options);
   if (!result) {
     return RpcError{kAnalysisFailed, "rpc.analysis_failed",
                     result.diagnostic().code + ": " + result.diagnostic().message};
   }
   session.analysis = std::move(result.value());
+  return std::nullopt;
+}
+
+// The byte length of the NUL-terminated string at `address`, terminator included, or nothing when
+// the address is not in file-backed data or no terminator is found within the scan. The same
+// bounded scan the desktop session's define_string uses.
+std::optional<std::uint64_t> string_bytes_at(const LoadedBinary& loaded, std::uint64_t address) {
+  const std::span<const std::byte> file = loaded.data.span();
+  const std::optional<FileLocation> location = file_location_of(loaded.image, address);
+  if (!location || location->offset >= file.size()) {
+    return std::nullopt;
+  }
+  const std::uint64_t available =
+      std::min({kMaxStringScan, location->remaining, file.size() - location->offset});
+  for (std::uint64_t i = 0; i < available; ++i) {
+    if (std::to_integer<unsigned>(file[location->offset + i]) == 0) {
+      return i + 1;
+    }
+  }
+  return std::nullopt;
+}
+
+// The UTF-16LE counterpart: the terminator is two zero bytes at an even offset from `address`.
+std::optional<std::uint64_t> utf16_bytes_at(const LoadedBinary& loaded, std::uint64_t address) {
+  const std::span<const std::byte> file = loaded.data.span();
+  const std::optional<FileLocation> location = file_location_of(loaded.image, address);
+  if (!location || location->offset >= file.size()) {
+    return std::nullopt;
+  }
+  const std::uint64_t available =
+      std::min({kMaxStringScan, location->remaining, file.size() - location->offset});
+  for (std::uint64_t i = 0; i + 1 < available; i += 2) {
+    if (std::to_integer<unsigned>(file[location->offset + i]) == 0 &&
+        std::to_integer<unsigned>(file[location->offset + i + 1]) == 0) {
+      return i + 2;
+    }
+  }
   return std::nullopt;
 }
 
@@ -306,7 +503,11 @@ Reply hello_method(const Session& session) {
       quote(version()) +
       ", \"methods\": [\"hello\", \"open\", \"info\", \"functions\", \"strings\", \"xrefs\", "
       "\"disasm\", \"callgraph\", \"decompile\", \"annotations.list\", \"rename\", \"comment\", "
-      "\"type.apply\"], \"not_implemented\": [], \"writes\": " +
+      "\"type.apply\", \"make_code\", \"make_data\", \"define_string\", \"define_string16\", "
+      "\"undefine\", \"function_edit\", \"local_rename\", \"bookmark\", \"bytes\", "
+      "\"patch.stage\", "
+      "\"patch.list\", \"patch.export\", \"search.bytes\", \"search.immediate\", \"search.text\", "
+      "\"types.list\", \"type.applications\", \"analyze\"], \"not_implemented\": [], \"writes\": " +
       std::string(writes ? "\"enabled\"" : "\"disabled\"") + "}");
 }
 
@@ -326,6 +527,8 @@ Reply open_method(const JsonValue& params, Session& session) {
   if (auto rtti = read_rtti(session.loaded.image, session.loaded.data); rtti.has_value()) {
     session.rtti = std::make_shared<const RttiInfo>(std::move(rtti.value()));
   }
+  session.patches = PatchManager{};
+  session.patch_bytes.reset();
   session.open = true;
   const BinaryImage& image = session.loaded.image;
   return success("{\"path\": " + quote_utf8(image.path) +
@@ -396,19 +599,34 @@ Reply functions_method(const JsonValue& params, Session& session) {
   if (auto error = ensure_analysis(session)) {
     return failure(error->code, error->donkey_code, error->message);
   }
+  // Project renames name the functions here, as they do in the desktop (G31-T1): a rename made
+  // through `rename` is visible in the same session, not only after a restart.
+  ProjectAnnotations project_rows;
+  if (auto error = project_annotations(session, project_rows)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::map<std::uint64_t, std::string> renames;
+  if (project_rows.available) {
+    for (const Annotation& row : project_rows.rows) {
+      if (row.kind == AnnotationKind::Rename) {
+        renames[row.address] = row.text;
+      }
+    }
+  }
   const AnalysisResult& analysis = *session.analysis;
   std::vector<std::string> items;
   for (const Function& function : analysis.functions) {
     if (items.size() >= limit) {
       break;
     }
-    items.push_back(
-        "{\"name\": " + quote_utf8(function.name.empty() ? "<unnamed>" : function.name) +
-        ", \"address\": " + quote(hex(function.address)) + ", \"end_address\": " +
-        (function.has_extent ? quote(hex(function.end_address)) : std::string("null")) +
-        ", \"blocks\": " + std::to_string(function.block_count) +
-        ", \"estimated\": " + (function.estimated ? "true" : "false") +
-        ", \"exported\": " + (function.exported ? "true" : "false") + "}");
+    const auto renamed = renames.find(function.address);
+    const std::string& shown_name = renamed != renames.end() ? renamed->second : function.name;
+    items.push_back("{\"name\": " + quote_utf8(shown_name.empty() ? "<unnamed>" : shown_name) +
+                    ", \"address\": " + quote(hex(function.address)) + ", \"end_address\": " +
+                    (function.has_extent ? quote(hex(function.end_address)) : std::string("null")) +
+                    ", \"blocks\": " + std::to_string(function.block_count) +
+                    ", \"estimated\": " + (function.estimated ? "true" : "false") +
+                    ", \"exported\": " + (function.exported ? "true" : "false") + "}");
   }
   return success("{\"status\": " + quote(analysis.partial ? "Partial" : "Complete") +
                  ", \"count\": " + std::to_string(analysis.functions.size()) +
@@ -608,13 +826,42 @@ Reply decompile_method(const JsonValue& params, Session& session) {
     }
   }
   // The strings the project defines for this binary print as literals (G12-T2). Without a project
-  // that holds this binary there are none.
+  // that holds this binary there are none. The project's renames name this function in the
+  // pseudocode (G31-T1), and its local names are applied after the debug names, so a user name
+  // wins, as in `donkey-cli decompile`.
   PseudocodeOptions pseudo_options;
-  std::int64_t image_id = 0;
-  if (!project_image(session, image_id).has_value()) {
-    if (auto rows = session.project->annotations(image_id); rows.has_value()) {
-      pseudo_options.string_literals =
-          string_literals(rows.value(), session.loaded.image, session.loaded.data);
+  std::string display_name = function->name;
+  ProjectAnnotations project_rows;
+  if (auto error = project_annotations(session, project_rows)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  if (project_rows.available) {
+    pseudo_options.string_literals =
+        string_literals(project_rows.rows, session.loaded.image, session.loaded.data);
+    for (const Annotation& row : project_rows.rows) {
+      if (row.kind == AnnotationKind::Rename && row.address == function->address) {
+        display_name = row.text;
+        lifted.value().name = row.text;
+        break;
+      }
+    }
+    if (auto names = session.project->local_names(project_rows.image_id); names.has_value()) {
+      std::vector<UserLocalName> user_names;
+      for (const LocalName& entry : names.value()) {
+        if (entry.function_address == function->address) {
+          user_names.push_back(UserLocalName{entry.variable, entry.name});
+        }
+      }
+      if (!user_names.empty()) {
+        auto applied = apply_user_local_names(lifted.value(), user_names);
+        if (!applied) {
+          return failure(kAnalysisFailed, "rpc.analysis_failed",
+                         applied.diagnostic().code + ": " + applied.diagnostic().message);
+        }
+      }
+    } else {
+      return failure(kProjectFailed, "rpc.project_failed",
+                     names.diagnostic().code + ": " + names.diagnostic().message);
     }
   }
   auto text = format_pseudocode(lifted.value(), pseudo_options);
@@ -627,7 +874,7 @@ Reply decompile_method(const JsonValue& params, Session& session) {
     notes.push_back(quote_utf8(note));
   }
   return success("{\"address\": " + quote(hex(function->address)) +
-                 ", \"name\": " + quote_utf8(function->name) +
+                 ", \"name\": " + quote_utf8(display_name) +
                  ", \"partial\": " + (lifted.value().partial ? "true" : "false") + ", \"notes\": " +
                  join(notes, "[", "]") + ", \"pseudocode\": " + quote_utf8(text.value()) + "}");
 }
@@ -661,33 +908,283 @@ Reply write_refused(std::string_view method, const Session& session) {
                  std::string(method) + " is a write method; writes are disabled (" + reason + ")");
 }
 
-// G11: rename, comment. An empty text clears the annotation, as in the project API.
+bool writes_enabled(const Session& session) {
+  return session.allow_write && session.project.has_value();
+}
+
+// Stores one annotation through the project API (empty text clears it). A boundary edit (function
+// start, code start or data range) changes the analysis, so the cached one is dropped here, the
+// same rule as the desktop session's `after_annotation_change`; the next read re-analyses with
+// the project's annotations applied. Every other kind is display-only and keeps the cache.
+std::optional<RpcError> store_annotation(Session& session, std::int64_t image_id,
+                                         AnnotationKind kind, std::uint64_t address,
+                                         const std::string& text) {
+  auto written = session.project->set_annotation(image_id, kind, address, text);
+  if (!written) {
+    return RpcError{kProjectFailed, "rpc.project_failed",
+                    written.diagnostic().code + ": " + written.diagnostic().message};
+  }
+  if (kind == AnnotationKind::FunctionStart || kind == AnnotationKind::CodeStart ||
+      kind == AnnotationKind::DataRange) {
+    session.analysis.reset();
+  }
+  return std::nullopt;
+}
+
+Reply annotation_reply(std::string_view method, std::uint64_t address, const std::string& text) {
+  return success("{\"method\": " + quote(method) + ", \"address\": " + quote(hex(address)) +
+                 ", \"text\": " + quote_utf8(text) + "}");
+}
+
+// G11: rename, comment (and bookmark, G31-T1, through the same helper with an explicit set or
+// clear, never the desktop's toggle: a script says which of the two it means).
 Reply annotation_write_method(const JsonValue& params, Session& session, AnnotationKind kind,
                               std::string_view method) {
-  if (!session.allow_write || !session.project.has_value()) {
+  if (!writes_enabled(session)) {
     return write_refused(method, session);
   }
   std::int64_t image_id = 0;
   if (auto error = project_image(session, image_id)) {
     return failure(error->code, error->donkey_code, error->message);
   }
-  const JsonValue* address_member = params.find("address");
   std::uint64_t address = 0;
-  if (address_member == nullptr || !read_address(*address_member, address)) {
-    return failure(kInvalidParams, "rpc.invalid_params",
-                   "address is required and must be a number or a string");
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
   }
   const JsonValue* text = params.find("text");
   if (text == nullptr || !text->is_string()) {
     return failure(kInvalidParams, "rpc.invalid_params", "text must be a string");
   }
-  auto written = session.project->set_annotation(image_id, kind, address, text->text);
+  if (auto error = store_annotation(session, image_id, kind, address, text->text)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return annotation_reply(method, address, text->text);
+}
+
+// G31-T1: make the address a code start (the desktop's `C`). The stored text is "code", the only
+// text the project accepts for a code start; clearing one is `undefine`'s job.
+Reply make_code_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("make_code", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  if (auto error =
+          store_annotation(session, image_id, AnnotationKind::CodeStart, address, "code")) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return annotation_reply("make_code", address, "code");
+}
+
+// G31-T1: make the bytes at the address data. `text` is a data-range form ("<element
+// size>:<count>", "string:<bytes>" or "string16:<bytes>"), validated here by `parse_data_extent`
+// and again by the project.
+Reply make_data_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("make_data", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* text = params.find("text");
+  if (text == nullptr || !text->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "text must be a string");
+  }
+  std::uint64_t element_size = 0;
+  std::uint64_t count = 0;
+  StringEncoding encoding = StringEncoding::None;
+  if (!parse_data_extent(text->text, element_size, count, encoding)) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "text must be '<element size>:<count>', 'string:<bytes>' or "
+                   "'string16:<bytes>'");
+  }
+  if (auto error =
+          store_annotation(session, image_id, AnnotationKind::DataRange, address, text->text)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return annotation_reply("make_data", address, text->text);
+}
+
+// G31-T1: define the NUL-terminated (or UTF-16LE) string at the address as a data range, the
+// desktop's `A`/`W`. The scan is the session's bounded one; no terminator there refuses.
+Reply define_string_method(const JsonValue& params, Session& session, bool utf16) {
+  const std::string_view method = utf16 ? "define_string16" : "define_string";
+  if (!writes_enabled(session)) {
+    return write_refused(method, session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const std::optional<std::uint64_t> bytes =
+      utf16 ? utf16_bytes_at(session.loaded, address) : string_bytes_at(session.loaded, address);
+  if (!bytes) {
+    return failure(
+        kNotFound, "rpc.not_found",
+        std::string(utf16 ? "no NUL-terminated UTF-16 string within 4096 bytes of file "
+                            "data at "
+                          : "no NUL-terminated string within 4096 bytes of file data at ") +
+            hex(address));
+  }
+  const std::string text =
+      utf16 ? format_utf16_range_text(*bytes) : format_string_range_text(*bytes);
+  if (auto error = store_annotation(session, image_id, AnnotationKind::DataRange, address, text)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return annotation_reply(method, address, text);
+}
+
+// G31-T1: undefine at the address (the desktop's `U`), in its order: a data range there is
+// cleared, else a code start there is cleared, else the decoded instruction there becomes that
+// many undefined bytes (one byte when nothing is decoded there).
+Reply undefine_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("undefine", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  auto rows = session.project->annotations(image_id);
+  if (!rows) {
+    return failure(kProjectFailed, "rpc.project_failed",
+                   rows.diagnostic().code + ": " + rows.diagnostic().message);
+  }
+  bool has_data_range = false;
+  bool has_code_start = false;
+  for (const Annotation& row : rows.value()) {
+    if (row.address != address) {
+      continue;
+    }
+    has_data_range = has_data_range || row.kind == AnnotationKind::DataRange;
+    has_code_start = has_code_start || row.kind == AnnotationKind::CodeStart;
+  }
+  std::string text;
+  std::string kind_name;
+  if (has_data_range) {
+    kind_name = "data";
+  } else if (has_code_start) {
+    kind_name = "code";
+  } else {
+    if (auto error = ensure_analysis(session)) {
+      return failure(error->code, error->donkey_code, error->message);
+    }
+    std::uint64_t length = 1;
+    for (const Instruction& instruction : session.analysis->instructions) {
+      if (instruction.address == address) {
+        length = std::max<std::uint64_t>(1, instruction.length);
+        break;
+      }
+    }
+    text = format_data_range_text(0, length);
+    kind_name = "data";
+  }
+  const AnnotationKind kind =
+      kind_name == "code" ? AnnotationKind::CodeStart : AnnotationKind::DataRange;
+  if (auto error = store_annotation(session, image_id, kind, address, text)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return success("{\"method\": \"undefine\", \"address\": " + quote(hex(address)) +
+                 ", \"kind\": " + quote(kind_name) + ", \"text\": " + quote_utf8(text) + "}");
+}
+
+// G31-T1: define (`define`), remove (`remove`) or clear (`clear`) a function start at the address.
+Reply function_edit_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("function_edit", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* action = params.find("action");
+  if (action == nullptr || !action->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "action must be define, remove or clear");
+  }
+  std::string text;
+  if (action->text == "define") {
+    text = "define";
+  } else if (action->text == "remove") {
+    text = "remove";
+  } else if (action->text != "clear") {
+    return failure(kInvalidParams, "rpc.invalid_params", "action must be define, remove or clear");
+  }
+  if (auto error =
+          store_annotation(session, image_id, AnnotationKind::FunctionStart, address, text)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  return success("{\"method\": \"function_edit\", \"address\": " + quote(hex(address)) +
+                 ", \"action\": " + quote_utf8(action->text) + ", \"text\": " + quote_utf8(text) +
+                 "}");
+}
+
+// G31-T1: rename one local of one function. The function is `function` (the `address` spelling is
+// accepted too); `variable` is the local's key; an empty `name` clears it. The key and the name
+// are checked as the desktop session checks them, so a keyword refuses here, at the write.
+Reply local_rename_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("local_rename", session);
+  }
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t function_address = 0;
+  if (params.find("function") != nullptr) {
+    if (auto error = address_param(params, "function", function_address)) {
+      return failure(error->code, error->donkey_code, error->message);
+    }
+  } else if (auto error = address_param(params, "address", function_address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* variable = params.find("variable");
+  if (variable == nullptr || !variable->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "variable must be a string");
+  }
+  const JsonValue* name = params.find("name");
+  if (name == nullptr || !name->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "name must be a string");
+  }
+  if (!local_variable_key_valid(variable->text)) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "variable must be arg:<index> or frame:<base register>:<offset>");
+  }
+  if (!name->text.empty() && !user_local_name_usable(name->text)) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "name must be a C identifier that is not a keyword, at most 128 bytes");
+  }
+  auto written =
+      session.project->set_local_name(image_id, function_address, variable->text, name->text);
   if (!written) {
     return failure(kProjectFailed, "rpc.project_failed",
                    written.diagnostic().code + ": " + written.diagnostic().message);
   }
-  return success("{\"method\": " + quote(method) + ", \"address\": " + quote(hex(address)) +
-                 ", \"text\": " + quote_utf8(text->text) + "}");
+  return success("{\"method\": \"local_rename\", \"function\": " + quote(hex(function_address)) +
+                 ", \"variable\": " + quote_utf8(variable->text) +
+                 ", \"name\": " + quote_utf8(name->text) + "}");
 }
 
 // G11: applies a stored type to an address as a function prototype or as a data slot.
@@ -732,6 +1229,372 @@ Reply type_apply_method(const JsonValue& params, Session& session) {
                  quote(kind == TypeApplicationKind::DataSlot ? "data" : "prototype") + "}");
 }
 
+// G31-T1: the file bytes at an address (the read `patch.stage` checks its originals against).
+Reply bytes_method(const JsonValue& params, Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t count = 0;
+  if (auto error = bounded_param(params, "count", kDefaultBytesRead, kMaxBytesRead, count)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const std::optional<FileLocation> location = file_location_of(session.loaded.image, address);
+  if (!location) {
+    return failure(kNotFound, "rpc.not_found", "no file-backed byte at " + hex(address));
+  }
+  const std::span<const std::byte> file = session.loaded.data.span();
+  const std::uint64_t available =
+      std::min({count, location->remaining,
+                static_cast<std::uint64_t>(
+                    file.size() > location->offset ? file.size() - location->offset : 0)});
+  std::vector<std::uint8_t> bytes;
+  bytes.reserve(static_cast<std::size_t>(available));
+  for (std::uint64_t i = 0; i < available; ++i) {
+    bytes.push_back(std::to_integer<std::uint8_t>(file[location->offset + i]));
+  }
+  return success("{\"address\": " + quote(hex(address)) + ", \"file_offset\": " +
+                 std::to_string(location->offset) + ", \"count\": " + std::to_string(available) +
+                 ", \"hex\": " + quote(raw_bytes_hex(bytes)) + "}");
+}
+
+// G31-T1: stage one patch on the session's PatchManager and apply it to the session's copy of the
+// file, so the original bytes are checked here and only an applied patch reaches `patch.export`.
+// A wrong `original` refuses with `rpc.patch_failed` and stages nothing.
+Reply patch_stage_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("patch.stage", session);
+  }
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* replacement_member = params.find("replacement");
+  if (replacement_member == nullptr || !replacement_member->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "replacement must be a hex string");
+  }
+  std::vector<std::uint8_t> replacement;
+  if (!parse_hex_bytes(replacement_member->text, replacement)) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "replacement must be hex bytes (e.g. '90 90' or '9090')");
+  }
+  std::string comment;
+  if (const JsonValue* comment_member = params.find("comment")) {
+    if (!comment_member->is_string()) {
+      return failure(kInvalidParams, "rpc.invalid_params", "comment must be a string");
+    }
+    comment = comment_member->text;
+  }
+  const std::optional<FileLocation> location = file_location_of(session.loaded.image, address);
+  if (!location) {
+    return failure(kNotFound, "rpc.not_found", "no file-backed byte at " + hex(address));
+  }
+  if (replacement.size() > location->remaining) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "replacement extends past the mapped bytes at " + hex(address));
+  }
+  const std::span<const std::byte> file = session.loaded.data.span();
+  if (location->offset + replacement.size() > file.size()) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "replacement extends past the end of the file at " + hex(address));
+  }
+  std::vector<std::uint8_t> actual(replacement.size());
+  for (std::size_t i = 0; i < actual.size(); ++i) {
+    actual[i] = std::to_integer<std::uint8_t>(file[location->offset + i]);
+  }
+  if (const JsonValue* original_member = params.find("original")) {
+    if (!original_member->is_string()) {
+      return failure(kInvalidParams, "rpc.invalid_params", "original must be a hex string");
+    }
+    std::vector<std::uint8_t> original;
+    if (!parse_hex_bytes(original_member->text, original)) {
+      return failure(kInvalidParams, "rpc.invalid_params",
+                     "original must be hex bytes (e.g. '55' or '554889e5')");
+    }
+    if (original != actual) {
+      return failure(kPatchFailed, "rpc.patch_failed",
+                     "patch.original_bytes_mismatch: expected " + raw_bytes_hex(original) +
+                         ", the file has " + raw_bytes_hex(actual));
+    }
+  }
+  if (!session.patch_bytes.has_value()) {
+    std::vector<std::uint8_t> copy;
+    copy.reserve(file.size());
+    for (const std::byte byte : file) {
+      copy.push_back(std::to_integer<std::uint8_t>(byte));
+    }
+    session.patch_bytes = std::move(copy);
+  }
+  auto staged =
+      session.patches.stage_patch(location->offset, actual, replacement, comment, "", address);
+  if (!staged) {
+    return failure(kPatchFailed, "rpc.patch_failed",
+                   staged.diagnostic().code + ": " + staged.diagnostic().message);
+  }
+  auto applied = session.patches.apply_patch(staged.value(), *session.patch_bytes);
+  if (!applied) {
+    return failure(kPatchFailed, "rpc.patch_failed",
+                   applied.diagnostic().code + ": " + applied.diagnostic().message);
+  }
+  return success("{\"method\": \"patch.stage\", \"id\": " + std::to_string(staged.value()) +
+                 ", \"address\": " + quote(hex(address)) +
+                 ", \"file_offset\": " + std::to_string(location->offset) +
+                 ", \"original\": " + quote(raw_bytes_hex(actual)) + ", \"replacement\": " +
+                 quote(raw_bytes_hex(replacement)) + ", \"applied\": true}");
+}
+
+// G31-T1: every patch staged in this session, applied or not.
+Reply patch_list_method(const JsonValue&, Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::vector<std::string> items;
+  for (const PatchEntry& entry : session.patches.history()) {
+    items.push_back(
+        "{\"id\": " + std::to_string(entry.id) +
+        ", \"file_offset\": " + std::to_string(entry.file_offset) + ", \"virtual_address\": " +
+        (entry.virtual_address ? quote(hex(*entry.virtual_address)) : std::string("null")) +
+        ", \"original\": " + quote(raw_bytes_hex(entry.original_bytes)) +
+        ", \"replacement\": " + quote(raw_bytes_hex(entry.replacement_bytes)) + ", \"comment\": " +
+        quote_utf8(entry.comment) + ", \"applied\": " + (entry.applied ? "true" : "false") +
+        ", \"reverted\": " + (entry.reverted ? "true" : "false") + "}");
+  }
+  return success("{\"count\": " + std::to_string(items.size()) +
+                 ", \"patches\": " + join(items, "[", "]") + "}");
+}
+
+// G31-T1: write the patched binary to a new file. The PatchManager refuses to overwrite the open
+// binary unless `force` is true, and checks each applied patch's original bytes against the
+// source it reads; only the new file is written.
+Reply patch_export_method(const JsonValue& params, Session& session) {
+  if (!writes_enabled(session)) {
+    return write_refused("patch.export", session);
+  }
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* path = params.find("path");
+  if (path == nullptr || !path->is_string() || path->text.empty()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "path must be a non-empty string");
+  }
+  bool force = false;
+  if (const JsonValue* force_member = params.find("force")) {
+    if (!force_member->is_bool()) {
+      return failure(kInvalidParams, "rpc.invalid_params", "force must be a boolean");
+    }
+    force = force_member->boolean;
+  }
+  auto exported =
+      session.patches.export_patched_binary(session.loaded.image.path, path->text, force);
+  if (!exported) {
+    return failure(kPatchFailed, "rpc.patch_failed",
+                   exported.diagnostic().code + ": " + exported.diagnostic().message);
+  }
+  std::vector<std::string> warnings;
+  for (const std::string& warning : exported.value().warnings) {
+    warnings.push_back(quote_utf8(warning));
+  }
+  return success("{\"method\": \"patch.export\", \"path\": " + quote_utf8(exported.value().path) +
+                 ", \"sha256\": " + quote(exported.value().sha256) + ", \"bytes_written\": " +
+                 std::to_string(exported.value().bytes_written) + ", \"signature_invalidated\": " +
+                 (exported.value().signature_invalidated ? "true" : "false") +
+                 ", \"warnings\": " + join(warnings, "[", "]") + "}");
+}
+
+std::string addresses_json(const SearchHits& hits) {
+  std::vector<std::string> items;
+  items.reserve(hits.addresses.size());
+  for (const std::uint64_t address : hits.addresses) {
+    items.push_back(quote(hex(address)));
+  }
+  return join(items, "[", "]");
+}
+
+Reply search_reply(const SearchHits& hits) {
+  return success("{\"count\": " + std::to_string(hits.addresses.size()) +
+                 ", \"truncated\": " + (hits.truncated ? "true" : "false") +
+                 ", \"addresses\": " + addresses_json(hits) + "}");
+}
+
+// G31-T1: the core searches, bounded by `limit` (at most 10000 hits, as in the desktop).
+Reply search_bytes_method(const JsonValue& params, Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* pattern = params.find("pattern");
+  if (pattern == nullptr || !pattern->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "pattern must be a string");
+  }
+  std::uint64_t limit = 0;
+  if (auto error = bounded_param(params, "limit", kDefaultSearchLimit, kMaxSearchLimit, limit)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  SearchOptions options;
+  options.max_hits = static_cast<std::size_t>(limit);
+  auto hits =
+      search_bytes(session.loaded.image, session.loaded.data.span(), pattern->text, options);
+  if (!hits) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   hits.diagnostic().code + ": " + hits.diagnostic().message);
+  }
+  return search_reply(hits.value());
+}
+
+Reply search_immediate_method(const JsonValue& params, Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t value = 0;
+  if (auto error = address_param(params, "value", value)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t limit = 0;
+  if (auto error = bounded_param(params, "limit", kDefaultSearchLimit, kMaxSearchLimit, limit)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  if (auto error = ensure_analysis(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  SearchOptions options;
+  options.max_hits = static_cast<std::size_t>(limit);
+  auto hits = search_immediate(session.analysis->instructions, value, options);
+  if (!hits) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   hits.diagnostic().code + ": " + hits.diagnostic().message);
+  }
+  return search_reply(hits.value());
+}
+
+Reply search_text_method(const JsonValue& params, Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const JsonValue* pattern = params.find("pattern");
+  if (pattern == nullptr || !pattern->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "pattern must be a string");
+  }
+  std::uint64_t limit = 0;
+  if (auto error = bounded_param(params, "limit", kDefaultSearchLimit, kMaxSearchLimit, limit)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  if (auto error = ensure_analysis(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  SearchOptions options;
+  options.max_hits = static_cast<std::size_t>(limit);
+  auto hits = search_text(session.analysis->instructions, pattern->text, options);
+  if (!hits) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   hits.diagnostic().code + ": " + hits.diagnostic().message);
+  }
+  return search_reply(hits.value());
+}
+
+// G31-T1: every type in the project's store. Types belong to the project, not to one image, so
+// no binary need be open; a project is still required.
+Reply types_list_method(const JsonValue& params, Session& session) {
+  if (!session.project.has_value()) {
+    return failure(kNoProject, "rpc.no_project",
+                   "types.list needs a project: start serve with --project <database>");
+  }
+  std::uint64_t limit = 0;
+  if (auto error = bounded_param(params, "limit", kDefaultListLimit, kMaxListLimit, limit)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  auto table = session.project->types();
+  if (!table) {
+    return failure(kProjectFailed, "rpc.project_failed",
+                   table.diagnostic().code + ": " + table.diagnostic().message);
+  }
+  const std::vector<TypeDefinition> types = table.value().list();
+  std::vector<std::string> items;
+  for (const TypeDefinition& type : types) {
+    if (items.size() >= limit) {
+      break;
+    }
+    items.push_back(
+        "{\"id\": " + std::to_string(type.id.value()) + ", \"name\": " + quote_utf8(type.name) +
+        ", \"kind\": " + quote(type_kind_name(type.kind)) + ", \"provenance\": " +
+        quote(type_provenance_name(type.provenance)) + ", \"size\": " + std::to_string(type.size) +
+        ", \"signed\": " + (type.is_signed ? "true" : "false") + ", \"count\": " +
+        std::to_string(type.count) + ", \"target\": " + std::to_string(type.target.value()) +
+        ", \"variadic\": " + (type.variadic ? "true" : "false") +
+        ", \"library\": " + std::to_string(type.library) +
+        ", \"declaration\": " + quote_utf8(c_declaration(table.value(), type.id, "")) + "}");
+  }
+  return success("{\"count\": " + std::to_string(types.size()) +
+                 ", \"types\": " + join(items, "[", "]") + "}");
+}
+
+// G31-T1: the type applications the project holds for the open binary, optionally filtered to one
+// address. This is the read-back of `type.apply`; applying `type_id` 0 clears an application.
+Reply type_applications_method(const JsonValue& params, Session& session) {
+  std::int64_t image_id = 0;
+  if (auto error = project_image(session, image_id)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::uint64_t limit = 0;
+  if (auto error = bounded_param(params, "limit", kDefaultListLimit, kMaxListLimit, limit)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  std::optional<std::uint64_t> target;
+  if (const JsonValue* address = params.find("address")) {
+    std::uint64_t parsed = 0;
+    if (!read_address(*address, parsed)) {
+      return failure(kInvalidParams, "rpc.invalid_params", "address must be a number or a string");
+    }
+    target = parsed;
+  }
+  auto applications = session.project->type_applications(image_id);
+  if (!applications) {
+    return failure(kProjectFailed, "rpc.project_failed",
+                   applications.diagnostic().code + ": " + applications.diagnostic().message);
+  }
+  std::vector<std::string> items;
+  std::size_t matching = 0;
+  for (const TypeApplication& application : applications.value()) {
+    if (target.has_value() && application.address != *target) {
+      continue;
+    }
+    ++matching;
+    if (items.size() >= limit) {
+      continue;
+    }
+    items.push_back(
+        "{\"address\": " + quote(hex(application.address)) + ", \"kind\": " +
+        quote(application.kind == TypeApplicationKind::DataSlot ? "data" : "prototype") +
+        ", \"type_id\": " + std::to_string(application.type_id.value()) +
+        ", \"source\": " + quote(type_provenance_name(application.source)) + "}");
+  }
+  return success("{\"count\": " + std::to_string(matching) +
+                 ", \"applications\": " + join(items, "[", "]") + "}");
+}
+
+// G31-T1: drop the cached analysis and rebuild it from the project's annotations, reporting the
+// outcome. Boundary writes already invalidate on their own; this forces the same rebuild on
+// demand (for example after the project was edited by another process).
+Reply analyze_method(Session& session) {
+  if (auto error = require_image(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  session.analysis.reset();
+  if (auto error = ensure_analysis(session)) {
+    return failure(error->code, error->donkey_code, error->message);
+  }
+  const AnalysisResult& analysis = *session.analysis;
+  return success("{\"status\": " + quote(analysis.partial ? "Partial" : "Complete") +
+                 ", \"partial\": " + (analysis.partial ? "true" : "false") +
+                 ", \"functions\": " + std::to_string(analysis.functions.size()) +
+                 ", \"instructions\": " + std::to_string(analysis.instructions.size()) +
+                 ", \"diagnostics\": " + diagnostics_json(analysis.diagnostics) + "}");
+}
+
 Reply dispatch(std::string_view method, const JsonValue& params, Session& session) {
   if (method == "hello") {
     return hello_method(session);
@@ -771,6 +1634,60 @@ Reply dispatch(std::string_view method, const JsonValue& params, Session& sessio
   }
   if (method == "type.apply") {
     return type_apply_method(params, session);
+  }
+  if (method == "make_code") {
+    return make_code_method(params, session);
+  }
+  if (method == "make_data") {
+    return make_data_method(params, session);
+  }
+  if (method == "define_string") {
+    return define_string_method(params, session, false);
+  }
+  if (method == "define_string16") {
+    return define_string_method(params, session, true);
+  }
+  if (method == "undefine") {
+    return undefine_method(params, session);
+  }
+  if (method == "function_edit") {
+    return function_edit_method(params, session);
+  }
+  if (method == "local_rename") {
+    return local_rename_method(params, session);
+  }
+  if (method == "bookmark") {
+    return annotation_write_method(params, session, AnnotationKind::Bookmark, method);
+  }
+  if (method == "bytes") {
+    return bytes_method(params, session);
+  }
+  if (method == "patch.stage") {
+    return patch_stage_method(params, session);
+  }
+  if (method == "patch.list") {
+    return patch_list_method(params, session);
+  }
+  if (method == "patch.export") {
+    return patch_export_method(params, session);
+  }
+  if (method == "search.bytes") {
+    return search_bytes_method(params, session);
+  }
+  if (method == "search.immediate") {
+    return search_immediate_method(params, session);
+  }
+  if (method == "search.text") {
+    return search_text_method(params, session);
+  }
+  if (method == "types.list") {
+    return types_list_method(params, session);
+  }
+  if (method == "type.applications") {
+    return type_applications_method(params, session);
+  }
+  if (method == "analyze") {
+    return analyze_method(session);
   }
   return failure(kMethodNotFound, "rpc.method_not_found", "unknown method " + quote_utf8(method));
 }
