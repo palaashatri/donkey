@@ -201,6 +201,7 @@ add_executable(donkey_unit_tests
   unit/eh_frame_test.cpp
   unit/lsda_test.cpp
   unit/gopclntab_test.cpp
+  unit/gobuildinfo_test.cpp
   unit/pdata_test.cpp
   unit/xdata_test.cpp
   unit/function_starts_test.cpp
@@ -1629,6 +1630,16 @@ add_test(NAME cli.functions_go_json
          COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-linux-amd64-stripped --json)
 set_tests_properties(cli.functions_go_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"main\\.helper\"[^}]*\"from_gopclntab\": true")
+# G25-T1 step 5: `donkey-cli info` reports the Go build information of the stripped Go fixtures
+# (Go version, module path/version and build settings; tests/fixtures/go, PROVENANCE.md there).
+add_test(NAME cli.info_go_buildinfo
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-linux-amd64-stripped --json)
+set_tests_properties(cli.info_go_buildinfo PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"go_buildinfo\": \\{\"go_version\": \"go1\\.23\\.0\"[^}]*\"main_module_version\": \"\\(devel\\)\"")
+add_test(NAME cli.info_go_buildinfo_darwin
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-darwin-arm64-stripped --json)
+set_tests_properties(cli.info_go_buildinfo_darwin PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"key\": \"GOOS\", \"value\": \"darwin\"")
 
 # A floor under every test's timeout (DONKEY_TEST_TIMEOUT_FLOOR, 0 by default). It raises a limit,
 # never lowers one, and leaves every test and assertion in place. The tests gtest discovers at test
