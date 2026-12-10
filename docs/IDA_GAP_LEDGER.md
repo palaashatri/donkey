@@ -172,7 +172,7 @@ P0 is the most important, P3 the least.
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
 | G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler, and renamed there by F2 with a scripted test; no local types) |
 | G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian), RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. Thumb is not decoded or detected; no ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; Thumb, lifting, CFG checks and branch-likely forms TODO) |
-| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
+| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise, plus a partial macOS backend (T3, partial: Mach task ports plus BSD ptrace, macos-15 CI evidence pending) | P2 | IN PROGRESS (T1 PARTIAL; T3 PARTIAL; T5 PARTIAL; T2 and T4 TODO) |
 | G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
 | G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). Incremental re-analysis not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 TODO. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
 | G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`); synchronised disassembly, hex, decompiler and graph views on one shared selection, with Follow Selection (G17-T5, `ui.script_sync`) | P3 | IN PROGRESS (T1 to T5 DONE; the theme editor is TODO) |
@@ -1634,6 +1634,44 @@ platform; do not write new, weaker ones.
     `com.apple.security.cs.debugger` entitlement or root; on CI, run the tests
     with `sudo`.
   - Document the entitlement in `docs/USER_GUIDE.md`.
+  - **Status:** PARTIAL. Done: `native_macos` (`src/debug/native_macos.cpp`, built
+    only under `APPLE`) implements `DebugAdapter` for x86-64 and AArch64: launch
+    to the real Mach-O entry point and attach, software breakpoints
+    (int3/BRK #0) inserted and removed, continue/step-into/step-over/step-out,
+    pause and terminate, registers get/set (`x86_THREAD_STATE64` /
+    `ARM_THREAD_STATE64`), memory read/write (`mach_vm_read_overwrite` /
+    `mach_vm_write`, with the covering pages made writable and their protection
+    restored for breakpoints in text), thread list (`task_threads`; the main
+    thread is reported with the pid, a trap in a created thread is reported on
+    that thread by scanning thread PCs, because waitpid reports the process),
+    and modules (VM regions with `proc_regionfilename`, so ASLR translation and
+    libraries loaded with `dlopen` after launch resolve through the shared
+    `resolve_address`). A refused `task_for_pid` is `debug.permission_denied`
+    naming the `com.apple.security.cs.debugger` entitlement or root/sudo, and
+    `docs/USER_GUIDE.md` documents that requirement. The entitlement is
+    documented there; CI (`.github/workflows/ci.yml`, macos-15) runs the
+    non-privileged tests unprivileged and `NativeDebug.*`, `DebugController.*`
+    and `cli.debug_native*` under `sudo`. The same `NativeDebug` suite runs on
+    macOS with no platform-weaker copy (the refused-attach remedy text is
+    platform-specific, as it already was for Windows).
+  - Deviation from the sketch, deliberate: execution control and stop
+    notification use BSD ptrace (`PT_TRACE_ME`/`PT_CONTINUE`/`PT_STEP`, stops
+    through waitpid, as documented in ptrace(2) for a traced child) instead of
+    a Mach exception server, and attach uses the deprecated `PT_ATTACH` for
+    the same reason. Mach supplies the task port, memory, threads, registers
+    and regions; a Mach exception server would also need MIG-generated stubs
+    (not shipped in the SDK headers) and `PT_THUPDATE` forwarding for every
+    signal, behind the identical `DebugAdapter` interface. The ledger's
+    prescribed task-port/entitlement half is kept whole.
+  - Not done: any local macOS verification (this change was authored on a
+    Windows host, where the file is excluded by the `APPLE` CMake guard; the
+    macos-15 CI job is the compile-and-test proof and its evidence is pending
+    this PR's run); conditional breakpoints and hardware watchpoints on macOS
+    (the base adapter refuses them, as on Windows); the main thread after
+    attach is the first port `task_threads` returns (exact after launch by
+    exec, where only the main thread exists); dyld-shared-cache libraries are
+    not reported as modules (they have no standalone file image to resolve
+    against).
 - **G14-T4 Windows on Arm.** ARM64 `CONTEXT` in `native_windows.cpp`.
 - **G14-T5 Hardware watchpoints and conditional breakpoints.** Use the debug
   registers (x86 DR0-DR7, AArch64 DBGWVR through ptrace) where the OS allows.

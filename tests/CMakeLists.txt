@@ -1081,7 +1081,8 @@ set_tests_properties(cli.debug_launch_human PROPERTIES
 
 # Real native debugging through the CLI where the host has a backend.
 if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
-   OR (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64"))
+   OR (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")
+   OR (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64"))
   add_test(NAME cli.debug_native_run_json
            COMMAND donkey-cli debug launch $<TARGET_FILE:donkey_test_debuggee>
                    --break donkey_debuggee_tick --run --json)

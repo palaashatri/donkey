@@ -214,6 +214,11 @@ add_library(donkey_debug STATIC
   src/debug/native_windows.cpp
 )
 add_library(donkey::debug ALIAS donkey_debug)
+if(APPLE)
+  # Mach task ports and BSD ptrace; the source also self-guards on the host
+  # architecture, as the Linux and Windows backends do.
+  target_sources(donkey_debug PRIVATE src/debug/native_macos.cpp)
+endif()
 target_include_directories(donkey_debug
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
