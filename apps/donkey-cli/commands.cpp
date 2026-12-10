@@ -30,6 +30,7 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
@@ -897,6 +898,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli typelib show <library.dtl>\n"
       "  donkey-cli link <executable> <library>... [--sysroot <dir>] [--library-path <dir>]... "
       "[--program <path>] [--json]\n"
+      "  donkey-cli diff <old> <new> [--json]\n"
       "  donkey-cli project link <database> [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
@@ -3226,6 +3228,170 @@ int command_link(const std::vector<std::string_view>& arguments) {
     loaded.push_back(std::move(result.value()));
   }
   return report_link(labels, loaded, json);
+}
+
+int command_diff(const std::vector<std::string_view>& arguments) {
+  bool json = false;
+  LoadOptions load_options;
+  std::vector<std::string_view> positional;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      json = true;
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return usage_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for diff");
+    } else {
+      positional.push_back(argument);
+    }
+  }
+  if (positional.size() != 2) {
+    return usage_error("diff needs an old and a new binary");
+  }
+  std::vector<donkey::LoadedBinary> loaded;
+  loaded.reserve(2);
+  for (const std::string_view path : positional) {
+    auto result = donkey::load_binary(std::string(path), load_options);
+    if (!result) {
+      return fail(result.diagnostic());
+    }
+    loaded.push_back(std::move(result.value()));
+  }
+  std::vector<donkey::AnalysisResult> analyses;
+  analyses.reserve(2);
+  for (const donkey::LoadedBinary& item : loaded) {
+    auto analysis = donkey::analyze(item.image, item.data, analysis_options());
+    if (!analysis) {
+      return fail(analysis.diagnostic());
+    }
+    analyses.push_back(std::move(analysis.value()));
+  }
+  auto diff = donkey::diff_images(loaded[0].image, loaded[0].data, analyses[0], loaded[1].image,
+                                  loaded[1].data, analyses[1]);
+  if (!diff) {
+    return fail(diff.diagnostic());
+  }
+  const donkey::DiffResult& outcome = diff.value();
+  const auto image_object = [&analyses](const std::string_view path, std::size_t index,
+                                        const donkey::LoadedBinary& item) {
+    const donkey::BinaryImage& image = item.image;
+    const bool partial = image.partial || analyses[index].partial;
+    std::string out =
+        "{\"path\": " + quote(std::string(path)) + ", \"sha256\": " + quote(image.sha256) +
+        ", \"format\": " + quote(donkey::format_name(image.format)) +
+        ", \"architecture\": " + quote(donkey::architecture_name(image.architecture)) +
+        ", \"bits\": " + std::to_string(image.bits) + ", \"entry_point\": " +
+        (image.has_entry_point() ? quote(hex(image.entry_point)) : std::string("null")) +
+        ", \"functions\": " + std::to_string(analyses[index].functions.size()) +
+        ", \"partial\": " + (partial ? "true" : "false") + "}";
+    return out;
+  };
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += "  \"old\": " + image_object(positional[0], 0, loaded[0]) + ",\n";
+    out += "  \"new\": " + image_object(positional[1], 1, loaded[1]) + ",\n";
+    out += "  \"partial\": " + std::string(outcome.partial ? "true" : "false") + ",\n";
+    out += "  \"summary\": {\"old_functions\": " + std::to_string(outcome.old_functions) +
+           ", \"new_functions\": " + std::to_string(outcome.new_functions) +
+           ", \"identical\": " + std::to_string(outcome.count(donkey::DiffStatus::Identical)) +
+           ", \"matched\": " + std::to_string(outcome.count(donkey::DiffStatus::Matched)) +
+           ", \"changed\": " + std::to_string(outcome.count(donkey::DiffStatus::Changed)) +
+           ", \"ambiguous\": " + std::to_string(outcome.ambiguous_count()) +
+           ", \"added\": " + std::to_string(outcome.added.size()) +
+           ", \"removed\": " + std::to_string(outcome.removed.size()) +
+           ", \"excluded_stubs\": " + std::to_string(outcome.excluded_stubs) +
+           ", \"excluded_no_extent\": " + std::to_string(outcome.excluded_no_extent) + "},\n";
+    out += "  \"matches\": [";
+    for (std::size_t i = 0; i < outcome.matches.size(); ++i) {
+      const donkey::DiffPair& pair = outcome.matches[i];
+      out += i == 0 ? "\n" : ",\n";
+      out += "    {\"old_address\": " + quote(hex(pair.old_address)) +
+             ", \"new_address\": " + quote(hex(pair.new_address)) +
+             ", \"status\": " + quote(donkey::diff_status_name(pair.status)) +
+             ", \"evidence\": " + quote(pair.evidence) + ", \"old_name\": " + quote(pair.old_name) +
+             ", \"new_name\": " + quote(pair.new_name) +
+             ", \"old_size\": " + std::to_string(pair.old_size) +
+             ", \"new_size\": " + std::to_string(pair.new_size) +
+             ", \"masked_equal\": " + (pair.masked_equal ? "true" : "false") +
+             ", \"extent_estimated\": " + (pair.extent_estimated ? "true" : "false") + "}";
+    }
+    out += outcome.matches.empty() ? "],\n" : "\n  ],\n";
+    out += "  \"ambiguous\": [";
+    for (std::size_t i = 0; i < outcome.ambiguous.size(); ++i) {
+      const donkey::DiffAmbiguous& group = outcome.ambiguous[i];
+      out += i == 0 ? "\n" : ",\n";
+      const auto addresses = [](const std::vector<std::uint64_t>& values) {
+        std::string list = "[";
+        for (std::size_t j = 0; j < values.size(); ++j) {
+          list += (j == 0 ? "" : ", ") + quote(hex(values[j]));
+        }
+        list += "]";
+        return list;
+      };
+      out += "    {\"stage\": " + quote(group.stage) +
+             ", \"old_candidates\": " + addresses(group.old_candidates) +
+             ", \"new_candidates\": " + addresses(group.new_candidates) + "}";
+    }
+    out += outcome.ambiguous.empty() ? "],\n" : "\n  ],\n";
+    const auto append_refs = [&out](const char* field,
+                                    const std::vector<donkey::DiffFunctionRef>& refs, bool last) {
+      out += "  \"";
+      out += field;
+      out += "\": [";
+      for (std::size_t i = 0; i < refs.size(); ++i) {
+        out += i == 0 ? "\n" : ",\n";
+        out += "    {\"address\": " + quote(hex(refs[i].address)) +
+               ", \"name\": " + quote(refs[i].name) +
+               ", \"size\": " + std::to_string(refs[i].size) + "}";
+      }
+      out += refs.empty() ? (last ? "]\n" : "],\n") : (last ? "\n  ]\n" : "\n  ],\n");
+    };
+    append_refs("added", outcome.added, false);
+    append_refs("removed", outcome.removed, true);
+    out += "}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  } else {
+    std::printf(
+        "%zu old functions, %zu new functions: %zu identical, %zu matched, %zu changed, "
+        "%zu ambiguous, %zu added, %zu removed\n",
+        outcome.old_functions, outcome.new_functions, outcome.count(donkey::DiffStatus::Identical),
+        outcome.count(donkey::DiffStatus::Matched), outcome.count(donkey::DiffStatus::Changed),
+        outcome.ambiguous_count(), outcome.added.size(), outcome.removed.size());
+    for (const donkey::DiffPair& pair : outcome.matches) {
+      std::printf("  %s %s -> %s %s %s (%s)\n", hex(pair.old_address).c_str(),
+                  display_name(pair.old_name).c_str(), hex(pair.new_address).c_str(),
+                  display_name(pair.new_name).c_str(), donkey::diff_status_name(pair.status),
+                  pair.evidence.c_str());
+    }
+    for (const donkey::DiffAmbiguous& group : outcome.ambiguous) {
+      std::printf("  ambiguous at %s:", group.stage.c_str());
+      for (const std::uint64_t address : group.old_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf(" ->");
+      for (const std::uint64_t address : group.new_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf("\n");
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.added) {
+      std::printf("  added %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.removed) {
+      std::printf("  removed %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    if (outcome.partial) {
+      std::printf("note: an image was only partly analysed, so extents are lower bounds\n");
+    }
+  }
+  return kExitOk;
 }
 
 int command_project(const std::vector<std::string_view>& arguments) {

@@ -186,7 +186,7 @@ P0 is the most important, P3 the least.
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | TODO |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | TODO |
-| G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T3 TODO) |
+| G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | `donkey-cli diff <old> <new> [--json]` matches two images' functions (masked byte hash, then instruction fingerprint, then call-graph/CFG structure; thunks follow paired targets), reporting identical/matched/changed/ambiguous/added/removed; import stubs are excluded and ambiguity is terminal at every stage. No project carry or desktop view yet | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: measured on Windows x86-64 (MinGW GCC 16.2) over the designed corpus pair (`tests/corpus/diff_v1.c`/`diff_v2.c`, -O0): 62/62 functions in each image, 40 identical, 4 matched (thunks by target), 1 changed (the designed change, `call_graph_cfg`), 1 ambiguous group (the identical twins, never paired), 1 added, 1 removed, 28 excluded stubs counted across both images, and no pairing contradicting a symbol name (`Diff.CorpusPairMatchesTheKnownChanges`, `cli.diff_*`); Linux/macOS/AArch64 corpus runs are CI's and not measured here. T2, T3 TODO) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | TODO (T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
@@ -4358,10 +4358,18 @@ of a program to the next.
 **Tasks.**
 
 - **T0.** Task-level plan.
-- **T1 [ground truth].** Match the functions of two images: masked byte
+- **T1 [ground truth]. PARTIAL (2026-12-10).** Match the functions of two images: masked byte
   hashes first (the masking G09 defines), then call-graph and CFG structure.
   Report matched, changed, added and removed, as JSON from the CLI. The
-  oracle is two builds of one source with known changes.
+  oracle is two builds of one source with known changes. Implemented as
+  `diff_images` (`src/analysis/diff.cpp`) behind `donkey-cli diff <old> <new> [--json]`;
+  on the Windows/MinGW corpus pair every designed outcome is found (40 identical,
+  4 matched, 1 changed, twins ambiguous, 1 added, 1 removed; see the G28 row). Two
+  plan readings were resolved toward never guessing: a trailing `mov` immediate is masked
+  (a `push` of a mapped-range constant is not, and differing constants do not pair), and a
+  zero-operand instruction (`ret`) counts as having structured detail (its operand list is
+  genuinely empty). Branch immediate widths are proven from the encoded bytes, since
+  Capstone reports a branch operand's size as 8 on x86-64.
 - **T2.** Carry names, comments and types from a project to a new build, with
   provenance and a list for review.
 - **T3.** A side-by-side view in the desktop app.

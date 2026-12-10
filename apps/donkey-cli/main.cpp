@@ -84,6 +84,9 @@ int main(int argc, char** argv) {
   if (command == "link") {
     return donkey::cli::command_link(rest);
   }
+  if (command == "diff") {
+    return donkey::cli::command_diff(rest);
+  }
   if (command == "debug") {
     return donkey::cli::command_debug(rest);
   }
