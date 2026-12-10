@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
@@ -4366,6 +4367,530 @@ TEST(Ir, FloatingPointEvaluationRoundsToNearestWhateverTheCallerSet) {
   EXPECT_EQ(std::fegetround(), FE_UPWARD) << "the caller's rounding mode must be restored";
   std::fesetround(saved);
   EXPECT_EQ(result, 0x3ff0000000000000ULL);
+}
+
+/// The little-endian bytes of four 32-bit lanes, and of two 64-bit lanes.
+std::vector<std::uint8_t> pack32_lanes(const std::array<std::uint32_t, 4>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint32_t lane : lanes) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::vector<std::uint8_t> pack64_lanes(const std::array<std::uint64_t, 2>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint64_t lane : lanes) {
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::array<std::uint32_t, 4> unpack32_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint32_t, 4> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 4; ++part) {
+      lanes[lane] |= static_cast<std::uint32_t>(bytes[lane * 4 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+std::array<std::uint64_t, 2> unpack64_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint64_t, 2> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 8; ++part) {
+      lanes[lane] |= static_cast<std::uint64_t>(bytes[lane * 8 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+/// Runs a packed SSE byte sequence on SysV pointer arguments (rdi, rsi, rdx):
+/// the 16 bytes at `a` and `b` and a 16-byte output buffer. Returns the output
+/// bytes. The expected lane bits in the tests below come from running the same
+/// operations natively (x86-64 SSE intrinsics), not from host arithmetic here.
+std::vector<std::uint8_t> run_packed(const std::vector<std::byte>& code,
+                                     const std::vector<std::uint8_t>& a,
+                                     const std::vector<std::uint8_t>& b) {
+  using donkey::IrCallingConvention;
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  const auto verified = donkey::verify_ir(function);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  donkey::IrEvalMemory memory;
+  EXPECT_TRUE(memory.add_region(0x10000, a));
+  EXPECT_TRUE(memory.add_region(0x20000, b));
+  EXPECT_TRUE(memory.add_region(0x30000, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x10000, 0x20000, 0x30000}, memory, options);
+  EXPECT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x30000);
+  if (out == nullptr) {
+    return {};
+  }
+  return *out;
+}
+
+bool has_unsupported_statement(const donkey::IrFunction& function) {
+  for (const auto& block : function.blocks) {
+    for (const auto& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Unsupported) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// G08-T1: packed single arithmetic on a memory source, lane by lane. The first
+// block of lanes is 1.5, a signalling NaN, +inf and the smallest denormal
+// against 2.25, 1.0, -inf and the smallest denormal; the second is 0, -1, a
+// quiet NaN with a payload and -0 against +inf, 2, 1 and +0. Every lane checks
+// one rule: rounding, NaN quieting with its payload kept, the default NaN of
+// an invalid operation, or the exact sign of a zero.
+TEST(Ir, PackedSingleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> a2{0x00000000U, 0xbf800000U, 0x7fc00002U, 0x80000000U};
+  const std::array<std::uint32_t, 4> b2{0x7f800000U, 0x40000000U, 0x3f800000U, 0x00000000U};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint32_t, 4> lhs;
+    std::array<std::uint32_t, 4> rhs;
+    std::array<std::uint32_t, 4> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}, "addps"},
+      {0x5c, a, b, {0xbf400000U, 0x7fc00001U, 0x7f800000U, 0x00000000U}, "subps"},
+      {0x59, a, b, {0x40580000U, 0x7fc00001U, 0xff800000U, 0x00000000U}, "mulps"},
+      {0x5e, a, b, {0x3f2aaaabU, 0x7fc00001U, 0xffc00000U, 0x3f800000U}, "divps"},
+      {0x58, a2, b2, {0x7f800000U, 0x3f800000U, 0x7fc00002U, 0x00000000U}, "addps (second)"},
+      {0x5c, a2, b2, {0xff800000U, 0xc0400000U, 0x7fc00002U, 0x80000000U}, "subps (second)"},
+      {0x59, a2, b2, {0xffc00000U, 0xc0000000U, 0x7fc00002U, 0x80000000U}, "mulps (second)"},
+      {0x5e, a2, b2, {0x00000000U, 0xbf000000U, 0x7fc00002U, 0xffc00000U}, "divps (second)"},
+  };
+  for (const Case& c : cases) {
+    // movups xmm0, [rdi]; <op>ps xmm0, [rsi]; movups [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{c.opcode},
+        std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+    const auto out = run_packed(code, pack32_lanes(c.lhs), pack32_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack32_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: packed double arithmetic on a memory source. Lane 0 of the first pair
+// is 1.5 against -2.5; lane 1 is a signalling NaN payload against 1.0. The
+// second pair is +inf against -inf and 0 against 0.
+TEST(Ir, PackedDoubleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint64_t, 2> a{0x3ff8000000000000ULL, 0x7ff0000000000001ULL};
+  const std::array<std::uint64_t, 2> b{0xc004000000000000ULL, 0x3ff0000000000000ULL};
+  const std::array<std::uint64_t, 2> a2{0x7ff0000000000000ULL, 0x0000000000000000ULL};
+  const std::array<std::uint64_t, 2> b2{0xfff0000000000000ULL, 0x0000000000000000ULL};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint64_t, 2> lhs;
+    std::array<std::uint64_t, 2> rhs;
+    std::array<std::uint64_t, 2> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0xbff0000000000000ULL, 0x7ff8000000000001ULL}, "addpd"},
+      {0x59, a, b, {0xc00e000000000000ULL, 0x7ff8000000000001ULL}, "mulpd"},
+      {0x5c, a2, b2, {0x7ff0000000000000ULL, 0x0000000000000000ULL}, "subpd"},
+      {0x5e, a2, b2, {0xfff8000000000000ULL, 0xfff8000000000000ULL}, "divpd"},
+  };
+  for (const Case& c : cases) {
+    // movupd xmm0, [rdi]; <op>pd xmm0, [rsi]; movupd [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x66}, std::byte{0x0f},     std::byte{0x10}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0x66}, std::byte{0x0f},
+        std::byte{0x11}, std::byte{0x02},     std::byte{0xc3}};
+    const auto out = run_packed(code, pack64_lanes(c.lhs), pack64_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack64_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: the register-register packed form, the packed moves through memory,
+// and the honesty boundary: a packed arithmetic function is Partial for the
+// MXCSR reason (as scalar FP is), prints its float lanes, and contains no
+// Unsupported statement; a packed form outside the modelled set (haddps)
+// stays Unsupported.
+TEST(Ir, PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; addps xmm0, xmm1; movups [rdx], xmm0; ret
+  const std::vector<std::byte> add_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x58}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction added = lift_x86_64_code(add_code);
+  EXPECT_TRUE(added.partial) << "packed arithmetic is MXCSR rounding-dependent";
+  bool saw_mxcsr_note = false;
+  for (const std::string& note : added.notes) {
+    saw_mxcsr_note = saw_mxcsr_note || note.find("MXCSR") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_mxcsr_note) << "the Partial reason must name the MXCSR assumption";
+  EXPECT_FALSE(has_unsupported_statement(added));
+  EXPECT_TRUE(donkey::verify_ir(added).has_value());
+  const auto added_text = donkey::format_pseudocode(added);
+  ASSERT_TRUE(added_text.has_value()) << added_text.diagnostic().message;
+  EXPECT_NE(added_text.value().find("/* float */"), std::string::npos) << added_text.value();
+  const auto added_out = run_packed(add_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(added_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(added_out),
+            (std::array<std::uint32_t, 4>{0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}));
+
+  // movups xmm0, [rdi]; movups [rdx], xmm0; ret: a packed copy through memory.
+  const std::vector<std::byte> copy_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x11}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  const donkey::IrFunction copied = lift_x86_64_code(copy_code);
+  EXPECT_FALSE(has_unsupported_statement(copied));
+  const auto copied_out = run_packed(copy_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(copied_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(copied_out), a);
+
+  // movups xmm0, [rdi]; addps xmm0, xmm0; movups [rdx], xmm0; ret: the source is
+  // the destination register, so each lane must be read before it is overwritten
+  // (a lane-ordering mistake doubles the wrong lane or re-reads a result).
+  const std::vector<std::byte> self_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x58},
+      std::byte{0xc0}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const auto self_out = run_packed(self_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(self_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(self_out),
+            (std::array<std::uint32_t, 4>{0x40400000U, 0x7fc00001U, 0x7f800000U, 0x00000002U}));
+
+  // haddps xmm0, xmm1; ret is not modelled: it stays Unsupported and Partial.
+  const donkey::IrFunction hadd = lift_x86_64_code(
+      {std::byte{0xf2}, std::byte{0x0f}, std::byte{0x7c}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(hadd.partial);
+  EXPECT_TRUE(has_unsupported_statement(hadd));
+
+  // movups [rdi], xmm0; ret stores the high lane of a register nothing wrote:
+  // a vector argument's high lane is not seeded by the evaluator (it seeds one
+  // 64-bit value per parameter), so storing it is Partial with that reason
+  // recorded, instead of claiming the stored bytes.
+  const donkey::IrFunction stored =
+      lift_x86_64_code({std::byte{0x0f}, std::byte{0x11}, std::byte{0x07}, std::byte{0xc3}});
+  EXPECT_TRUE(stored.partial);
+  bool saw_high_lane_note = false;
+  for (const std::string& note : stored.notes) {
+    saw_high_lane_note = saw_high_lane_note || note.find("high 64-bit lane") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_high_lane_note) << "the vector-argument limit must be recorded";
+}
+
+// G08-T2: packed integer wrap-around add/subtract at 8/16/32/64-bit lanes on a
+// memory source. The expected bytes come from running the same instructions
+// natively (SSE2 intrinsics): lane 0 of the inputs is 0x7f, 0xff, 0x80, 0x01
+// against 0x01, 0x01, 0x80, 0xff, so a byte add wraps 0xff + 0x01 to 0x00 in
+// its own lane and must not carry into the next lane, at every width.
+TEST(Ir, PackedIntegerArithmeticMatchesNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xfc,
+       {0x80, 0x00, 0x00, 0x00, 0x81, 0x81, 0x00, 0x03, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "paddb"},
+      {0xf8,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x54, 0x00,
+        0xfe},
+       "psubb"},
+      {0xfd,
+       {0x80, 0x00, 0x00, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x81, 0x00, 0x00, 0x01, 0x00,
+        0x00},
+       "paddw"},
+      {0xf9,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubw"},
+      {0xfe,
+       {0x80, 0x00, 0x01, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x00, 0x01, 0x01,
+        0x00},
+       "paddd"},
+      {0xfa,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubd"},
+      {0xd4,
+       {0x80, 0x00, 0x01, 0x01, 0x82, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x01, 0x01, 0x01,
+        0x00},
+       "paddq"},
+      {0xfb,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7e, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xa9, 0x53, 0x00,
+        0xfe},
+       "psubq"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    const auto out = run_packed(code, a, b);
+    EXPECT_EQ(out, c.expected) << c.name;
+  }
+
+  // movdqu xmm0, [rdi]; paddd xmm0, xmm0; movdqu [rdx], xmm0; ret: the source is
+  // the destination register, read lane by lane before each lane is overwritten.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xfe}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05,
+                                                0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01, 0xfe};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "paddd xmm0, xmm0";
+}
+
+// G08-T2: the integer packed moves copy all 16 bytes through memory, aligned
+// (movdqa) and unaligned (movdqu) forms alike.
+TEST(Ir, PackedIntegerMovesCopyAllBytes) {
+  const std::vector<std::uint8_t> a{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const std::vector<std::uint8_t> b(16, 0);
+  // movdqa xmm0, [rdi]; movdqa [rdx], xmm0; ret
+  const std::vector<std::byte> aligned{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6f},
+                                       std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                       std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(aligned)));
+  EXPECT_EQ(run_packed(aligned, a, b), a) << "movdqa";
+  // movdqu xmm0, [rdi]; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> unaligned{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                         std::byte{0x07}, std::byte{0xf3}, std::byte{0x0f},
+                                         std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(unaligned)));
+  EXPECT_EQ(run_packed(unaligned, a, b), a) << "movdqu";
+}
+
+// G08-T2 boundary: saturating and widening packed integer forms are not the
+// wrap-around lane operations, so they stay Unsupported (with the function
+// Partial) rather than being lowered by guesswork.
+TEST(Ir, PackedIntegerSaturatingAndWideningFormsStayUnsupported) {
+  // paddsb xmm0, xmm1; ret
+  const donkey::IrFunction saturated = lift_x86_64_code(
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xec}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(saturated.partial);
+  EXPECT_TRUE(has_unsupported_statement(saturated));
+  // pmuludq xmm0, xmm1; ret
+  const donkey::IrFunction widened = lift_x86_64_code(
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf4}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(widened.partial);
+  EXPECT_TRUE(has_unsupported_statement(widened));
+}
+
+// G08 follow-up (MSVC CI): MSVC splits a 128-bit intrinsics copy into 64-bit
+// movq loads and stores (`movq xmm0, qword ptr [rcx]`), unlike the movups
+// forms GCC/Clang emit. These hand-encoded sequences are the movq/movd (and
+// movlps/movhps) lane moves: a movq load zeroes the high lane, a movd load
+// zeroes everything above bit 31, and the stores write only their lane. The
+// MinGW host cannot reproduce MSVC codegen; these byte sequences are the
+// local proof, and the MSVC corpus run in CI is the other half.
+TEST(Ir, PackedMovqLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto first8 = [](const std::vector<std::uint8_t>& v) {
+    return std::vector<std::uint8_t>(v.begin(), v.begin() + 8);
+  };
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // The MSVC-shaped copy: movq xmm0, [rdi]; movq xmm1, [rdi+8];
+  // movq [rdx], xmm0; movq [rdx+8], xmm1; ret
+  const std::vector<std::byte> copy_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7e}, std::byte{0x4f}, std::byte{0x08}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xd6}, std::byte{0x02}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xd6}, std::byte{0x4a}, std::byte{0x08}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(copy_code)));
+  EXPECT_EQ(run_packed(copy_code, a, b), a) << "movq pair copy";
+
+  // movups xmm0, [rdi]; movq xmm0, [rsi]; movups [rdx], xmm0; ret: the movq
+  // load replaces the low lane and zeroes the high lane the movups set.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  EXPECT_EQ(run_packed(zeroing_code, a, b), joined(first8(b), zeros)) << "movq zeroes high lane";
+
+  // movups xmm0, [rdi]; movq [rdx], xmm0; ret: the store writes the low lane only.
+  const std::vector<std::byte> store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0xd6},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(store_code, a, b), joined(first8(a), zeros)) << "movq store low lane";
+
+  // movq xmm0, rdi; movups [rdx], xmm0; ret: rdi is run_packed's first buffer
+  // address, 0x10000, zero-extended into the low lane, high lane zeroed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                            std::byte{0x6e}, std::byte{0xc7}, std::byte{0x0f},
+                                            std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(
+      run_packed(gp_load_code, a, b),
+      joined(std::vector<std::uint8_t>{0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, zeros))
+      << "movq from GP register zeroes high lane";
+
+  // movups xmm0, [rdi]; movq rax, xmm0; mov [rdx], rax; ret
+  const std::vector<std::byte> gp_store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                             std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                             std::byte{0x7e}, std::byte{0xc0}, std::byte{0x48},
+                                             std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(gp_store_code, a, b), joined(first8(a), zeros)) << "movq to GP register";
+}
+
+TEST(Ir, PackedMovdLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const std::vector<std::uint8_t> zeros12(12, 0);
+
+  // movd xmm0, [rdi]; movd [rdx], xmm0; ret: the low 32 bits through memory.
+  const std::vector<std::byte> mem_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                        std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                        std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(mem_code)));
+  std::vector<std::uint8_t> want{a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(mem_code, a, b), want) << "movd memory load/store";
+
+  // movups xmm0, [rdi]; movd xmm0, [rsi]; movups [rdx], xmm0; ret: the movd
+  // load zeroes bits 127:32, the preset high bytes included.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  want = {b[0], b[1], b[2], b[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(zeroing_code, a, b), want) << "movd zeroes bits 127:32";
+
+  // movd xmm0, edi; movd [rdx], xmm0; ret: edi is 0x10000 in run_packed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0xc7}, std::byte{0x66}, std::byte{0x0f},
+                                            std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  want = {0x00, 0x00, 0x01, 0x00};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_load_code, a, b), want) << "movd from GP register";
+
+  // movups xmm0, [rdi]; movd eax, xmm0; mov [rdx], eax; ret
+  const std::vector<std::byte> gp_store_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x7e}, std::byte{0xc0}, std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  want = {a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_store_code, a, b), want) << "movd to GP register";
+}
+
+TEST(Ir, PackedMovlpsMovhpsKeepTheOtherLane) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> b_first8{b.begin(), b.begin() + 8};
+  const std::vector<std::uint8_t> a_first8{a.begin(), a.begin() + 8};
+  const std::vector<std::uint8_t> a_last8{a.begin() + 8, a.end()};
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // movups xmm0, [rdi]; movlps xmm0, [rsi]; movups [rdx], xmm0; ret: low lane
+  // from b, high lane kept from a.
+  const std::vector<std::byte> low_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x12},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(low_code)));
+  EXPECT_EQ(run_packed(low_code, a, b), joined(b_first8, a_last8)) << "movlps keeps high lane";
+
+  // movups xmm0, [rdi]; movhps xmm0, [rsi]; movups [rdx], xmm0; ret: high lane
+  // from b's first 8 bytes, low lane kept from a.
+  const std::vector<std::byte> high_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x16},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(high_code)));
+  EXPECT_EQ(run_packed(high_code, a, b), joined(a_first8, b_first8)) << "movhps keeps low lane";
+
+  // movups xmm0, [rdi]; movlps [rdx], xmm0; ret stores the low lane only;
+  // movhps [rdx], xmm0 stores the high lane only.
+  const std::vector<std::byte> low_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x13}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  EXPECT_EQ(run_packed(low_store, a, b), joined(a_first8, zeros)) << "movlps store";
+  const std::vector<std::byte> high_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x0f}, std::byte{0x17}, std::byte{0x02},
+                                          std::byte{0xc3}};
+  EXPECT_EQ(run_packed(high_store, a, b), joined(a_last8, zeros)) << "movhps store";
+
+  // movlpd/movhpd are the double forms of the same half moves.
+  const std::vector<std::byte> lowpd_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0x12},
+                                          std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lowpd_code)));
+  EXPECT_EQ(run_packed(lowpd_code, a, b), joined(b_first8, a_last8)) << "movlpd keeps high lane";
+  const std::vector<std::byte> highpd_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x17},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(highpd_store, a, b), joined(a_last8, zeros)) << "movhpd store";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movlhps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's high lane becomes xmm1's low lane.
+  const std::vector<std::uint8_t> b_last8{b.begin() + 8, b.end()};
+  const std::vector<std::byte> lh_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x16}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lh_code)));
+  EXPECT_EQ(run_packed(lh_code, a, b), joined(a_first8, b_first8)) << "movlhps";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movhlps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's low lane becomes xmm1's high lane.
+  const std::vector<std::byte> hl_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x12}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(hl_code)));
+  EXPECT_EQ(run_packed(hl_code, a, b), joined(b_last8, a_last8)) << "movhlps";
 }
 
 /// The lifted AArch64 function for the code (the first function found).

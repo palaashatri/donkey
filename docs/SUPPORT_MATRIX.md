@@ -606,14 +606,44 @@ compare, because GCC's table code overwrites `x0`.
 
 - Floating point and SIMD: scalar `ss`/`sd` arithmetic, moves, conversions and
   comparisons are lifted on x86-64 (G01-T2) and the scalar `s`/`d` forms on AArch64
-  (G01-T3), including the fused `fmadd`/`fmsub`. Anything else is Partial: packed
-  and vector forms, `movaps`/`movapd` and the packed logical operations (both lanes are modelled), other packed forms, x87,
+  (G01-T3), including the fused `fmadd`/`fmsub`. Packed single/double arithmetic
+  (`addps`/`addpd`/`subps`/`subpd`/`mulps`/`mulpd`/`divps`/`divpd`) and packed moves
+  (`movaps`/`movapd`/`movups`/`movupd`, register and memory forms) are lifted lane-wise
+  on x86-64 (G08-T1): each lane is the scalar operation of that lane, checked bit for
+  bit against the compiled code (`DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`;
+  `Ir.PackedSingleArithmeticMatchesNativeLanes`, `Ir.PackedDoubleArithmeticMatchesNativeLanes`),
+  NaN payloads included. Packed arithmetic functions are Partial for the MXCSR rounding
+  reason, as scalar FP is; the packed-IR moves alone can be Complete. Packed integer
+  moves (`movdqa`/`movdqu`) and wrap-around add/subtract at 8/16/32/64-bit lanes
+  (`paddb`/`paddw`/`paddd`/`paddq`, `psubb`/`psubw`/`psubd`/`psubq`) are also lifted
+  lane-wise on x86-64 (G08-T2) and are Complete: wrap-around is exact in the IR's
+  integer ops (`Ir.PackedIntegerArithmeticMatchesNativeLanes`,
+  `Ir.PackedIntegerMovesCopyAllBytes`). The `movq`/`movd` lane moves between an XMM
+  register and a 64/32-bit memory operand or GP register (a `movq` load zeroes the high
+  lane, a `movd` load zeroes bits 127:32), the `movlps`/`movhps`/`movlpd`/`movhpd` half
+  moves and `movlhps`/`movhlps` also lift lane-wise: MSVC emits the `movq` forms for the
+  packed corpus copies at /Od where GCC/Clang emit `movups`/`movdqu`, and they are
+  checked by hand-encoded unit tests (`Ir.PackedMovqLaneMovesMatchNativeBytes`,
+  `Ir.PackedMovdLaneMovesMatchNativeBytes`, `Ir.PackedMovlpsMovhpsKeepTheOtherLane`);
+  the MSVC corpus run in CI is the final proof for those functions (the MinGW host
+  cannot reproduce that codegen). Measured on the
+  Windows x86-64 GCC host, the -O3 integer corpus build contains no packed FP arithmetic,
+  42 packed moves (29 of them `movdqa`), 36 packed integer arithmetic instructions and
+  28 shuffle/unpack/compare instructions; G08-T2 lifts 35 of the moves and 32 of the
+  integer arithmetic instructions (`paddd`/`psubd`), so the vectorised loops there stay
+  Partial on `pmuludq`, shuffles, unpacks and horizontal operations
+  (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
+  Anything else is Partial: saturating and widening packed integer forms, packed logicals
+  with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
   `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
   fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
-  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`, the packed logical
-  operations, the zeroing idioms and the memory loads write both lanes. The scalar view of a
+  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
+  `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
+  operations, the zeroing idioms and the memory loads write both lanes. A vector argument
+  by value is not seeded above its low lane by the evaluator, so a packed store of an
+  unwritten high lane is Partial. The scalar view of a
   SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against
-  native execution (G01-T1).
+  native execution (G01-T1, and the packed lanes in G08-T1).
 - Calls: a function that calls is Partial. Its call is rendered, and the
   callee's effects on registers and memory are not modelled.
 - `bsf`/`bsr`: the result is undefined for a zero source, so they are

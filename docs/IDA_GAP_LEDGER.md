@@ -159,14 +159,14 @@ P0 is the most important, P3 the least.
 
 | ID | Gap | IDA Pro | Donkey today | P | Status |
 |---|---|---|---|---|---|
-| G01 | Floating point (x86 SSE scalar, AArch64 FP) | Decompiles float/double code | The IR has exact floating-point operations (G01-T1). x86-64 scalar SSE (G01-T2) and the AArch64 scalar `s`/`d` forms, including `fmadd`/`fmsub` (G01-T3), lift to them. Packed and vector forms stay Partial (G08) | P0 | IN PROGRESS (T1 and T2 DONE; T3 verified under qemu-aarch64 with GCC, and not yet verified with Apple Clang or on CI runners) |
+| G01 | Floating point (x86 SSE scalar, AArch64 FP) | Decompiles float/double code | The IR has exact floating-point operations (G01-T1). x86-64 scalar SSE (G01-T2) and the AArch64 scalar `s`/`d` forms, including `fmadd`/`fmsub` (G01-T3), lift to them. Packed FP arithmetic and moves lift lane-wise on x86-64 and are Partial for the MXCSR reason (G08-T1); other packed and vector forms stay Partial (G08) | P0 | IN PROGRESS (T1 and T2 DONE; T3 verified under qemu-aarch64 with GCC, and not yet verified with Apple Clang or on CI runners) |
 | G02 | x86 integer gaps | Full integer semantics | Complete for the x86 integer gaps: adc/sbb, double-width mul/div, bit operations, bsf/bsr, flags across blocks (G02-T1 to T4) | P0 | DONE (G02-T1 to T4) |
 | G03 | AArch64 integer gaps | Full | Complete for the AArch64 integer gaps (G03-T1 to T4). The Partial corpus functions left are FP and SIMD, owned by G01 and G08 | P0 | DONE (G03-T1 to T4) |
 | G04 | Decompiler readability | Clean C with merged variables, `for` loops, simplified conditions | Register aliases merged (T1); copy propagation and dead-register removal (T2); one-block loops as do-while, break, continue and integer negation (T3, partial); a while loop whose counter is set just before it and stepped by a constant at the end of its latch prints as `for` (T3, unit-tested; O0 counted loops with counters in memory print as `for` (`c_sum_array`); O2 and O3 rotate loops into guarded do-while forms, which do not); parameters and frame slots take their DWARF names at -O0 (T4) | P0 | IN PROGRESS (T0, T1, T2, T4 DONE; T3 PARTIAL; T5 DONE (goto reduction W1b decided 2026-11-17 and done: small-block copies and compound conditions): no function of the 1,986 list is printed as labelled blocks, 913 are printed with gotos (13,758 gotos since the library scope of G24-T3 (#76); 13,713 at `e49d58f`, CI run 44264049339, and 15,712 on `main` before W1b), see G04-T5. Structuring (goal 8, merged): loops are natural loops, a reverse-postorder copy is structured when the layout fails, and `if (c) break;` prints. Dominator-tree fallback structurer, bounded copies of return blocks, and node splitting of irreducible functions are in. Measured labelled share on the fixed 1,986-function sample before T5: 49.6% (985; bar 52%, met); with T5, 0. 106 irreducible functions remain (measured before the loop copies of the split fallback); a split function is now structured when a loop it leaves with two entries is small: the fallback on a split prints a second entry to a loop as a copy of it (at most 16 statements per loop, 64 per function, follow a return block), unit-tested (`Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`, `Ir.SplitsAnIrreducibleFunctionIntoAReducibleOne`, `Ir.ASecondEntryLoopCopiesUpToTheCopyBound`), and the fixed 1,986 list was not re-measured for it on a Windows host. Not done: switch terminators in the splitter, and the remaining region shapes; see docs/AUDIT.md) |
 | G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). Not read: C++ class layouts; structs with base classes, virtual tables or methods are reported and left out | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and the fixtures; C++ class layouts TODO) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
-| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Unsupported: vectorised loops are Partial | P1 | TODO |
+| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating/widening/shuffle forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves and wrap add/sub done, rest open; T3 to T5 TODO) |
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
@@ -217,7 +217,7 @@ Still open, in ledger order:
 - G06: C++ class layouts (base classes, virtual tables, methods). Enumerators are done.
 - G10-T1 to T4: MSVC RTTI and call-site resolution, and the GUI
   demangled-name and class-hierarchy panel.
-- G08 SIMD lifting and G09 library identification: not started.
+- G08 SIMD lifting: G08-T1 (packed FP lane-wise on x86-64) done; the rest of G08 open. G09 library identification: not started.
 - G12-T2 inline listing rows; G12-T3 local types: not done. G12-T3 local names exist headless,
   in the CLI and through the session API (with undo), and the Decompiler renames them with F2
   (scripted test `rename.donkeyui`).
@@ -1212,18 +1212,227 @@ own code.
 
 ### G08 SIMD (after G01)
 
-- **G08-T1:** IR vector values of 16 bytes with lane operations: integer
-  add/sub/mul/and/or/xor/shift per lane, compare-to-mask, horizontal add
-  (`addv`, `phaddd`, `psadbw`-free subset), load/store, broadcast
-  (`dup`/`pshufd` broadcast forms), zero. The interpreter executes them
-  exactly.
-- **G08-T2:** x86 SSE2 integer subset, `movdqa`/`movdqu`/`paddd`/`psubd`/
-  `pand`/`por`/`pxor`/`pcmpeqd`/`pshufd`, plus AArch64 NEON
-  `movi`/`dup`/`add`/`sub`/`mul`/`cmeq`/`addv`/`ld1`/`st1`/`ushll`/`uaddw`.
-- **Done when:** the -O3 vectorised corpus functions (`c_sum_array`,
-  `c_dot`, `c_count_eq`, `c_bytes_sum`, `c_fill`) are Complete and verified
-  on at least one compiler per ISA. Pseudocode may show lane operations
-  (`v_add_i32x4(a, b)`); it must not pretend they are scalar loops.
+**Representation decision (the plan the rest of G08 follows).** Two ways to
+represent a 128-bit vector were considered.
+
+1. *True vector values.* A 16-byte IR value type: `IrOperand` widths of 16
+   (`valid_width` in `src/ir/ir.cpp`, `mask()` and the register file in
+   `src/ir/eval.cpp`, whose values and whose `IrEvalMemory::read`/`write`
+   are `uint64_t`), 16-byte memory accesses in the interpreter, width checks
+   in every pass that assumes at most 8 bytes (`src/ir/optimize.cpp`,
+   signature inference in `src/ir/abi.cpp`), and a printer type for a vector.
+   This is the representation G08-T3 below adopts for AVX and NEON, where
+   lanes are shuffled and widened and a lane decomposition stops being
+   readable. It is a change to the IR's value model, not to one lifter.
+2. *Lane decomposition onto the existing scalar operations (adopted for
+   G08-T1).* Already today an XMM register is two 8-byte IR registers, `xmmN`
+   (lanes 0-1) and `xmmN_hi` (lanes 2-3), and the packed logical operations
+   and `movaps`/`movapd` register forms lower onto them (G01-T2). For an
+   operation with no cross-lane effect and no lane-ordering rule beyond each
+   lane's own — packed FP add/sub/mul/div and packed moves — lowering each
+   lane with the scalar operation is exact, *provided* the scalar operation
+   is exact per lane, which G01-T1 checked against native execution:
+   a NaN operand is returned quieted with its payload kept (the first NaN
+   when both are NaN), an invalid operation (inf - inf, 0 * inf, 0 / 0)
+   gives the architecture's default NaN (x86 negative), and rounding is
+   round-to-nearest. The interpreter forces round-to-nearest for one
+   evaluation (`NearestRounding` in `src/ir/eval.cpp`) and implements those
+   NaN rules explicitly instead of trusting host arithmetic, so a packed
+   lane and a scalar lane with the same bits get the same result bits. The
+   packed forms were checked the same way: `Ir.PackedSingleArithmeticMatchesNativeLanes`
+   and `Ir.PackedDoubleArithmeticMatchesNativeLanes` carry expected bits from
+   running the packed instructions natively, including a signalling NaN in
+   lane 1, an invalid operation in another lane and a denormal in a third
+   lane of the same instruction, so a per-lane rule that differed for packed
+   forms would fail there.
+
+**Lanes and widths.** `ps` is four float lanes (4 bytes each, lanes 0-3),
+`pd` is two double lanes (8 bytes each): a `pd` lane is one of the two
+existing 8-byte halves directly; a `ps` lane is extracted from its half
+(mask/shift into a temporary), operated on at width 4, and merged back
+keeping the other lane. A 128-bit memory operand is two 8-byte accesses,
+the second at the address plus 8 (little-endian, as both x86-64 ABIs are).
+Lanes beyond these — 16/32/64-bit integer lanes, 256-bit AVX lanes, NEON
+lanes — are G08-T2 to T4, and each needs its own per-lane rule checked
+before it is lowered this way (a widening or saturating integer lane is
+*not* the scalar operation of that width).
+
+**What is not modelled, and stays Partial.** Everything the scalar forms
+already leave Partial applies per lane: the MXCSR rounding mode (and with
+it FTZ/DAZ and the MXCSR exception flags) is not modelled, so a function
+using packed arithmetic is Partial with the scalar forms' note ("floating-point
+results assume the MXCSR rounding mode is round to nearest..."), and the
+differential corpus evaluates it under round-to-nearest without claiming it
+Complete. A 128-bit access's alignment or page-crossing fault is not
+modelled (no load's fault is; a split store can also leave the low half
+stored where the real store faults first — the interpreter stops with an
+error either way, so no agreeing result is claimed for a faulting access).
+A `__m128` *argument* is not seeded above its low lane and a `__m128`
+*result* is read back only in its low 64 bits, so a packed *store* of a high
+lane that nothing in the function wrote is Partial (the note says so) —
+storing it would claim bytes the evaluator filled with zero; a high lane
+that only moves between registers or is operated on under the inferred
+scalar signature keeps the existing `movaps` behaviour (G01-T2). Vector
+arguments and results by value are G08-T3's, with the 16-byte value model. Vectorised *loops* stay Partial for the instructions
+they still need (shuffles, unpacks, horizontal adds, broadcasts, compares
+to mask, integer packed ops, remainders), not for the packed arithmetic
+they already use.
+
+**Printer.** There is no vector type to print yet, so a packed operation
+prints as its lanes: one scalar FP line per double lane (`xmm0 = xmm0 +
+xmm1; /* double */` and the `xmm0_hi` line), and extract-operate-merge lines
+per single lane, each FP line marked `/* float */`. That is verbose and it
+must not be tidied into pretending a scalar loop or a fabricated intrinsic
+call: it shows exactly the lane operations the IR contains. When G08-T3
+adds vector values, the printer gains the intrinsic form
+(`v_add_ps(a, b)`) instead, and the lane lines go away with the
+decomposition.
+
+**G08-T1 packed FP arithmetic and moves, x86-64** (depends: G01-T1, G01-T2)
+
+- **Files:** `src/ir/lift.cpp`; `tests/corpus/corpus_simd.c` (new);
+  `tests/CMakeLists.txt`; `tests/unit/decompiler_corpus_test.cpp`;
+  `tests/unit/ir_test.cpp`.
+- **Steps:**
+  1. Lift `addps`/`addpd`, `subps`/`subpd`, `mulps`/`mulpd`, `divps`/`divpd`
+     with an XMM register or 128-bit memory source, lane by lane as above.
+  2. Lift `movaps`/`movapd`/`movups`/`movupd` in the register and memory
+     forms the encodings allow (register-register was already modelled for
+     `movaps`/`movapd`).
+  3. `tests/corpus/corpus_simd.c`: straight-line intrinsics over lane
+     buffers (`void f(const float*, const float*, float*)` and the `double`
+     forms; pointer arguments are general registers on System V and Win64,
+     and every lane is observed in memory, which a `__m128` argument or
+     result could not be — see the limits above), built at -O2 with SSE2 on
+     x86-64 GCC/Clang.
+- **Tests:** `Ir.PackedSingleArithmeticMatchesNativeLanes`,
+  `Ir.PackedDoubleArithmeticMatchesNativeLanes`,
+  `Ir.PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported` (the
+  MXCSR Partial reason, no `Unsupported` left, pseudocode verifies and shows
+  the float lanes, and `haddps` stays `Unsupported`), and
+  `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` (every lane bit
+  for bit against the compiled function, NaN payloads included; arithmetic
+  functions evaluated although Partial, for the reason given there).
+- **Done when:** those tests pass on the Windows x86-64 GCC host (the host
+  this slice was built on) with no other corpus result changed, and the
+  packed functions contain no `Unsupported` statement. Linux x86-64 and
+  Clang runs are CI's to confirm; AArch64 is not touched.
+- **Status:** DONE for this scope on that host (evidence: the four tests
+  above). What it does not do is the rest of this section.
+
+**G08-T2 x86 SSE2 integer packed subset** (depends: G08-T1) — PARTIAL:
+moves and wrap-around add/subtract done; the rest below stays open.
+
+- **Goal:** `movdqa`/`movdqu`, `paddd`/`psubd` and the other integer packed
+  arithmetic at 8/16/32/64-bit lanes, `pand`/`por`/`pxor` with a memory
+  source (the register forms exist), `pcmpeqd` and friends (compare to
+  all-ones mask per lane), `pshufd`. Per-lane integer rules are exact only
+  where the lane operation is the scalar operation of that width (no
+  saturation, no widening); `paddsw`-style saturating forms and
+  `pmuludq`-style widening forms are modelled only with their own IR
+  semantics or stay Partial.
+- **Files:** `src/ir/lift.cpp`, `src/ir/eval.cpp` if a saturating form gets
+  an IR op, `tests/corpus/corpus_simd.c`, `tests/unit/ir_test.cpp`.
+- **Tests:** unit lanes of the same shape as G08-T1 (edge lanes: carry out
+  of one lane must not enter the next), then corpus functions in
+  `corpus_simd.c`.
+- **Status:** PARTIAL. Done, stacked on G08-T1 (PR #156's branch): `movdqa`/
+  `movdqu` register and memory forms, and `paddb`/`paddw`/`paddd`/`paddq` +
+  `psubb`/`psubw`/`psubd`/`psubq` at 1/2/4/8-byte lanes, lowered lane-wise
+  with the generalised `integer_lane`/`insert_integer_lane` helpers (the
+  64-bit lanes are the two halves directly; narrower lanes extract, operate
+  at the lane width, and merge back keeping the other lanes). Wrap-around
+  is exact in the IR's integer ops, so these functions are Complete, not
+  Partial: evidence `Ir.PackedIntegerArithmeticMatchesNativeLanes`
+  (native bits at every width, including a byte-lane carry that must not
+  cross into the next lane, and the self-source `paddd xmm0, xmm0`),
+  `Ir.PackedIntegerMovesCopyAllBytes`, and the nine new `simd_*_i*`
+  functions of `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`
+  (all Complete). Also done (the MSVC CI fix, stacked on the same branch):
+  the `movq`/`movd` lane moves between an XMM register and a 64/32-bit memory
+  operand or GP register — a `movq` load zeroes the high lane, a `movd` load
+  zeroes bits 127:32, stores write their lane only — plus `movlps`/`movhps`/
+  `movlpd`/`movhpd` (load one lane keeping the other; store one lane) and
+  `movlhps`/`movhlps`. Evidence: `Ir.PackedMovqLaneMovesMatchNativeBytes`,
+  `Ir.PackedMovdLaneMovesMatchNativeBytes` and
+  `Ir.PackedMovlpsMovhpsKeepTheOtherLane` (hand-encoded bytes, including the
+  MSVC-shaped `movq` copy pair and the high-lane zeroing cases); the MinGW
+  host cannot reproduce MSVC's /Od codegen for the corpus copies, so the
+  MSVC `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` run in CI
+  is the final proof for those functions. Not done, still Unsupported by
+  test (`Ir.PackedIntegerSaturatingAndWideningFormsStayUnsupported` pins
+  `paddsb` and `pmuludq`): saturating forms, `pmuludq`/`pmullw` and the
+  other multiplies, `pand`/`por`/`pxor` with a memory source (register
+  forms exist), `pcmpeqd` compares-to-mask, `pshufd` and other
+  shuffles/unpacks. Measured effect on the -O3 integer
+  corpus (Windows GCC host): of its 42 packed moves, 35 (`movdqa` 29,
+  `movdqu` 6) and of its 36 packed integer arithmetic instructions, 32
+  (`paddd` 31, `psubd` 1) now lift; the vectorised loops stay Partial,
+  their first unmodelled instruction now deeper in the loop (`psrldq` in
+  `c_sum_array`, `psrlq` in `c_dot`, `punpckhbw` in `c_bytes_sum`, per the
+  corpus report; the `movd` transfers that blocked `c_count_eq`/`c_fill`
+  at that measurement now lift too), which is the
+  shopping list G08-T5 starts from. The remaining static counts in that
+  build are `pmuludq` 4, `pshufd` 12, `punpck*` 14, `pcmpeqd` 2.
+
+**G08-T3 true vector values, AVX, vector arguments** (depends: G08-T1)
+
+- **Goal:** the 16-byte value model of decision (1) above, in stages that
+  each keep the corpus green: verifier and interpreter widths and memory
+  accesses first, then the register file, then printing `v_add_ps(a, b)`-
+  style intrinsic forms, then VEX-encoded 256-bit forms (two 128-bit lanes,
+  upper-lane zeroing on VEX.128 writes, `vzeroupper` as a no-op on values)
+  and `__m128`/`__m256` arguments and results seeded and read back whole.
+  A lane decomposition of a 256-bit operation onto four 64-bit registers is
+  not attempted: it would need the same register-file change for less gain.
+- **Files:** `include/donkey/ir/ir.h`, `src/ir/ir.cpp`, `src/ir/eval.cpp`,
+  `src/ir/abi.cpp`, `src/ir/lift.cpp`, `src/ir/optimize.cpp`, the corpus.
+
+**G08-T4 AArch64 NEON subset** (depends: G08-T3's value model, or a
+lane decomposition of the `v` register's two 64-bit halves if that proves
+exact for the chosen forms)
+
+- **Goal:** `movi`/`dup`/`add`/`sub`/`mul`/`cmeq`/`addv`/`ld1`/`st1`/
+  `ushll`/`uaddw` and the FP vector forms, checked under qemu-aarch64 as
+  G01-T3 was. AArch64 `v` registers are today modelled only through their
+  scalar `s`/`d` views.
+- **Files:** `src/ir/lift_aarch64.cpp`, `src/ir/eval.cpp`, the corpus.
+
+**G08-T5 vectorised-loop corpus** (depends: G08-T1 to T4 as needed)
+
+- **Goal:** the -O3 vectorised corpus functions (`c_sum_array`, `c_dot`,
+  `c_count_eq`, `c_bytes_sum`, `c_fill`) Complete and verified on at least
+  one compiler per ISA. This needs whatever those loops actually contain —
+  measured, not guessed: count the packed instructions in the -O3 corpus
+  build first (the measurement G08-T1's PR records for the integer corpus
+  on its host), lift what the count says dominates (shuffles, unpacks,
+  horizontal adds and reductions, broadcasts, loop remainders), and only
+  then claim a loop. Pseudocode may show lane or intrinsic operations; it
+  must not pretend they are scalar loops.
+- **Done when (whole gap):** T5's statement, with each task's tests green
+  on the platforms it claims.
+
+**Measurement.** Static packed-instruction counts over the built corpus
+libraries on the Windows x86-64 GCC host (objdump over
+`donkey_corpus_O3`, 3,282 instructions in all): packed FP arithmetic
+(`addps`/`addpd`/`subps`/`subpd`/`mulps`/`mulpd`/`divps`/`divpd`) 0, packed
+moves 42 (`movaps` 6, `movups` 1, `movdqa` 29, `movdqu` 6), packed integer
+arithmetic 36 (`paddd` 31, `psubd` 1, `pmuludq` 4), packed logicals 6
+(`pxor`), and shuffles/unpacks/compare-to-mask 28 (`pshufd` 12,
+`punpckl*`/`punpckh*` 14, `pcmpeqd` 2). The integer corpus has no packed FP
+arithmetic for G08-T1 to lift there; its vectorised loops are dominated by
+the integer packed forms and shuffles, which is why they stay Partial
+(G08-T2/T5), and the same counts in `docs/SUPPORT_MATRIX.md` are the
+baseline T2/T5 move. In the new packed corpus build the same count is
+8 packed FP arithmetic instructions (one of each form) and 28 packed moves
+(`movups` 19, `movupd` 9), all of which now lift with no `Unsupported`
+statement left (the arithmetic functions Partial for the MXCSR reason).
+G08-T2 then lifted 35 of those 42 integer-corpus packed moves
+(`movdqa`/`movdqu`) and 32 of its 36 packed integer arithmetic instructions
+(`paddd`/`psubd`), leaving `pmuludq` 4, `pshufd` 12, `punpck*` 14 and
+`pcmpeqd` 2 as the static counts T5 starts from; loop-evaluation detail in
+the corpus report names `psrldq`/`psrlq`/`movd`/`punpckhbw` as the first
+unmodelled instructions of the five vectorised loops at -O3.
 
 ### G09 Library function identification
 
