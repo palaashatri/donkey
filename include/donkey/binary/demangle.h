@@ -1,9 +1,10 @@
 #pragma once
 
-// Demanglers for the Itanium C++ ABI (G10-T1), MSVC decoration (G10-T2) and Rust legacy and
-// v0 mangling (G25-T2). Each is written from the public grammar of its scheme; no demangler's
-// source was used. The output follows the reference tool's spelling (GNU c++filt,
-// llvm-undname, rustfilt), which the corpus tests record.
+// Demanglers for the Itanium C++ ABI (G10-T1), MSVC decoration (G10-T2), Rust legacy and
+// v0 mangling (G25-T2) and Swift `$s`/`$S` mangling (G25-T4). Each is written from the public
+// grammar of its scheme; no demangler's source was used. The output follows the reference
+// tool's spelling (GNU c++filt, llvm-undname, rustfilt, swift demangle), which the corpus
+// tests record.
 
 #include <cstddef>
 #include <string>
@@ -64,5 +65,27 @@ struct DemangleOptions {
 /// returned as a best-effort demangling; the caller keeps the raw name.
 [[nodiscard]] Result<std::string> demangle_rust(std::string_view name,
                                                 const DemangleOptions& options = {});
+
+/// True when `name` is a Swift symbol in the stable mangling scheme (G25-T4): `$s` or `$S`
+/// followed by a mangled global. The one extra underscore of a Mach-O spelling (`_$s`,
+/// `_$S`) is accepted. The pre-4.2 `_T` mangling is not a Swift name for dispatch purposes;
+/// `demangle_swift` reports it as `demangle.unsupported` when asked directly.
+[[nodiscard]] bool is_swift_name(std::string_view name) noexcept;
+
+/// Demangles a Swift `$s`/`$S` name (G25-T4): a subset of the public mangling grammar
+/// (modules and nominal and protocol types, standard substitutions, bound-generic types
+/// with the Array, Dictionary and Optional spellings, tuple and function types, generic
+/// parameters and signatures with protocol requirements, and the function, variable,
+/// subscript and constructor entities). The output follows `swift demangle`'s spelling,
+/// which the corpus (tests/fixtures/swift/swift-pairs.txt) records. The extra leading
+/// underscore of a Mach-O spelling is accepted. Errors are `InvalidInput` with a code
+/// under `demangle.`: `not_mangled` for a name without the `$s`/`$S` prefix, `syntax` for
+/// a malformed name (a truncated identifier, a substitution index out of range, a list
+/// with no separator), `unsupported` for a name outside the implemented grammar (including
+/// the `_T` mangling by decision), and `too_long`, `too_deep` and `too_large` for the
+/// limits in `DemangleOptions`. A rejected name is never returned as a best-effort
+/// demangling; the caller keeps the raw name.
+[[nodiscard]] Result<std::string> demangle_swift(std::string_view name,
+                                                 const DemangleOptions& options = {});
 
 }  // namespace donkey

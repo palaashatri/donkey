@@ -1,0 +1,58 @@
+# Swift demangling corpus (G25-T4): mangled TAB demangled, one pair per line.
+# NO local `swift demangle` verification: no Swift toolchain was present on the
+# generating host (see PROVENANCE.md). Section 1 is transcribed verbatim from
+# swiftlang/swift test/Demangle/Inputs/manglings.txt at the recorded commit;
+# section 2 is constructed from the Swift ABI Mangling document's grammar and
+# printed in `swift demangle` spelling by hand. Both are docs-derived.
+# Section 1 (18 pairs): transcribed upstream examples.
+$sBf32_	Builtin.FPIEEE32
+$sBf64_	Builtin.FPIEEE64
+$sBi32_	Builtin.Int32
+$sBi8_Bv4_	Builtin.Vec4xInt8
+$sBpBv4_	Builtin.Vec4xRawPointer
+$sScA	Swift.Actor
+$sScGySiG	Swift.TaskGroup<Swift.Int>
+$sBAD	Builtin.ImplicitActor
+$s7example1fyyYaF	example.f() async -> ()
+$s7example1fyyYaKF	example.f() async throws -> ()
+$s4test3FooVAAyyAA1P_pF	test.Foo.test(test.P) -> ()
+$s5async1hyyS2iYbXEF	async.h(@Sendable (Swift.Int) -> Swift.Int) -> ()
+$s4main1gyySiXCvp	main.g : @convention(c) (Swift.Int) -> ()
+$s4main1gyySiXBvp	main.g : @convention(block) (Swift.Int) -> ()
+$s12typed_throws15rethrowConcreteyyAA7MyErrorOYKF	typed_throws.rethrowConcrete() throws(typed_throws.MyError) -> ()
+$s2hi1SV1iSivx	hi.S.i.yielding_mutate : Swift.Int
+$s2hi1SV1iSivy	hi.S.i.yielding_borrow : Swift.Int
+$s4main4SlabVy$1_SiG	main.Slab<2, Swift.Int>
+# Section 2 (32 pairs): constructed from the Mangling document grammar.
+$s4Test3FooC	Test.Foo
+$s4Test3FooV	Test.Foo
+$s4Test3FooO	Test.Foo
+$s4Test3FooV5InnerV	Test.Foo.Inner
+$ss5OtherV	Swift.Other
+$sSo9CxxStructV	__C.CxxStruct
+$sSi	Swift.Int
+$sSS	Swift.String
+$sSb	Swift.Bool
+$sSaySiG	[Swift.Int]
+$sSDySSSiG	[Swift.String : Swift.Int]
+$sSiSg	Swift.Int?
+$sSaySSGSg	[Swift.String]?
+$s4Test3FooVySiG	Test.Foo<Swift.Int>
+$s4main3fooSivp	main.foo : Swift.Int
+$s4main3fooSivg	main.foo.getter : Swift.Int
+$s4main3fooSivs	main.foo.setter : Swift.Int
+$s4main3fooyySiF	main.foo(Swift.Int) -> ()
+$s4main3fooyySi_SStF	main.foo(Swift.Int, Swift.String) -> ()
+$s4Test3FooV3bar1xySi_tF	Test.Foo.bar(x: Swift.Int) -> ()
+$s4Test6testityyxlF	Test.testit<A>(A) -> ()
+$s4test7genFuncyyx_q_tr0_lF	test.genFunc<A, B>(A, B) -> ()
+$s4Test3fooyyxAA5ProtoRzlF	Test.foo<A where A: Test.Proto>(A) -> ()
+$s4Test3FooV1xABSicfc	Test.Foo.init(x: Swift.Int) -> Test.Foo
+$s4Test3FooV1xABSicfC	Test.Foo.__allocating_init(x: Swift.Int) -> Test.Foo
+$s4Test3FooVyySicig	Test.Foo.subscript.getter : (Swift.Int) -> ()
+$s4main3fooSi_SStvp	main.foo : (Swift.Int, Swift.String)
+$s4main3fooyySizF	main.foo(inout Swift.Int) -> ()
+$s4main3fooSimvp	main.foo : Swift.Int.Type
+$s4Test3FooV3baryyFZ	static Test.Foo.bar() -> ()
+$s4main1gyS2iYbXEvp	main.g : @Sendable (Swift.Int) -> Swift.Int
+$s4main3fooSi1x_tvp	main.foo : (x: Swift.Int)

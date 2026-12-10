@@ -170,6 +170,7 @@ add_executable(donkey_unit_tests
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
   unit/demangle_rust_test.cpp
+  unit/demangle_swift_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/signature_gen_test.cpp
@@ -473,6 +474,14 @@ add_test(NAME cli.info_demangles_rust_legacy_exports
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-legacy-exports-x86_64.o --json)
 set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
+
+# Swift exports keep their raw name and gain the Swift demangling (G25-T4). The fixture is
+# the Rust exports object with one Swift-mangled global added (no Swift toolchain on the
+# generating host; see tests/fixtures/swift/PROVENANCE.md).
+add_test(NAME cli.info_demangles_swift_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/swift/swift-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_swift_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"\\$s4main3fooyySiF\", \"demangled\": \"main\\.foo\\(Swift\\.Int\\) -> \\(\\)\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
