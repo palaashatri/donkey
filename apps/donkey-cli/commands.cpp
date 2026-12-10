@@ -54,6 +54,7 @@
 #include "donkey/ir/local_names.h"
 #include "donkey/patch/patch.h"
 #include "donkey/plugin/plugin.h"
+#include "donkey/project/carry.h"
 #include "donkey/project/cdecl.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
@@ -900,6 +901,7 @@ void print_usage(std::FILE* out) {
       "[--program <path>] [--json]\n"
       "  donkey-cli diff <old> <new> [--json]\n"
       "  donkey-cli project link <database> [--json]\n"
+      "  donkey-cli project carry <database> <old-image-id> <new-image-id> [--apply] [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
       "  donkey-cli project save <database> <binary> [--json]\n"
@@ -3396,12 +3398,13 @@ int command_diff(const std::vector<std::string_view>& arguments) {
 
 int command_project(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("project needs a subcommand: save, info, link, string or type");
+    return usage_error("project needs a subcommand: save, info, link, carry, string or type");
   }
   const std::string_view subcommand = arguments[0];
   bool json = false;
   bool clear = false;
   bool force = false;
+  bool apply = false;
   LoadOptions load_options;
   std::vector<std::string_view> positional;
   for (std::size_t i = 1; i < arguments.size(); ++i) {
@@ -3413,6 +3416,8 @@ int command_project(const std::vector<std::string_view>& arguments) {
       clear = true;
     } else if (argument == "--force") {
       force = true;
+    } else if (argument == "--apply") {
+      apply = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
         return usage_error(flag_error);
@@ -3513,6 +3518,203 @@ int command_project(const std::vector<std::string_view>& arguments) {
       loaded.push_back(std::move(result.value()));
     }
     return report_link(labels, loaded, json);
+  }
+
+  if (subcommand == "carry") {
+    // project carry <db> <old-image-id> <new-image-id> [--apply] [--json] (G28-T2): a dry
+    // run by default; --apply writes every carried item in one transaction. Existing work
+    // on the new image is never overwritten (it is listed under conflicts).
+    if (positional.size() != 3) {
+      return usage_error("project carry needs a database, an old image id and a new image id");
+    }
+    const std::string database(positional[0]);
+    const auto parse_image_id = [](std::string_view text, std::int64_t& out) {
+      std::uint64_t parsed = 0;
+      if (!parse_u64(text, parsed) || parsed == 0 ||
+          parsed > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return false;
+      }
+      out = static_cast<std::int64_t>(parsed);
+      return true;
+    };
+    std::int64_t old_image_id = 0;
+    std::int64_t new_image_id = 0;
+    if (!parse_image_id(positional[1], old_image_id) ||
+        !parse_image_id(positional[2], new_image_id)) {
+      return usage_error("invalid image id");
+    }
+    if (old_image_id == new_image_id) {
+      return fail(Diagnostic::make(Status::InvalidInput, "diff.same_image",
+                                   "the old and new image ids are the same"));
+    }
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    ProjectImage old_record;
+    ProjectImage new_record;
+    auto old_loaded = load_project_image(project.value(), old_image_id, &old_record);
+    if (!old_loaded) {
+      return fail(old_loaded.diagnostic());
+    }
+    auto new_loaded = load_project_image(project.value(), new_image_id, &new_record);
+    if (!new_loaded) {
+      return fail(new_loaded.diagnostic());
+    }
+    auto old_analysis =
+        analyze(old_loaded.value().image, old_loaded.value().data, analysis_options());
+    if (!old_analysis) {
+      return fail(old_analysis.diagnostic());
+    }
+    auto new_analysis =
+        analyze(new_loaded.value().image, new_loaded.value().data, analysis_options());
+    if (!new_analysis) {
+      return fail(new_analysis.diagnostic());
+    }
+    auto diff =
+        diff_images(old_loaded.value().image, old_loaded.value().data, old_analysis.value(),
+                    new_loaded.value().image, new_loaded.value().data, new_analysis.value());
+    if (!diff) {
+      return fail(diff.diagnostic());
+    }
+    auto carried = carry_annotations(project.value(), old_image_id, new_image_id, diff.value(),
+                                     old_analysis.value(), apply);
+    if (!carried) {
+      return fail(carried.diagnostic());
+    }
+    const donkey::CarryReport& report = carried.value();
+    if (json) {
+      const auto item_json = [](const donkey::CarryItem& item) {
+        std::string out =
+            "{\"kind\": " + quote(item.kind) +
+            ", \"old_address\": " + quote(hex(item.old_address)) + ", \"new_address\": " +
+            (item.new_address.has_value() ? quote(hex(*item.new_address)) : std::string("null")) +
+            ", \"match_status\": " +
+            (item.match_status.has_value() ? quote(donkey::diff_status_name(*item.match_status))
+                                           : std::string("null")) +
+            ", \"match_evidence\": " +
+            (item.match_evidence.empty() ? std::string("null") : quote(item.match_evidence)) +
+            ", \"reason\": " + (item.reason.empty() ? std::string("null") : quote(item.reason)) +
+            ", \"text\": " +
+            (item.kind == "type_application" ? std::string("null") : quote(item.text)) +
+            ", \"variable\": " +
+            (item.kind == "local_name" ? quote(item.variable) : std::string("null")) +
+            ", \"type_kind\": " +
+            (item.type_kind.has_value()
+                 ? quote(*item.type_kind == donkey::TypeApplicationKind::FunctionPrototype
+                             ? "prototype"
+                             : "data")
+                 : std::string("null")) +
+            ", \"type_id\": " +
+            (item.kind == "type_application" ? std::to_string(item.type_id.value())
+                                             : std::string("null")) +
+            "}";
+        return out;
+      };
+      const auto items_json = [&item_json](const std::vector<donkey::CarryItem>& items) {
+        std::string out = "[";
+        for (std::size_t i = 0; i < items.size(); ++i) {
+          out += i == 0 ? "\n" : ",\n";
+          out += "    " + item_json(items[i]);
+        }
+        out += items.empty() ? "]" : "\n  ]";
+        return out;
+      };
+      const std::vector<std::string> kinds = {
+          "rename", "comment", "bookmark",   "function",
+          "code",   "data",    "local_name", "type_application"};
+      const auto count_for = [&report](const std::string& kind, donkey::CarryOutcome outcome) {
+        const std::vector<donkey::CarryItem>& items =
+            outcome == donkey::CarryOutcome::Carried   ? report.carried
+            : outcome == donkey::CarryOutcome::Skipped ? report.skipped
+                                                       : report.conflicts;
+        std::size_t count = 0;
+        for (const donkey::CarryItem& item : items) {
+          count += item.kind == kind ? 1 : 0;
+        }
+        return count;
+      };
+      std::string per_kind;
+      for (std::size_t i = 0; i < kinds.size(); ++i) {
+        per_kind += i == 0 ? "" : ", ";
+        per_kind +=
+            "\"" + kinds[i] + "\": {\"carried\": " +
+            std::to_string(count_for(kinds[i], donkey::CarryOutcome::Carried)) +
+            ", \"skipped\": " + std::to_string(count_for(kinds[i], donkey::CarryOutcome::Skipped)) +
+            ", \"conflicts\": " +
+            std::to_string(count_for(kinds[i], donkey::CarryOutcome::Conflict)) + "}";
+      }
+      const donkey::DiffResult& outcome = diff.value();
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"applied\": " + std::string(report.applied ? "true" : "false") + ",\n";
+      out += "  \"old_image\": {\"id\": " + std::to_string(old_record.id) +
+             ", \"path\": " + quote(old_record.path) + ", \"sha256\": " + quote(old_record.sha256) +
+             "},\n";
+      out += "  \"new_image\": {\"id\": " + std::to_string(new_record.id) +
+             ", \"path\": " + quote(new_record.path) + ", \"sha256\": " + quote(new_record.sha256) +
+             "},\n";
+      out += "  \"partial\": " + std::string(report.partial ? "true" : "false") + ",\n";
+      out += "  \"diff_summary\": {\"identical\": " +
+             std::to_string(outcome.count(donkey::DiffStatus::Identical)) +
+             ", \"matched\": " + std::to_string(outcome.count(donkey::DiffStatus::Matched)) +
+             ", \"changed\": " + std::to_string(outcome.count(donkey::DiffStatus::Changed)) +
+             ", \"ambiguous\": " + std::to_string(outcome.ambiguous_count()) +
+             ", \"added\": " + std::to_string(outcome.added.size()) +
+             ", \"removed\": " + std::to_string(outcome.removed.size()) + "},\n";
+      out += "  \"summary\": {\"carried\": " + std::to_string(report.carried.size()) +
+             ", \"skipped\": " + std::to_string(report.skipped.size()) +
+             ", \"conflicts\": " + std::to_string(report.conflicts.size()) + ", \"per_kind\": {" +
+             per_kind + "}},\n";
+      out += "  \"carried\": " + items_json(report.carried) + ",\n";
+      out += "  \"skipped\": " + items_json(report.skipped) + ",\n";
+      out += "  \"conflicts\": " + items_json(report.conflicts) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("%s: %zu carried, %zu skipped, %zu conflicts\n",
+                  report.applied ? "Applied carry" : "Dry run (add --apply to write)",
+                  report.carried.size(), report.skipped.size(), report.conflicts.size());
+      const auto print_items = [](const char* heading,
+                                  const std::vector<donkey::CarryItem>& items) {
+        if (items.empty()) {
+          return;
+        }
+        std::printf("%s:\n", heading);
+        for (const donkey::CarryItem& item : items) {
+          std::printf("  %s %s", item.kind.c_str(), hex(item.old_address).c_str());
+          if (item.new_address.has_value()) {
+            std::printf(" -> %s", hex(*item.new_address).c_str());
+          }
+          if (item.match_status.has_value()) {
+            std::printf(" (%s, %s)", donkey::diff_status_name(*item.match_status),
+                        item.match_evidence.c_str());
+          }
+          if (!item.variable.empty()) {
+            std::printf(" %s", item.variable.c_str());
+          }
+          if (item.kind == "type_application") {
+            std::printf(" type %llu", static_cast<unsigned long long>(item.type_id.value()));
+          } else if (!item.text.empty()) {
+            std::printf(" %s", item.text.c_str());
+          }
+          if (!item.reason.empty()) {
+            std::printf(" [%s]", item.reason.c_str());
+          }
+          std::printf("\n");
+        }
+      };
+      print_items("Carried", report.carried);
+      print_items("Skipped", report.skipped);
+      print_items("Conflicts", report.conflicts);
+      if (report.partial) {
+        std::printf("note: an image was only partly analysed, so extents are lower bounds\n");
+      }
+    }
+    return kExitOk;
   }
 
   if (subcommand == "info") {
@@ -3965,7 +4167,8 @@ int command_project(const std::vector<std::string_view>& arguments) {
   }
 
   return usage_error(
-      "unknown project subcommand (expected save, info, rename, comment, bookmark, annotations, "
+      "unknown project subcommand (expected save, info, link, carry, rename, comment, bookmark, "
+      "annotations, "
       "local-name, local-names, backup, restore or type)");
 }
 
