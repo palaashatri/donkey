@@ -1,6 +1,7 @@
 #pragma once
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/image.h"
 
 namespace donkey::binary::detail {
@@ -12,6 +13,27 @@ namespace donkey::binary::detail {
 [[nodiscard]] Result<void> parse_pe(ByteReader reader, BinaryImage& image);
 [[nodiscard]] Result<void> parse_macho(ByteReader reader, BinaryImage& image,
                                        Architecture preferred_architecture = Architecture::Unknown);
+
+/// Where a thin Mach-O header sits inside the reader it is parsed from, and how its
+/// declared (image-relative) file offsets become stored offsets. A thin file is the
+/// header at 0 with storage base 0; a fat slice passes a reader over the slice with
+/// the slice offset as the storage base; a dyld cache image passes the whole-cache
+/// reader with the header's cache offset as both, plus the validated cache mappings
+/// and the image-info address, which turn segment translation into a hard check
+/// (`dyld_cache.image_inconsistent`) instead of an assumption. `read_limit` is the
+/// exclusive end of this image's bytes in reader coordinates (0: the whole reader).
+struct MachoContainerContext {
+  std::uint64_t header_offset = 0;
+  std::uint64_t storage_base = 0;
+  std::uint64_t read_limit = 0;
+  const std::vector<DyldCacheMapping>* cache_mappings = nullptr;
+  std::uint64_t cache_image_address = 0;
+};
+
+/// Parses the thin Mach-O whose header is at `context.header_offset` in `reader`,
+/// deciding endianness and width from its magic (G30-T2).
+[[nodiscard]] Result<void> parse_macho_at(ByteReader reader, BinaryImage& image,
+                                          const MachoContainerContext& context);
 
 // Helpers shared by format parsers.
 [[nodiscard]] Result<std::uint64_t> rva_to_file_offset(const BinaryImage& image, std::uint64_t rva);
