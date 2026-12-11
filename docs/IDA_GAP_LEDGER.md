@@ -179,7 +179,7 @@ P0 is the most important, P3 the least.
 | G18 | Signed releases | Signed installers | Ad-hoc signed .app, unsigned .exe | P1 | BLOCKED [owner decision]: needs the owner's Apple Developer ID and Windows code-signing certificate. Excluded from this goal |
 | G19 | Accessibility | Platform accessibility APIs | None: Dear ImGui exposes no accessibility tree | P3 | BLOCKED on owner decisions (AccessKit waiver, first platform, minimum bar); design only, see docs/ACCESSIBILITY.md |
 | G20 | Decompiler coverage on real programs | Decompiles nearly every function (Ghidra too) | Executed and compared on the differential corpus. One whole-program measurement: a fixed sample of 1,986 functions from seven system binaries (`docs/AUDIT.md`), counted, not executed. The R1 corpus of real programs that G20-T1 defines does not exist yet | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-21, with a spike over the proposed R1 at `3263c84`; T1 DONE: `tools/r1` fetches, checks and builds the 26 R1 binaries reproducibly; T2 DONE: `donkey-r1 measure` counts every R1 function (at `3530b46`: x86-64 1,269 of 8,406 Complete, AArch64 839 of 7,450; 0 Unsupported or InvalidIR; every Partial function of an unstripped build names a reason, one of the stripped static musl build does not) and the stripped starts (14,816 of 14,887); earlier, a fixed sample: whole-program measurement over a fixed sample of 1,986 system-binary functions in docs/AUDIT.md, with tools/audit/sample_list.py. T3: `tools/r1/baseline.json`, `donkey-r1 check` and `baseline`, and the `r1` CI job, which fails when a ratcheted count gets worse than the base commit's baseline and builds the base CLI to measure the same bytes when they changed (`R1Ratchet.*`); done when the job is green on `main`; T4: `tools/r1/pure.json` (the 7 `libz.so` exports `adler32`, `adler32_z`, `crc32`, `crc32_z`, `adler32_combine`, `crc32_combine` and `zlibCompileFlags`, at -O0 and -O2 for x86-64) and `R1Oracle.PureFunctionsAgree`, which calls each function natively and runs the lifted IR on the same 24 input vectors (with buffer arguments), and fails on a Complete function whose results differ; the `r1` job builds the unit tests and runs `ctest -R '^R1Oracle'` with `DONKEY_R1_DIR` and `DONKEY_R1_REQUIRED=1`. The harness case is verified on Windows (`R1Oracle.HarnessAgreesOnAFixture`, 4 functions Complete and verified); the R1 half runs only in the `r1` job and has not run yet) |
-| G21 | Call sites and calling conventions | `r = f(a, b)` with typed arguments | On x86-64 System V (ELF, Mach-O) and AArch64, a direct call to a same-image callee that lifts Complete (its own calls resolved the same way, up to 8 levels; recursion stays unresolved), returns an integer, reads only stack arguments the call can pass (G21-T3 passes the provable integer ones) and passes the frame check (its own code restores the stack pointer, the callee-saved registers and, on AArch64, x30, and computes with no caller register but its arguments) prints as `r = f(a, b)`, and its caller can be Complete (the clobber check holds). A call of a C library import with an executable model (ten functions, G21-T7; x86-64 and AArch64) carries the function's prototype, and the interpreter runs the model. A direct call through an import stub that a library prototype applies to prints that prototype's integer and pointer arguments and result, labelled with its library, and its caller is Partial (G22-T4). On x86-64 and AArch64, a call of an import bound to its runtime library as no-return (G24-T3) whose C prototype is fixed (13 names, G21-T5) carries that prototype's arguments, ends its path and keeps no caller Partial, while a no-return import without a fixed prototype, a propagated no-return function of the image, and a function with no returning path stay Partial. Every other call prints as `sub_x();` with no arguments or result, and its caller is Partial | P0 | IN PROGRESS (T0 DONE; T1 PARTIAL: x86-64 SysV and AAPCS64 clobber models, with the callee write set for a resolved call (and x30, which `bl` writes); the frame check of each callee; a zeroing `xor r, r` or `sub r, r` reads no value of `r` (neither a clobbered one nor a parameter); the oracle runs the callee IR, not the real callee. T2 PARTIAL: integer arguments and result from the callee's inferred signature for same-image direct calls to Complete callees, whose own calls resolve bottom-up through a per-image call-summary cache, up to 8 levels, on x86-64 System V and AArch64 (AArch64 on R1: 839 to 1,086 of 7,450 Complete; every `c_call_*` corpus function verified at -O0, -O2 and -O3 under GCC 13.3 on AArch64); AArch64 calls of other imports stay Partial; signature_inferred is always labelled. T3 PARTIAL: a callee's incoming integer stack arguments (the seventh and later on System V x86-64 at entry rsp + 8 and up, the ninth and later on AAPCS64 at entry sp and up) are passed at the call as the caller's own stack slots (`[rsp + 8k]` for a call, `[rsp + 8 + 8k]` for a tail jump, `[sp + 8k]` on AArch64) when every slot the callee reads is provable: one parameter per 8-byte slot, no gaps, each read inside one slot, through the stack pointer or a frame pointer the dataflow follows. A callee that takes a stack argument's address, passes it on, or reads it through a register the check cannot follow stays unresolved, and so does one that skips a slot. Floating-point arguments wait for G01, and structures by value are not passed. T4 PARTIAL: a printf-family variadic call through an import stub with a library prototype gets the integer arguments its constant format string names after the fixed ones (x86-64 System V, up to the six integer registers; no floating-point or stack arguments, no scanf family, format from the same block only), and every other variadic call keeps its fixed arguments with a note saying why (`Ir.Variadic*`, `FormatString.*`); the caller of an import stays Partial, so no Complete count moves. T6 TODO. T5 DONE: a call of a no-return import with a fixed prototype (13 names) carries its arguments, ends its path and keeps no caller Partial (R1: 2,399 to 2,455 Complete). T7 DONE: calls of C library imports with executable models (strlen, strnlen, memchr, strchr, strrchr, strspn, strcspn, memcpy, memmove, memset), checked against the host C library; all 44 `c_lib_*` corpus results verified; on AArch64 too (T7 for AAPCS64: R1 AArch64 1,086 to 1,130 of 7,450 Complete; all 33 `c_lib_*` results verified under `qemu-aarch64`). Seven call-heavy corpus functions verified at -O0, -O2 and -O3, one of them a call chain two levels deep. T7 sign-only models for strcmp, strncmp and memcmp DONE (x86-64; R1 2,505 to 2,531 Complete, x86-64 1,323 to 1,349, against an upper bound of +151). T8 DONE: the x86-64 ELF stack-protector canary `fs:0x28` is one opaque value, so canary functions can be Complete (R1: 2,455 to 2,505 Complete, x86-64 1,273 to 1,323); the corpus rebuilt with `-fstack-protector-all` has 76, 76 and 70 functions Complete and verified at -O0, -O2 and -O3; six -O3 SIMD loops are not evaluated) |
+| G21 | Call sites and calling conventions | `r = f(a, b)` with typed arguments | On x86-64 System V (ELF, Mach-O) and AArch64, a direct call to a same-image callee that lifts Complete (its own calls resolved the same way, up to 8 levels; recursion stays unresolved), returns an integer, reads only stack arguments the call can pass (G21-T3 passes the provable integer ones) and passes the frame check (its own code restores the stack pointer, the callee-saved registers and, on AArch64, x30, and computes with no caller register but its arguments) prints as `r = f(a, b)`, and its caller can be Complete (the clobber check holds). A call of a C library import with an executable model (ten functions, G21-T7; x86-64 and AArch64) carries the function's prototype, and the interpreter runs the model. A direct call through an import stub that a library prototype applies to prints that prototype's integer and pointer arguments and result, labelled with its library, and its caller is Partial (G22-T4). On x86-64 and AArch64, a call of an import bound to its runtime library as no-return (G24-T3) whose C prototype is fixed (13 names, G21-T5) carries that prototype's arguments, ends its path and keeps no caller Partial, while a no-return import without a fixed prototype, a propagated no-return function of the image, and a function with no returning path stay Partial. Every other call prints as `sub_x();` with no arguments or result, and its caller is Partial | P0 | IN PROGRESS (T0 DONE; T1 PARTIAL: x86-64 SysV and AAPCS64 clobber models, with the callee write set for a resolved call (and x30, which `bl` writes); the frame check of each callee; a zeroing `xor r, r` or `sub r, r` reads no value of `r` (neither a clobbered one nor a parameter); the oracle runs the callee IR, not the real callee. T2 PARTIAL: integer arguments and result from the callee's inferred signature for same-image direct calls to Complete callees, whose own calls resolve bottom-up through a per-image call-summary cache, up to 8 levels, on x86-64 System V and AArch64 (AArch64 on R1: 839 to 1,086 of 7,450 Complete; every `c_call_*` corpus function verified at -O0, -O2 and -O3 under GCC 13.3 on AArch64); AArch64 calls of other imports stay Partial; signature_inferred is always labelled. T3 PARTIAL: a callee's incoming integer stack arguments (the seventh and later on System V x86-64 at entry rsp + 8 and up, the ninth and later on AAPCS64 at entry sp and up) are passed at the call as the caller's own stack slots (`[rsp + 8k]` for a call, `[rsp + 8 + 8k]` for a tail jump, `[sp + 8k]` on AArch64) when every slot the callee reads is provable: one parameter per 8-byte slot, no gaps, each read inside one slot, through the stack pointer or a frame pointer the dataflow follows. A callee that takes a stack argument's address, passes it on, or reads it through a register the check cannot follow stays unresolved, and so does one that skips a slot. Floating-point arguments wait for G01, and structures by value are not passed. T4 PARTIAL: a printf-family variadic call through an import stub with a library prototype gets the integer arguments its constant format string names after the fixed ones (x86-64 System V, up to the six integer registers; no floating-point or stack arguments, no scanf family, format from the same block only), and every other variadic call keeps its fixed arguments with a note saying why (`Ir.Variadic*`, `FormatString.*`); the caller of an import stays Partial, so no Complete count moves. T6 PLAN (2026-12-11): the task-level plan is below, before any code: one proven target-set record shared with G24-T7, a signature only when every target's summary agrees, the evaluator's runtime membership check, and the corpus oracle; no capability moved. T5 DONE: a call of a no-return import with a fixed prototype (13 names) carries its arguments, ends its path and keeps no caller Partial (R1: 2,399 to 2,455 Complete). T7 DONE: calls of C library imports with executable models (strlen, strnlen, memchr, strchr, strrchr, strspn, strcspn, memcpy, memmove, memset), checked against the host C library; all 44 `c_lib_*` corpus results verified; on AArch64 too (T7 for AAPCS64: R1 AArch64 1,086 to 1,130 of 7,450 Complete; all 33 `c_lib_*` results verified under `qemu-aarch64`). Seven call-heavy corpus functions verified at -O0, -O2 and -O3, one of them a call chain two levels deep. T7 sign-only models for strcmp, strncmp and memcmp DONE (x86-64; R1 2,505 to 2,531 Complete, x86-64 1,323 to 1,349, against an upper bound of +151). T8 DONE: the x86-64 ELF stack-protector canary `fs:0x28` is one opaque value, so canary functions can be Complete (R1: 2,455 to 2,505 Complete, x86-64 1,273 to 1,323); the corpus rebuilt with `-fstack-protector-all` has 76, 76 and 70 functions Complete and verified at -O0, -O2 and -O3; six -O3 SIMD loops are not evaluated) |
 | G22 | Type libraries | Type libraries (Ghidra: data type archives) for the major platforms | One bundled library, musl 1.2.4 for x86-64 Linux (1,563 declarations), made by `donkey-cli typelib make` (G22-T2) in the library file format, with its bounded reader (G22-T1, `docs/TYPELIBS.md`). A library loads into a project, and `project type library apply` gives an import stub the library's prototype as a `library` application when the import is shown to bind to a file the library provides (musl's loader for the musl library) and the library fits the image's ABI, shown by the CLI and noted on the stub in `decompile --project` (G22-T3). A direct call through such a stub prints the prototype's integer and pointer arguments and result on x86-64 System V, labelled with the library, and its caller stays Partial, since the import is not executed (T4). The type store, the C declaration parser and the CLI's type applications are G05 | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 DONE: format, reader, fuzz target and install rule; T2 DONE: generator and the musl 1.2.4 library; T3 DONE for ELF x86-64 and PE import stubs whose imports bind to a file the library provides: 727 of 2,428 stubs of six Alpine 3.18 (musl 1.2.4) programs get a prototype, none of the glibc audit binaries'; T4 PARTIAL: x86-64 System V calls through those stubs, integer and pointer arguments; 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs print them) |
 | G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, the LSDA's action and type tables, compact unwind encodings and ARM64 unwind data are not interpreted; x64 `.xdata` and its SEH and C++ handler data are (T5) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4 PARTIAL: each FDE's LSDA pointer and the call-site table of `.gcc_except_table` are read (`read_lsda`, fuzzed by fuzz_lsda), landing pads are seeded as functions (`from_exception_handler`) with CFG `landing_pad` edges from the calls they protect, and the decompiler marks the protected calls and range and stays Partial; not done: handler code inside its protecting function, catch types (action and type tables), the owner decision on Complete; T5 PARTIAL: x64 UNWIND_INFO (codes, chains, handler flags), SEH scope tables and __CxxFrameHandler3 FuncInfo read, handler funclets linked as CFG edges; __CxxFrameHandler4 recognised but not decoded, and a FuncInfo known only by the shared magic 0x19930522 likewise) |
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables in executable code are data (their bytes are not decoded and no function starts inside them), literal pools are not done; T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
@@ -2720,7 +2720,7 @@ all imports +259. Indirect calls are the largest class (+666) but cannot be reso
 first count of this section (2026-12-07, earlier the same day) said only 5 functions were Partial because of those three
 calls; that count left the debug-name and return-register notes out of its filter and was wrong, which this table corrects.
 The order this gives for G21: the sign-only comparison models (+151 is an optimistic bound, not the sound model's gain: callers that use the comparison result beyond its sign stay Partial; measured later, it was +26), direct
-self-recursion (+136, the function's own inferred signature), then tail calls (+117); indirect calls need a design of their own.
+self-recursion (+136, the function's own inferred signature), then tail calls (+117); indirect calls need a design of their own (G21-T6's task-level plan, below).
 
 #### G21-T0 task-level plan (written 2026-11-14, before any G21 code)
 
@@ -3295,6 +3295,213 @@ offset, stated in the code. `IrEvalOptions::thread_canary` carries the value; a 
   That needs an argument that points into the thread block, which valid C cannot construct, and the oracle cannot test
   it. It is a decision of mine, open to reversal by the owner: the stricter alternative keeps every such function
   Partial and costs the 28 Complete R1 functions that carry the note.
+
+#### G21-T6 Indirect calls: task-level plan (written 2026-12-11, before any T6 code)
+
+Checked against: `src/ir/lift.cpp` (`lift_call` resolves only `instruction.direct_target`, through
+`known_callee_of`; every other call keeps its operand and marks the function Partial;
+`compute_summary` refuses a resolved call whose target is not a `Constant`;
+`check_call_clobbers_impl` reads `call_writes` only when `signature_inferred`),
+`src/ir/lift_aarch64.cpp` (the `bl` call and the `b`/`br` tail call; every unresolved one is kind
+`AArch64`, so a call through a register is not told apart there), `src/ir/vtable_calls.cpp`
+(`name_vtable_calls` tracks registers and stack cells with joins and names a proven RTTI slot after
+the lift, as a comment: the call stays indirect and gets no signature), `src/ir/eval.cpp` (the Call
+case runs `callees(value_of(a))`, at most 8 deep), `src/ir/abi.cpp` (System V and AAPCS64 argument
+registers, inferred from read-before-write), `src/analysis/cfg.cpp`
+(`resolve_indirect_call_targets`, G24-T7: a path-local bounded-table match that adds Call edges),
+`include/donkey/analysis/analysis.h` (`import_slots`, `no_return`, `c_library_imports`),
+`include/donkey/analysis/cfg.h` (`CfgEdgeKind::Call`, `JumpTable`) and `include/donkey/ir/ir.h`
+(`IrStatement::call_arguments`, `signature_inferred`, `call_writes`, `call_model`,
+`signature_source`, `virtual_call_name`, `IrUnresolvedCall::Kind`).
+
+**Goal.** An indirect call gets arguments and a result only when every target it can reach is
+proven, every one of those targets has a summary, and those summaries agree on the ABI. Otherwise
+it keeps today's form and its function stays Partial. A proven target is never printed as a direct
+call, and a target that is only named (a vtable method, an import) is never a target.
+
+**Measured first.** These are the ledger's numbers, not new ones; T6-S1 measures the classes.
+- Cascade attribution (2026-12-07, above): of 31,460 unresolved same-image calls on the unstripped
+  x86-64 R1 builds, 11,429 root in an indirect call, more than a cycle (6,111) or an import
+  (5,473). One indirect site roots many callers' cascades, so this is not 11,429 sites: the call
+  census counts 1,765 unresolved calls through a register or other non-import memory
+  ([`SUPPORT_MATRIX.md`](SUPPORT_MATRIX.md), call census).
+- Upper bound table (2026-12-07): if indirect calls were resolved, +666 of the 8,406 x86-64 R1
+  functions could become Complete (1,323 were Complete when it was measured), against +259 for
+  every import and +136 for direct self-recursion. It is an upper bound by its own definition:
+  nothing was lifted or executed for it.
+- Call census: 36 x86-64 functions are Partial only because of a call through a register, 20 more
+  through a register and a same-image callee. On AArch64 every register call is counted
+  `aarch64_other`, so the AArch64 size of the class is not known yet (T6-S1 splits it).
+- G24-T7 proves an x86 bounded-table call today, but on the 1,986-function sample only 1 call has
+  the GOT-slot form the audit script matches, and its AArch64 form and measurement are not done.
+  Consuming only what it proves today would move few of the +666: the evidence must cover the
+  load-then-call and join forms (T6-S2). That is why the first step measures before the second
+  builds.
+- G10-T3 names vtable calls but proves no target. The method name is display only.
+
+**The target set T6 consumes.** One record, filled by analysis and read by the lifter:
+
+```cpp
+struct IndirectCallTargets {
+  enum class Evidence : std::uint8_t { BoundedTable, LoadedSlot, JoinedConstants };
+  std::uint64_t site = 0;              // the indirect call or indirect tail jump
+  std::vector<std::uint64_t> targets;  // sorted, unique, each a Function::address
+  Evidence evidence = Evidence::JoinedConstants;
+  bool complete = false;  // every execution of the call goes to a target in `targets`
+};
+std::map<std::uint64_t, IndirectCallTargets> AnalysisResult::indirect_calls;
+```
+
+Contract: `complete` implies a non-empty `targets`, and every target is the address of a function
+the analysis found. An incomplete record is never read for a signature (it may be counted). No
+target ever comes from a name: an import's name, a vtable method's name or a symbol's name is
+display, and only a value the analysis computed is evidence.
+
+**The four questions, settled.**
+
+1. *A proven target's labelled signature.* `IrStatement` gains
+   `std::vector<std::uint64_t> indirect_targets` (sorted, unique) next to the existing
+   `call_arguments`, `dest`, `signature_inferred` and `call_writes`. The signature is the
+   *agreement* of every target's Positive summary: equal `parameters` (same `abi_register`,
+   `width` and `floating_point`), equal `stack_parameters` and equal `return_width`.
+   `call_writes` is their union and the summary height their maximum. The label is
+   `signature_inferred`, as for a direct call, plus a note naming the count, plus a bounded
+   printer comment:
+   `((void (*)(void))rax)(a, b); /* 2 proven targets: sub_a | sub_b; signature agreed */`.
+   The call's operand is never replaced by a constant. A disagreement (one target
+   takes `rsi`, another does not) keeps the call unresolved: passing the union would be sound but
+   is a later rule, measured first. The oracle case is in T6-S6: the native call runs the real
+   function pointer, and the IR call resolves the same target at runtime and runs that callee's IR.
+2. *Function pointers, vtable slots and import stubs.* By evidence at the call, never by name.
+   Import stub: a direct call of a `Function` with `import_name` (already the direct paths).
+   Import slot: the operand's address is in `analysis.import_slots`; the model, prototype and
+   no-return paths own it, and it is never a same-image target. Vtable slot: `find_rtti_slot`
+   proves the address (`virtual_call_name`, G10-T3); it stays display only, because the proof runs
+   after the lift and a call's signature is needed *during* the callee's lift for its summary. A
+   vtable call can still resolve from the value set (an inlined constructor stores a constant
+   vptr), and then the target list and the slot name must agree or the call stays Partial.
+   Function pointer: every other indirect operand; its targets come only from the value set.
+3. *Pairing with G24-T7's AArch64 form and measurement.* One record and one resolver, two rows.
+   G24-T7 owns the instruction-level evidence and the count of resolved sites (x86 now, AArch64
+   next); G21-T6 owns the consumer contract and the count of functions that become Complete.
+   T6-S7's AArch64 lifter half is architecture-neutral and tested with an injected record; its
+   AArch64 R1 gain is reported only once the resolver's AArch64 form is DONE. Neither row claims
+   the other's number, and both use the same `donkey-r1 measure` output extended by T6-S1.
+4. *Never claiming a wrong target Complete.* Four gates. (1) The record must be `complete`: a
+   value set joined with Unknown, a capped set, an unreadable entry or a value that is not a
+   function start makes it incomplete. (2) Every target must have a Positive summary and the
+   signatures must agree. (3) The IR keeps the indirect operand and the printer never shows a
+   direct call. (4) The evaluator resolves the runtime target from the operand's value and fails
+   if it is not in the list, and the corpus vectors must run every proven target. Complete still
+   means executed and compared with the compiled code, and the R1 ratchet must not drop.
+
+**Steps (each one PR).**
+
+- **T6-S1 [ground truth] The indirect census and a per-class upper bound.** `decompile --json`
+  lists each indirect call's site and operand class (`import_slot`, `bounded_table`,
+  `vtable_slot`, `data_slot`, `register`, `other`) and its targets when the record proves them (a
+  call that got a signature is no longer in `unresolved_calls`, so the class table counts it as
+  resolved); `lift_aarch64.cpp` classifies an AArch64 call's target by the same kinds instead of
+  always `AArch64`; `tools/r1/r1_measure.{h,cpp}` counts the classes and computes each class's
+  upper bound with the +666 table's fixpoint; `tools/r1/r1_tool.cpp` prints the table;
+  `docs/SUPPORT_MATRIX.md` gets it. Test: `R1.CountsIndirectCallsByClass` (a synthetic JSON with
+  one of each class), and the existing `R1.CountsUnresolvedCalls` stays. Done when the counts and
+  bounds are in the PR; the largest class sets T6-S2's first shape.
+- **T6-S2 The target record, from a join-aware value set.** Files:
+  `include/donkey/analysis/analysis.h` (the record), `include/donkey/analysis/cfg.h`
+  (`ControlFlowGraph::indirect_calls`), `src/analysis/cfg.cpp` (the resolver),
+  `src/analysis/analysis.cpp` (copy it into the `AnalysisResult`) and
+  `include/donkey/binary/image.h` + `src/binary/elf.cpp` (`Section::read_only_after_relocation`,
+  set from `PT_GNU_RELRO`: a table in `.data.rel.ro` is writable in the file but read-only after
+  the loader relocates it). A forward abstract interpretation over a function's instructions on
+  its CFG, x86-64 first (T6-S7 adds the AArch64 shape): per register and stack cell, Unknown, a
+  finite set of constants (cap 16) or a base plus an index bound. `mov`/`lea`/constant arithmetic, a `cmp`/`ja`/`jae` bound on the in-range path, a
+  mask or `sete`+`movzx` as 0/1, loads from constant addresses read the file only in a section that
+  is not writable or is read-only after relocation (and never an `import_slots` address: the
+  import paths own it), loads from base plus bounded index read each entry, joins union (a capped
+  or disagreeing join is Unknown) and a call clobbers the caller-saved set. Tests:
+  `Cfg.AnIndirectCallThroughAJoinedConstantGetsBothTargets`,
+  `Cfg.ABoundedTableIndexReadsEveryEntry`, `Cfg.ACappedValueSetIsNotComplete`,
+  `Cfg.AnUnreadableTableEntryIsNotComplete`, `Cfg.ATargetThatIsNotAFunctionStartIsNotComplete`,
+  `Elf.RelroSectionsAreMarked`; the existing
+  `Cfg.X86IndirectCallThroughABoundedTableGetsItsTargets` also checks the record.
+- **T6-S3 The lifter's agreement rule.** Files: `src/ir/lift.cpp` (`known_callee_at` extracted
+  from `known_callee_of`, `known_indirect_callee`, `apply_known_callee` recording the targets,
+  `compute_summary`'s resolved-call branch reading `indirect_targets`) and
+  `include/donkey/ir/ir.h` (the field). It applies to the call and indirect tail-call sites
+  (`call *r`, `jmp *r` lifted as a call and a return, and AArch64 `blr`/`br`). All targets must
+  answer Positive at the remaining budget; otherwise no signature, with a note saying which gate
+  failed. Tests:
+  `Ir.IndirectTargetsThatAgreeCarryTheirSignature`,
+  `Ir.IndirectTargetsThatDisagreeKeepTheCallUnresolved`, `Ir.AnIncompleteTargetSetIsIgnored`,
+  `Ir.ACalleeWithAResolvedIndirectCallGetsASummary` (a caller of it resolves).
+- **T6-S4 The evaluator.** File: `src/ir/eval.cpp`. A call with `indirect_targets` takes its
+  runtime target from `value_of(a)`; it must be one of them (`ir.eval_indirect_target` otherwise),
+  and the nested run is the direct call's. A missing value fails; there is no fallback to the
+  static list. Tests: `IrEval.AResolvedIndirectCallRunsItsRuntimeTarget`,
+  `IrEval.AResolvedIndirectCallToAnUnlistedTargetFails`.
+- **T6-S5 Verifier, printer and CLI.** Files: `src/ir/ir.cpp` and
+  `apps/donkey-cli/commands.cpp`. Rules: `indirect_targets` only on a Call, sorted, unique and
+  non-zero; non-empty requires `signature_inferred`; not together with `call_model` or
+  `signature_source`. The printer keeps the indirect operand, prints the arguments, and appends
+  the bounded target comment (four names, then "and N more"). Tests:
+  `Ir.VerifierRejectsIndirectTargetsWithoutASignature`,
+  `Ir.VerifierRejectsAnUnsortedOrDuplicatedTarget`,
+  `cli.decompile_prints_an_indirect_call_with_proven_targets`.
+- **T6-S6 The corpus oracle.** Files: `tests/corpus/corpus.c`,
+  `tests/unit/decompiler_corpus_test.cpp`, `docs/SUPPORT_MATRIX.md` (the corpus count).
+  `c_call_choice` (a conditional function pointer: the join of two constants) must be Complete
+  and verified at -O0 and -O2 where the convention resolves; `c_call_table` (a read-only table
+  with a clamped index) is Complete at -O0 when T6-S2 reads every entry, and the level is recorded,
+  not required, until it does; `c_call_unbounded` (no bound) and `c_call_mixed` (targets with
+  different signatures) must be Partial at every level. The vector generator forces the argument
+  that selects each target, and the test fails if a target of a Complete case never ran. Test:
+  `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` plus the Partial assertions in
+  `DecompilerCorpus.CompleteResultsAgreeWithTheCompiledCode`.
+- **T6-S7 AArch64.** Files: `src/ir/lift_aarch64.cpp`, `src/ir/lift.cpp` (the shared merge) and
+  `tests/unit/decompiler_corpus_test.cpp`. `blr xN` and `br xN` (a tail call) use the same
+  agreement rule; the caller-saved set at a call is AAPCS64. The resolver's AArch64 bound shape
+  (`cmp wN, #imm; b.hi`) is T6-S2's AArch64 form and G24-T7's remaining work; until it is DONE
+  the unit test injects the record and the qemu corpus requires Complete only where the record is
+  produced. Tests: `Ir.AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature` and the
+  AArch64 half of `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode`.
+- **T6-S8 R1 and the docs.** Measure R1 before and after on x86-64 and AArch64, run the ratchet,
+  put the gain and the resolved-site count in the PR, and update the G21 row,
+  `docs/SUPPORT_MATRIX.md`, `docs/DESIGN.md` §17.2 and `docs/PARITY.md` row 6.
+
+**What stays Partial or Unsupported.** An indirect call whose set is incomplete: a function
+pointer parameter (`call *%rdi` with `rdi` from the caller), an object's vptr, a table with an
+unbounded index, a capped set, a slot whose file value is not the runtime address, or an entry
+that is not code. A complete set with a target that is Partial, on a cycle, deeper than 8, or with
+a floating-point return. Targets that disagree on the signature (a conservative rule; the union is
+a later measured step). Vtable slots: named only (G10-T3); the method name is never a target.
+Calls through import slots and stubs: the import paths, unchanged. Win64 and x86-32: unchanged,
+the ABI tables have no Win64 order and x86-32 passes no register arguments.
+
+**Out of scope.** Points-to analysis of heap objects, struct fields and C++ construction beyond
+constant addresses; resolving a vtable call from RTTI alone; cross-image indirect calls;
+interposition (a GOT slot another library may define is not resolved to the local function);
+import binding (G24-T3); exception handling; and the union rule for disagreeing signatures.
+
+**Pitfalls.** The 11,429 is a cascade root count, not a function count: one site roots many
+callers, and the +666 is an upper bound, not a prediction. A value set joined with Unknown or
+capped must be incomplete, never "the targets I saw". Reading a writable data slot from the file
+is a guess (a runtime store changes it): only a section that is not writable, or is read-only
+after relocation (`PT_GNU_RELRO`), or a tracked store, proves a value. A PIC table entry is a
+relocation addend: the analysis works at link-time addresses (base 0), which is what a RELATIVE
+relocation holds, but a symbolic or non-RELATIVE entry may not be the runtime address, so an
+entry that does not name a function start is dropped, not guessed. The
+runtime membership check is the oracle's guard: without it a wrong set passes by running the
+listed target while the compiled code runs another. The clobber set is the union: a target that
+preserves `rcx` does not make `rcx` preserved after the call.
+
+**Done when.** The tests pass at Debug and Release; R1 is measured before and after with the
+ratchet green and the gain in the PR; `c_call_choice` is Complete and verified at -O0 and -O2 on
+x86-64 (and on AArch64 once T6-S7's record is produced), the unproven and disagreeing cases are
+Partial, and every target of a Complete case ran in a vector; the census reports the resolved
+indirect sites; and the G21 row, `SUPPORT_MATRIX.md`, `DESIGN.md` §17.2 and `PARITY.md` row 6 say
+what is now resolved: a proven indirect call with an agreed signature, with vtable slots still
+named only.
 
 ### G22 Type libraries (P1)
 
