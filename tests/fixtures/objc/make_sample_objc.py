@@ -13,27 +13,40 @@ with ``data & ~7`` naming a ``class_ro_t`` in the file (the runtime's
 reached through ``isa``, and method lists in the absolute
 (three pointers) or relative (three per-field 32-bit offsets, the name
 offset reaching a ``__objc_selrefs`` slot unless the direct flag is set)
-form.  Nothing is vendored; the numbers below are this generator's own.
+form, and a ``category_t`` {name, cls, instanceMethods, classMethods,
+protocols} (the public Objective-C runtime headers' field order,
+``objc-runtime-new.h``) listed by pointer in a ``__objc_catlist`` section.
+Nothing is vendored; the numbers below are this generator's own.
 
 Layout (both flavours, 64-bit little-endian, MH_EXECUTE, no LC_SYMTAB --
 a stripped image):
 
     BASE = 0x100000000
     0x000  mach_header_64 + LC_SEGMENT_64 __TEXT (4 sections)
-                     + LC_SEGMENT_64 __DATA_CONST (4 sections)
+                     + LC_SEGMENT_64 __DATA_CONST (5 sections)
                      + LC_MAIN (entry = first imp), all padded to 0x400
           (__TEXT segment, vmaddr BASE, fileoff 0):
-    0x400  __text, 5 imp slots of 16 bytes:
+    0x400  __text, 9 imp slots of 16 bytes:
              0x400 -[Foo bar:]   0x410 -[Foo name]   0x420 +[Foo make]
              0x430 -[Bar baz]    0x440 unused
+             0x450 -[Foo(Extras) extraOne]  0x460 -[Foo(Extras) extraTwo]
+             0x470 +[Foo(Extras) extraMake]
+             0x480 -[Ghost(Orphan) ghostMethod]
            (__objc_methname / __objc_classname / __objc_methtype follow)
     0x1000 __DATA_CONST (vmaddr BASE+0x1000, fileoff 0x1000):
-             __objc_const   4 class_ro_t (72 bytes each) then the method
-                            lists of Foo (instance, class) and Bar
-             __objc_data    Foo, FooMeta, Bar, BarMeta class_t (40 each)
-             __objc_classlist  pointers to Foo, Bar
+             __objc_const   6 class_ro_t (72 bytes each: Foo, FooMeta, Bar,
+                            BarMeta, Ghost, GhostMeta) then the method
+                            lists of Foo (instance, class), Bar and the two
+                            categories, then the two category_t (40 each)
+             __objc_data    Foo, FooMeta, Bar, BarMeta, Ghost, GhostMeta
+                            class_t (40 each)
+             __objc_classlist  pointers to Foo, Bar (Ghost deliberately
+                               absent: the Orphan category on it is orphaned)
+             __objc_catlist    pointers to the Foo(Extras) and Ghost(Orphan)
+                               category_t
              __objc_selrefs    pointers to bar:, name, baz, make, alias,
-                               selOnly (in __objc_methname)
+                               selOnly, extraOne, extraTwo, extraMake,
+                               ghostMethod (in __objc_methname)
 
 x86_64 uses absolute method lists; arm64 uses relative ones.  Bar carries
 an ``alias`` method whose imp is Foo's ``bar:`` imp (the first class in
@@ -43,8 +56,8 @@ class-list order wins the name).  On x86_64 the ``bar:`` imp begins with
 LC_DYLD_CHAINED_FIXUPS command (16 zero payload bytes appended).
 
 ``objc_msgsend_x86_64`` / ``objc_msgsend_arm64`` are the same images with
-a larger ``__text``: after the imp slots a 16-byte stub at ``BASE+0x450``
-and five hand-encoded send cases at ``BASE+0x460`` (the entry point), each
+a larger ``__text``: after the imp slots a 16-byte stub at ``BASE+0x490``
+and five hand-encoded send cases at ``BASE+0x4a0`` (the entry point), each
 ending in ``ret`` and calling the stub directly:
   proven     load selref(name) into the selector register, call
   copy       load selref(bar:) into a scratch register, copy it into the
@@ -61,7 +74,7 @@ PE import thunk would be named the same way).  The symbol is a synthetic
 stand-in for that named stub, not a claim about real Mach-O stub symbols.
 
 Regenerate with:  python tests/fixtures/objc/make_sample_objc.py
-Writes the three fixtures here and copies/truncations under
+Writes the five fixtures here and copies/truncations under
 tests/fuzz/corpus/objc/.
 """
 
@@ -70,8 +83,8 @@ from pathlib import Path
 
 BASE = 0x100000000
 TEXT_OFF = 0x400
-STUB_REL = 0x50     # stub slot after the five imp slots (__text-relative)
-SENDER_REL = 0x60   # send cases after the stub (__text-relative)
+STUB_REL = 0x90     # stub slot after the nine imp slots (__text-relative)
+SENDER_REL = 0xa0   # send cases after the stub (__text-relative)
 # Hand-encoded sender lengths (asserted when the bytes are built below).
 SENDER_LEN_X86_64 = 70    # 13 + 16 + 13 + 15 + 13
 SENDER_LEN_ARM64 = 88     # 16 + 20 + 16 + 20 + 16
@@ -80,14 +93,23 @@ IMP_BAR = BASE + TEXT_OFF + 0x00
 IMP_NAME = BASE + TEXT_OFF + 0x10
 IMP_MAKE = BASE + TEXT_OFF + 0x20
 IMP_BAZ = BASE + TEXT_OFF + 0x30
+IMP_EXTRA_ONE = BASE + TEXT_OFF + 0x50
+IMP_EXTRA_TWO = BASE + TEXT_OFF + 0x60
+IMP_EXTRA_MAKE = BASE + TEXT_OFF + 0x70
+IMP_GHOST = BASE + TEXT_OFF + 0x80
 
-SELECTORS = ["bar:", "name", "make", "baz", "alias", "selOnly"]
+SELECTORS = ["bar:", "name", "make", "baz", "alias", "selOnly",
+             "extraOne", "extraTwo", "extraMake", "ghostMethod"]
 TYPES = {
     "bar:": "v24@0:8@16",
     "name": "@16@0:8",
     "make": "@16@0:8",
     "baz": "v16@0:8",
     "alias": "v16@0:8",
+    "extraOne": "v16@0:8",
+    "extraTwo": "@16@0:8",
+    "extraMake": "@16@0:8",
+    "ghostMethod": "v16@0:8",
 }
 # (class, is_class_method, selector, types, imp)
 METHODS = [
@@ -97,7 +119,17 @@ METHODS = [
     ("Bar", False, "baz", "v16@0:8", IMP_BAZ),
     ("Bar", False, "alias", "v16@0:8", IMP_BAR),  # shared imp: Foo wins the name
 ]
-SELREF_ORDER = ["bar:", "name", "baz", "make", "alias", "selOnly"]
+# (category, is_class_method, selector, types, imp)
+CAT_METHODS = [
+    ("FooExtras", False, "extraOne", "v16@0:8", IMP_EXTRA_ONE),
+    ("FooExtras", False, "extraTwo", "@16@0:8", IMP_EXTRA_TWO),
+    ("FooExtras", True, "extraMake", "@16@0:8", IMP_EXTRA_MAKE),
+    # Ghost is not in the class list, so this category is orphaned by the
+    # reader's classlist-map rule and its method seeds nothing.
+    ("GhostOrphan", False, "ghostMethod", "v16@0:8", IMP_GHOST),
+]
+SELREF_ORDER = ["bar:", "name", "baz", "make", "alias", "selOnly",
+                "extraOne", "extraTwo", "extraMake", "ghostMethod"]
 
 
 def align(value, boundary):
@@ -120,7 +152,8 @@ def build(arch, chained=False, msgsend=False):
     methname = bytearray()
     sel_off = {s: cstr(methname, s) for s in SELECTORS}
     classname = bytearray()
-    cls_off = {s: cstr(classname, s) for s in ("Foo", "Bar")}
+    cls_off = {s: cstr(classname, s)
+               for s in ("Foo", "Bar", "Ghost", "Extras", "Orphan")}
     # Type strings deduplicated by value (name/make share one encoding).
     methtype = bytearray()
     seen = {}
@@ -132,7 +165,7 @@ def build(arch, chained=False, msgsend=False):
         sender_len = SENDER_LEN_X86_64 if arch == "x86_64" else SENDER_LEN_ARM64
         text_size = align(SENDER_REL + sender_len, 8)
     else:
-        text_size = 0x50
+        text_size = STUB_REL
     methname_off = align(TEXT_OFF + text_size, 8)
     classname_off = align(methname_off + len(methname), 8)
     methtype_off = align(classname_off + len(classname), 8)
@@ -156,11 +189,13 @@ def build(arch, chained=False, msgsend=False):
     # --- __DATA_CONST layout ----------------------------------------------
     const_off = DATA_OFF
     ro_size = 72
-    # class order in __objc_const / __objc_data: Foo, FooMeta, Bar, BarMeta
+    # class order in __objc_const / __objc_data: Foo, FooMeta, Bar, BarMeta,
+    # Ghost, GhostMeta (Ghost is in neither the class list, by design).
+    class_order = ("Foo", "FooMeta", "Bar", "BarMeta", "Ghost", "GhostMeta")
     ro_va = {name: BASE + const_off + i * ro_size
-             for i, name in enumerate(("Foo", "FooMeta", "Bar", "BarMeta"))}
+             for i, name in enumerate(class_order)}
     lists = {}  # (class, is_class) -> (va, count, entries)
-    cursor = const_off + 4 * ro_size
+    cursor = const_off + len(class_order) * ro_size
 
     def list_layout(key, entries):
         nonlocal cursor
@@ -176,11 +211,23 @@ def build(arch, chained=False, msgsend=False):
     list_layout(("Foo", False), foo_inst)
     list_layout(("Foo", True), foo_cls)
     list_layout(("Bar", False), bar_inst)
+    extras_inst = [m for m in CAT_METHODS if m[0] == "FooExtras" and not m[1]]
+    extras_cls = [m for m in CAT_METHODS if m[0] == "FooExtras" and m[1]]
+    ghost_inst = [m for m in CAT_METHODS if m[0] == "GhostOrphan" and not m[1]]
+    list_layout(("FooExtras", False), extras_inst)
+    list_layout(("FooExtras", True), extras_cls)
+    list_layout(("GhostOrphan", False), ghost_inst)
+    # category_t x2 {name, cls, instanceMethods, classMethods, protocols}:
+    # Foo(Extras) and Ghost(Orphan), in that catlist order.
+    cursor = align(cursor, 8)
+    cat_va = {"Extras": BASE + cursor, "Orphan": BASE + cursor + 40}
+    cursor += 2 * 40
     data_off = align(cursor, 8)
     class_va = {name: BASE + data_off + i * 40
-                for i, name in enumerate(("Foo", "FooMeta", "Bar", "BarMeta"))}
-    classlist_off = align(data_off + 4 * 40, 8)
-    selrefs_off = align(classlist_off + 2 * 8, 8)
+                for i, name in enumerate(class_order)}
+    classlist_off = align(data_off + len(class_order) * 40, 8)
+    catlist_off = align(classlist_off + 2 * 8, 8)
+    selrefs_off = align(catlist_off + 2 * 8, 8)
     selref_va = {s: BASE + selrefs_off + i * 8
                  for i, s in enumerate(SELREF_ORDER)}
     data_end = selrefs_off + len(SELREF_ORDER) * 8
@@ -202,6 +249,8 @@ def build(arch, chained=False, msgsend=False):
          classlist_off - data_off, data_off, 3, 0),
         (b"__objc_classlist", b"__DATA_CONST", BASE + classlist_off, 16,
          classlist_off, 3, 0),
+        (b"__objc_catlist", b"__DATA_CONST", BASE + catlist_off, 16,
+         catlist_off, 3, 0),
         (b"__objc_selrefs", b"__DATA_CONST", BASE + selrefs_off,
          len(SELREF_ORDER) * 8, selrefs_off, 3, 0),
     ]
@@ -246,9 +295,9 @@ def build(arch, chained=False, msgsend=False):
         slot0 = b"\x48\x8d\x05" + struct.pack("<i", disp) + b"\xc3" + b"\xcc" * 8
         assert len(slot0) == 16
         code += slot0
-        code += (b"\xc3" + b"\xcc" * 15) * 4
+        code += (b"\xc3" + b"\xcc" * 15) * 8  # the other eight imp slots
     else:
-        code += struct.pack("<I", 0xD65F03C0) * 20  # ret
+        code += struct.pack("<I", 0xD65F03C0) * 36  # ret x9 slots
     if msgsend:
         sender_va = BASE + TEXT_OFF + SENDER_REL
         classlist_va = BASE + classlist_off
@@ -360,16 +409,20 @@ def build(arch, chained=False, msgsend=False):
         assert len(blob_out) == text_end, (len(blob_out), text_end)
     blob_out += b"\0" * (DATA_OFF - len(blob_out))
 
-    # --- __objc_const: class_ro_t x4 ---------------------------------------
-    ro_flags = {"Foo": 0x2, "FooMeta": 0x3, "Bar": 0x0, "BarMeta": 0x1}
+    # --- __objc_const: class_ro_t x6 ---------------------------------------
+    ro_flags = {"Foo": 0x2, "FooMeta": 0x3, "Bar": 0x0, "BarMeta": 0x1,
+                "Ghost": 0x2, "GhostMeta": 0x3}
     ro_methods = {
         "Foo": lists[("Foo", False)][0],
         "FooMeta": lists[("Foo", True)][0],
         "Bar": lists[("Bar", False)][0],
         "BarMeta": 0,
+        "Ghost": 0,
+        "GhostMeta": 0,
     }
-    ro_name = {"Foo": "Foo", "FooMeta": "Foo", "Bar": "Bar", "BarMeta": "Bar"}
-    for name in ("Foo", "FooMeta", "Bar", "BarMeta"):
+    ro_name = {"Foo": "Foo", "FooMeta": "Foo", "Bar": "Bar", "BarMeta": "Bar",
+               "Ghost": "Ghost", "GhostMeta": "Ghost"}
+    for name in class_order:
         is_meta = name.endswith("Meta")
         blob_out += struct.pack(
             "<IIII", ro_flags[name], 40 if is_meta else 16,
@@ -379,10 +432,11 @@ def build(arch, chained=False, msgsend=False):
         blob_out += struct.pack(
             "<QQQQQQQ", 0, cls_name_va[ro_name[name]], ro_methods[name], 0, 0,
             0, 0)
-    assert len(blob_out) == const_off + 4 * ro_size, len(blob_out)
+    assert len(blob_out) == const_off + len(class_order) * ro_size, len(blob_out)
 
     # --- method lists --------------------------------------------------------
-    for key in (("Foo", False), ("Foo", True), ("Bar", False)):
+    for key in (("Foo", False), ("Foo", True), ("Bar", False),
+                ("FooExtras", False), ("FooExtras", True), ("GhostOrphan", False)):
         va, entries = lists[key]
         at = va - BASE
         assert len(blob_out) <= at
@@ -402,21 +456,36 @@ def build(arch, chained=False, msgsend=False):
                 blob_out += struct.pack("<QQQ", sel_va[selector],
                                         type_by_selector[selector], imp)
 
-    # --- __objc_data: class_t x4 --------------------------------------------
+    # --- category_t x2 ---------------------------------------------------------
+    # {name, cls, instanceMethods, classMethods, protocols}; protocols is 0
+    # (the reader does not walk protocol lists, as it does not walk a class's).
+    blob_out += b"\0" * (cat_va["Extras"] - BASE - len(blob_out))
+    assert len(blob_out) == cat_va["Extras"] - BASE
+    blob_out += struct.pack("<QQQQQ", cls_name_va["Extras"], class_va["Foo"],
+                            lists[("FooExtras", False)][0],
+                            lists[("FooExtras", True)][0], 0)
+    blob_out += struct.pack("<QQQQQ", cls_name_va["Orphan"], class_va["Ghost"],
+                            lists[("GhostOrphan", False)][0], 0, 0)
+    assert len(blob_out) == cat_va["Orphan"] - BASE + 40
+
+    # --- __objc_data: class_t x6 --------------------------------------------
     blob_out += b"\0" * (data_off - len(blob_out))
     isa = {"Foo": class_va["FooMeta"], "FooMeta": 0,
-           "Bar": class_va["BarMeta"], "BarMeta": 0}
+           "Bar": class_va["BarMeta"], "BarMeta": 0,
+           "Ghost": class_va["GhostMeta"], "GhostMeta": 0}
     superclass = {"Foo": 0, "FooMeta": 0, "Bar": class_va["Foo"],
-                  "BarMeta": class_va["FooMeta"]}
+                  "BarMeta": class_va["FooMeta"], "Ghost": 0, "GhostMeta": 0}
     ro_of = {"Foo": "Foo", "FooMeta": "FooMeta", "Bar": "Bar",
-             "BarMeta": "BarMeta"}
-    for name in ("Foo", "FooMeta", "Bar", "BarMeta"):
+             "BarMeta": "BarMeta", "Ghost": "Ghost", "GhostMeta": "GhostMeta"}
+    for name in class_order:
         blob_out += struct.pack("<QQQQQ", isa[name], superclass[name], 0, 0,
                                 ro_va[ro_of[name]])
 
-    # --- classlist + selrefs --------------------------------------------------
+    # --- classlist + catlist + selrefs -----------------------------------------
     blob_out += b"\0" * (classlist_off - len(blob_out))
     blob_out += struct.pack("<QQ", class_va["Foo"], class_va["Bar"])
+    blob_out += b"\0" * (catlist_off - len(blob_out))
+    blob_out += struct.pack("<QQ", cat_va["Extras"], cat_va["Orphan"])
     blob_out += b"\0" * (selrefs_off - len(blob_out))
     for selector in SELREF_ORDER:
         blob_out += struct.pack("<Q", sel_va[selector])

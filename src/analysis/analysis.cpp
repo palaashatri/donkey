@@ -1440,7 +1440,8 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
   }
   // Mach-O Objective-C metadata (G25-T3): each method list's `imp` in an executable section
   // starts a function, named `-[Class selector]` or `+[Class selector]` when no symbol or
-  // stub names it (below), the first class in class-list order winning a shared imp. A reader
+  // stub names it (below), `-[Class(Category) selector]` for a category method, the first
+  // class in class-list order winning a shared imp (classes before categories). A reader
   // refusal (chained fixups, an object file, a section outside the file) leaves the analysis
   // Partial with that diagnostic and seeds nothing from Objective-C; unreadable entries make
   // it Partial while the rest stand.
@@ -1455,6 +1456,17 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
           objc_starts.insert(method.imp);
           objc_names.emplace(method.imp, std::string(method.is_class_method ? "+[" : "-[") +
                                              cls.name + " " + method.selector + "]");
+        }
+      }
+    }
+    for (const ObjcCategory& category : objc.value().categories) {
+      for (const ObjcMethod& method : category.methods) {
+        if (method.imp != 0 && executable_contains(image, method.imp)) {
+          seeds.insert(method.imp);
+          objc_starts.insert(method.imp);
+          objc_names.emplace(method.imp, std::string(method.is_class_method ? "+[" : "-[") +
+                                             category.class_name + "(" + category.name + ") " +
+                                             method.selector + "]");
         }
       }
     }
