@@ -796,6 +796,25 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     }
     EXPECT_TRUE(seen) << "c_call_nested is missing from the corpus";
   }
+  // Win64 calls (G21-T2): on PE x86-64 the integer arguments are rcx, rdx, r8 and r9, the 32-byte
+  // shadow space comes before the stack arguments, and the result is rax. Every call-heavy
+  // function resolves and agrees with the compiled code. Measured on Windows x86-64 with
+  // MinGW-w64 GCC 16.2 at -O0, -O2, -O3 and -O3 -march=x86-64-v2 (8 functions, 4 levels); before
+  // Win64 call summaries all were Partial there.
+  if (host_convention() == donkey::IrCallingConvention::Win64 &&
+      std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr) {
+    std::size_t seen = 0;
+    for (const Outcome& o : outcomes) {
+      if (std::string_view(o.function).rfind("c_call_", 0) != 0) {
+        continue;
+      }
+      ++seen;
+      EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
+    }
+    EXPECT_GT(seen, 0U) << "the call-heavy functions are missing from the corpus";
+  }
   // Calls of C library functions with executable models (G21-T7): the import binds to the C
   // library in this program's scope, the call carries the function's prototype, and the
   // interpreter runs the model. Measured Complete and verified under GCC 13.3 on Linux x86-64 at
@@ -1129,7 +1148,8 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                              loaded.value().image.format);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1257,7 +1277,8 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                              loaded.value().image.format);
 
       std::vector<std::string> passes;
       for (const PassSnapshot& version : versions) {

@@ -182,7 +182,8 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   done: a same-image function is never marked by its name (libc's own `abort`); interposition
   (`LD_PRELOAD`) is assumed absent and recorded as such; AArch64 GOT calls are not bound.
 - Calls (G21): a direct call to a same-image integer callee is resolved to its inferred arguments
-  and result (x86-64 System V; Win64 (PE) calls with arguments stay Partial) when the callee lifts Complete,
+  and result (x86-64 System V, Win64 and AArch64; Win64 takes rcx, rdx, r8 and r9, the 32-byte
+  shadow space before the stack arguments, and the result in rax) when the callee lifts Complete,
   with its own calls resolved the same way up to 8 levels deep (G21-T2: call summaries computed bottom-up
   and cached per image; a recursive callee stays unresolved; corpus `c_call_nested`, a two-level chain,
   is verified at -O0, -O2 and -O3). A callee's integer stack arguments (G21-T3) are passed too when
@@ -199,10 +200,11 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `cli.decompile_lea_stack_argument_caller_is_partial`, and the through-a-conditional-move and
   store-and-reload cases). Floating-point arguments (G01) and structures by value are not passed.
   The clobber check and the callee write set are
-  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`). The call-heavy corpus functions
+  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`, `Ir.Win64*` for the Microsoft
+  x64 argument order, the shadow space before the stack arguments, and a tail call's slot). The call-heavy corpus functions
   (`c_call_*`, `c_call_stack` with stack arguments included) are exercised at -O0, -O2, -O3 and
-  -O3-x86-64-v2 (48 vectors each): `c_call_nested` is asserted Complete on System V and every
-  `c_call_*` on AArch64. The
+  -O3-x86-64-v2 (48 vectors each): `c_call_nested` is asserted Complete on System V, every
+  `c_call_*` on AArch64, and every `c_call_*` on Win64 (MinGW-w64 GCC). The
   CLI test `cli.decompile_prints_call_arguments` shows a call with its arguments.
 - Variadic arguments (G21-T4): a call through an import stub with a library prototype of a
   printf-family function (`printf`, `fprintf`, `snprintf`, `dprintf`, `syslog`, `err`, `warn` and
@@ -628,6 +630,7 @@ listed where the per-function report was read.
 | Clang 18.1, x86-64 Linux | locally, after G02-T3 (59 functions) | 58/59 | 53/59 | 53/59 | SIMD vectorisation, `bsr` |
 | Clang 18.1, x86-64 Linux, `-march=x86-64-v2` | locally, after G02-T3 (59 functions) | not built | not built | 52/59 | SIMD vectorisation, `bsr`, `shld` (`c_rotl5`, not lifted) |
 | MinGW-w64 GCC 14.2, x64 Windows | CI windows-2022 | 39/39 | 36/39 | 30/39 | not itemised |
+| MinGW-w64 GCC 16.2, x64 Windows | locally, after G21-T2 for Win64 (86 functions per level) | 80/86 | 74/86 | 69/86 | SIMD forms not lifted (`pshufd`, `punpckhbw`, `psrldq`, `pmulld`, ...), sign-only comparison results used beyond their sign, `c_popcount64` and `c_clz64_guarded` (inferred signature); at -O3-x86-64-v2, 70/86. Every `c_call_*` function is Complete and verified at every level |
 | GCC 13.3, AArch64 Linux | CI ubuntu-24.04-arm | 39/39 | 36/39 | 30/39 | SIMD, `ccmp` |
 | GCC 13.3, AArch64 Linux | locally, after G02-T1 (42 functions), under qemu-aarch64 | 40/42 | 36/42 | 30/42 | SIMD, `ccmp`, `adc`/`sbc`/`cmn` (not lifted yet) |
 | GCC 13.3, AArch64 Linux | locally, after G02-T2 (53 functions), under qemu-aarch64 | 40/53 | 36/53 | 30/53 | SIMD, `ccmp`, `adc`/`sbc`/`cmn`, `umulh`/`smulh`, `udiv`/`sdiv` (not lifted yet) |

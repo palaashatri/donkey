@@ -5945,6 +5945,279 @@ TEST(Ir, VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument) {
   EXPECT_EQ(indexed.diagnostic().code, "ir.call_signature");
 }
 
+namespace {
+
+/// Lifts the function that starts at `entry_offset` of a raw x86-64 blob as a PE image, so the
+/// Microsoft x64 calling convention is selected by the image format, not by a guess. `extra_starts`
+/// are further function starts (a tail jump's target is not seeded as one by the analysis alone).
+bool lift_raw_x86_64_pe_at(const std::vector<std::uint8_t>& raw, std::uint64_t entry_offset,
+                           donkey::IrFunction& out,
+                           const std::vector<std::uint64_t>& extra_starts = {}) {
+  std::vector<std::byte> data;
+  for (const std::uint8_t b : raw) {
+    data.push_back(static_cast<std::byte>(b));
+  }
+  auto image = synthetic_image(data.size());
+  image.architecture = Architecture::X86_64;
+  image.format = donkey::BinaryFormat::Pe;
+  image.entry_point = 0x1000 + entry_offset;
+  std::vector<std::uint64_t> starts = {image.entry_point};
+  starts.insert(starts.end(), extra_starts.begin(), extra_starts.end());
+  for (const std::uint64_t start : starts) {
+    donkey::Symbol symbol;
+    symbol.name = "f_" + std::to_string(start - 0x1000);
+    symbol.address = start;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  auto analyzed = donkey::analyze(image, data);
+  if (!analyzed.has_value()) {
+    return false;
+  }
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address != image.entry_point) {
+      continue;
+    }
+    auto lifted = donkey::lift_function(image, analyzed.value(), function);
+    if (!lifted.has_value()) {
+      return false;
+    }
+    out = std::move(lifted.value());
+    return true;
+  }
+  return false;
+}
+
+/// The first call statement of `function`, or null.
+const donkey::IrStatement* win64_first_call(const donkey::IrFunction& function) {
+  for (const donkey::IrBlock& block : function.blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        return &statement;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/// The notes of `function`, for a failure message.
+std::string notes_of(const donkey::IrFunction& function) {
+  std::string text;
+  for (const std::string& note : function.notes) {
+    text += note + "; ";
+  }
+  return text;
+}
+
+}  // namespace
+
+// Win64 (PE x86-64) arguments (G21-T2): the first four integer arguments are rcx, rdx, r8 and r9,
+// in that order, and the result is rax. Layout: the caller at 0x1000 loads 1..4 into them and
+// calls the callee at 0x1020, which adds them up.
+TEST(Ir, Win64CallCarriesFourRegisterArguments) {
+  const std::vector<std::uint8_t> bytes = {
+      0xb9, 0x01, 0x00, 0x00, 0x00,        // 0x1000: mov ecx, 1
+      0xba, 0x02, 0x00, 0x00, 0x00,        // 0x1005: mov edx, 2
+      0x41, 0xb8, 0x03, 0x00, 0x00, 0x00,  // 0x100a: mov r8d, 3
+      0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,  // 0x1010: mov r9d, 4
+      0xe8, 0x05, 0x00, 0x00, 0x00,        // 0x1016: call 0x1020
+      0xc3,                                // 0x101b: ret
+      0xcc, 0xcc, 0xcc, 0xcc,              // padding
+      0x48, 0x89, 0xc8,                    // 0x1020: mov rax, rcx
+      0x48, 0x01, 0xd0,                    // 0x1023: add rax, rdx
+      0x4c, 0x01, 0xc0,                    // 0x1026: add rax, r8
+      0x4c, 0x01, 0xc8,                    // 0x1029: add rax, r9
+      0xc3,                                // 0x102c: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 4U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rcx");
+  EXPECT_EQ(call->call_arguments[1].reg, "rdx");
+  EXPECT_EQ(call->call_arguments[2].reg, "r8");
+  EXPECT_EQ(call->call_arguments[3].reg, "r9");
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_EQ(call->dest.width, 8U);
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 stack arguments (G21-T2/T3): the fifth argument is at entry rsp + 40, after the return
+// address and the 32-byte shadow space the caller allocates. The caller reserves 0x28, writes the
+// fifth argument at [rsp+0x20] and calls; the callee reads [rsp+0x28]. The call passes the
+// caller's slot, [rsp+0x20], and the caller is Complete.
+TEST(Ir, Win64CallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0x83, 0xec, 0x28,                                // 0x1000: sub rsp, 0x28
+      0x48, 0xc7, 0x44, 0x24, 0x20, 0x09, 0x00, 0x00, 0x00,  // 0x1004: mov qword ptr [rsp+0x20], 9
+      0xe8, 0x0e, 0x00, 0x00, 0x00,                          // 0x100d: call 0x1020
+      0x48, 0x83, 0xc4, 0x28,                                // 0x1012: add rsp, 0x28
+      0xc3,                                                  // 0x1016: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1020: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1025: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x20U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->dest.reg, "rax");
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 tail calls (G21-T2/T3): at a tail jump no return address is pushed, so the callee's
+// [rsp+0x28] is the caller's own [rsp+0x28], not [rsp+0x20] as at a call. The shadow space of the
+// callee's future caller is already where it will be.
+TEST(Ir, Win64TailCallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe9, 0x0b, 0x00, 0x00, 0x00,                          // 0x1000: jmp 0x1010
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc,                                            //
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1010: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1015: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f, {0x1010}));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x28U);
+}
+
+// Win64 floating-point arguments take xmm0 to xmm3 by position (G21-T2): the signature reads a
+// movsd of each into xmm4 as four floating-point parameters in that order. Their values are not
+// passed to a call until G01 models floating point, so a callee that reads them stays unresolved.
+TEST(Ir, Win64SignatureNamesFloatingPointArgumentsInXmmOrder) {
+  const std::vector<std::uint8_t> bytes = {
+      0xf2, 0x0f, 0x10, 0xe0,  // movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,  // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,  // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,  // movsd xmm4, xmm3
+      0xc3,                    // ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  ASSERT_EQ(f.parameters.size(), 4U) << notes_of(f);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(f.parameters[i].abi_register, "xmm" + std::to_string(i));
+    EXPECT_TRUE(f.parameters[i].floating_point);
+  }
+}
+
+// A Win64 callee that reads a floating-point argument register stays unresolved (G21-T2): the
+// call passes integer registers only, so the caller is Partial and no signature is claimed. The
+// callee itself is Complete: its refusal is the floating-point parameter, not another reason.
+TEST(Ir, Win64CalleeWithFloatingPointArgumentsStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf2, 0x0f, 0x10, 0xe0,  // 0x1020: movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,                                      // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,                                      // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,                                      // movsd xmm4, xmm3
+      0x31, 0xc0,                                                  // xor eax, eax
+      0xc3,                                                        // ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->call_arguments.empty());
+}
+
+// A Win64 callee whose result is in xmm0 stays unresolved (G21-T2): the call's result register is
+// the integer rax, so a floating-point result is not claimed. The callee itself is Complete.
+TEST(Ir, Win64CalleeReturningInXmm0StaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x0f, 0x57, 0xc0,  // 0x1020: xorps xmm0, xmm0
+      0xc3,                                                  // 0x1022: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// The negative case (G21-T2): the second Win64 argument register is read, but the first one is
+// clobbered before it is ever read, so the argument positions cannot be proven: the call stays
+// unresolved and the caller is Partial. Never guess rcx as an argument. The callee itself is
+// Complete.
+TEST(Ir, Win64CalleeThatClobbersAnArgumentRegisterBeforeReadingItStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0x48, 0xc7, 0xc1, 0x05, 0x00, 0x00, 0x00,  // 0x1020: mov rcx, 5
+      0x48, 0x89, 0xd0,                                                  // 0x1027: mov rax, rdx
+      0xc3,                                                              // 0x102a: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// Win64 callee-saved registers (G21-T1/T2): rdi is callee-saved, so a callee that saves and
+// restores it may resolve, and the caller's rdi survives the call. The frame check proves the
+// restore (rdi holds its entry value at the return), so the caller is Complete.
+TEST(Ir, Win64KeepsRdiAcrossAResolvedCall) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x07, 0x00, 0x00, 0x00,  // 0x1000: call 0x100c
+      0x48, 0x89, 0xf8,              // 0x1005: mov rax, rdi
+      0xc3,                          // 0x1008: ret
+      0xcc, 0xcc, 0xcc,              // padding
+      0x57,                          // 0x100c: push rdi
+      0x48, 0x89, 0xc8,              // 0x100d: mov rax, rcx
+      0x5f,                          // 0x1010: pop rdi
+      0xc3,                          // 0x1011: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+}
+
 // Structuring (G8): a conditional branch to the enclosing loop's exit is `if (cond) break;`, not an
 // if region whose body is the exit's code. Hand-built IR: 1 is the loop header (its test leaves to
 // the exit, 5); 2 breaks out of the loop on a compare; 3 is the rest of the body; 4 is the latch.
