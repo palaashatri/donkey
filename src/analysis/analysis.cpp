@@ -1,6 +1,7 @@
 #include "donkey/analysis/analysis.h"
 
 #include "donkey/analysis/no_return.h"
+#include "donkey/binary/code_pointers.h"
 #include "donkey/binary/eh_frame.h"
 #include "donkey/binary/function_starts.h"
 #include "donkey/binary/gopclntab.h"
@@ -12,6 +13,7 @@
 #include "donkey/binary/xdata.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -32,28 +34,7 @@ bool printable(std::byte value) {
 }
 
 bool executable_contains(const BinaryImage& image, std::uint64_t address) {
-  const Section* section = image.section_for_va(address);
-  if (section != nullptr) {
-    return section->executable;
-  }
-  // `section_for_va` passes over sections at address 0, which in ELF are the non-allocated ones
-  // (.symtab, .strtab, debug data), never code. In a Mach-O relocatable object (MH_OBJECT) the
-  // sections keep the addresses they were written with, so `__text` starts at 0 and is code.
-  for (const Section& candidate : image.sections) {
-    if (candidate.address == 0 && candidate.executable && address < candidate.virtual_size) {
-      return true;
-    }
-  }
-  // An image with sections names its code: an address in an executable segment but in no section
-  // is a header or padding (the Mach-O header at the start of __TEXT, which the exported
-  // `__mh_execute_header` names; the ELF header of an executable first segment), not code. Only an
-  // image without sections (an ELF with its section headers removed, a raw image) falls back to
-  // its segments.
-  if (!image.sections.empty()) {
-    return false;
-  }
-  const Segment* segment = image.segment_for_va(address);
-  return segment != nullptr && segment->executable;
+  return image.is_executable_address(address);
 }
 
 std::string synthetic_function_name(std::uint64_t address) {
@@ -485,6 +466,117 @@ bool in_user_data(const ByteRanges& user_data, std::uint64_t address) {
     return false;
   }
   return address < std::prev(after)->second;
+}
+
+std::string hex_address(std::uint64_t address) {
+  char text[19];
+  std::snprintf(text, sizeof text, "0x%llx", static_cast<unsigned long long>(address));
+  return text;
+}
+
+/// Starts one data pointer scan may add (G24-T2). A binary with more than this many code
+/// addresses in data is not followed further: the analysis is Partial and says so.
+constexpr std::size_t kMaxDataPointerStarts = 4096;
+
+struct DataPointerStart {
+  std::uint64_t address = 0;
+  std::uint64_t place = 0;
+  CodePointerSource source = CodePointerSource::Word;
+};
+
+struct DataPointerScan {
+  std::vector<DataPointerStart> starts;
+  /// The start cap was reached: starts may be missing.
+  bool capped = false;
+  /// A relocation table could not be read in full, or the pointer list hit its own cap: starts
+  /// may be missing.
+  bool incomplete = false;
+};
+
+/// Function starts from code addresses stored in data (G24-T2). A value seeds only with proof:
+/// it lies in executable code, it is a decoded instruction boundary, and it is not inside a
+/// function already known (a block's covered range) or a range an unwind table gives: a data
+/// pointer into a function does not split it. A relocation that names the address is still held
+/// to the boundary rule, because a value that lands inside an instruction cannot be the start of
+/// a function the decoder agrees with. Values in user data and starts the user removed are
+/// skipped like every other seed source's.
+DataPointerScan data_pointer_function_starts(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const ControlFlowGraph& cfg,
+    const std::set<std::uint64_t>& known, const ByteRanges& unwind_ranges,
+    const ByteRanges& user_data, const std::vector<std::uint64_t>& removed) {
+  DataPointerScan out;
+  const CodePointerScan pointers = read_code_pointers(image, file);
+  out.incomplete = pointers.capped || pointers.unreadable;
+  if (pointers.pointers.empty()) {
+    return out;
+  }
+  std::unordered_set<std::uint64_t> instruction_starts;
+  instruction_starts.reserve(instructions.size() * 2);
+  for (const Instruction& instruction : instructions) {
+    instruction_starts.insert(instruction.address);
+  }
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+  covered.reserve(cfg.blocks.size());
+  for (const BasicBlock& block : cfg.blocks) {
+    covered.emplace_back(block.address, block.end_address);
+  }
+  std::sort(covered.begin(), covered.end());
+  const auto is_covered = [&](std::uint64_t address) {
+    auto it = std::upper_bound(
+        covered.begin(), covered.end(), address,
+        [](std::uint64_t value, const auto& range) { return value < range.first; });
+    if (it == covered.begin()) {
+      return false;
+    }
+    --it;
+    return address < it->second;
+  };
+  // Ranges may nest and overlap (cold parts): merged, a binary search decides.
+  const ByteRanges merged_unwind = merged_ranges({}, unwind_ranges);
+  const auto in_unwind_range = [&](std::uint64_t address) {
+    const auto after = std::upper_bound(
+        merged_unwind.begin(), merged_unwind.end(), address,
+        [](std::uint64_t value, const auto& range) { return value < range.first; });
+    if (after == merged_unwind.begin()) {
+      return false;
+    }
+    return address < std::prev(after)->second;  // a range starting at address is not inside it
+  };
+  const std::set<std::uint64_t> removed_starts(removed.begin(), removed.end());
+  // One start per address; a relocation is stronger evidence than a word.
+  std::map<std::uint64_t, DataPointerStart> best;
+  for (const CodePointer& pointer : pointers.pointers) {
+    if (known.contains(pointer.address) || removed_starts.contains(pointer.address) ||
+        in_user_data(user_data, pointer.address) || !instruction_starts.contains(pointer.address) ||
+        is_covered(pointer.address) || in_unwind_range(pointer.address)) {
+      continue;
+    }
+    auto [it, inserted] = best.try_emplace(
+        pointer.address, DataPointerStart{pointer.address, pointer.place, pointer.source});
+    if (!inserted && pointer.source == CodePointerSource::Relocation &&
+        it->second.source == CodePointerSource::Word) {
+      it->second = DataPointerStart{pointer.address, pointer.place, pointer.source};
+    }
+  }
+  for (const auto& [address, start] : best) {
+    if (out.starts.size() >= kMaxDataPointerStarts) {
+      out.capped = true;
+      break;
+    }
+    out.starts.push_back(start);
+  }
+  return out;
+}
+
+Function data_pointer_seed(const DataPointerStart& start) {
+  Function seed;
+  seed.address = start.address;
+  seed.from_data_pointer = true;
+  seed.data_pointer_evidence =
+      std::string(code_pointer_source_name(start.source)) + " at " + hex_address(start.place);
+  seed.name = synthetic_function_name(start.address);
+  return seed;
 }
 
 /// One part of an executable section that the sweep decodes: `size` bytes at `address`, which
@@ -1419,6 +1511,39 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
 
   if (options.build_control_flow) {
     auto graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
+    // Code addresses stored in data (G24-T2): a relocation names them, or a pointer-sized
+    // word lands on an instruction boundary outside every known function. The graph is
+    // built again with them as seeds.
+    if (graph && options.data_pointer_function_starts) {
+      std::set<std::uint64_t> known;
+      for (const Function& function : result.functions) {
+        known.insert(function.address);
+      }
+      const DataPointerScan scan =
+          data_pointer_function_starts(image, file, result.instructions, graph.value(), known,
+                                       unwind_ranges, user_data, options.removed_function_starts);
+      if (scan.capped || scan.incomplete) {
+        result.partial = true;
+        result.diagnostics.push_back(Diagnostic::make(
+            scan.capped ? Status::ResourceLimit : Status::Partial,
+            scan.capped ? "analysis.data_pointer_limit" : "analysis.data_pointer_incomplete",
+            scan.capped
+                ? "stopped at " + std::to_string(kMaxDataPointerStarts) +
+                      " function starts from code addresses in data; more may be missing"
+                : "a relocation table or the code address list in data was not read in full; "
+                  "function starts it names may be missing",
+            std::nullopt));
+      }
+      if (!scan.starts.empty()) {
+        for (const DataPointerStart& start : scan.starts) {
+          result.functions.push_back(data_pointer_seed(start));
+        }
+        for (std::size_t i = 0; i < result.functions.size(); ++i) {
+          result.functions[i].id = FunctionId{i + 1};
+        }
+        graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
+      }
+    }
     // Gap starts (G24): code no known function reaches, laid out like a function start. The
     // graph is built again with them as seeds.
     // Not on Mach-O: its compact unwind marks ranges that are not function starts, and those
@@ -1654,6 +1779,7 @@ bool options_match_apart_from_annotations(const AnalysisOptions& left,
          left.build_control_flow == right.build_control_flow &&
          left.no_return_analysis == right.no_return_analysis &&
          left.gap_function_starts == right.gap_function_starts &&
+         left.data_pointer_function_starts == right.data_pointer_function_starts &&
          left.budget.max_instructions == right.budget.max_instructions &&
          left.budget.max_strings == right.budget.max_strings &&
          left.budget.max_functions == right.budget.max_functions &&
@@ -2298,6 +2424,79 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   std::vector<Function> final_records = collected.functions;
   std::unordered_set<std::uint64_t> final_traverse = traverse;
 
+  // Code addresses stored in data (G24-T2), computed from the pre-gap graph exactly as a full
+  // pass computes them: a start found there is a new seed whose owners are re-walked, and the
+  // graph is rebuilt before the gap scan, which the full pass also runs on the later graph.
+  std::set<std::uint64_t> data_pointer_seeds;
+  if (new_options.data_pointer_function_starts) {
+    auto pre = assemble(collected.functions);
+    if (!pre.has_value()) {
+      return fallback();
+    }
+    std::set<std::uint64_t> known;
+    for (const Function& function : collected.functions) {
+      known.insert(function.address);
+    }
+    const DataPointerScan scan = data_pointer_function_starts(
+        image, file, instructions, *pre, known, collected.unwind_ranges, new_user_data,
+        new_options.removed_function_starts);
+    if (scan.capped || scan.incomplete) {
+      return fallback();  // the full pass would be Partial
+    }
+    if (!scan.starts.empty()) {
+      std::vector<Function> records;
+      for (const DataPointerStart& start : scan.starts) {
+        data_pointer_seeds.insert(start.address);
+        records.push_back(data_pointer_seed(start));
+      }
+      for (const Function& record : records) {
+        final_records.push_back(record);
+        final_traverse.insert(record.address);
+      }
+      // Owners whose walks run into a new start stop there in the full build's next graph.
+      for (const auto& [seed, slice] : slices) {
+        if (!new_seed_addresses.contains(seed)) {
+          continue;
+        }
+        bool touched = false;
+        for (const BasicBlock& block : slice.blocks) {
+          for (const std::uint64_t start : data_pointer_seeds) {
+            if (block.address <= start && start <= block.end_address) {
+              touched = true;
+              break;
+            }
+          }
+          if (touched) {
+            break;
+          }
+        }
+        if (!touched) {
+          for (const CfgEdge& edge : slice.edges) {
+            if (data_pointer_seeds.contains(edge.to)) {
+              touched = true;
+              break;
+            }
+          }
+        }
+        if (touched) {
+          final_traverse.insert(seed);
+        }
+      }
+      if (new_options.cancellation_token.is_cancelled()) {
+        return cancelled();
+      }
+      const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph);
+      if (rc == 1) {
+        return fallback();
+      }
+      if (rc == 2) {
+        return cancelled();
+      }
+      final_diagnostics = stage_graph.diagnostics;
+      final_partial = stage_graph.partial;
+    }
+  }
+
   // Gap starts, computed from the pre-gap graph exactly as a full pass computes them. The
   // pre-gap graph is the assembled merged slices: a previous gap seed is a changed seed, so
   // every owner whose previous blocks or edges touch one was re-walked above with no gap
@@ -2307,12 +2506,13 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   std::vector<std::uint64_t> gaps;
   if (new_options.gap_function_starts && image.format != BinaryFormat::MachO &&
       (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
-    auto pre_gap = assemble(collected.functions);
+    auto pre_gap = assemble(final_records);
     if (!pre_gap.has_value()) {
       return fallback();
     }
-    gaps = gap_function_starts(image, instructions, *pre_gap, new_seed_addresses,
-                               collected.unwind_ranges);
+    std::set<std::uint64_t> known = new_seed_addresses;
+    known.insert(data_pointer_seeds.begin(), data_pointer_seeds.end());
+    gaps = gap_function_starts(image, instructions, *pre_gap, known, collected.unwind_ranges);
     std::erase_if(gaps, [&](std::uint64_t address) {
       return in_user_data(new_user_data, address) ||
              std::find(new_options.removed_function_starts.begin(),
@@ -2332,7 +2532,7 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     // Owners whose walks run into a gap start stop there in the full build's second graph.
     for (const auto& [seed, slice] : slices) {
-      if (!new_seed_addresses.contains(seed)) {
+      if (!new_seed_addresses.contains(seed) && !data_pointer_seeds.contains(seed)) {
         continue;
       }
       for (const BasicBlock& block : slice.blocks) {

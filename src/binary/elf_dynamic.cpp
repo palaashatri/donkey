@@ -6,6 +6,35 @@
 
 namespace donkey::binary::detail {
 
+std::uint32_t relative_relocation_type(Architecture architecture) noexcept {
+  switch (architecture) {
+    case Architecture::X86_64:
+    case Architecture::X86:
+      return 8;  // R_X86_64_RELATIVE, R_386_RELATIVE
+    case Architecture::AArch64:
+      return 1027;  // R_AARCH64_RELATIVE
+    case Architecture::Arm:
+      return 23;  // R_ARM_RELATIVE
+    default:
+      return 0;
+  }
+}
+
+std::uint32_t irelative_relocation_type(Architecture architecture) noexcept {
+  switch (architecture) {
+    case Architecture::X86_64:
+      return 37;  // R_X86_64_IRELATIVE
+    case Architecture::X86:
+      return 42;  // R_386_IRELATIVE
+    case Architecture::AArch64:
+      return 1032;  // R_AARCH64_IRELATIVE
+    case Architecture::Arm:
+      return 160;  // R_ARM_IRELATIVE
+    default:
+      return 0;
+  }
+}
+
 /// The names of the dynamic symbols, by index, as relocations refer to them.
 std::vector<std::string> dynamic_symbol_names(const BinaryImage& image,
                                               std::span<const std::byte> data,

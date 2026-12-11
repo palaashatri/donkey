@@ -161,6 +161,11 @@ struct BinaryImage {
   [[nodiscard]] const Segment* segment_for_va(std::uint64_t va) const noexcept;
   [[nodiscard]] const Symbol* symbol_at(std::uint64_t va) const noexcept;
 
+  /// True when `address` lies in executable code: an executable section, or, for an image
+  /// without sections, an executable segment. An address in an executable segment but in no
+  /// section is not code when the image has sections: it is a header or padding.
+  [[nodiscard]] bool is_executable_address(std::uint64_t address) const noexcept;
+
   void add_diagnostic(Status status, std::string code, std::string message,
                       std::optional<std::uint64_t> offset = std::nullopt);
 };
