@@ -1,0 +1,57 @@
+# G05-T4: the Types panel lists the project's type store, shows the selected type's declaration
+# and ABI size/alignment, and "Set type..." applies it to the selected local through the type
+# editor. Undo and redo take the edit back and reapply it. The project passed on the command line
+# holds ui_point (tests/fixtures/types/ui-types.h).
+wait_idle
+frames 10
+assert_no_error
+
+# Decompile the debuggee's main and select its first parameter.
+key g
+assert_focus Go to
+text main
+key enter
+assert_selected main
+wait_idle
+frames 10
+assert_local_rows_min 3
+select_local 0
+assert_local_type_shown 0 -
+
+# The Types panel, opened from the palette (a real user path), lists the store.
+key shortcut+shift+p
+assert_command_palette 1
+text show types
+key enter
+assert_command_palette 0
+assert_focus Types
+assert_type_rows 2
+select_type ui_point
+assert_type_selected ui_point
+assert_type_detail size 8, alignment 4
+assert_type_detail struct ui_point
+
+# Set Type... applies the selected type (by id) to the selected local.
+key shortcut+shift+p
+text set type
+key enter
+assert_focus Type local
+key enter
+assert_local_type main 0 struct ui_point __donkey_local_type__
+frames 10
+assert_local_type_shown 0 struct ui_point a0
+assert_pseudocode struct ui_point a0
+
+# Undo and redo through the existing annotation history.
+key shortcut+z
+assert_local_type main 0 -
+frames 10
+assert_local_type_shown 0 -
+assert_pseudocode_absent struct ui_point a0
+key shortcut+shift+z
+assert_local_type main 0 struct ui_point __donkey_local_type__
+frames 10
+assert_local_type_shown 0 struct ui_point a0
+key shortcut+z
+assert_local_type main 0 -
+assert_no_error

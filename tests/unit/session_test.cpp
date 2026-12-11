@@ -13,6 +13,7 @@
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
 #include "donkey/core/navigation.h"
+#include "donkey/project/cdecl.h"
 #include "donkey/project/project.h"
 #include "session.h"
 #include "test_io.h"
@@ -120,6 +121,27 @@ void create_project_with_annotations(const std::string& path) {
                   .set_annotation(image_id.value(), donkey::AnnotationKind::Comment, 0x400104,
                                   "calls helper")
                   .has_value());
+}
+
+/// Creates a project with the ELF fixture and the types of `header`, as `project type add`
+/// stores them (G05-T4).
+void create_project_with_types(const std::string& path, const std::string& header) {
+  auto loaded = load_fixture("tiny-elf-x86_64");
+  auto analysis = donkey::analyze(loaded.image, loaded.data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+
+  auto project = Project::create(path);
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto image_id = project.value().import(loaded, analysis.value());
+  ASSERT_TRUE(image_id.has_value()) << image_id.diagnostic().message;
+
+  auto parsed = donkey::parse_c_declarations(header, donkey::TypeTable{});
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  donkey::TypeTable table;
+  for (const donkey::TypeDefinition& definition : parsed.value()) {
+    table.put(definition);
+  }
+  ASSERT_TRUE(project.value().replace_types(table).has_value());
 }
 
 TEST(Session, OpenProjectPublishesDocumentAndAnnotations) {
@@ -1144,6 +1166,64 @@ TEST(Session, LocalTypesSetUndoRedoAndRefuseBadEdits) {
   ASSERT_TRUE(session.undo());
   EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
             "char *__donkey_local_type__");
+}
+
+// G05-T4: a type chosen from the type store is applied by id (the Types panel's Set type),
+// with the same undo/redo history, and an unusable type or a bad key is refused unchanged.
+TEST(Session, LocalTypeByIdSetsUndoRedoAndRefusesBadIds) {
+  TempPath path("local-type-id");
+  create_project_with_types(path.str(),
+                            "struct point { int x; int y; };\nlong long point_sum();\n");
+
+  Session session;
+  session.open_project(path.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value()) << "project open failed";
+  const auto document = session.document();
+  ASSERT_NE(document, nullptr);
+  ASSERT_NE(document->types, nullptr);
+
+  donkey::TypeId point{};
+  donkey::TypeId function{};
+  for (const donkey::TypeDefinition& type : document->types->list()) {
+    if (type.name == "point") {
+      point = type.id;
+    }
+    if (type.name == "point_sum") {
+      function = type.id;
+    }
+  }
+  ASSERT_TRUE(point.valid());
+  ASSERT_TRUE(function.valid());
+
+  ASSERT_TRUE(session.set_local_type_id(0x400100, "arg:0", point));
+  EXPECT_TRUE(session.dirty());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "struct point __donkey_local_type__");
+
+  ASSERT_TRUE(session.undo());
+  EXPECT_EQ(session.annotations()->local_type_at(0x400100, "arg:0"), nullptr);
+  ASSERT_TRUE(session.redo());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "struct point __donkey_local_type__");
+  EXPECT_FALSE(session.redo());
+
+  // A malformed key, an unknown id and a function type are refused, and nothing changes.
+  EXPECT_FALSE(session.set_local_type_id(0x400100, "local:1", point));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_FALSE(session.set_local_type_id(0x400100, "arg:0", donkey::TypeId{9999}));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_FALSE(session.set_local_type_id(0x400100, "arg:0", function));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "struct point __donkey_local_type__");
+
+  // A zero id clears it, and undo brings it back.
+  ASSERT_TRUE(session.set_local_type_id(0x400100, "arg:0", donkey::TypeId{}));
+  EXPECT_EQ(session.annotations()->local_type_at(0x400100, "arg:0"), nullptr);
+  ASSERT_TRUE(session.undo());
+  EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "arg:0")),
+            "struct point __donkey_local_type__");
 }
 
 // G12-T3: local types are saved with the project and read back when it is opened.
