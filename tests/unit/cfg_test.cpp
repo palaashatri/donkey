@@ -6,6 +6,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -552,9 +553,12 @@ X86IndirectCall x86_indirect_call(std::initializer_list<std::uint64_t> entries) 
     ++index;
   }
   out.image = synthetic_image(out.data.size());
-  // The table's entries are functions, as they are in real code (the entries of one table are
-  // read several times, so one symbol per distinct address).
+  // The table's entries are function starts, as real entries are: a target is only a target
+  // when the analysis found a function there (G21-T6-S2). An entry outside the image is not.
   for (const std::uint64_t entry : std::set<std::uint64_t>(entries.begin(), entries.end())) {
+    if (entry < 0x1000 || entry >= 0x1000 + out.data.size()) {
+      continue;
+    }
     donkey::Symbol symbol;
     symbol.name = "target_" + std::to_string(entry);
     symbol.address = entry;
@@ -739,6 +743,12 @@ void put_bytes(std::vector<std::byte>& data, std::size_t offset,
 
 void put_word(std::vector<std::byte>& data, std::size_t offset, std::uint32_t word) {
   for (std::size_t i = 0; i < 4; ++i) {
+    data[offset + i] = static_cast<std::byte>((word >> (8 * i)) & 0xff);
+  }
+}
+
+void put_qword(std::vector<std::byte>& data, std::size_t offset, std::uint64_t word) {
+  for (std::size_t i = 0; i < 8; ++i) {
     data[offset + i] = static_cast<std::byte>((word >> (8 * i)) & 0xff);
   }
 }
@@ -939,19 +949,34 @@ TEST(Cfg, AArch64AdrpRelativeConstantIsDataNotCode) {
   EXPECT_TRUE(no_instruction_in(analysis, 0x1048, 0x104c));
 }
 
-std::vector<std::uint64_t> indirect_call_targets(const X86IndirectCall& dispatch) {
-  auto result = donkey::analyze(dispatch.image, dispatch.data);
-  EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
+std::vector<std::uint64_t> indirect_call_edges(const donkey::AnalysisResult& analysis,
+                                               std::uint64_t site) {
   std::vector<std::uint64_t> targets;
-  if (!result.has_value()) {
-    return targets;
-  }
-  for (const donkey::CfgEdge& edge : result.value().cfg.edges) {
-    if (edge.from == 0x100c && edge.kind == donkey::CfgEdgeKind::Call) {
+  for (const donkey::CfgEdge& edge : analysis.cfg.edges) {
+    if (edge.from == site && edge.kind == donkey::CfgEdgeKind::Call) {
       targets.push_back(edge.to);
     }
   }
   return targets;
+}
+
+std::vector<std::uint64_t> indirect_call_targets(const X86IndirectCall& dispatch) {
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
+  if (!result.has_value()) {
+    return {};
+  }
+  return indirect_call_edges(result.value(), 0x100c);
+}
+
+/// The joined record at `site`, if the analysis made one.
+std::optional<donkey::IndirectCallTargets> joined_record(const donkey::AnalysisResult& analysis,
+                                                         std::uint64_t site) {
+  const donkey::IndirectCallTargets* record = analysis.cfg.indirect_call_at(site);
+  if (record == nullptr) {
+    return std::nullopt;
+  }
+  return *record;
 }
 
 TEST(Cfg, X86IndirectCallThroughABoundedTableGetsItsTargets) {
@@ -977,15 +1002,30 @@ TEST(Cfg, X86IndirectCallThroughABoundedTableGetsItsTargets) {
   EXPECT_EQ(call.operand_class, donkey::IrUnresolvedCall::OperandClass::BoundedTable);
   EXPECT_EQ(call.targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
   EXPECT_EQ(call.dropped_targets, 0U);
+  EXPECT_EQ(call.dropped_targets, 0U);
+  // The join-aware record (G21-T6-S2) agrees with the proven targets.
+  auto record_result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(record_result.has_value()) << record_result.diagnostic().message;
+  const auto record = joined_record(record_result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
 }
 
-TEST(Cfg, X86IndirectCallWithOneBadEntryKeepsTheProvenOnes) {
-  // The second entry is outside the image: it is dropped, the others stay, and the function
-  // is marked estimated because the resolution is only partial.
+TEST(Cfg, X86IndirectCallWithOneBadEntryIsNotComplete) {
+  // The second entry is outside the image: the record keeps the proven targets as a lower
+  // bound, but an incomplete record resolves no edge (G21-T6-S2), and the function is
+  // marked estimated.
   const X86IndirectCall dispatch = x86_indirect_call({0x1020, 0x2000, 0x1040, 0x1040});
-  EXPECT_EQ(indirect_call_targets(dispatch), (std::vector<std::uint64_t>{0x1020, 0x1040}));
+  EXPECT_TRUE(indirect_call_targets(dispatch).empty());
   auto result = donkey::analyze(dispatch.image, dispatch.data);
   ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1020, 0x1040}));
   bool estimated = false;
   for (const donkey::Function& function : result.value().cfg.functions) {
     if (function.address == 0x1000) {
@@ -993,6 +1033,274 @@ TEST(Cfg, X86IndirectCallWithOneBadEntryKeepsTheProvenOnes) {
     }
   }
   EXPECT_TRUE(estimated);
+}
+
+// A table in a writable section is a guess: a runtime store could change it. A loader that
+// makes it read-only after relocation (PT_GNU_RELRO) removes that doubt (G21-T6-S2).
+TEST(Cfg, ARelroTableIsReadAndAWritableOneIsNot) {
+  X86IndirectCall dispatch = x86_indirect_call({0x1020, 0x1030, 0x1040, 0x1040});
+  for (donkey::Section& section : dispatch.image.sections) {
+    section.writable = true;
+  }
+  EXPECT_TRUE(indirect_call_targets(dispatch).empty());
+  for (donkey::Section& section : dispatch.image.sections) {
+    section.read_only_after_relocation = true;
+  }
+  EXPECT_EQ(indirect_call_targets(dispatch), (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+}
+
+/// An x86-64 function at 0x1000 with two paths to the indirect call at 0x1011: the fall-through
+/// path loads table A, the taken path (`ja` at 0x1003) loads table B, leaves the base unknown, or
+/// loops back. `cmp edi, 3; ja 0x1030` bounds the call's index on either path.
+struct X86JoinedCall {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+enum class JoinedPath : std::uint8_t { TableB, Unknown, Loop };
+
+X86JoinedCall x86_joined_call(std::initializer_list<std::uint64_t> table_a,
+                              std::initializer_list<std::uint64_t> table_b, JoinedPath path) {
+  X86JoinedCall out;
+  out.data.assign(0x100, std::byte{0x90});
+  put_bytes(out.data, 0x000, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  put_bytes(out.data, 0x003, {0x77, 0x1b});                                // ja 0x1020
+  put_bytes(out.data, 0x005, {0x48, 0x8d, 0x05, 0x74, 0x00, 0x00, 0x00});  // lea rax, [rip+0x74]
+  put_bytes(out.data, 0x00c, {0x83, 0xff, 0x03});                          // cmp edi, 3
+  put_bytes(out.data, 0x00f, {0x77, 0x1f});                                // ja 0x1030
+  put_bytes(out.data, 0x011, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  put_bytes(out.data, 0x014, {0xc3});                                      // ret
+  if (path == JoinedPath::Unknown) {
+    put_bytes(out.data, 0x020, {0x48, 0x89, 0xf8});  // mov rax, rdi
+    put_bytes(out.data, 0x023, {0xeb, 0xe7});        // jmp 0x100c
+  } else if (path == JoinedPath::Loop) {
+    put_bytes(out.data, 0x020, {0xeb, 0xfe});  // jmp 0x1020
+  } else {
+    put_bytes(out.data, 0x020, {0x48, 0x8d, 0x05, 0x69, 0x00, 0x00, 0x00});  // lea rax, [rip+0x69]
+    put_bytes(out.data, 0x027, {0xeb, 0xe3});                                // jmp 0x100c
+  }
+  put_bytes(out.data, 0x030, {0x31, 0xc0, 0xc3});                    // xor eax, eax; ret
+  put_bytes(out.data, 0x040, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});  // 0x1040: mov eax, 1; ret
+  put_bytes(out.data, 0x050, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x1050: mov eax, 2; ret
+  std::size_t index = 0;
+  for (const std::uint64_t entry : table_a) {
+    put_qword(out.data, 0x80 + index * 8, entry);
+    ++index;
+  }
+  index = 0;
+  for (const std::uint64_t entry : table_b) {
+    put_qword(out.data, 0x90 + index * 8, entry);
+    ++index;
+  }
+  out.image = synthetic_image(out.data.size());
+  for (const std::uint64_t address : {0x1040, 0x1050}) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(address);
+    symbol.address = address;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    out.image.symbols.push_back(symbol);
+  }
+  return out;
+}
+
+// Two paths prove the same set: the record is the agreement, and it is complete.
+TEST(Cfg, JoinedPathsThatAgreeMakeOneCompleteSet) {
+  const X86JoinedCall dispatch = x86_joined_call(
+      {0x1040, 0x1050, 0x1040, 0x1050}, {0x1050, 0x1040, 0x1050, 0x1040}, JoinedPath::TableB);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1011);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1011),
+            (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+// Two paths prove different sets: the record keeps the union as a lower bound, and being
+// incomplete it resolves no edge.
+TEST(Cfg, JoinedPathsThatDisagreeKeepTheUnionButStayIncomplete) {
+  const X86JoinedCall dispatch = x86_joined_call(
+      {0x1040, 0x1040, 0x1040, 0x1040}, {0x1050, 0x1050, 0x1050, 0x1050}, JoinedPath::TableB);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1011);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1011).empty());
+}
+
+// One path is bounded and the other proves no value: the set is not complete, though the
+// bounded path's targets are kept.
+TEST(Cfg, ABoundedPathAndAnUnboundedOneAreNotComplete) {
+  const X86JoinedCall dispatch =
+      x86_joined_call({0x1040, 0x1040, 0x1040, 0x1040}, {}, JoinedPath::Unknown);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1011);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1011).empty());
+}
+
+// A path that goes round a loop is cut short: the set may change on the next round, so the
+// record is capped and incomplete.
+TEST(Cfg, ALoopCapsTheRecord) {
+  const X86JoinedCall dispatch =
+      x86_joined_call({0x1040, 0x1040, 0x1040, 0x1040}, {}, JoinedPath::Loop);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1011);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+}
+
+/// Two paths set rax to different function addresses and both reach `call rax` at 0x1017.
+struct X86JoinedConstantCall {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+X86JoinedConstantCall x86_joined_constant_call() {
+  X86JoinedConstantCall out;
+  out.data.assign(0x100, std::byte{0x90});
+  put_bytes(out.data, 0x000, {0x83, 0xff, 0x01});  // cmp edi, 1
+  put_bytes(out.data, 0x003, {0x77, 0x0b});        // ja 0x1010
+  put_bytes(out.data, 0x005,
+            {0x48, 0x8d, 0x05, 0x34, 0x00, 0x00, 0x00});  // lea rax, [rip+0x34] -> 0x1040
+  put_bytes(out.data, 0x00c, {0xeb, 0x09});               // jmp 0x1017
+  put_bytes(out.data, 0x010,
+            {0x48, 0x8d, 0x05, 0x39, 0x00, 0x00, 0x00});  // lea rax, [rip+0x39] -> 0x1050
+  put_bytes(out.data, 0x017, {0xff, 0xd0});               // call rax
+  put_bytes(out.data, 0x019, {0xc3});                     // ret
+  put_bytes(out.data, 0x040, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});  // 0x1040: mov eax, 1; ret
+  put_bytes(out.data, 0x050, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x1050: mov eax, 2; ret
+  out.image = synthetic_image(out.data.size());
+  for (const std::uint64_t address : {0x1040, 0x1050}) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(address);
+    symbol.address = address;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    out.image.symbols.push_back(symbol);
+  }
+  return out;
+}
+
+// A call through a register that two paths set to different constants keeps both values as a
+// joined, incomplete record: the plan's conservative join rule.
+TEST(Cfg, AnIndirectCallThroughAJoinedConstantGetsBothTargets) {
+  const X86JoinedConstantCall dispatch = x86_joined_constant_call();
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1017);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1017).empty());
+}
+
+// A call clobbers rax: the constant loaded before it is not the value `call rax` reads.
+TEST(Cfg, ARegisterReadAcrossACallIsNotItsEarlierConstant) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x100, 0x90);
+  put_bytes(fixture.data, 0x00, {0x48, 0xc7, 0xc0, 0x40, 0x10, 0x00, 0x00});  // mov rax, 0x1040
+  put_bytes(fixture.data, 0x07, {0xe8, 0x04, 0x00, 0x00, 0x00});              // call 0x1010
+  put_bytes(fixture.data, 0x0c, {0xff, 0xd0});                                // call rax
+  put_bytes(fixture.data, 0x0e, {0xc3});                                      // ret
+  put_bytes(fixture.data, 0x10, {0xc3});                                      // 0x1010: ret
+  put_bytes(fixture.data, 0x40, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1040
+  donkey::Symbol symbol;
+  symbol.name = "target_0x1040";
+  symbol.address = 0x1040;
+  symbol.kind = donkey::SymbolKind::Function;
+  symbol.exported = true;
+  fixture.image.symbols.push_back(symbol);
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+  EXPECT_TRUE(record->targets.empty());
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x100c).empty());
+}
+
+/// One straight path to the indirect call at 0x100c: `cmp edi, 0` and `ja` (one in-range index)
+/// or `jae` (no in-range index) before it, and a one-entry table at 0x1080.
+struct X86LinearCall {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+X86LinearCall x86_linear_call(std::uint64_t entry, bool no_in_range_index) {
+  X86LinearCall out;
+  out.data.assign(0x100, std::byte{0x90});
+  put_bytes(out.data, 0x000, {0x83, 0xff, 0x00});  // cmp edi, 0
+  put_bytes(out.data, 0x003,
+            {static_cast<std::uint8_t>(no_in_range_index ? 0x73 : 0x77), 0x0b});  // jae/ja 0x1010
+  put_bytes(out.data, 0x005, {0x48, 0x8d, 0x05, 0x74, 0x00, 0x00, 0x00});  // lea rax, [rip+0x74]
+  put_bytes(out.data, 0x00c, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  put_bytes(out.data, 0x00f, {0xc3});                                      // ret
+  put_bytes(out.data, 0x010, {0x31, 0xc0, 0xc3});                          // xor eax, eax; ret
+  put_qword(out.data, 0x080, entry);
+  put_bytes(out.data, 0x040, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});  // mov eax, 1; ret
+  out.image = synthetic_image(out.data.size());
+  donkey::Symbol symbol;
+  symbol.name = "target_0x1040";
+  symbol.address = 0x1040;
+  symbol.kind = donkey::SymbolKind::Function;
+  symbol.exported = true;
+  out.image.symbols.push_back(symbol);
+  return out;
+}
+
+// One path, one table entry: the record is that one value, complete.
+TEST(Cfg, AnIndirectCallThroughALinearChainGetsOneTarget) {
+  const X86LinearCall dispatch = x86_linear_call(0x1040, false);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Single);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x100c), (std::vector<std::uint64_t>{0x1040}));
+}
+
+// `cmp edi, 0; jae`: no index is in range, so the path proves an empty set. It is known, but
+// empty is never complete for a consumer.
+TEST(Cfg, AnEmptyProvenSetIsRecordedAsEmpty) {
+  const X86LinearCall dispatch = x86_linear_call(0x1040, true);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Empty);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x100c).empty());
+}
+
+// The table names decoded code that is no function start: the record is not complete.
+TEST(Cfg, ATargetThatIsNotAFunctionStartIsNotComplete) {
+  const X86LinearCall dispatch = x86_linear_call(0x1010, false);
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x100c).empty());
 }
 
 TEST(Cfg, RespectsInstructionLimit) {

@@ -754,8 +754,9 @@ TEST(Incremental, JumpTableCaseBecomesStartMatchesFull) {
 
 TEST(Incremental, IndirectCallTableRecoveredByUndoMatchesFull) {
   // A call through a bounded table (no JumpTable record): with the second target's bytes
-  // data, the previous call resolves only the proven entries. Undoing the data range adds
-  // an instruction no previous block or edge names, so the caller must still be re-walked.
+  // data, the previous call's record is incomplete and resolves no edge. Undoing the data
+  // range adds an instruction no previous block or edge names, so the caller must still be
+  // re-walked.
   std::vector<std::byte> data(0x1020, std::byte{0x90});
   put(data, 0x00, {0x83, 0xff, 0x03});                          // cmp edi, 3
   put(data, 0x03, {0x77, 0x3b});                                // ja 0x1040
@@ -771,7 +772,16 @@ TEST(Incremental, IndirectCallTableRecoveredByUndoMatchesFull) {
       data[0x1000 + i * 8 + b] = static_cast<std::byte>((entries[i] >> (8 * b)) & 0xffU);
     }
   }
-  const donkey::BinaryImage image = rodata_table_image(0x60, 0x20);
+  donkey::BinaryImage image = rodata_table_image(0x60, 0x20);
+  // The table's entries are function starts (G21-T6-S2): a target must be a function.
+  for (const std::uint64_t address : {0x1020, 0x1030, 0x1040}) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(address);
+    symbol.address = address;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
   donkey::AnalysisOptions previous_options;
   previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1030, 0, 6});
   const auto previous = clean_previous(image, data, previous_options);
