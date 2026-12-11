@@ -3,6 +3,7 @@
 #include "donkey/analysis/no_return.h"
 #include "donkey/binary/eh_frame.h"
 #include "donkey/binary/function_starts.h"
+#include "donkey/binary/gopclntab.h"
 #include "donkey/binary/init_fini.h"
 #include "donkey/binary/lsda.h"
 #include "donkey/binary/pdata.h"
@@ -1017,6 +1018,41 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
       seeds.insert(pad);
     }
   }
+  // Go pclntab (G25-T1): every function `.gopclntab` (ELF) or `__gopclntab` (Mach-O)
+  // names is a seed, stripped or not, and its range joins the unwind ranges the gap heuristic
+  // treats as inside a function. A table that cannot be read in full — or at all — leaves
+  // starts out, so the result is Partial and says why; the other seeds stand. A PE image has
+  // no named section for the table and yields nothing here.
+  std::set<std::uint64_t> go_starts;
+  std::map<std::uint64_t, std::string> go_names;
+  if (auto go = read_gopclntab_of_image(image, file); go) {
+    for (const GoFunction& function : go.value().functions) {
+      if (executable_contains(image, function.start)) {
+        seeds.insert(function.start);
+        go_starts.insert(function.start);
+        if (!function.name.empty()) {
+          go_names.emplace(function.start, function.name);
+        }
+      }
+      unwind_ranges.emplace_back(function.start, function.start + function.size);
+    }
+    if (go.value().malformed > 0 || go.value().truncated) {
+      collection.partial = true;
+      collection.diagnostics.push_back(Diagnostic::make(
+          Status::Partial, "analysis.gopclntab_incomplete",
+          "the Go pclntab was not read in full (" + std::to_string(go.value().malformed) +
+              " malformed entries" + (go.value().truncated ? ", read stopped early" : "") +
+              "); function starts it names may be missing",
+          std::nullopt));
+    }
+  } else {
+    collection.partial = true;
+    collection.diagnostics.push_back(
+        Diagnostic::make(Status::Partial, "analysis.gopclntab_incomplete",
+                         "the Go pclntab could not be read (" + go.diagnostic().code + ": " +
+                             go.diagnostic().message + "); function starts it names may be missing",
+                         std::nullopt));
+  }
   // Mach-O LC_FUNCTION_STARTS (G23-T3): the linker's list of function starts, which a stripped
   // image keeps. A table that cannot be read leaves starts out, so the result is Partial.
   std::set<std::uint64_t> table_starts;
@@ -1143,6 +1179,7 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     seed.from_unwind = unwind_starts.count(address) != 0;
     seed.from_exception_handler = landing_pads.count(address) != 0;
     seed.from_function_starts = table_starts.count(address) != 0;
+    seed.from_gopclntab = go_starts.count(address) != 0;
     seed.from_init_fini = init_fini_starts.count(address) != 0;
     if (const auto ranges = exception_ranges.find(address); ranges != exception_ranges.end()) {
       seed.exception_ranges = ranges->second;
@@ -1150,6 +1187,13 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     if (const auto symbol = naming_symbol.find(address); symbol != naming_symbol.end()) {
       seed.name = symbol->second->name;
       seed.exported = symbol->second->exported;
+    }
+    // A runtime-table name (the Go pclntab, G25-T1) next: an existing symbol name wins over
+    // it, and it wins over a stub name and the synthetic name below.
+    if (seed.name.empty()) {
+      if (const auto go = go_names.find(address); go != go_names.end()) {
+        seed.name = go->second;
+      }
     }
     if (const auto stub = stub_targets.find(address); stub != stub_targets.end()) {
       seed.stub_target = stub->second;

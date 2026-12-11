@@ -85,6 +85,7 @@ add_library(donkey_binary STATIC
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
   src/binary/eh_frame.cpp
+  src/binary/gopclntab.cpp
   src/binary/function_starts.cpp
   src/binary/unwind_info.cpp
   src/binary/lsda.cpp
@@ -406,6 +407,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_eh_frame PRIVATE cxx_std_20)
   target_compile_options(fuzz_eh_frame PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_eh_frame PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_gopclntab fuzz/fuzz_gopclntab.cpp)
+  target_link_libraries(fuzz_gopclntab PRIVATE donkey::binary)
+  target_compile_features(fuzz_gopclntab PRIVATE cxx_std_20)
+  target_compile_options(fuzz_gopclntab PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_gopclntab PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_load_scope fuzz/fuzz_load_scope.cpp)
   target_link_libraries(fuzz_load_scope PRIVATE donkey::binary)
   target_compile_features(fuzz_load_scope PRIVATE cxx_std_20)

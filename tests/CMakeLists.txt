@@ -200,6 +200,7 @@ add_executable(donkey_unit_tests
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
   unit/lsda_test.cpp
+  unit/gopclntab_test.cpp
   unit/pdata_test.cpp
   unit/xdata_test.cpp
   unit/function_starts_test.cpp
@@ -1622,6 +1623,12 @@ add_test(NAME cli.functions_marks_function_starts
          COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/function_starts/starts_x86_64 --json)
 set_tests_properties(cli.functions_marks_function_starts PROPERTIES
   PASS_REGULAR_EXPRESSION "\"address\": \"0x1000003b0\"[^}]*\"from_function_starts\": true")
+# G25-T1: a stripped Go binary's functions come from its pclntab, marked and named
+# (tests/fixtures/go, PROVENANCE.md there; addresses from `go tool nm` on the unstripped build).
+add_test(NAME cli.functions_go_json
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-linux-amd64-stripped --json)
+set_tests_properties(cli.functions_go_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"main\\.helper\"[^}]*\"from_gopclntab\": true")
 
 # A floor under every test's timeout (DONKEY_TEST_TIMEOUT_FLOOR, 0 by default). It raises a limit,
 # never lowers one, and leaves every test and assertion in place. The tests gtest discovers at test
