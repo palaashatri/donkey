@@ -28,6 +28,31 @@ constexpr std::uint64_t kImpBar = kBase + 0x400;
 constexpr std::uint64_t kImpName = kBase + 0x410;
 constexpr std::uint64_t kImpMake = kBase + 0x420;
 constexpr std::uint64_t kImpBaz = kBase + 0x430;
+// The msgsend fixtures (make_sample_objc.py): a stub named by an LC_SYMTAB symbol at
+// __text+0x50, then five send cases at +0x60 -- proven, copy, wrongreg, clobbered, nonselref.
+constexpr std::uint64_t kMsgSendStub = kBase + 0x450;
+
+bool has_xref(const donkey::AnalysisResult& analysis, std::uint64_t from, std::uint64_t to,
+              donkey::XrefKind kind) {
+  return std::any_of(analysis.xrefs.begin(), analysis.xrefs.end(), [&](const donkey::Xref& xref) {
+    return xref.from == from && xref.to == to && xref.kind == kind;
+  });
+}
+
+bool has_data_xref_from(const donkey::AnalysisResult& analysis, std::uint64_t from) {
+  return std::any_of(analysis.xrefs.begin(), analysis.xrefs.end(), [&](const donkey::Xref& xref) {
+    return xref.from == from && xref.kind == donkey::XrefKind::Data;
+  });
+}
+
+std::uint64_t selref_slot_for(const donkey::AnalysisResult& analysis, const std::string& selector) {
+  for (const auto& [slot, name] : analysis.selector_refs) {
+    if (name == selector) {
+      return slot;
+    }
+  }
+  return 0;
+}
 
 const donkey::Section* section_named(const donkey::BinaryImage& image, const std::string& name) {
   for (const donkey::Section& section : image.sections) {
@@ -342,6 +367,94 @@ TEST(Objc, LimitsAreEnforced) {
     total += cls.methods.size();
   }
   EXPECT_LE(total, 1U);
+}
+
+TEST(Analysis, ObjcMsgSendCallsGetSelectorXrefs) {
+  // One row per send case in the generator: the call site, and the selector it provably
+  // sends (empty when the load is in the wrong register, clobbered before the call, or not
+  // from a selref slot -- those cases must get no selector xref).
+  struct Cases {
+    const char* fixture;
+    std::vector<std::pair<std::uint64_t, const char*>> calls;
+  };
+  const std::vector<Cases> fixtures = {
+      {"objc_msgsend_x86_64",
+       {{kBase + 0x467, "name"},
+        {kBase + 0x477, "bar:"},
+        {kBase + 0x484, ""},
+        {kBase + 0x493, ""},
+        {kBase + 0x4a0, ""}}},
+      {"objc_msgsend_arm64",
+       {{kBase + 0x468, "name"},
+        {kBase + 0x47c, "bar:"},
+        {kBase + 0x48c, ""},
+        {kBase + 0x4a0, ""},
+        {kBase + 0x4b0, ""}}},
+  };
+  for (const Cases& fixture : fixtures) {
+    auto loaded = donkey::load_binary(::fixture(fixture.fixture));
+    ASSERT_TRUE(loaded.has_value()) << fixture.fixture;
+    auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+    ASSERT_TRUE(analysis.has_value()) << fixture.fixture << ": " << analysis.diagnostic().message;
+    const donkey::AnalysisResult& result = analysis.value();
+    ASSERT_EQ(result.selector_refs.size(), 6U) << fixture.fixture;
+    // The stub is named by its symbol, as a PLT stub or PE thunk would be by its import.
+    const auto stub =
+        std::find_if(result.functions.begin(), result.functions.end(),
+                     [](const donkey::Function& f) { return f.address == kMsgSendStub; });
+    ASSERT_NE(stub, result.functions.end()) << fixture.fixture;
+    EXPECT_EQ(stub->name, "_objc_msgSend") << fixture.fixture;
+    std::size_t selector_xrefs = 0;
+    for (const auto& [site, selector] : fixture.calls) {
+      // The case decoded as a direct call to the stub (so a missing selector xref below is
+      // the association refusing, not the call not being there).
+      const auto instruction =
+          std::find_if(result.instructions.begin(), result.instructions.end(),
+                       [&](const donkey::Instruction& i) { return i.address == site; });
+      ASSERT_NE(instruction, result.instructions.end()) << fixture.fixture << std::hex << site;
+      EXPECT_EQ(instruction->classification, donkey::InstructionClass::Call) << fixture.fixture;
+      ASSERT_TRUE(instruction->direct_target.has_value()) << fixture.fixture;
+      EXPECT_EQ(*instruction->direct_target, kMsgSendStub) << fixture.fixture;
+      EXPECT_TRUE(has_xref(result, site, kMsgSendStub, donkey::XrefKind::Call))
+          << fixture.fixture << std::hex << site;
+      if (selector[0] != '\0') {
+        const std::uint64_t slot = selref_slot_for(result, selector);
+        ASSERT_NE(slot, 0U) << fixture.fixture << " " << selector;
+        EXPECT_EQ(result.selector_refs.at(slot), selector) << fixture.fixture;
+        EXPECT_TRUE(has_xref(result, site, slot, donkey::XrefKind::Data))
+            << fixture.fixture << " call at " << std::hex << site << " sends " << selector;
+        ++selector_xrefs;
+      } else {
+        EXPECT_FALSE(has_data_xref_from(result, site))
+            << fixture.fixture << " unproven call at " << std::hex << site << " got a data xref";
+      }
+    }
+    EXPECT_EQ(selector_xrefs, 2U) << fixture.fixture;
+  }
+}
+
+TEST(Analysis, ObjcMsgSendAssociationNeedsObjcMetadata) {
+  // The plain ObjC fixture has selrefs but no objc_msgSend stub and no sender: the lea in
+  // -[Foo bar:] keeps its data xref to the slot, and no call site gains one.
+  auto loaded = donkey::load_binary(fixture("objc_x86_64"));
+  ASSERT_TRUE(loaded.has_value());
+  auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  EXPECT_TRUE(has_xref(analysis.value(), kImpBar, selref_slot_for(analysis.value(), "bar:"),
+                       donkey::XrefKind::Data));
+  for (const donkey::Instruction& instruction : analysis.value().instructions) {
+    if (instruction.classification == donkey::InstructionClass::Call ||
+        instruction.classification == donkey::InstructionClass::Jump) {
+      EXPECT_FALSE(has_data_xref_from(analysis.value(), instruction.address))
+          << "call at " << std::hex << instruction.address;
+    }
+  }
+  // A non-Mach-O image reads no selrefs, so there is nothing to associate.
+  auto elf = donkey::load_binary(std::string(DONKEY_FIXTURE_DIR) + "/binaries/tiny-elf-x86_64");
+  ASSERT_TRUE(elf.has_value()) << elf.diagnostic().message;
+  auto elf_analysis = donkey::analyze(elf.value().image, elf.value().data);
+  ASSERT_TRUE(elf_analysis.has_value()) << elf_analysis.diagnostic().message;
+  EXPECT_TRUE(elf_analysis.value().selector_refs.empty());
 }
 
 TEST(Objc, NonMachOYieldsNothing) {

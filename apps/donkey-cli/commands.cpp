@@ -835,8 +835,8 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
       target_names.emplace(slot, name);
     }
     // An Objective-C selref slot (G25-T3): a data reference to the slot names its selector.
-    // (Which message send loaded it is not followed; that association is a recorded
-    // follow-up, not guessed from proximity.)
+    // A data xref from an `objc_msgSend` call site to the slot it provably loads (G25-T3
+    // follow-up) names that call's constant selector the same way.
     for (const auto& [slot, name] : analysis.selector_refs) {
       target_names.emplace(slot, name);
     }

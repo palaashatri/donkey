@@ -128,7 +128,9 @@ struct AnalysisResult {
   std::map<std::uint64_t, std::string> import_slots;
   /// Objective-C selector-reference slots that could be read (G25-T3), keyed by slot address:
   /// a data reference to a slot (the load a message send makes) resolves through it to the
-  /// selector string. Which call a slot feeds is not followed (see the objc reader).
+  /// selector string. A direct call to a function named `objc_msgSend` whose selector
+  /// register provably holds a slot's contents in the same block also gets a data xref to
+  /// that slot, so the call site names its constant selector; any other call gets none.
   std::map<std::uint64_t, std::string> selector_refs;
   /// Every address a call does not return from (G24-T3), with its evidence: the stub and slot
   /// addresses of bound no-return imports, and the starts of functions propagated from them.

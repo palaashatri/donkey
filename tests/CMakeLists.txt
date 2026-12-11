@@ -494,6 +494,13 @@ add_test(NAME cli.xrefs_objc_selref_json
          COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_x86_64 --json)
 set_tests_properties(cli.xrefs_objc_selref_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"to\": \"0x100001260\", \"to_name\": \"bar:\", \"kind\": \"data\"")
+# A provable objc_msgSend call site gets a data xref to the selref slot it loads, whose
+# to_name is the constant selector (G25-T3 follow-up; the unproven send cases in the same
+# fixture get none, checked by ObjcMsgSendCallsGetSelectorXrefs).
+add_test(NAME cli.xrefs_objc_msgsend_json
+         COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_msgsend_x86_64 --json)
+set_tests_properties(cli.xrefs_objc_msgsend_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"from\": \"0x100000467\", \"to\": \"0x100001268\", \"to_name\": \"name\", \"kind\": \"data\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
