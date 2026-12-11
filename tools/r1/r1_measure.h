@@ -41,6 +41,24 @@ struct Unexplained {
   std::string name;
 };
 
+/// One call left without arguments and a result, as the call census reads it (G21).
+struct CensusCall {
+  std::string kind;  ///< "import", "same_image", "indirect", ...
+  /// The operand class of a call through a register or memory (G21-T6-S1), or the kind when the
+  /// output has none: a direct call, or output of a CLI before the class existed.
+  std::string cls;
+  std::uint64_t target = 0;
+};
+
+/// One Partial function, for the per-class upper bound (the +666 method of G21).
+struct FunctionCensus {
+  std::uint64_t address = 0;
+  /// Every specific reason is one a resolved call would remove (is_call_related_note): the
+  /// function could become Complete if its calls did.
+  bool only_call_reasons = false;
+  std::vector<CensusCall> calls;
+};
+
 struct Measure {
   std::string file;
   /// The decompile output could not be used: the process failed, timed out or wrote no readable
@@ -79,6 +97,26 @@ struct Measure {
   std::map<std::string, std::size_t> call_only_imports;
   /// The output had no `unresolved_calls` arrays (a CLI from before the census).
   bool has_call_census = true;
+  /// Unresolved calls by operand class (G21-T6-S1): the class the output gives, or the kind for a
+  /// direct call or an older output.
+  std::map<std::string, std::size_t> calls_by_class;
+  /// Per class: sites whose target set the analysis proved, the targets it proved, and the
+  /// proved targets that are not function starts.
+  std::map<std::string, std::size_t> class_sites_with_targets;
+  std::map<std::string, std::size_t> class_targets;
+  std::map<std::string, std::size_t> class_dropped_targets;
+  /// The input of upper_bounds(): every Partial function whose notes array was read, and the
+  /// starts of the Complete functions.
+  std::vector<FunctionCensus> census_functions;
+  std::set<std::uint64_t> complete_starts;
+
+  /// The +666 upper bound per class (docs/IDA_GAP_LEDGER.md, G21): for each class C, how many
+  /// Partial functions could become Complete if every unresolved call of class C resolved, and
+  /// every same-image callee that would then be Complete did (a fixpoint). A function with at
+  /// least one unresolved call counts when every specific note it carries is one a resolved call
+  /// would remove, and every call it makes is of class C or goes to a function that is Complete
+  /// or would become so. Upper bounds: nothing is lifted or executed for them.
+  [[nodiscard]] std::map<std::string, std::size_t> upper_bounds() const;
 };
 
 /// Counts one decompile output. A missing `notes` array is accepted (`has_notes` is false); a
@@ -98,6 +136,11 @@ struct Measure {
 /// The notes that every function of an architecture carries, and so explain nothing: "x86-64
 /// subset; locals are not recovered" and the like, and "signature inferred from ...".
 [[nodiscard]] bool is_generic_note(std::string_view note);
+
+/// Whether a specific note is one a resolved call would remove: the call-related notes the +666
+/// upper bound filters on (the call note, a tail call's, the clobber read, the undetermined
+/// return register).
+[[nodiscard]] bool is_call_related_note(std::string_view note);
 
 /// A note with its addresses and numbers replaced, so notes that differ only in them group
 /// together: `0x...` becomes `0xN`, `sub_...` becomes `sub_N`, other digit runs become `N`.

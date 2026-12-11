@@ -2118,17 +2118,36 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       }
       unsupported += "]";
       // Each call left without arguments and a result, and what kind of target it has (G21 call
-      // census): the measurement counts which kind keeps how many functions Partial.
+      // census): the measurement counts which kind keeps how many functions Partial. A call
+      // through a register or memory also has its operand class (G21-T6-S1), and the targets the
+      // analysis proved for a bounded table.
       std::string unresolved = "[";
       for (std::size_t n = 0; n < lifted.value().unresolved_calls.size(); ++n) {
         const IrUnresolvedCall& call = lifted.value().unresolved_calls[n];
+        const std::string operand_class =
+            call.operand_class == IrUnresolvedCall::OperandClass::None
+                ? std::string()
+                : ", \"class\": " + quote(unresolved_call_class_name(call.operand_class));
         const std::string target =
             call.target == 0 ? std::string() : ", \"target\": " + quote(hex(call.target));
+        std::string targets;
+        if (!call.targets.empty()) {
+          targets = ", \"targets\": [";
+          for (std::size_t t = 0; t < call.targets.size(); ++t) {
+            targets += (t == 0 ? "" : ", ") + quote(hex(call.targets[t]));
+          }
+          targets += "]";
+        }
+        const std::string dropped =
+            call.dropped_targets == 0
+                ? std::string()
+                : ", \"dropped_targets\": " + std::to_string(call.dropped_targets);
         const std::string name =
             call.name.empty() ? std::string() : ", \"name\": " + quote(call.name);
-        unresolved +=
-            (n == 0 ? "" : ", ") + std::string("{\"address\": ") + quote(hex(call.address)) +
-            ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) + target + name + "}";
+        unresolved += (n == 0 ? "" : ", ") + std::string("{\"address\": ") +
+                      quote(hex(call.address)) +
+                      ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) + operand_class +
+                      target + targets + dropped + name + "}";
       }
       unresolved += "]";
       out += "    {\"address\": " + quote(hex(function->address)) +

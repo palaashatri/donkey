@@ -98,6 +98,15 @@ const NoReturnPrototype* no_return_prototype(const BinaryImage& image,
 void apply_no_return_prototype(const BinaryImage& image, IrStatement& statement,
                                const NoReturnPrototype& prototype);
 
+/// The census entry of a call the lifter left without arguments and a result (G21 call census):
+/// its kind from the target, and, for a call through a register or memory, its operand class.
+/// `proven_targets` are the targets the analysis proved for this site (a bounded table, G24-T7);
+/// they are kept only when each one is a function start, and the others are counted in
+/// `dropped_targets`. x86-64, x86 and AArch64.
+[[nodiscard]] IrUnresolvedCall classify_unresolved_call(
+    const AnalysisResult& analysis, const Instruction& instruction, const IrOperand& target,
+    const std::vector<std::uint64_t>& proven_targets = {});
+
 /// G21-T2 for the AArch64 lifter: when `instruction` is a direct call (or tail call) to a function
 /// of the image whose call summary resolves, gives `statement` the callee's arguments, its result
 /// in all of the result register, `signature_inferred` and the callee's write set, and returns

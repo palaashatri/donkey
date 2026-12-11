@@ -769,6 +769,14 @@ add_test(NAME cli.decompile_names_vtable_call
 set_tests_properties(cli.decompile_names_vtable_call PROPERTIES
   PASS_REGULAR_EXPRESSION "vtable slot: Derived::vtable\\[1\\]")
 
+# G21-T6-S1: the census entry of a call the RTTI pass named says it is a vtable slot (the call
+# stays indirect, with no target).
+add_test(NAME cli.decompile_json_lists_a_vtable_slot
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/virtual_call.exe
+                 --json --no-pseudocode)
+set_tests_properties(cli.decompile_json_lists_a_vtable_slot PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x140001082\", \"kind\": \"indirect\", \"class\": \"vtable_slot\"\\}\\]")
+
 # The naming pass is modelled for x86-64 and AArch64 only: x86-32 RTTI is read, but no call is named.
 add_test(NAME cli.decompile_no_vtable_names_on_x86
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/hierarchy_x86.exe)
@@ -1685,7 +1693,8 @@ set_tests_properties(cli.decompile_json_reports_an_analysis_limit PROPERTIES
   PASS_REGULAR_EXPRESSION "\"analysis_partial\": true,[ \n]*\"analysis_diagnostics\": \\[[^]]*\"analysis\\.instruction_limit\"")
 # G21 call census: each call left without arguments and a result is listed with the kind of its
 # target. In the musl program, main's call of puts (no project, so no prototype) is an import call;
-# in the AArch64 Mach-O fixture every call is an AArch64 call, which nothing resolves yet.
+# in the AArch64 Mach-O fixture the call is to a function of the image, and the AArch64 tail call of
+# the stub fixture to an import (G21-T6-S1 classifies AArch64 calls by target kind like x86).
 add_test(NAME cli.decompile_json_lists_unresolved_calls
          COMMAND donkey-cli decompile ${DONKEY_MUSL_PROGRAM} --json --no-pseudocode --function 0x117e)
 set_tests_properties(cli.decompile_json_lists_unresolved_calls PROPERTIES
@@ -1694,13 +1703,13 @@ add_test(NAME cli.decompile_json_lists_aarch64_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/unwind_info/unwind_arm64
                  --json --no-pseudocode --function 0x1000003b4)
 set_tests_properties(cli.decompile_json_lists_aarch64_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"aarch64\", \"target\": \"0x100000454\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"same_image\", \"target\": \"0x100000454\"\\}\\]")
 # An unresolved tail call (b to an import stub) is a call site of the census too.
 add_test(NAME cli.decompile_json_lists_aarch64_tail_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stubs/stubs_aarch64
                  --json --no-pseudocode --function 0x674)
 set_tests_properties(cli.decompile_json_lists_aarch64_tail_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"aarch64\", \"target\": \"0x610\", \"name\": \"__gmon_start__\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"import\", \"target\": \"0x610\", \"name\": \"__gmon_start__\"\\}\\]")
 add_test(NAME cli.decompile_no_pseudocode_needs_json
          COMMAND ${CMAKE_COMMAND}
                  "-DREFUSED_COMMAND=$<TARGET_FILE:donkey-cli>;decompile;${DONKEY_MUSL_PROGRAM};--no-pseudocode"

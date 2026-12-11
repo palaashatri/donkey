@@ -684,6 +684,26 @@ const char* unresolved_call_kind_name(IrUnresolvedCall::Kind kind) noexcept {
   return "indirect";
 }
 
+const char* unresolved_call_class_name(IrUnresolvedCall::OperandClass operand_class) noexcept {
+  switch (operand_class) {
+    case IrUnresolvedCall::OperandClass::None:
+      return "";
+    case IrUnresolvedCall::OperandClass::ImportSlot:
+      return "import_slot";
+    case IrUnresolvedCall::OperandClass::BoundedTable:
+      return "bounded_table";
+    case IrUnresolvedCall::OperandClass::VtableSlot:
+      return "vtable_slot";
+    case IrUnresolvedCall::OperandClass::DataSlot:
+      return "data_slot";
+    case IrUnresolvedCall::OperandClass::Register:
+      return "register";
+    case IrUnresolvedCall::OperandClass::Other:
+      return "other";
+  }
+  return "";
+}
+
 const char* ir_op_name(IrOp op) noexcept {
   switch (op) {
     case IrOp::Nop:

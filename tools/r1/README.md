@@ -83,7 +83,11 @@ when the output was cut by `--max-functions`, or when the analysis stopped at a 
 (`analysis.instruction_limit` and the like), since functions may then be missing. Other analysis
 diagnostics are recorded with the binary. Each one except `analysis.no_return_unverified` also marks the binary
 `starts_may_be_missing`, and the table says so. Each function's `unresolved_calls` (the calls left without
-arguments and a result, with the kind of their target) are counted too: the call census of G21. A Partial
+arguments and a result, with the kind of their target) are counted too: the call census of G21. A call through
+a register or memory also has an operand class (G21-T6-S1: `import_slot`, `bounded_table`, `vtable_slot`,
+`data_slot`, `register`, `other`), and a bounded table lists the targets the analysis proved; the table gives
+each class's sites, targets and upper bound (the +666 method: how many functions could become Complete if that
+class resolved, with a fixpoint over the callees that would then be Complete). A Partial
 function counts as Partial only because of calls when every specific reason it gives comes from an unresolved
 call: the call note, a tail call's note, or the clobber check's read of a register after a call that does not
 define it. The exit status is 2 when any binary has no usable output.
