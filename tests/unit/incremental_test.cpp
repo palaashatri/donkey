@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/binary/code_pointers.h"
 #include "donkey/binary/image.h"
 
 namespace {
@@ -230,6 +231,8 @@ void expect_function_equal(const donkey::Function& left, const donkey::Function&
   EXPECT_EQ(left.from_function_starts, right.from_function_starts);
   EXPECT_EQ(left.from_init_fini, right.from_init_fini);
   EXPECT_EQ(left.from_gap, right.from_gap);
+  EXPECT_EQ(left.from_data_pointer, right.from_data_pointer);
+  EXPECT_EQ(left.data_pointer_evidence, right.data_pointer_evidence);
   EXPECT_EQ(left.estimated, right.estimated);
   EXPECT_EQ(left.import_name, right.import_name);
   EXPECT_EQ(left.stub_target, right.stub_target);
@@ -471,6 +474,67 @@ TEST(Incremental, OneFunctionOfManyIsReanalysed) {
   expect_matches_full(image, data, previous, previous_options, options, &captured);
   EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
   EXPECT_LT(captured.stats.functions_reanalysed, previous.functions.size());
+}
+
+TEST(Incremental, NewDataPointerStartMatchesFull) {
+  // 0x1000 entry: call H; ret
+  // 0x1010 H: mov eax, 1; jmp C; ret at 0x1020
+  // 0x1040 C: push rbp; pop rbp; ret
+  // `.data` at 0x2000 (file 0x1000) holds a pointer to C. The jump covers C in the
+  // previous result, so the pointer names a covered address and is no start. Declaring
+  // the jump data leaves C uncovered: the full analysis seeds it from the data pointer,
+  // and the incremental one must find the same seed.
+  std::vector<std::byte> data(0x1010, std::byte{0x90});
+  put(data, 0x00, {0xe8, 0x0b, 0x00, 0x00, 0x00, 0xc3});
+  put(data, 0x10, {0xb8, 0x01, 0x00, 0x00, 0x00});
+  put(data, 0x15, {0xe9, 0x26, 0x00, 0x00, 0x00});
+  put(data, 0x20, {0xc3});
+  put(data, 0x40, {0x55, 0x5d, 0xc3});
+  for (std::size_t b = 0; b < 8; ++b) {
+    data[0x1000 + b] = static_cast<std::byte>((std::uint64_t{0x1040} >> (8 * b)) & 0xffU);
+  }
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.entry_point = 0x1000;
+  image.file_size = data.size();
+  donkey::Section text;
+  text.name = ".text";
+  text.address = 0x1000;
+  text.file_offset = 0;
+  text.file_size = 0x1000;
+  text.virtual_size = 0x1000;
+  text.executable = true;
+  text.readable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  donkey::Section pointers;
+  pointers.name = ".data";
+  pointers.address = 0x2000;
+  pointers.file_offset = 0x1000;
+  pointers.file_size = 0x10;
+  pointers.virtual_size = 0x10;
+  pointers.readable = true;
+  pointers.has_file_data = true;
+  image.sections.push_back(pointers);
+
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+  ASSERT_FALSE(has_function_at(previous, 0x1040))
+      << "the pointer must name a covered address in the previous result";
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1015, 0, 5});
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1040));
+  ASSERT_TRUE(std::any_of(full.functions.begin(), full.functions.end(),
+                          [](const donkey::Function& function) {
+                            return function.from_data_pointer && function.address == 0x1040;
+                          }))
+      << "the fixture must produce the data pointer start in a full analysis";
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
 }
 
 TEST(Incremental, NewGapStartMatchesFull) {

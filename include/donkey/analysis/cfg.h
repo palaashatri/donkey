@@ -52,6 +52,13 @@ struct Function {
   /// or padding, that no jump targets and that decodes to a terminator. No table or symbol names
   /// it, so it is a guess checked only by the measurement in docs/IDA_GAP_LEDGER.md.
   bool from_gap = false;
+  /// The start is a code address stored in data (G24-T2): a relocation of a data section names
+  /// it, or a pointer-sized word there lands on a decoded instruction boundary outside every
+  /// known function. `data_pointer_evidence` says which and where.
+  bool from_data_pointer = false;
+  /// The evidence for `from_data_pointer`: `<source> at <hex place>`, for example
+  /// `relocation at 0x2008` or `word at 0x2010`. Empty otherwise.
+  std::string data_pointer_evidence;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds

@@ -90,6 +90,7 @@ add_library(donkey_binary STATIC
   src/binary/unwind_info.cpp
   src/binary/lsda.cpp
   src/binary/init_fini.cpp
+  src/binary/code_pointers.cpp
   src/binary/elf.cpp
   src/binary/image.cpp
   src/binary/isolation.cpp
@@ -422,6 +423,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_function_starts PRIVATE cxx_std_20)
   target_compile_options(fuzz_function_starts PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_function_starts PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_code_pointers fuzz/fuzz_code_pointers.cpp)
+  target_link_libraries(fuzz_code_pointers PRIVATE donkey::binary)
+  target_compile_features(fuzz_code_pointers PRIVATE cxx_std_20)
+  target_compile_options(fuzz_code_pointers PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_code_pointers PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_unwind_info fuzz/fuzz_unwind_info.cpp)
   target_link_libraries(fuzz_unwind_info PRIVATE donkey::binary)
   target_compile_features(fuzz_unwind_info PRIVATE cxx_std_20)

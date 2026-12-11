@@ -102,6 +102,11 @@ struct AnalysisOptions {
   /// Seed function starts found in gaps between the code the known functions reach (G24, x86
   /// only): see Function::from_gap.
   bool gap_function_starts = true;
+  /// Seed function starts from code addresses stored in data (G24-T2): relocations that name
+  /// them (ELF RELA/REL, PE base relocations) and pointer-sized words in data sections that land
+  /// on an instruction boundary outside every known function. Bounded by a fixed cap; a start
+  /// found this way is marked Function::from_data_pointer.
+  bool data_pointer_function_starts = true;
   /// Where the libraries of an ELF image are found, to prove which library an import binds to
   /// (G24-T3). The default is a model of glibc's search rooted at this host's `/` (its
   /// /etc/ld.so.cache and default directories, read as files): it does not run the host's loader

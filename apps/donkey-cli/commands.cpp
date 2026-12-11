@@ -781,7 +781,12 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
                ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
                ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
-               ", \"from_gap\": " + (function.from_gap ? "true" : "false") + ", \"import\": " +
+               ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
+               ", \"from_data_pointer\": " + (function.from_data_pointer ? "true" : "false") +
+               ", \"data_pointer_evidence\": " +
+               (function.data_pointer_evidence.empty() ? std::string("null")
+                                                       : quote(function.data_pointer_evidence)) +
+               ", \"import\": " +
                (function.import_name.empty() ? std::string("null") : quote(function.import_name)) +
                ", \"thunk\": " + (function.thunk ? "true" : "false") +
                ", \"no_return\": " + (function.no_return ? "true" : "false") +

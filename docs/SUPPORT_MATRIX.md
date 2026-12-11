@@ -98,6 +98,19 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   - static musl still misses 65 assembly functions.
   The 3 extra starts of static musl are `_start`, `_init` and `_fini`. musl's assembly gives them
   NOTYPE symbols, which the FUNC-only ground truth does not count.
+- Code addresses stored in data (G24-T2): a relocation that names an executable address from a
+  data section (ELF `.rela.dyn`/`.rel.dyn` RELATIVE, IRELATIVE, absolute and `GLOB_DAT` entries;
+  PE `.reloc` DIR64 and HIGHLOW base relocations), or a pointer-aligned word of an allocated data
+  section that lands on a decoded instruction boundary, seeds a function marked
+  `from_data_pointer`, with the evidence `relocation at <place>` or `word at <place>`. A candidate
+  inside a known function's blocks or an unwind range does not split it; user data and removed
+  starts are skipped. Metadata sections (relocation, symbol and string tables, `.eh_frame`,
+  `.gcc_except_table`, `.pdata`/`.xdata`, debug data, ...) are not scanned as pointer tables. The
+  scan is capped at 4,096 starts (`analysis.data_pointer_limit`, the analysis is Partial) and
+  65,536 pointer entries; a truncated relocation table gives `analysis.data_pointer_incomplete`.
+  Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
+  low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
+  the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
