@@ -5069,7 +5069,7 @@ TEST(Ir, Wide16OutsideLoadAssignStoreStaysRejected) {
   IrFunction parameter16 =
       one_statement_function(statement16(IrOp::Assign, IrOperand::register_ref("xmm0", 16),
                                          IrOperand::register_ref("xmm1", 16), IrOperand::none()));
-  parameter16.parameters.push_back(donkey::IrParameter{"a0", 16, "xmm0", true, ""});
+  parameter16.parameters.push_back(donkey::IrParameter{"a0", 16, "xmm0", true, "", ""});
   const auto parameter_verified = donkey::verify_ir(parameter16);
   ASSERT_FALSE(parameter_verified.has_value());
   EXPECT_EQ(parameter_verified.diagnostic().code, "ir.bad_parameter");

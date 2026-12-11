@@ -1190,8 +1190,8 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
 // replay missing this step failed (the note was in production but not in the replay).
 TEST(DecompilerCorpus, ThePostPassStepsMarkMixedParametersPartial) {
   donkey::IrFunction mixed;
-  mixed.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, ""});
-  mixed.parameters.push_back(donkey::IrParameter{"a1", 8, "xmm0", true, ""});
+  mixed.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, "", ""});
+  mixed.parameters.push_back(donkey::IrParameter{"a1", 8, "xmm0", true, "", ""});
   donkey::internal::finish_lifted_function(mixed, donkey::Architecture::X86_64);
   EXPECT_TRUE(mixed.partial);
   ASSERT_FALSE(mixed.notes.empty());
@@ -1199,7 +1199,7 @@ TEST(DecompilerCorpus, ThePostPassStepsMarkMixedParametersPartial) {
       << mixed.notes.back();
 
   donkey::IrFunction integer_only;
-  integer_only.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, ""});
+  integer_only.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, "", ""});
   donkey::internal::finish_lifted_function(integer_only, donkey::Architecture::X86_64);
   EXPECT_FALSE(integer_only.partial);
   EXPECT_TRUE(integer_only.notes.empty());
