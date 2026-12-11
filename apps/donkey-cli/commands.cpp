@@ -794,7 +794,8 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
                ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
                ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
-               ", \"from_gap\": " + (function.from_gap ? "true" : "false") + ", \"import\": " +
+               ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
+               ", \"from_objc\": " + (function.from_objc ? "true" : "false") + ", \"import\": " +
                (function.import_name.empty() ? std::string("null") : quote(function.import_name)) +
                ", \"thunk\": " + (function.thunk ? "true" : "false") +
                ", \"no_return\": " + (function.no_return ? "true" : "false") +
@@ -824,12 +825,19 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
 
   if (mode == "xrefs") {
     // The name at each xref's target (G24-T4): a function's name (an import stub is `abort@plt`),
-    // or for a GOT slot that an import's relocation names, the import. Empty otherwise.
+    // or for a GOT slot that an import's relocation names, the import, or for an Objective-C
+    // selref slot, its selector (G25-T3). Empty otherwise.
     std::unordered_map<std::uint64_t, std::string> target_names;
     for (const Function& function : analysis.functions) {
       target_names.emplace(function.address, function.name);
     }
     for (const auto& [slot, name] : analysis.import_slots) {
+      target_names.emplace(slot, name);
+    }
+    // An Objective-C selref slot (G25-T3): a data reference to the slot names its selector.
+    // (Which message send loaded it is not followed; that association is a recorded
+    // follow-up, not guessed from proximity.)
+    for (const auto& [slot, name] : analysis.selector_refs) {
       target_names.emplace(slot, name);
     }
     auto target_name = [&](std::uint64_t address) {

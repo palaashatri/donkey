@@ -18,6 +18,7 @@ constexpr std::uint32_t kLcUnixThread = 0x5;
 constexpr std::uint32_t kLcMain = 0x80000028;
 constexpr std::uint32_t kLcUuid = 0x1b;
 constexpr std::uint32_t kLcFunctionStarts = 0x26;
+constexpr std::uint32_t kLcDyldChainedFixups = 0x80000034;
 constexpr std::uint64_t kMaxLoadCommands = 4096;
 constexpr std::uint64_t kMaxSections = 65536;
 constexpr std::uint64_t kMaxSymbols = 1'000'000;
@@ -99,6 +100,7 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
 
   image.architecture = cpu_to_architecture(cputype.value());
   image.bits = is_64 ? 64 : 32;
+  image.macho_filetype = filetype.value();
   image.format_detail = std::string(is_64 ? "Mach-O 64 (" : "Mach-O 32 (") +
                         filetype_name(filetype.value()) + (is_fat ? ", fat slice)" : ")");
 
@@ -313,6 +315,31 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, std::uint64_t bas
       }
       image.function_starts_offset = base + data_offset.value();
       image.function_starts_size = data_size.value();
+    } else if (command.value() == kLcDyldChainedFixups) {
+      // struct linkedit_data_command { cmd, cmdsize, dataoff, datasize } (G25-T3). The table
+      // itself is not decoded here; recording it is what lets a pointer-chasing reader refuse
+      // the image instead of reading its fixup-encoded pointers as plain addresses.
+      if (size.value() < 16) {
+        return macho_error(Status::InvalidInput, "macho.short_chained_fixups_command",
+                           "LC_DYLD_CHAINED_FIXUPS is too small", command_offset);
+      }
+      if (image.chained_fixups_size != 0) {
+        return macho_error(Status::InvalidInput, "macho.bad_chained_fixups",
+                           "a second LC_DYLD_CHAINED_FIXUPS", command_offset);
+      }
+      auto data_offset = reader.u32(command_offset + 8, image.endian);
+      auto data_size = reader.u32(command_offset + 12, image.endian);
+      if (!data_offset || !data_size) {
+        return macho_error(Status::InternalError, "macho.chained_fixups_read",
+                           "failed to read a validated LC_DYLD_CHAINED_FIXUPS", command_offset);
+      }
+      if (!checked::in_range(data_offset.value(), data_size.value(), reader.size())) {
+        return macho_error(Status::InvalidInput, "macho.bad_chained_fixups",
+                           "the LC_DYLD_CHAINED_FIXUPS table lies outside the file",
+                           command_offset);
+      }
+      image.chained_fixups_offset = base + data_offset.value();
+      image.chained_fixups_size = data_size.value();
     } else if (command.value() == kLcSymtab) {
       if (size.value() < 24) {
         return macho_error(Status::InvalidInput, "macho.short_symtab_command",

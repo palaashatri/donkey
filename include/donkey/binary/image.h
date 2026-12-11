@@ -135,6 +135,13 @@ struct BinaryImage {
   /// Zero size when the image has none (every other format too).
   std::uint64_t function_starts_offset = 0;
   std::uint64_t function_starts_size = 0;
+  /// The Mach-O LC_DYLD_CHAINED_FIXUPS table's place in the file (G25-T3), checked to lie inside
+  /// it. Zero size when the image has none (every other format too). Its presence means the
+  /// image's pointers are dyld-encoded fixups, not plain virtual addresses, until decoded.
+  std::uint64_t chained_fixups_offset = 0;
+  std::uint64_t chained_fixups_size = 0;
+  /// The Mach-O header filetype (MH_EXECUTE=2, MH_OBJECT=1, ...); 0 for every other format.
+  std::uint32_t macho_filetype = 0;
 
   std::vector<Segment> segments;
   std::vector<Section> sections;

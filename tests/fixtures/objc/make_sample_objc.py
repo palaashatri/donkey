@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Deterministic synthetic Mach-O Objective-C fixtures for G25-T3.
+
+No toolchain output is involved: there is no ``llvm-objdump`` (nor a clang
+Mach-O Objective-C link) on the generating host, so these files are the
+ground truth for ``objc_test.cpp`` by construction, in the style of
+``tests/fixtures/dyld_cache/make_sample_dyld_cache.py``.  The layouts are
+the public on-disk ones llvm-objdump's ``--objc-meta-data`` printer uses
+(``MachODump.cpp``): ``class_t`` {isa, superclass, cache, vtable, data}
+with ``data & ~7`` naming a ``class_ro_t`` in the file (the runtime's
+``class_rw_t`` replacement exists only after realization, in memory),
+``class_ro_t`` holding the name and base method list, the metaclass
+reached through ``isa``, and method lists in the absolute
+(three pointers) or relative (three per-field 32-bit offsets, the name
+offset reaching a ``__objc_selrefs`` slot unless the direct flag is set)
+form.  Nothing is vendored; the numbers below are this generator's own.
+
+Layout (both flavours, 64-bit little-endian, MH_EXECUTE, no LC_SYMTAB --
+a stripped image):
+
+    BASE = 0x100000000
+    0x000  mach_header_64 + LC_SEGMENT_64 __TEXT (4 sections)
+                     + LC_SEGMENT_64 __DATA_CONST (4 sections)
+                     + LC_MAIN (entry = first imp), all padded to 0x400
+          (__TEXT segment, vmaddr BASE, fileoff 0):
+    0x400  __text, 5 imp slots of 16 bytes:
+             0x400 -[Foo bar:]   0x410 -[Foo name]   0x420 +[Foo make]
+             0x430 -[Bar baz]    0x440 unused
+           (__objc_methname / __objc_classname / __objc_methtype follow)
+    0x1000 __DATA_CONST (vmaddr BASE+0x1000, fileoff 0x1000):
+             __objc_const   4 class_ro_t (72 bytes each) then the method
+                            lists of Foo (instance, class) and Bar
+             __objc_data    Foo, FooMeta, Bar, BarMeta class_t (40 each)
+             __objc_classlist  pointers to Foo, Bar
+             __objc_selrefs    pointers to bar:, name, baz, make, alias,
+                               selOnly (in __objc_methname)
+
+x86_64 uses absolute method lists; arm64 uses relative ones.  Bar carries
+an ``alias`` method whose imp is Foo's ``bar:`` imp (the first class in
+class-list order wins the name).  On x86_64 the ``bar:`` imp begins with
+``lea rax, [rip+selref(bar:)]`` so an xref to the selref slot exists.
+``objc_chained_x86_64`` is the x86_64 image plus an
+LC_DYLD_CHAINED_FIXUPS command (16 zero payload bytes appended).
+
+Regenerate with:  python tests/fixtures/objc/make_sample_objc.py
+Writes the three fixtures here and copies/truncations under
+tests/fuzz/corpus/objc/.
+"""
+
+import struct
+from pathlib import Path
+
+BASE = 0x100000000
+TEXT_OFF = 0x400
+DATA_OFF = 0x1000
+IMP_BAR = BASE + TEXT_OFF + 0x00
+IMP_NAME = BASE + TEXT_OFF + 0x10
+IMP_MAKE = BASE + TEXT_OFF + 0x20
+IMP_BAZ = BASE + TEXT_OFF + 0x30
+
+SELECTORS = ["bar:", "name", "make", "baz", "alias", "selOnly"]
+TYPES = {
+    "bar:": "v24@0:8@16",
+    "name": "@16@0:8",
+    "make": "@16@0:8",
+    "baz": "v16@0:8",
+    "alias": "v16@0:8",
+}
+# (class, is_class_method, selector, types, imp)
+METHODS = [
+    ("Foo", False, "bar:", "v24@0:8@16", IMP_BAR),
+    ("Foo", False, "name", "@16@0:8", IMP_NAME),
+    ("Foo", True, "make", "@16@0:8", IMP_MAKE),
+    ("Bar", False, "baz", "v16@0:8", IMP_BAZ),
+    ("Bar", False, "alias", "v16@0:8", IMP_BAR),  # shared imp: Foo wins the name
+]
+SELREF_ORDER = ["bar:", "name", "baz", "make", "alias", "selOnly"]
+
+
+def align(value, boundary):
+    return (value + boundary - 1) & ~(boundary - 1)
+
+
+def cstr(blob, text):
+    """Append text+NUL to blob; return its offset."""
+    at = len(blob)
+    blob += text.encode() + b"\0"
+    return at
+
+
+def build(arch, chained=False):
+    cputype = 0x01000007 if arch == "x86_64" else 0x0100000C
+    relative = arch == "arm64"
+    entry_size = 12 if relative else 24
+
+    # --- __TEXT string sections -------------------------------------------
+    methname = bytearray()
+    sel_off = {s: cstr(methname, s) for s in SELECTORS}
+    classname = bytearray()
+    cls_off = {s: cstr(classname, s) for s in ("Foo", "Bar")}
+    # Type strings deduplicated by value (name/make share one encoding).
+    methtype = bytearray()
+    seen = {}
+    for text in TYPES.values():
+        if text not in seen:
+            seen[text] = cstr(methtype, text)
+
+    text_size = 0x50
+    methname_off = align(TEXT_OFF + text_size, 8)
+    classname_off = align(methname_off + len(methname), 8)
+    methtype_off = align(classname_off + len(classname), 8)
+    text_end = methtype_off + len(methtype)
+
+    def text_va(off):
+        return BASE + off
+
+    sel_va = {s: text_va(methname_off + o) for s, o in sel_off.items()}
+    cls_name_va = {s: text_va(classname_off + o) for s, o in cls_off.items()}
+    type_va = {text: text_va(methtype_off + o) for text, o in seen.items()}
+    type_by_selector = {s: type_va[t] for s, t in TYPES.items()}
+
+    # --- __DATA_CONST layout ----------------------------------------------
+    const_off = DATA_OFF
+    ro_size = 72
+    # class order in __objc_const / __objc_data: Foo, FooMeta, Bar, BarMeta
+    ro_va = {name: BASE + const_off + i * ro_size
+             for i, name in enumerate(("Foo", "FooMeta", "Bar", "BarMeta"))}
+    lists = {}  # (class, is_class) -> (va, count, entries)
+    cursor = const_off + 4 * ro_size
+
+    def list_layout(key, entries):
+        nonlocal cursor
+        cursor = align(cursor, 8)
+        va = BASE + cursor
+        lists[key] = (va, entries)
+        cursor += 8 + len(entries) * entry_size
+        return va
+
+    foo_inst = [m for m in METHODS if m[0] == "Foo" and not m[1]]
+    foo_cls = [m for m in METHODS if m[0] == "Foo" and m[1]]
+    bar_inst = [m for m in METHODS if m[0] == "Bar" and not m[1]]
+    list_layout(("Foo", False), foo_inst)
+    list_layout(("Foo", True), foo_cls)
+    list_layout(("Bar", False), bar_inst)
+    data_off = align(cursor, 8)
+    class_va = {name: BASE + data_off + i * 40
+                for i, name in enumerate(("Foo", "FooMeta", "Bar", "BarMeta"))}
+    classlist_off = align(data_off + 4 * 40, 8)
+    selrefs_off = align(classlist_off + 2 * 8, 8)
+    selref_va = {s: BASE + selrefs_off + i * 8
+                 for i, s in enumerate(SELREF_ORDER)}
+    data_end = selrefs_off + len(SELREF_ORDER) * 8
+
+    # --- load commands ------------------------------------------------------
+    sections_text = [
+        (b"__text", b"__TEXT", BASE + TEXT_OFF, text_size, TEXT_OFF, 4, 0x80000400),
+        (b"__objc_methname", b"__TEXT", text_va(methname_off), len(methname),
+         methname_off, 3, 0),
+        (b"__objc_classname", b"__TEXT", text_va(classname_off), len(classname),
+         classname_off, 3, 0),
+        (b"__objc_methtype", b"__TEXT", text_va(methtype_off), len(methtype),
+         methtype_off, 3, 0),
+    ]
+    sections_data = [
+        (b"__objc_const", b"__DATA_CONST", BASE + const_off,
+         data_off - const_off, const_off, 3, 0),
+        (b"__objc_data", b"__DATA_CONST", BASE + data_off,
+         classlist_off - data_off, data_off, 3, 0),
+        (b"__objc_classlist", b"__DATA_CONST", BASE + classlist_off, 16,
+         classlist_off, 3, 0),
+        (b"__objc_selrefs", b"__DATA_CONST", BASE + selrefs_off,
+         len(SELREF_ORDER) * 8, selrefs_off, 3, 0),
+    ]
+
+    def segment(name, vmaddr, vmsize, fileoff, filesize, initprot, sections):
+        out = struct.pack("<II16sQQQQIIII", 0x19, 72 + 80 * len(sections),
+                          name.ljust(16, b"\0")[:16], vmaddr, vmsize, fileoff,
+                          filesize, 7, initprot, len(sections), 0)
+        for sect, seg, addr, size, off, align_log2, flags in sections:
+            out += struct.pack(
+                "<16s16sQQIIIIIIII", sect.ljust(16, b"\0")[:16],
+                seg.ljust(16, b"\0")[:16], addr, size, off, align_log2, 0, 0,
+                flags, 0, 0, 0)
+        return out
+
+    text_cmd = segment(b"__TEXT", BASE, text_end, 0, text_end, 5, sections_text)
+    data_cmd = segment(b"__DATA_CONST", BASE + DATA_OFF, data_end - DATA_OFF,
+                       DATA_OFF, data_end - DATA_OFF, 1, sections_data)
+    main_cmd = struct.pack("<IIQQ", 0x80000028, 24, TEXT_OFF, 0)
+    commands = [text_cmd, data_cmd, main_cmd]
+    chained_payload_off = data_end
+    if chained:
+        commands.append(struct.pack("<IIII", 0x80000034, 16,
+                                    chained_payload_off, 16))
+    header = struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 3, 2, len(commands),
+                         sum(len(c) for c in commands), 0x00200000, 0)
+    assert len(header) + sum(len(c) for c in commands) <= TEXT_OFF
+
+    blob_out = bytearray()
+    blob_out += header + b"".join(commands)
+    blob_out += b"\0" * (TEXT_OFF - len(blob_out))
+
+    # --- __text -------------------------------------------------------------
+    code = bytearray()
+    if arch == "x86_64":
+        disp = selref_va["bar:"] - (IMP_BAR + 7)
+        slot0 = b"\x48\x8d\x05" + struct.pack("<i", disp) + b"\xc3" + b"\xcc" * 8
+        assert len(slot0) == 16
+        code += slot0
+        code += (b"\xc3" + b"\xcc" * 15) * 4
+    else:
+        code += struct.pack("<I", 0xD65F03C0) * 20  # ret
+    assert len(code) == text_size
+    blob_out += code
+    assert len(blob_out) == methname_off
+    blob_out += methname
+    blob_out += b"\0" * (classname_off - len(blob_out))
+    blob_out += classname
+    blob_out += b"\0" * (methtype_off - len(blob_out))
+    blob_out += methtype
+    blob_out += b"\0" * (DATA_OFF - len(blob_out))
+
+    # --- __objc_const: class_ro_t x4 ---------------------------------------
+    ro_flags = {"Foo": 0x2, "FooMeta": 0x3, "Bar": 0x0, "BarMeta": 0x1}
+    ro_methods = {
+        "Foo": lists[("Foo", False)][0],
+        "FooMeta": lists[("Foo", True)][0],
+        "Bar": lists[("Bar", False)][0],
+        "BarMeta": 0,
+    }
+    ro_name = {"Foo": "Foo", "FooMeta": "Foo", "Bar": "Bar", "BarMeta": "Bar"}
+    for name in ("Foo", "FooMeta", "Bar", "BarMeta"):
+        is_meta = name.endswith("Meta")
+        blob_out += struct.pack(
+            "<IIII", ro_flags[name], 40 if is_meta else 16,
+            40 if is_meta else 16, 0)
+        # ivarLayout, name, baseMethods, baseProtocols, ivars,
+        # weakIvarLayout, baseProperties: seven pointers after the header.
+        blob_out += struct.pack(
+            "<QQQQQQQ", 0, cls_name_va[ro_name[name]], ro_methods[name], 0, 0,
+            0, 0)
+    assert len(blob_out) == const_off + 4 * ro_size, len(blob_out)
+
+    # --- method lists --------------------------------------------------------
+    for key in (("Foo", False), ("Foo", True), ("Bar", False)):
+        va, entries = lists[key]
+        at = va - BASE
+        assert len(blob_out) <= at
+        blob_out += b"\0" * (at - len(blob_out))
+        if relative:
+            blob_out += struct.pack("<II", 0x80000000 | 12, len(entries))
+        else:
+            blob_out += struct.pack("<II", 24, len(entries))
+        for _, _, selector, types, imp in entries:
+            entry_va = BASE + len(blob_out)
+            if relative:
+                name_off = selref_va[selector] - entry_va
+                types_off = type_by_selector[selector] - (entry_va + 4)
+                imp_off = imp - (entry_va + 8)
+                blob_out += struct.pack("<iii", name_off, types_off, imp_off)
+            else:
+                blob_out += struct.pack("<QQQ", sel_va[selector],
+                                        type_by_selector[selector], imp)
+
+    # --- __objc_data: class_t x4 --------------------------------------------
+    blob_out += b"\0" * (data_off - len(blob_out))
+    isa = {"Foo": class_va["FooMeta"], "FooMeta": 0,
+           "Bar": class_va["BarMeta"], "BarMeta": 0}
+    superclass = {"Foo": 0, "FooMeta": 0, "Bar": class_va["Foo"],
+                  "BarMeta": class_va["FooMeta"]}
+    ro_of = {"Foo": "Foo", "FooMeta": "FooMeta", "Bar": "Bar",
+             "BarMeta": "BarMeta"}
+    for name in ("Foo", "FooMeta", "Bar", "BarMeta"):
+        blob_out += struct.pack("<QQQQQ", isa[name], superclass[name], 0, 0,
+                                ro_va[ro_of[name]])
+
+    # --- classlist + selrefs --------------------------------------------------
+    blob_out += b"\0" * (classlist_off - len(blob_out))
+    blob_out += struct.pack("<QQ", class_va["Foo"], class_va["Bar"])
+    blob_out += b"\0" * (selrefs_off - len(blob_out))
+    for selector in SELREF_ORDER:
+        blob_out += struct.pack("<Q", sel_va[selector])
+    assert len(blob_out) == data_end, (len(blob_out), data_end)
+    if chained:
+        blob_out += b"\0" * 16
+    return bytes(blob_out)
+
+
+def main():
+    here = Path(__file__).resolve().parent
+    corpus = here.parents[1] / "fuzz" / "corpus" / "objc"
+    corpus.mkdir(parents=True, exist_ok=True)
+    x86 = build("x86_64")
+    arm = build("arm64")
+    chained = build("x86_64", chained=True)
+    for name, data in (("objc_x86_64", x86), ("objc_arm64", arm),
+                       ("objc_chained_x86_64", chained)):
+        (here / name).write_bytes(data)
+        (corpus / name).write_bytes(data)
+    (corpus / "objc_x86_64.truncated").write_bytes(x86[:0x900])
+    print(f"x86_64 {len(x86)} bytes, arm64 {len(arm)} bytes, "
+          f"chained {len(chained)} bytes")
+
+
+if __name__ == "__main__":
+    main()

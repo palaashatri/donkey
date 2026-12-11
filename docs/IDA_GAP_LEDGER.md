@@ -1,189 +1,6 @@
-# IDA Pro gap ledger and plan
-
-What Donkey lacks before it can be compared with IDA Pro, and a plan to close
-each gap in tasks small enough for one pull request each. It is written for
-coding agents, including ones that need explicit direction: every task says
-which files to touch, which tests prove it, which commands to run, and when
-it is done.
-
-- **Baseline (2026-10-31):** M0-M11 are met for the claimed features, and 23 of
-  the 26 acceptance projects pass. The release-candidate scope is in
-  `docs/DESIGN.md` §17.2, and measured results are in `docs/SUPPORT_MATRIX.md`.
-- **Not a claim:** this file plans work. Nothing here is implemented until its
-  row says DONE with evidence. Do not cite this file as a capability anywhere.
-- **The goal is parity with IDA Pro and Ghidra** for everyday work.
-  `docs/PARITY.md` has the scorecard (where `main` stands, area by area), how
-  parity is measured, and the order of the work. G01 to G19 are planned task
-  by task in section 5. G20 to G32 (section 5a) are planned at gap level, and
-  each starts with a task that writes its detailed plan.
-
-Read sections 1-3 before taking any task.
-
----
-
-## 1. Rules (non-negotiable)
-
-These come from `AGENTS.md` and `docs/DESIGN.md`. Breaking one makes the PR
-wrong even if CI is green.
-
-1. **Never fake a result.**
-   - Never print pseudocode by string formatting or from a language model.
-     The decompiler prints only IR that passed `verify_ir`.
-   - Never return a hard-coded value to make a test pass.
-   - Never mark something Complete that you did not verify. If you are
-     unsure, mark it Partial and say why in a note.
-2. **Never weaken a test to get green.**
-   - Do not delete, skip, disable or loosen an assertion, a
-     `PASS_REGULAR_EXPRESSION` or a threshold.
-   - Do not add `GTEST_SKIP` for a platform where the feature is claimed.
-   - If a test fails, the code is wrong until you prove the test is wrong.
-     If the test is wrong, explain why in the PR description.
-3. **Untrusted input.**
-   - Every reader of file bytes (PDB, signature files, demangler input,
-     RPC messages) is bounds-checked with `donkey/core/checked.h` and returns
-     `Result<T>` with a stable diagnostic code.
-   - No recursion without a depth limit, and no allocation sized from file
-     data without a cap.
-   - Add a fuzz target for every new parser (see `fuzz/fuzz_binary.cpp`).
-4. **Licences.**
-   - Allowed: MIT, BSD, Apache-2.0, zlib, Boost, public domain. No GPL, LGPL
-     or AGPL code or libraries. For example, Keystone (GPL-2) and libiberty's
-     demangler (LGPL) are forbidden.
-   - Do not copy code, signature files, type libraries or SDK headers from
-     IDA, Hex-Rays, Binary Ninja or any closed tool.
-   - You may read public format specifications and documentation. Implement
-     from the specification in your own words.
-   - Record every new dependency in `THIRD_PARTY_NOTICES` and the SBOM
-     template `packaging/sbom/donkey.spdx.json.in`. The `sbom.valid` test
-     checks the SBOM.
-5. **Architecture.**
-   - The headless core (`src/`, `include/donkey/`) never includes SDL or
-     ImGui. The `deps.core_has_no_ui_links` test enforces this.
-   - UI code never parses binaries or writes SQL.
-   - No file I/O or analysis on the render thread.
-   - Source lists are explicit in `CMakeLists.txt`; `GLOB_RECURSE` is not
-     allowed.
-6. **Project database.**
-   - A schema change bumps `PRAGMA user_version` in `src/project/project.cpp`
-     and adds a migration from every older version.
-   - Add a test that opens a project saved by the previous version.
-7. **Honesty in docs.**
-   - The PR that changes what Donkey can do also updates:
-     - `docs/SUPPORT_MATRIX.md`
-     - the truth table in `docs/DESIGN.md` §17.2
-     - this ledger's row
-   - State what is not done in the same sentence as what is done.
-8. **One task per PR.**
-   - Branch name: `agent/<area>/<task-id>-<topic>`, e.g.
-     `agent/ir/G01-T1-float-ops`.
-   - Never push to `main`.
-   - Do not combine tasks. A small, finished, tested PR is worth more than a
-     large, half-working one.
-
-## 2. How to take a task
-
-1. Pick, among the tasks of the current wave in section 5 whose status is TODO and whose
-   dependencies are all DONE, the one that moves the measured numbers most (AGENTS.md,
-   "Highest leverage first"); between tasks of equal effect, take the first in this ledger's
-   order. Inside a gap, its **[ground truth]** and **[oracle]** tasks still come first, as
-   "Measure before you build" says: they are what the effect is measured with, and the
-   differential corpus checks **[oracle]** tasks automatically.
-2. Read every file the task lists before editing. Read the tests next to them.
-3. Write the tests first, from the task's "Tests" list. Run them and see them
-   fail.
-4. Implement. Keep the change inside the files listed unless you must touch
-   another. If you do, say why in the PR.
-5. Run the full verification in section 3. All of it.
-6. Update the docs listed in rule 7, and set the task's status to DONE with
-   the test names.
-7. Open the PR with the template in section 6.
-
-Stop and report instead of guessing when:
-
-- a test cannot pass without breaking a rule
-- you would need a dependency that is not on the allowed list
-- the task needs a decision marked **[owner decision]**
-- CI fails on a platform you cannot reproduce, after two attempts. Put the
-  log excerpt in the PR.
-
-## 3. Verification commands
-
-Run these on Linux before every PR. Each must end with 0 failures.
-
-```bash
-cmake --preset headless-linux
-cmake --build --preset headless-linux --parallel
-ctest --preset headless-linux --output-on-failure --parallel 8
-```
-
-```bash
-# Clang as well, because macOS and Windows on Arm use it:
-cmake -S . -B build/clang-headless -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DDONKEY_BUILD_UI=OFF -DDONKEY_WARNINGS_AS_ERRORS=ON
-cmake --build build/clang-headless --parallel
-ctest --test-dir build/clang-headless --output-on-failure --parallel 8
-```
-
-```bash
-# Desktop and UI scripts (needs Xvfb):
-cmake --preset dev-linux -DDONKEY_UI_SMOKE_TEST=ON
-cmake --build --preset dev-linux --parallel
-XDG_RUNTIME_DIR=/tmp/xdg xvfb-run -a -s "-screen 0 1600x1000x24" ctest --preset dev-linux --output-on-failure --parallel 4
-```
-
-```bash
-# Formatting, exactly as CI checks it:
-python3 -m pip install clang-format
-find include src apps tests -type f \( -name '*.h' -o -name '*.cpp' \) -print0 | xargs -0 clang-format --dry-run --Werror
-```
-
-```bash
-# Decompiler corpus counts (after the headless tests):
-cmake -DREPORT=build/headless-linux/tests/decompiler-corpus-report.json -P cmake/checks/corpus_summary.cmake
-```
-
-For any change to the AArch64 lifter or decoder, also run the aarch64 build
-under qemu. The steps are in section 7.
-
----
-
-## 4. The ledger
-
-Status values:
-
-- **TODO**
-- **IN PROGRESS (branch)**
-- **DONE (evidence: test names, CI run)**
-- **BLOCKED (reason)**
-
-P0 is the most important, P3 the least.
-
-| ID | Gap | IDA Pro | Donkey today | P | Status |
-|---|---|---|---|---|---|
-| G01 | Floating point (x86 SSE scalar, AArch64 FP) | Decompiles float/double code | The IR has exact floating-point operations (G01-T1). x86-64 scalar SSE (G01-T2) and the AArch64 scalar `s`/`d` forms, including `fmadd`/`fmsub` (G01-T3), lift to them. Packed FP arithmetic and moves lift lane-wise on x86-64 and are Partial for the MXCSR reason (G08-T1); other packed and vector forms stay Partial (G08) | P0 | IN PROGRESS (T1 and T2 DONE; T3 verified under qemu-aarch64 with GCC, and not yet verified with Apple Clang or on CI runners) |
-| G02 | x86 integer gaps | Full integer semantics | Complete for the x86 integer gaps: adc/sbb, double-width mul/div, bit operations, bsf/bsr, flags across blocks (G02-T1 to T4) | P0 | DONE (G02-T1 to T4) |
-| G03 | AArch64 integer gaps | Full | Complete for the AArch64 integer gaps (G03-T1 to T4). The Partial corpus functions left are FP and SIMD, owned by G01 and G08 | P0 | DONE (G03-T1 to T4) |
-| G04 | Decompiler readability | Clean C with merged variables, `for` loops, simplified conditions | Register aliases merged (T1); copy propagation and dead-register removal (T2); one-block loops as do-while, break, continue and integer negation (T3, partial); a while loop whose counter is set just before it and stepped by a constant at the end of its latch prints as `for` (T3, unit-tested; O0 counted loops with counters in memory print as `for` (`c_sum_array`); O2 and O3 rotate loops into guarded do-while forms, which do not); parameters and frame slots take their DWARF names at -O0 (T4) | P0 | IN PROGRESS (T0, T1, T2, T4 DONE; T3 PARTIAL; T5 DONE (goto reduction W1b decided 2026-11-17 and done: small-block copies and compound conditions): no function of the 1,986 list is printed as labelled blocks, 913 are printed with gotos (13,758 gotos since the library scope of G24-T3 (#76); 13,713 at `e49d58f`, CI run 44264049339, and 15,712 on `main` before W1b), see G04-T5. Structuring (goal 8, merged): loops are natural loops, a reverse-postorder copy is structured when the layout fails, and `if (c) break;` prints. Dominator-tree fallback structurer, bounded copies of return blocks, and node splitting of irreducible functions are in. Measured labelled share on the fixed 1,986-function sample before T5: 49.6% (985; bar 52%, met); with T5, 0. 106 irreducible functions remain (measured before the loop copies of the split fallback); a split function is now structured when a loop it leaves with two entries is small: the fallback on a split prints a second entry to a loop as a copy of it (at most 16 statements per loop, 64 per function, follow a return block), unit-tested (`Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`, `Ir.SplitsAnIrreducibleFunctionIntoAReducibleOne`, `Ir.ASecondEntryLoopCopiesUpToTheCopyBound`), and the fixed 1,986 list was not re-measured for it on a Windows host. Not done: switch terminators in the splitter, and the remaining region shapes; see docs/AUDIT.md) |
-| G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
-| G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, base classes, vfptrs and vftable shapes, member functions, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). A class with a virtual base class is reported and left out (its offset is not fixed); `LF_DERIVED` lists are read but no fixture contains one | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and C++ classes with non-virtual bases, from the MSVC fixture; virtual-base layouts are left out and `LF_DERIVED` is untested) |
-| G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
-| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating/widening/shuffle forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves and wrap add/sub done, rest open; T3 to T5 TODO) |
-| G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
-| G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
-| G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
-| G12 | Interactive edits | Make code/data, define arrays and strings, rename and type locals | Make code, make data and undefine with undo and redo, with UI keys C, D and U and a scripted test (T1). Arrays (Shift+D, `<size>:<count>`) and strings (A, `string:<bytes>`) as data ranges, with a Data window and a scripted test; user strings print as literals in the command-line, RPC and desktop decompiler (T2, partial: no inline listing rows; UTF-16 strings done). Rename, comment, bookmark and function boundaries from before | P1 | IN PROGRESS (T1 DONE; T2 PARTIAL: no inline listing rows; UTF-16 strings done; T3 PARTIAL: local names for parameters and frame slots, headless, CLI and session API with undo, shown in the decompiler, and renamed there by F2 with a scripted test; local types for the same locals (schema v10 declaration templates, CLI, RPC and session with undo, shown in the decompiler and the Locals list, set from the palette or a row menu with a scripted test); register locals and the definition address in the key not done) |
-| G13 | Processor coverage | Dozens of ISAs | 32-bit ARM (A32, little-endian) decodes, checked against llvm-objdump; Thumb (16- and 32-bit) decodes and is selected per address from ELF mapping symbols, the entry point's low bit and Thumb function symbols. RISC-V 64 (RV64GC, little-endian), MIPS32 and PowerPC32 (each in both byte orders) decode, checked against llvm-objdump. MIPS delay slots are in their branch's block in the CFG; branch-likely forms make the graph partial. No ISA is lifted; MIPS16 and microMIPS images are refused with `elf.mips_isa_extension`; 64-bit MIPS and PowerPC decode in their 64-bit modes, checked against llvm-objdump; VLE is not detected | P2 | IN PROGRESS (A32, Thumb, RV64GC, MIPS32 and PPC32 decode DONE; MIPS delay slots DONE for ordinary branches; lifting, CFG checks and branch-likely forms TODO) |
-| G14 | Debugger coverage | All major OSes, remote debugging, hardware watchpoints, conditional breakpoints | Hardware watchpoints on Linux x86-64, with conditions, and conditional breakpoints on Linux (x86-64; AArch64 compiled, not run in this change), in the library and the CLI (T5, partial); a GDB remote protocol adapter in the library (T1, partial); the native debugger on Linux and Windows x64 otherwise | P2 | IN PROGRESS (T1 PARTIAL; T5 PARTIAL; T2 to T4 TODO) |
-| G15 | Loaders and multi-image | Objects, archives, dumps, firmware; cross-image references | Relocatable objects, GOT, COMMON and page relocations, and the TLS models for x86-64 and AArch64 (T1, partial); archives listed (T1); Intel HEX, S-records, ELF cores and Windows minidumps (T3, DONE for the formats it names; the minidump test file is generated, not Windows output). Import resolution and calls through PLT stubs and, on x86-64, GOT slots read directly, across images (`donkey-cli link`, `project link`), done for ELF; PE import resolution and calls through IAT slots and import thunks done; calls through a register loaded from a GOT slot, AArch64 GOT calls, and Mach-O references not done (T2) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 DONE) |
-| G16 | Scale on real large binaries | Decades of tuning | Scale benchmark over generated programs up to 80,000 functions and over one real large binary (LLVM's libLLVM.so.1, 123 MB), with time, peak memory and the status each run reports. The block bound is now exact. Memory is about 1 KB per decoded instruction (T1, partial: one real binary, no UI frame times). A first bounded incremental re-analysis (T2, partial) re-walks only affected functions after an edit (0–2 of 20,084 on the generated benchmark, about 1.4× wall time; a data edit saves nothing there) | P2 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL. The CFG block bound is now one block per decoded instruction with a floor of 200,000 (it was a fixed 200,000, which cut a 3.6 MB AArch64 build; docs/AUDIT.md)) |
-| G17 | UI breadth | Many views, search kinds, command palette | Core views and text search in lists; a command palette (Ctrl/Cmd+Shift+P) that runs the menu commands and shows each view (G17-T1, `ui.script_command_palette`); a Search window with byte, immediate and regular-expression searches run off the render thread (G17-T2, `search.*`, `ui.script_search`); a Symbols window (G17-T3, `ui.script_symbols`); a cross-reference graph window of the call neighbourhood (G17-T4, `ui.script_xref_graph`); synchronised disassembly, hex, decompiler and graph views on one shared selection, with Follow Selection (G17-T5, `ui.script_sync`); a Theme window editing the built-in theme's colour tokens and font scale, applied live and saved to `theme.ini` beside the dock layout, with reset-to-default (G17 theme editor, `ui.script_theme_save`/`_restore`) | P3 | DONE (T1 to T5 and the theme editor) |
-| G18 | Signed releases | Signed installers | Ad-hoc signed .app, unsigned .exe | P1 | BLOCKED [owner decision]: needs the owner's Apple Developer ID and Windows code-signing certificate. Excluded from this goal |
-| G19 | Accessibility | Platform accessibility APIs | None: Dear ImGui exposes no accessibility tree | P3 | BLOCKED on owner decisions (AccessKit waiver, first platform, minimum bar); design only, see docs/ACCESSIBILITY.md |
-| G20 | Decompiler coverage on real programs | Decompiles nearly every function (Ghidra too) | Executed and compared on the differential corpus. One whole-program measurement: a fixed sample of 1,986 functions from seven system binaries (`docs/AUDIT.md`), counted, not executed. The R1 corpus of real programs that G20-T1 defines does not exist yet | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-21, with a spike over the proposed R1 at `3263c84`; T1 DONE: `tools/r1` fetches, checks and builds the 26 R1 binaries reproducibly; T2 DONE: `donkey-r1 measure` counts every R1 function (at `3530b46`: x86-64 1,269 of 8,406 Complete, AArch64 839 of 7,450; 0 Unsupported or InvalidIR; every Partial function of an unstripped build names a reason, one of the stripped static musl build does not) and the stripped starts (14,816 of 14,887); earlier, a fixed sample: whole-program measurement over a fixed sample of 1,986 system-binary functions in docs/AUDIT.md, with tools/audit/sample_list.py. T3: `tools/r1/baseline.json`, `donkey-r1 check` and `baseline`, and the `r1` CI job, which fails when a ratcheted count gets worse than the base commit's baseline and builds the base CLI to measure the same bytes when they changed (`R1Ratchet.*`); done when the job is green on `main`; T4: `tools/r1/pure.json` (the 7 `libz.so` exports `adler32`, `adler32_z`, `crc32`, `crc32_z`, `adler32_combine`, `crc32_combine` and `zlibCompileFlags`, at -O0 and -O2 for x86-64) and `R1Oracle.PureFunctionsAgree`, which calls each function natively and runs the lifted IR on the same 24 input vectors (with buffer arguments), and fails on a Complete function whose results differ; the `r1` job builds the unit tests and runs `ctest -R '^R1Oracle'` with `DONKEY_R1_DIR` and `DONKEY_R1_REQUIRED=1`. The harness case is verified on Windows (`R1Oracle.HarnessAgreesOnAFixture`, 4 functions Complete and verified); the R1 half runs only in the `r1` job and has not run yet) |
-| G21 | Call sites and calling conventions | `r = f(a, b)` with typed arguments | On x86-64 System V (ELF, Mach-O) and AArch64, a direct call to a same-image callee that lifts Complete (its own calls resolved the same way, up to 8 levels; recursion stays unresolved), returns an integer, reads only stack arguments the call can pass (G21-T3 passes the provable integer ones) and passes the frame check (its own code restores the stack pointer, the callee-saved registers and, on AArch64, x30, and computes with no caller register but its arguments) prints as `r = f(a, b)`, and its caller can be Complete (the clobber check holds). A call of a C library import with an executable model (ten functions, G21-T7; x86-64 and AArch64) carries the function's prototype, and the interpreter runs the model. A direct call through an import stub that a library prototype applies to prints that prototype's integer and pointer arguments and result, labelled with its library, and its caller is Partial (G22-T4). On x86-64 and AArch64, a call of an import bound to its runtime library as no-return (G24-T3) whose C prototype is fixed (13 names, G21-T5) carries that prototype's arguments, ends its path and keeps no caller Partial, while a no-return import without a fixed prototype, a propagated no-return function of the image, and a function with no returning path stay Partial. Every other call prints as `sub_x();` with no arguments or result, and its caller is Partial | P0 | IN PROGRESS (T0 DONE; T1 PARTIAL: x86-64 SysV and AAPCS64 clobber models, with the callee write set for a resolved call (and x30, which `bl` writes); the frame check of each callee; a zeroing `xor r, r` or `sub r, r` reads no value of `r` (neither a clobbered one nor a parameter); the oracle runs the callee IR, not the real callee. T2 PARTIAL: integer arguments and result from the callee's inferred signature for same-image direct calls to Complete callees, whose own calls resolve bottom-up through a per-image call-summary cache, up to 8 levels, on x86-64 System V and AArch64 (AArch64 on R1: 839 to 1,086 of 7,450 Complete; every `c_call_*` corpus function verified at -O0, -O2 and -O3 under GCC 13.3 on AArch64); AArch64 calls of other imports stay Partial; signature_inferred is always labelled. T3 PARTIAL: a callee's incoming integer stack arguments (the seventh and later on System V x86-64 at entry rsp + 8 and up, the ninth and later on AAPCS64 at entry sp and up) are passed at the call as the caller's own stack slots (`[rsp + 8k]` for a call, `[rsp + 8 + 8k]` for a tail jump, `[sp + 8k]` on AArch64) when every slot the callee reads is provable: one parameter per 8-byte slot, no gaps, each read inside one slot, through the stack pointer or a frame pointer the dataflow follows. A callee that takes a stack argument's address, passes it on, or reads it through a register the check cannot follow stays unresolved, and so does one that skips a slot. Floating-point arguments wait for G01, and structures by value are not passed. T4 PARTIAL: a printf-family variadic call through an import stub with a library prototype gets the integer arguments its constant format string names after the fixed ones (x86-64 System V, up to the six integer registers; no floating-point or stack arguments, no scanf family, format from the same block only), and every other variadic call keeps its fixed arguments with a note saying why (`Ir.Variadic*`, `FormatString.*`); the caller of an import stays Partial, so no Complete count moves. T6 PLAN (2026-12-11): the task-level plan is below, before any code: one proven target-set record shared with G24-T7, a signature only when every target's summary agrees, the evaluator's runtime membership check, and the corpus oracle; no capability moved. T5 DONE: a call of a no-return import with a fixed prototype (13 names) carries its arguments, ends its path and keeps no caller Partial (R1: 2,399 to 2,455 Complete). T7 DONE: calls of C library imports with executable models (strlen, strnlen, memchr, strchr, strrchr, strspn, strcspn, memcpy, memmove, memset), checked against the host C library; all 44 `c_lib_*` corpus results verified; on AArch64 too (T7 for AAPCS64: R1 AArch64 1,086 to 1,130 of 7,450 Complete; all 33 `c_lib_*` results verified under `qemu-aarch64`). Seven call-heavy corpus functions verified at -O0, -O2 and -O3, one of them a call chain two levels deep. T7 sign-only models for strcmp, strncmp and memcmp DONE (x86-64; R1 2,505 to 2,531 Complete, x86-64 1,323 to 1,349, against an upper bound of +151). T8 DONE: the x86-64 ELF stack-protector canary `fs:0x28` is one opaque value, so canary functions can be Complete (R1: 2,455 to 2,505 Complete, x86-64 1,273 to 1,323); the corpus rebuilt with `-fstack-protector-all` has 76, 76 and 70 functions Complete and verified at -O0, -O2 and -O3; six -O3 SIMD loops are not evaluated) |
-| G22 | Type libraries | Type libraries (Ghidra: data type archives) for the major platforms | One bundled library, musl 1.2.4 for x86-64 Linux (1,563 declarations), made by `donkey-cli typelib make` (G22-T2) in the library file format, with its bounded reader (G22-T1, `docs/TYPELIBS.md`). A library loads into a project, and `project type library apply` gives an import stub the library's prototype as a `library` application when the import is shown to bind to a file the library provides (musl's loader for the musl library) and the library fits the image's ABI, shown by the CLI and noted on the stub in `decompile --project` (G22-T3). A direct call through such a stub prints the prototype's integer and pointer arguments and result on x86-64 System V, labelled with the library, and its caller stays Partial, since the import is not executed (T4). The type store, the C declaration parser and the CLI's type applications are G05 | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 DONE: format, reader, fuzz target and install rule; T2 DONE: generator and the musl 1.2.4 library; T3 DONE for ELF x86-64 and PE import stubs whose imports bind to a file the library provides: 727 of 2,428 stubs of six Alpine 3.18 (musl 1.2.4) programs get a prototype, none of the glibc audit binaries'; T4 PARTIAL: x86-64 System V calls through those stubs, integer and pointer arguments; 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs print them) |
-| G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, the LSDA's action and type tables, compact unwind encodings and ARM64 unwind data are not interpreted; x64 `.xdata` and its SEH and C++ handler data are (T5) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4 PARTIAL: each FDE's LSDA pointer and the call-site table of `.gcc_except_table` are read (`read_lsda`, fuzzed by fuzz_lsda), landing pads are seeded as functions (`from_exception_handler`) with CFG `landing_pad` edges from the calls they protect, and the decompiler marks the protected calls and range and stays Partial; not done: handler code inside its protecting function, catch types (action and type tables), the owner decision on Complete; T5 PARTIAL: x64 UNWIND_INFO (codes, chains, handler flags), SEH scope tables and __CxxFrameHandler3 FuncInfo read, handler funclets linked as CFG edges; __CxxFrameHandler4 recognised but not decoded, and a FuncInfo known only by the shared magic 0x19930522 likewise) |
+System.Object[]
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables and literal pools in executable code are data (their bytes are not decoded and no function starts inside them; pools from x86-64 rip-relative and AArch64 literal/adr/adrp-relative reads of reached code, `Cfg.*Literal*`, `Cfg.X86RipRelativeConstantIsDataNotCode`); T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
-| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan) and build information is not parsed (sections recorded in the fixture PROVENANCE); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` added. T2 PARTIAL 2026-12-09: Rust legacy and v0 demangling, 218 of 218 `rustfilt` pairs match (109 legacy, 109 v0), no recorded residual; T4 PARTIAL 2026-12-10: Swift `$s`/`$S` demangling (implemented subset), 50 of 50 docs-derived pairs match (18 transcribed from swiftlang/swift `manglings.txt`, 32 constructed from the ABI Mangling document; no local `swift demangle` verification — no Swift toolchain on the generating host), no recorded residual; T3 TODO) |
+| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan) and build information is not parsed (sections recorded in the fixture PROVENANCE); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` added. T2 PARTIAL 2026-12-09: Rust legacy and v0 demangling, 218 of 218 `rustfilt` pairs match (109 legacy, 109 v0), no recorded residual; T4 PARTIAL 2026-12-10: Swift `$s`/`$S` demangling (implemented subset), 50 of 50 docs-derived pairs match (18 transcribed from swiftlang/swift `manglings.txt`, 32 constructed from the ABI Mangling document; no local `swift demangle` verification — no Swift toolchain on the generating host), no recorded residual; T3 PARTIAL 2026-12-10: Objective-C class-list, method-list and selref reading on synthetic hand-built fixtures (no `llvm-objdump` on the generating host), chained-fixup and MH_OBJECT images refused whole, categories and the selector-to-`objc_msgSend` association not done) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T3 TODO) |
@@ -4888,9 +4705,11 @@ weakening `Complete`.
 tables. Objective-C binaries describe every class. Both reference tools use
 this; Donkey ignores it.
 
-**Donkey today.** Rust demangling (G25-T2, partial) and Swift `$s`/`$S`
-demangling subset (G25-T4, partial, docs-derived pairs); no Go or Objective-C
-support.
+**Donkey today.** Rust demangling (G25-T2, partial), Swift `$s`/`$S`
+demangling subset (G25-T4, partial, docs-derived pairs), and Objective-C
+class/method/selref metadata reading for Mach-O (G25-T3, partial, synthetic
+fixtures; chained-fixup images refused); Go has the pclntab starts and names
+(G25-T1, partial) and no other metadata.
 
 **Tasks.**
 
@@ -5312,6 +5131,43 @@ Rules shared by T1 to T4:
   named, selector slots resolve, the chained-fixups gate is tested, and the
   fuzz target runs clean locally for 60 s over the fixtures with its run
   recorded in the PR.
+- **Status:** PARTIAL (2026-12-10). Done: `read_objc_of_image` (`src/binary/objc.cpp`) walks
+  `__objc_classlist` to each `class_t`'s `class_ro_t` (name, base methods), the metaclass
+  through `isa` for class methods, both method-list forms (absolute pointers, and relative
+  per-field offsets whose selector reaches a selref slot unless the direct flag is set), and
+  the `__objc_selrefs` slot-to-selector map. `parse_thin` records `LC_DYLD_CHAINED_FIXUPS`
+  (`BinaryImage::chained_fixups_offset/_size`, next to the function-starts fields) and the
+  header filetype; an image with Objective-C sections and chained fixups is refused whole
+  (`objc.chained_fixups`, never decoded as plain pointers), as is an MH_OBJECT
+  (`objc.object_file`). Every chase is bounds-checked against the image (`va_to_file_offset`
+  plus a checked read), counts are capped (classes, methods per list and in total, selrefs,
+  name length), a counted fault skips one class/list/entry and makes the analysis Partial
+  (`analysis.objc_incomplete`) while the rest stands, and selector slots resolve in
+  `AnalysisResult::selector_refs` and the CLI xrefs `to_name` ΓÇö with, as step 4 records, no
+  guessed association to an `objc_msgSend` call site. Analysis seeds each executable `imp`
+  marked `Function::from_objc`, named `-[Class selector]`/`+[Class selector]` below symbol
+  and stub names, the first class in class-list order winning a shared imp (method `types`
+  kept in the reader result, unparsed). Evidence: `Objc.ReadsClassesAndMethodsOfTheFixtures`,
+  `Objc.SelectorRefsResolveToStrings`, `Objc.ChainedFixupsAreRefusedNotGuessed`,
+  `Objc.MalformedClassPointerIsSkippedAndCounted`, `Objc.CorruptMetadataIsSkippedAndCounted`,
+  `Objc.MethodWithImpOutsideCodeIsKeptButSeedsNothing`, `Objc.TruncatedInputIsDiagnosed`,
+  `Objc.LimitsAreEnforced`, `Objc.NonMachOYieldsNothing`, `Objc.ObjectFileIsRefused`,
+  `Analysis.ObjcMethodsSeedAStrippedBinary`, `Analysis.ObjcNameLosesToASymbolName`,
+  `cli.functions_objc_json` and `cli.xrefs_objc_selref_json` over
+  `tests/fixtures/objc/` ΓÇö **synthetic hand-built fixtures, not oracle-verified**: the
+  generating host has no `llvm-objdump` (checked 2026-12-10), so `make_sample_objc.py`
+  builds the x86_64 (absolute lists) and arm64 (relative lists) images by hand (2 classes,
+  5 methods, 6 selrefs, one shared imp, one chained-fixups variant; see that directory's
+  `PROVENANCE.md` for the exact tables, hashes and the unrun `llvm-objdump` recipe).
+  `fuzz_objc` follows `fuzz_xdata` (whole file: `parse_binary`, then the reader; seeds
+  under `tests/fuzz/corpus/objc/` from the same generator). Two plan wordings are corrected
+  against the oracle's printed layout, recorded here rather than followed literally: on
+  disk `class_t.data` names the `class_ro_t` directly (the `class_rw_t` is the
+  runtime-realized in-memory form, as `llvm-objdump`'s printer shows), and a relative
+  method's offsets are per-field with the selector indirect through a selref slot. Not
+  done: decoding chained fixups (modern arm64e images read nothing), categories,
+  protocols and `__objc_nlclslist`, the selector-to-send association, and any 32-bit
+  fixture (the 32-bit offsets are implemented, unexercised).
 - **Pitfalls.** On arm64e the pointers in the class struct are authenticated or
   obscured beyond the mask in step 2; a class whose fields do not validate as
   mapped addresses is malformed and skipped, never repaired by clearing bits
