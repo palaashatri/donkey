@@ -163,7 +163,7 @@ P0 is the most important, P3 the least.
 | G02 | x86 integer gaps | Full integer semantics | Complete for the x86 integer gaps: adc/sbb, double-width mul/div, bit operations, bsf/bsr, flags across blocks (G02-T1 to T4) | P0 | DONE (G02-T1 to T4) |
 | G03 | AArch64 integer gaps | Full | Complete for the AArch64 integer gaps (G03-T1 to T4). The Partial corpus functions left are FP and SIMD, owned by G01 and G08 | P0 | DONE (G03-T1 to T4) |
 | G04 | Decompiler readability | Clean C with merged variables, `for` loops, simplified conditions | Register aliases merged (T1); copy propagation and dead-register removal (T2); one-block loops as do-while, break, continue and integer negation (T3, partial); a while loop whose counter is set just before it and stepped by a constant at the end of its latch prints as `for` (T3, unit-tested; O0 counted loops with counters in memory print as `for` (`c_sum_array`); O2 and O3 rotate loops into guarded do-while forms, which do not); parameters and frame slots take their DWARF names at -O0 (T4) | P0 | IN PROGRESS (T0, T1, T2, T4 DONE; T3 PARTIAL; T5 DONE (goto reduction W1b decided 2026-11-17 and done: small-block copies and compound conditions): no function of the 1,986 list is printed as labelled blocks, 913 are printed with gotos (13,758 gotos since the library scope of G24-T3 (#76); 13,713 at `e49d58f`, CI run 44264049339, and 15,712 on `main` before W1b), see G04-T5. Structuring (goal 8, merged): loops are natural loops, a reverse-postorder copy is structured when the layout fails, and `if (c) break;` prints. Dominator-tree fallback structurer, bounded copies of return blocks, and node splitting of irreducible functions are in. Measured labelled share on the fixed 1,986-function sample before T5: 49.6% (985; bar 52%, met); with T5, 0. 106 irreducible functions remain (measured before the loop copies of the split fallback); a split function is now structured when a loop it leaves with two entries is small: the fallback on a split prints a second entry to a loop as a copy of it (at most 16 statements per loop, 64 per function, follow a return block), unit-tested (`Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`, `Ir.SplitsAnIrreducibleFunctionIntoAReducibleOne`, `Ir.ASecondEntryLoopCopiesUpToTheCopyBound`), and the fixed 1,986 list was not re-measured for it on a Windows host. Not done: switch terminators in the splitter, and the remaining region shapes; see docs/AUDIT.md) |
-| G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
+| G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads, nested pointer members and frame slots across blocks on x86-64 and AArch64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 DONE (the AArch64 spilled parameter covered by a unit test; its corpus leg has not run); T4 PARTIAL: CLI only, UI and undo TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, base classes, vfptrs and vftable shapes, member functions, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). A class with a virtual base class is reported and left out (its offset is not fixed); `LF_DERIVED` lists are read but no fixture contains one | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and C++ classes with non-virtual bases, from the MSVC fixture; virtual-base layouts are left out and `LF_DERIVED` is untested) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
 | G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating/widening/shuffle forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves and wrap add/sub done, rest open; T3 to T5 TODO) |
@@ -212,8 +212,7 @@ Still open, in ledger order:
 
 - G04-T3: the for form in the corpus, and the verification of break and continue in the corpus.
   The O0 and O2 loops are not printed as `for` yet; see the status above.
-- G05-T3's AArch64 spilled-parameter case (it needs an AArch64 host or qemu-user) and
-  G05-T4: reading the applied types from the CLI/UI, the type editing UI and undo.
+- G05-T4: reading the applied types from the CLI/UI, the type editing UI and undo.
 - G06: virtual-base class layouts (reported and left out), and an LF_DERIVED fixture. C++ class
   layouts with non-virtual bases, vfptables and methods are done.
 - G10-T1 to T4: MSVC RTTI and call-site resolution, and the GUI
@@ -1068,7 +1067,8 @@ for Partial functions.
   4. The printer uses the field names.
 - **Done when:** G04-T0 still passes (types never change semantics), and a
   test applies `struct corpus_point *` to `c_point_sum` and prints `p->z`.
-- **Status:** PARTIAL. Done: steps 1, 2 and 4, and the done-when test. `apply_prototype`
+- **Status:** DONE for the steps, with the AArch64 corpus leg unrun (see the end). Done: steps 1,
+  2 and 4, and the done-when test. `apply_prototype`
   (`include/donkey/ir/prototype.h`, `src/ir/prototype.cpp`) takes an `IrPrototype` (return
   width, parameters with width, class and an optional pointee structure with named members)
   and changes names and types only. It refuses a prototype whose arity, widths, classes or
@@ -1099,17 +1099,27 @@ for Partial functions.
   `DecompilerCorpus.AppliedPrototypeReachesAnO0SpilledParameter` (a prototype applied to
   the -O0 `c_point_sum` prints `p->z` and keeps the value). The G04-T0 pass checker
   (`DecompilerCorpus.EveryPassPreservesSemantics`) and the differential corpus still pass:
-  types never change what the function computes. The new tests pass in the Debug headless
-  suite on Windows x64, where only `DecompilerCorpus.JumpTableIsRecoveredWithEvidence` and
+  types never change what the function computes. The Debug and Release headless suites pass
+  on Windows x64, where only `DecompilerCorpus.JumpTableIsRecoveredWithEvidence` and
   `DecompilerCorpus.ParameterNamesComeFromTheDebugInformation` fail, as they do on the base
-  commit; the Linux and macOS legs have not run this change.
-- Not done: the AArch64 spilled parameter. On AArch64 an unoptimised build reloads the
-  parameter into `x0`, the register it arrived in, and then overwrites `x0`, so the slot is
-  the only home of the pointer and nothing is forwarded: the member accesses stay untyped
-  there (seen on the arm64 CI host; the corpus test asserts the member names on x86-64
-  only). This needs an AArch64 host or qemu-user. The conversion from a `TypeTable` to an
-  `IrPrototype` is written by the caller (the tests do it); the CLI and UI that would do it
-  are G05-T4.
+  commit; the Linux, macOS and AArch64 legs have not run this change.
+- The AArch64 spilled parameter is done. An unoptimised AArch64 build reloads the parameter
+  into `x0`, the register it arrived in, and then overwrites `x0` with each member it reads, so
+  the slot is the only home of the pointer. The type flow now tracks frame slots too: an 8-byte
+  store of a typed register records the value the slot holds, a full-width reload restores it
+  to the destination, and a write to the slot, to an overlapping slot or to the slot's base
+  register ends it (a write to the register the value was stored from does not, because the
+  slot holds a copy). Evidence:
+  `Ir.AArch64SpilledStructParameterIsAccessedThroughTheParameter` (real AArch64 machine code
+  in that shape: `p->x`, `p->z` and `p->tag` print and the value, 110, is the same before and
+  after), `Ir.ASpilledParameterIsOnlyCarriedByAFullWidthReload` (a 4-byte reload does not carry
+  the pointer where an 8-byte one does) and
+  `Ir.ASpilledParameterAccessAtAnUnknownOffsetStaysUntyped`.
+  `DecompilerCorpus.AppliedPrototypeReachesAnO0SpilledParameter` now asserts the member names
+  on AArch64 as well; its AArch64 leg has not run, because this was written on a Windows x64
+  host where the corpus is x86-64.
+- Not done: the conversion from a `TypeTable` to an `IrPrototype` is written by the caller (the
+  tests do it); the CLI and UI that would do it are G05-T4.
 
 **G05-T4 UI and CLI**
 
