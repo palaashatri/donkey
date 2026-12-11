@@ -220,6 +220,12 @@ struct IrStatement {
   /// Complete and makes no calls, so these are every register it can change; a caller-saved
   /// register outside this set keeps its value across the call (the clobber check uses this).
   std::vector<std::string> call_writes;
+  /// Only for a Call whose target set was proven (G21-T6-S3): every function the call can reach,
+  /// sorted and unique. Non-empty only with `signature_inferred`, never with `call_model` or
+  /// `signature_source`. The call's operand stays what it was (a register or a memory reference),
+  /// never a constant: a proven target is not printed as a direct call. The arguments are the
+  /// agreement of the targets' summaries and `call_writes` the union of their write sets.
+  std::vector<std::uint64_t> indirect_targets;
   /// Only for Call (G21-T7): the C library function the call runs, when its target is an import
   /// shown to bind to the C library and the function has an executable model
   /// (donkey/ir/libc_models.h). The arguments then come from the function's C prototype (not an

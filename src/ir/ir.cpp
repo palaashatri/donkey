@@ -411,7 +411,28 @@ class Renderer {
             (statement.dest.kind == IrOperandKind::Register ? destination(statement.dest) + " = "
                                                             : std::string()) +
             target + "(" + arguments + ");";
-        if (statement.signature_inferred && !statement.call_arguments.empty()) {
+        if (!statement.indirect_targets.empty()) {
+          // A proven indirect target set (G21-T6-S3), bounded to four names. The target above
+          // stays the indirect operand, so the call never reads as a direct call.
+          constexpr std::size_t kMaxNames = 4;
+          line +=
+              " /* " + std::to_string(statement.indirect_targets.size()) +
+              (statement.indirect_targets.size() == 1 ? " proven target: " : " proven targets: ");
+          for (std::size_t i = 0; i < statement.indirect_targets.size() && i < kMaxNames; ++i) {
+            if (i != 0) {
+              line += " | ";
+            }
+            const std::uint64_t address = statement.indirect_targets[i];
+            const auto known_name = function_.call_names.find(address);
+            line += known_name != function_.call_names.end() ? known_name->second
+                                                             : "sub_" + hex(address);
+          }
+          if (statement.indirect_targets.size() > kMaxNames) {
+            line +=
+                " and " + std::to_string(statement.indirect_targets.size() - kMaxNames) + " more";
+          }
+          line += "; signature agreed */";
+        } else if (statement.signature_inferred && !statement.call_arguments.empty()) {
           line += " /* arguments inferred from callee */";
         } else if (!statement.signature_source.empty() &&
                    !(statement.signature_source == kNoReturnPrototypeSource &&
