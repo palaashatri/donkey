@@ -114,11 +114,13 @@ std::string cell_of(const std::string& name) {
   return is_high_half_view(name) ? name.substr(0, name.size() - 3) : family(name);
 }
 
-/// The view names a register operand touches. At width 16 it touches both
-/// halves of its cell; narrower, only the view it spells. Every other width
-/// keeps the single family name the passes have always used.
+/// The view names a register operand touches. At width 16 or 32 it touches
+/// both 8-byte halves of its cell's low 128 bits (no 8-byte view names the
+/// upper quarters, and a wide read of them is tracked through those two
+/// views); narrower, only the view it spells. Every other width keeps the
+/// single family name the passes have always used.
 std::vector<std::string> touched_views(const IrOperand& operand) {
-  if (operand.width == 16) {
+  if (operand.width == 16 || operand.width == 32) {
     const std::string cell = cell_of(operand.reg);
     return {cell, cell + "_hi"};
   }
@@ -532,7 +534,7 @@ void forward_compare_loads(IrFunction& function) {
       const IrStatement& compare = block.statements[i + 1];
       if ((load.op != IrOp::Assign && load.op != IrOp::Load) || !is_named_register(load.dest) ||
           load.a.kind != IrOperandKind::Memory || load.dest.width != load.a.width ||
-          load.dest.width == 16 || compare.op != IrOp::Compare ||
+          load.dest.width >= 16 || compare.op != IrOp::Compare ||
           compare.a.kind != IrOperandKind::Register ||
           family(compare.a.reg) != family(load.dest.reg) || compare.a.width != load.dest.width) {
         continue;  // a width-16 load is not forwarded into a compare (G08-T3 stage 2)

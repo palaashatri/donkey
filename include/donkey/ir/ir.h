@@ -140,9 +140,10 @@ struct IrOperand {
   std::uint32_t block = 0;
   /// Access/operation width in bytes. Width 16 exists for assign, load and
   /// store moves (G08-T3 stage 1) and for packed arithmetic with a lane width
-  /// (stage 3; `verify_ir` rejects every other use). The interpreter's
-  /// register file holds a 16-byte register whole (stage 2): its 8-byte views
-  /// are its two halves.
+  /// (stage 3); width 32 carries the same statement kinds over two 128-bit
+  /// lanes (stage 4). `verify_ir` rejects every other wide use. The
+  /// interpreter's register file holds a vector register whole (stage 2,
+  /// extended to 256 bits in stage 4): its 8-byte views are its quarters.
   std::uint8_t width = 0;
   /// Display name for a memory operand that is a named frame slot (G04-T4). The access is
   /// unchanged; only the text of the operand is replaced. Empty when the slot is unnamed.
@@ -191,10 +192,11 @@ struct IrStatement {
   /// the value merged in (a sub-word write, or a single-precision result). Zero otherwise.
   /// Return inference reads the width of the value a register holds from this field.
   std::uint8_t merged_width = 0;
-  /// Only for a width-16 packed arithmetic statement (G08-T3 stage 3): the lane
-  /// width in bytes the operation applies per lane (4 or 8 for packed floating
-  /// point, four float lanes or two double lanes; 1, 2, 4 or 8 for packed
-  /// integer add/subtract). Zero for every other statement.
+  /// Only for a width-16 or width-32 packed arithmetic statement (G08-T3
+  /// stages 3 and 4): the lane width in bytes the operation applies per lane
+  /// (4 or 8 for packed floating point, four float lanes or two double lanes
+  /// per 128-bit lane; 1, 2, 4 or 8 for packed integer add/subtract). Zero
+  /// for every other statement.
   std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).

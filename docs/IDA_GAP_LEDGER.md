@@ -1523,6 +1523,81 @@ moves and wrap-around add/subtract done; the rest below stays open.
   reads a vector argument that way (they load from pointers first), so
   corpus statuses are unchanged.
 
+- **Stage 4 status:** PARTIAL — VEX-encoded 256-bit forms and whole
+  vector arguments/results, stacked on stage 3. The stage as defined is
+  “VEX-encoded 256-bit forms (two 128-bit lanes, upper-lane zeroing on
+  VEX.128 writes, `vzeroupper` as a no-op on values) and `__m128`/`__m256`
+  arguments and results seeded and read back whole”. The separable
+  slice taken is stage 3's lifted set over two lanes: `vaddps`..`vdivpd`,
+  `vpaddb`..`vpsubq` (three-operand VEX forms, at YMM width 32 or XMM
+  width 16) and `vmovaps`/`vmovapd`/`vmovups`/`vmovupd`/`vmovdqa`/`vmovdqu`
+  (register and memory forms at either width), plus `vzeroupper`. Every
+  other VEX form (shuffles, logicals, broadcasts, GP-register moves)
+  stays Unsupported. Width 32 is modelled exactly as width 16 was:
+  `verify_ir` admits it for the moves, the packed arithmetic with a lane
+  width and a vector return operand only, and the interpreter executes a
+  32-byte memory access as one region-checked access
+  (`IrEvalMemory::read_wide32`/`write_wide32`; `IrWideValue` gains the
+  upper quarters, bytes 16-31), applying the stage 3 per-lane rules in
+  each 128-bit lane. A width-16 write zeroes bits 255:128 of the cell --
+  the VEX.128 rule, and for a legacy SSE write (where those bits are
+  unspecified) the modelled zero claims nothing observable. `vzeroupper`
+  lifts to a no-op statement, as defined: compiled code emits it after
+  the last 256-bit use, where the upper bits it zeroes are dead; a
+  256-bit read after a `vzeroupper` without a rewrite is not modelled.
+  Vector arguments/results by value (decision (1)'s remaining piece):
+  signature inference keeps a register read at its whole vector width a
+  whole parameter — 16 bytes on an XMM (or AArch64 `v`) register, 32 on
+  a YMM register (the verifier rejects a wide parameter on any other
+  register) — over the ABI model's vector families (System V
+  `xmm0`-`xmm7`/`ymm0`-`ymm7`, the Win64 position registers), and a
+  whole-width write to the return register a vector return width; the
+  evaluator seeds such a parameter whole from `arguments` (one 64-bit
+  chunk per 8 bytes: 2 for `__m128`, 4 for `__m256`, in parameter order)
+  and hands a vector result back whole in
+  `IrEvalResult::wide_return_value` (the scalar channel carries its low
+  64 bits). The printer's vector type gains `__m256`; the intrinsic
+  names are stage 3's (`v_add_ps`, `v_add_epi32`), over `ymm` operands at
+  width 32. The passes track a width-32 access through its cell's two
+  8-byte views, as at width 16 (stage 2); the frame check's conservative
+  64-bit following is unchanged at width 32
+  (`Ir.Wide32FrameCheckFollowsTheLowHalfConservatively`). Execution
+  proof is hand-encoded native execution in the
+  `Ir.Packed*`/`run_packed` pattern at 32 bytes
+  (`Ir.Wide32VexPackedFormsMatchNativeLanes`: `vaddps`/`vpaddd` YMM with
+  `vmovups` YMM load/store and a trailing `vzeroupper`, bit for bit
+  including a signalling NaN lane; `Ir.Wide32Vex128WritesZeroTheUpperLane`;
+  `Ir.Wide32VectorArgumentsAndResultsSeedAndReadBackWhole`, a
+  `__m256, __m256 -> __m256` function in `ymm0`/`ymm1` and its `__m128`
+  form; `Ir.WideMemoryAccess32RoundTripsAndChecksBounds`), on this
+  Windows x86-64 GCC host (which accepts `-mavx2` and has AVX2);
+  `corpus_simd.c` is not extended — its harness observes 16-byte
+  buffers through pointer arguments, and the hand-encoded proof carries
+  the 256-bit forms without a second corpus build. No corpus result
+  changes status: the 26 packed corpus functions are identical to stage
+  3 on this host (FP still Partial for MXCSR, integer still Complete),
+  and the full unit suite shows only the two pre-existing corpus
+  failures of earlier stages. Fail-before evidence on stage 3
+  (`b5472de`): the `Ir.Wide32*` tests failed with every `v*` instruction
+  Unsupported (`vmovups ymm0, ymmword ptr [rdi]`, `vaddps`, `vzeroupper`),
+  no parameters inferred for the `__m256` signature test, and width 32
+  rejected by the verifier; they pass now. Honest narrowings of
+  stage 1-3 expectations, all because vector arguments are now seeded
+  whole: `Ir.Wide16OutsideLoadAssignStoreStaysRejected` (a 16-byte
+  parameter and return operand now verify),
+  `Ir.Wide16ArgumentReadStaysAnEightBytePartialParameter` (now
+  `Ir.Wide16ArgumentReadIsSeededWholeAsVectorParameter`: width 16, not
+  Partial, the stored high lane is the caller's chunk),
+  `Ir.X86MovapsCopiesBothLanesFromAVectorArgument` (now Complete, a
+  16-byte parameter and result), and the stored-high-lane section of
+  `Ir.PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported` (no
+  high-lane note; still pinned Unsupported there for `haddps`). Still
+  open after stage 4: every other VEX form, resolved calls passing
+  vector arguments or results (call arguments stay at most 8 bytes in
+  the verifier, and the frame check follows only the low 64 bits), and
+  vector arguments past the ABI model's eight System V vector
+  registers.
+
 **G08-T4 AArch64 NEON subset** (depends: G08-T3's value model, or a
 lane decomposition of the `v` register's two 64-bit halves if that proves
 exact for the chosen forms)

@@ -13,8 +13,19 @@ namespace {
 
 /// An XMM register (x86) or a scalar s or d register (AArch64) used as an argument.
 bool is_fp_register(const std::string& name) {
-  return name.rfind("xmm", 0) == 0 || internal::scalar_fp_width(name) != 0 ||
-         internal::is_simd_register(name);
+  return name.rfind("xmm", 0) == 0 || name.rfind("ymm", 0) == 0 ||
+         internal::scalar_fp_width(name) != 0 || internal::is_simd_register(name);
+}
+
+/// Whether `width` is the whole width of the vector register `name` carries
+/// it (G08-T3 stage 4): 16 on an XMM or AArch64 v register, 32 on a YMM.
+/// Such a read or result is a vector argument or result by value, seeded
+/// and read back whole; any other wide access stays the capped Partial.
+bool is_vector_width(const std::string& name, std::uint8_t width) {
+  if (width == 16) {
+    return name.rfind("xmm", 0) == 0 || internal::is_simd_register(name);
+  }
+  return width == 32 && name.rfind("ymm", 0) == 0;
 }
 
 struct Alias {
@@ -42,12 +53,13 @@ AbiModel model_for(Architecture architecture, BinaryFormat format) {
         // Each position is either an integer register or the XMM register of the same
         // position: a floating-point argument in position 1 arrives in xmm1.
         model.arguments = {
-            {{{"rcx", 8}, {"ecx", 4}, {"cx", 2}, {"cl", 1}, {"xmm0", 8}}},
-            {{{"rdx", 8}, {"edx", 4}, {"dx", 2}, {"dl", 1}, {"xmm1", 8}}},
-            {{{"r8", 8}, {"r8d", 4}, {"r8w", 2}, {"r8b", 1}, {"xmm2", 8}}},
-            {{{"r9", 8}, {"r9d", 4}, {"r9w", 2}, {"r9b", 1}, {"xmm3", 8}}},
+            {{{"rcx", 8}, {"ecx", 4}, {"cx", 2}, {"cl", 1}, {"xmm0", 16}, {"ymm0", 32}}},
+            {{{"rdx", 8}, {"edx", 4}, {"dx", 2}, {"dl", 1}, {"xmm1", 16}, {"ymm1", 32}}},
+            {{{"r8", 8}, {"r8d", 4}, {"r8w", 2}, {"r8b", 1}, {"xmm2", 16}, {"ymm2", 32}}},
+            {{{"r9", 8}, {"r9d", 4}, {"r9w", 2}, {"r9b", 1}, {"xmm3", 16}, {"ymm3", 32}}},
         };
-        model.return_aliases = {{"rax", 8}, {"eax", 4}, {"ax", 2}, {"al", 1}, {"xmm0", 8}};
+        model.return_aliases = {{"rax", 8}, {"eax", 4},   {"ax", 2},
+                                {"al", 1},  {"xmm0", 16}, {"ymm0", 32}};
         model.convention_name = "Microsoft x64 calling convention";
       } else {
         // System V AMD64: integer arguments in rdi, rsi, rdx, rcx, r8, r9 and the
@@ -63,9 +75,11 @@ AbiModel model_for(Architecture architecture, BinaryFormat format) {
             {{{"r9", 8}, {"r9d", 4}, {"r9w", 2}, {"r9b", 1}}},
         };
         for (int index = 0; index < 8; ++index) {
-          model.arguments.push_back({{{"xmm" + std::to_string(index), 8}}});
+          model.arguments.push_back(
+              {{{"xmm" + std::to_string(index), 16}, {"ymm" + std::to_string(index), 32}}});
         }
-        model.return_aliases = {{"rax", 8}, {"eax", 4}, {"ax", 2}, {"al", 1}, {"xmm0", 8}};
+        model.return_aliases = {{"rax", 8}, {"eax", 4},   {"ax", 2},
+                                {"al", 1},  {"xmm0", 16}, {"ymm0", 32}};
         model.convention_name = "System V AMD64 ABI";
       }
       break;
@@ -185,9 +199,9 @@ struct Scan {
   bool has_bare_return = false;
   // The returned value is in a floating-point register (xmm0, v0, d0 or s0).
   bool return_is_fp = false;
-  // A register was read at width 16 before any write (G08-T3 stage 2): a
-  // vector argument read whole, which signature inference cannot yet seed
-  // whole (vector arguments by value are a later stage).
+  // A register was read wider than 8 bytes before any write on a
+  // non-vector register: signature inference cannot seed it whole, so the
+  // parameter stays at its seeded low half and the function is Partial.
   bool wide_argument_read = false;
   // Default to the width of the ABI's own return register (rax/x0: 8, eax: 4)
   // so a function that never writes it still reports the right size.
@@ -288,13 +302,13 @@ void walk_block(const IrBlock& block, const AbiModel& model, std::vector<bool>& 
         scan->argument_read[index] = true;
         // An XMM argument is as wide as the read that uses it: 4 for a single.
         // The width is the one the read uses: a 4-byte read of edi is a 4-byte
-        // argument, even though the family is rdi. A read wider than 8 bytes
-        // (G08-T3 stage 2) does not make a 16-byte scalar parameter, which the
-        // verifier rejects and the evaluator cannot seed: the parameter stays
-        // at the seeded low half's width and the function is marked Partial
-        // below, until vector arguments are seeded whole.
+        // argument, even though the family is rdi. A read at a vector
+        // register's whole width (16 on XMM/v, 32 on YMM; G08-T3 stage 4)
+        // makes a whole vector parameter, seeded whole by the evaluator.
+        // Any other read wider than 8 bytes keeps the seeded low half's
+        // width and marks the function Partial below.
         std::uint8_t width = read_width(statement, name);
-        if (width > 8) {
+        if (width > 8 && !is_vector_width(name, width)) {
           scan->wide_argument_read = true;
           width = 8;
         }
@@ -376,12 +390,10 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
           if (width_of(model.return_aliases, statement.a.reg).has_value()) {
             width = result.current_return_width != 0 ? result.current_return_width : width;
           }
-          // A 16-byte return operand is a vector result, not a wider scalar
-          // one: vector results are a later G08-T3 stage, and the verifier
-          // rejects a 16-byte return width. The inferred return stays the
-          // seeded low half's 8 bytes, as it was when the packed halves were
-          // written at width 8 (G08-T3 stage 3).
-          if (width > 8) {
+          // A return operand at a vector register's whole width is a vector
+          // result by value (G08-T3 stage 4), read back whole; any other
+          // wide return stays the seeded low half's 8 bytes.
+          if (width > 8 && !is_vector_width(statement.a.reg, width)) {
             width = 8;
           }
           if (width > result.widest_return_width) {
@@ -401,10 +413,10 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
             statement.merged_width != 0
                 ? statement.merged_width
                 : (statement.dest.width != 0 ? statement.dest.width : statement.width);
-        // A width-16 write to the return register (a packed move or packed
-        // arithmetic, G08-T3 stage 3) does not make a 16-byte scalar return:
-        // the inferred width stays 8, as the width-8 half writes left it.
-        if (width > 8) {
+        // A write at a vector register's whole width (a packed move or
+        // packed arithmetic, G08-T3 stages 3 and 4) makes a vector return;
+        // any other wide write stays at the low half's 8 bytes.
+        if (width > 8 && !is_vector_width(statement.dest.reg, width)) {
           width = 8;
         }
         if (width != 0) {
@@ -457,8 +469,8 @@ void infer_signature(IrFunction& function, Architecture architecture, BinaryForm
   if (result.wide_argument_read) {
     function.partial = true;
     function.notes.push_back(
-        "a 16-byte register is read before it is written; vector arguments by value are "
-        "not seeded whole yet (G08-T3 stage 4)");
+        "a register is read wider than 8 bytes before it is written on a non-vector "
+        "register; it is not seeded whole");
   }
   if (result.has_value_return && result.has_bare_return) {
     function.notes.push_back("some return paths carry no value; return type is a guess");

@@ -22,9 +22,10 @@ namespace {
 
 bool valid_width(std::uint8_t width) {
   // Width 16 is a valid width (G08-T3 stage 1) for assign, load and store,
-  // and for packed arithmetic with a lane width (stage 3); verify_ir rejects
-  // it for every other statement kind.
-  return width == 1 || width == 2 || width == 4 || width == 8 || width == 16;
+  // and for packed arithmetic with a lane width (stage 3); width 32 carries
+  // the same kinds over two 128-bit lanes (stage 4). verify_ir rejects a
+  // wide width for every other statement kind.
+  return width == 1 || width == 2 || width == 4 || width == 8 || width == 16 || width == 32;
 }
 
 bool is_terminator(IrOp op) {
@@ -69,6 +70,9 @@ const char* width_type(std::uint8_t width) {
     case 16:
       // The printer's vector type (G08-T3 stage 3): a 16-byte value.
       return "__m128";
+    case 32:
+      // The 256-bit vector type (G08-T3 stage 4).
+      return "__m256";
     default:
       return "u64";
   }
@@ -338,7 +342,8 @@ class Renderer {
       case IrOp::Sar: {
         // A width-16 packed integer add/subtract (G08-T3 stage 3) prints as
         // the intrinsic it lifts from, at its lane width.
-        if ((statement.op == IrOp::Add || statement.op == IrOp::Sub) && statement.width == 16 &&
+        if ((statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+            (statement.width == 16 || statement.width == 32) &&
             (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4 ||
              statement.lane_width == 8)) {
           return destination(statement.dest) + " = " +
@@ -502,7 +507,7 @@ class Renderer {
         // A width-16 packed FP operation (G08-T3 stage 3) prints as the
         // intrinsic it lifts from: four float lanes (`ps`, lane width 4) or
         // two double lanes (`pd`, lane width 8).
-        if (statement.width == 16) {
+        if (statement.width == 16 || statement.width == 32) {
           const char* verb = statement.op == IrOp::FAdd   ? "v_add"
                              : statement.op == IrOp::FSub ? "v_sub"
                              : statement.op == IrOp::FMul ? "v_mul"
@@ -945,22 +950,25 @@ Result<bool> verify_ir(const IrFunction& function) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
                               "inferred parameter has an invalid width", function.address);
     }
-    if (parameter.width == 16) {
+    // A vector parameter belongs on the vector register that carries it: a
+    // 16-byte parameter on an XMM (or AArch64 v) register, a 32-byte one on
+    // a YMM register. It is seeded whole by the evaluator (G08-T3 stage 4).
+    if (parameter.width == 16 && parameter.abi_register.rfind("xmm", 0) != 0 &&
+        !internal::is_simd_register(parameter.abi_register)) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
-                              "inferred parameter has a 16-byte width, which is not modelled "
-                              "yet (vector arguments are a later G08-T3 stage)",
+                              "inferred parameter has a 16-byte width on a non-vector "
+                              "register",
+                              function.address);
+    }
+    if (parameter.width == 32 && parameter.abi_register.rfind("ymm", 0) != 0) {
+      return make_error<bool>(Status::InternalError, "ir.bad_parameter",
+                              "inferred parameter has a 32-byte width on a non-YMM register",
                               function.address);
     }
   }
   if (function.return_width != 0 && !valid_width(function.return_width)) {
     return make_error<bool>(Status::InternalError, "ir.bad_return_width",
                             "inferred return width is invalid", function.address);
-  }
-  if (function.return_width == 16) {
-    return make_error<bool>(Status::InternalError, "ir.bad_return_width",
-                            "inferred return width is 16 bytes, which is not modelled yet "
-                            "(vector results are a later G08-T3 stage)",
-                            function.address);
   }
   for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
     const IrBlock& block = function.blocks[block_index];
@@ -1027,10 +1035,10 @@ Result<bool> verify_ir(const IrFunction& function) {
           return Diagnostic::make(Status::InternalError, "ir.bad_width",
                                   std::string(role) + " has an invalid width", block.address);
         }
-        if (operand.kind == IrOperandKind::Constant && operand.width == 16) {
+        if (operand.kind == IrOperandKind::Constant && operand.width >= 16) {
           return Diagnostic::make(Status::InternalError, "ir.bad_width",
                                   std::string(role) +
-                                      " is a 16-byte constant, which a 64-bit "
+                                      " is a wide constant, which a 64-bit "
                                       "constant cannot carry",
                                   block.address);
         }
@@ -1048,32 +1056,38 @@ Result<bool> verify_ir(const IrFunction& function) {
       if (!valid_width(statement.width)) {
         return fail("ir.bad_width", "statement width is invalid");
       }
-      // G08-T3 stages 1 and 3: width 16 is modelled for the moves (assign,
-      // load, store) and for packed arithmetic with a lane width — floating
-      // point at lane widths 4 and 8, integer add/subtract at 1, 2, 4 and 8.
-      // Every other statement kind at width 16 (or with a lane width at any
-      // other width) would truncate to 64 bits in the interpreter.
+      // G08-T3 stages 1, 3 and 4: widths 16 and 32 are modelled for the moves
+      // (assign, load, store), for packed arithmetic with a lane width --
+      // floating point at lane widths 4 and 8, integer add/subtract at 1, 2,
+      // 4 and 8 -- and for a vector return operand. Every other statement
+      // kind at a wide width (or with a lane width at any other width) would
+      // truncate to 64 bits in the interpreter.
+      const bool wide = statement.width == 16 || statement.width == 32;
       const bool wide_move =
           statement.op == IrOp::Assign || statement.op == IrOp::Load || statement.op == IrOp::Store;
-      const bool packed_fp = statement.width == 16 &&
+      const bool packed_fp = wide &&
                              (statement.op == IrOp::FAdd || statement.op == IrOp::FSub ||
                               statement.op == IrOp::FMul || statement.op == IrOp::FDiv) &&
                              (statement.lane_width == 4 || statement.lane_width == 8);
-      const bool packed_int = statement.width == 16 &&
-                              (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+      const bool packed_int = wide && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
                               (statement.lane_width == 1 || statement.lane_width == 2 ||
                                statement.lane_width == 4 || statement.lane_width == 8);
-      const bool wide_operand = statement.dest.width == 16 || statement.a.width == 16 ||
-                                statement.b.width == 16 || statement.c.width == 16;
-      if ((statement.width == 16 || wide_operand) && !wide_move && !packed_fp && !packed_int) {
+      const bool vector_return = statement.op == IrOp::Return &&
+                                 statement.a.kind == IrOperandKind::Register &&
+                                 (statement.a.width == 16 || statement.a.width == 32);
+      const bool wide_operand = statement.dest.width == 16 || statement.dest.width == 32 ||
+                                statement.a.width == 16 || statement.a.width == 32 ||
+                                statement.b.width == 16 || statement.b.width == 32 ||
+                                statement.c.width == 16 || statement.c.width == 32;
+      if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !vector_return) {
         return fail("ir.bad_width",
-                    "16-byte width is only modelled for assign, load and store and for packed "
-                    "arithmetic with a lane width");
+                    "16- and 32-byte widths are only modelled for assign, load and store, for "
+                    "packed arithmetic with a lane width, and for a vector return");
       }
       if (statement.lane_width != 0 && !packed_fp && !packed_int) {
-        return fail("ir.bad_width", "a lane width is only modelled for 16-byte packed arithmetic");
+        return fail("ir.bad_width",
+                    "a lane width is only modelled for 16- and 32-byte packed arithmetic");
       }
-
       switch (statement.op) {
         case IrOp::Nop:
           break;
@@ -1096,11 +1110,11 @@ Result<bool> verify_ir(const IrFunction& function) {
             return fail("ir.type_width_mismatch",
                         "assign constant source width cannot exceed destination");
           }
-          if (statement.width == 16 && ((statement.a.kind != IrOperandKind::Register &&
+          if (statement.width >= 16 && ((statement.a.kind != IrOperandKind::Register &&
                                          statement.a.kind != IrOperandKind::Memory) ||
-                                        statement.a.width != 16)) {
+                                        statement.a.width != statement.width)) {
             return fail("ir.type_width_mismatch",
-                        "16-byte assign needs a 16-byte register or memory source");
+                        "a wide assign needs a register or memory source of the same width");
           }
           break;
         case IrOp::CondAssign:
@@ -1191,15 +1205,17 @@ Result<bool> verify_ir(const IrFunction& function) {
           // has already confined this width to the four binary operations at
           // lane widths 4 and 8) reads and writes 16-byte registers, as the
           // scalar forms read and write registers of the statement width.
-          if (statement.width == 16) {
-            const auto wide_ok = [](const IrOperand& o) {
-              return o.kind == IrOperandKind::Register && o.width == 16;
+          if (statement.width >= 16) {
+            const std::uint8_t wide_width = statement.width;
+            const auto wide_ok = [wide_width](const IrOperand& o) {
+              return o.kind == IrOperandKind::Register && o.width == wide_width;
             };
             if (!wide_ok(statement.a) || !wide_ok(statement.b) ||
-                statement.dest.kind != IrOperandKind::Register || statement.dest.width != 16) {
+                statement.dest.kind != IrOperandKind::Register ||
+                statement.dest.width != wide_width) {
               return fail("ir.malformed_float",
-                          "16-byte packed floating-point operands and destination must be "
-                          "16-byte registers");
+                          "wide packed floating-point operands and destination must be "
+                          "registers of the statement width");
             }
             break;
           }
@@ -1314,11 +1330,11 @@ Result<bool> verify_ir(const IrFunction& function) {
           // A 16-byte packed integer add/subtract (G08-T3 stage 3) has no
           // 16-byte constant to read (a constant operand is 64 bits), so its
           // sources are registers or memory, loaded whole by the lifter.
-          if (statement.width == 16 && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+          if (statement.width >= 16 && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
               (statement.a.kind == IrOperandKind::Constant ||
                statement.b.kind == IrOperandKind::Constant)) {
             return fail("ir.type_width_mismatch",
-                        "16-byte packed arithmetic reads register or memory operands, not "
+                        "wide packed arithmetic reads register or memory operands, not "
                         "constants");
           }
           if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar) {
@@ -1377,9 +1393,10 @@ Result<bool> verify_ir(const IrFunction& function) {
             return fail("ir.type_width_mismatch",
                         "load destination width must be at least statement memory access width");
           }
-          if (statement.width == 16 && (statement.dest.width != 16 || statement.a.width != 16)) {
+          if (statement.width >= 16 &&
+              (statement.dest.width != statement.width || statement.a.width != statement.width)) {
             return fail("ir.type_width_mismatch",
-                        "16-byte load needs a 16-byte destination and memory operand");
+                        "a wide load needs a destination and memory operand of the same width");
           }
           break;
         case IrOp::Store:
@@ -1390,8 +1407,9 @@ Result<bool> verify_ir(const IrFunction& function) {
           if (statement.b.width != statement.width) {
             return fail("ir.type_width_mismatch", "store value width must match statement width");
           }
-          if (statement.width == 16 && statement.a.width != 16) {
-            return fail("ir.type_width_mismatch", "16-byte store needs a 16-byte memory operand");
+          if (statement.width >= 16 && statement.a.width != statement.width) {
+            return fail("ir.type_width_mismatch",
+                        "a wide store needs a memory operand of the same width");
           }
           break;
         case IrOp::Call:
@@ -1438,6 +1456,12 @@ Result<bool> verify_ir(const IrFunction& function) {
           }
           break;
         case IrOp::Return:
+          // A vector return (G08-T3 stage 4) reads a wide register whole; the
+          // width gate above has confined wide operands to this, the moves
+          // and packed arithmetic.
+          if (statement.a.width >= 16 && statement.a.kind != IrOperandKind::Register) {
+            return fail("ir.malformed_return", "a vector return needs a register operand");
+          }
           break;
         case IrOp::Branch:
           if (statement.a.kind != IrOperandKind::Block) {
