@@ -37,16 +37,21 @@ AbiModel model_for(Architecture architecture, BinaryFormat format) {
   switch (architecture) {
     case Architecture::X86_64:
       if (format == BinaryFormat::Pe) {
-        // Microsoft x64 calling convention: integer arguments in rcx, rdx, r8, r9
-        // and the result in rax.
-        // Each position is either an integer register or the XMM register of the same
-        // position: a floating-point argument in position 1 arrives in xmm1.
+        // Microsoft x64 calling convention: integer arguments in rcx, rdx, r8, r9, floating-point
+        // and vector arguments in xmm0 to xmm3 by argument position, and the result in rax (or
+        // xmm0 for a floating-point result).
+        // The integer and XMM registers are separate families, as under System V: the same
+        // position is one register or the other, and a function that reads both is never proven
+        // to take one argument (the call summary refuses a floating-point parameter).
         model.arguments = {
-            {{{"rcx", 8}, {"ecx", 4}, {"cx", 2}, {"cl", 1}, {"xmm0", 8}}},
-            {{{"rdx", 8}, {"edx", 4}, {"dx", 2}, {"dl", 1}, {"xmm1", 8}}},
-            {{{"r8", 8}, {"r8d", 4}, {"r8w", 2}, {"r8b", 1}, {"xmm2", 8}}},
-            {{{"r9", 8}, {"r9d", 4}, {"r9w", 2}, {"r9b", 1}, {"xmm3", 8}}},
+            {{{"rcx", 8}, {"ecx", 4}, {"cx", 2}, {"cl", 1}}},
+            {{{"rdx", 8}, {"edx", 4}, {"dx", 2}, {"dl", 1}}},
+            {{{"r8", 8}, {"r8d", 4}, {"r8w", 2}, {"r8b", 1}}},
+            {{{"r9", 8}, {"r9d", 4}, {"r9w", 2}, {"r9b", 1}}},
         };
+        for (int index = 0; index < 4; ++index) {
+          model.arguments.push_back({{{"xmm" + std::to_string(index), 8}}});
+        }
         model.return_aliases = {{"rax", 8}, {"eax", 4}, {"ax", 2}, {"al", 1}, {"xmm0", 8}};
         model.convention_name = "Microsoft x64 calling convention";
       } else {

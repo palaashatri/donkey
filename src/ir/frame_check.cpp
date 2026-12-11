@@ -96,7 +96,7 @@ struct FrameAbi {
   std::string result;  // the integer result register
 };
 
-FrameAbi frame_abi(Architecture architecture) {
+FrameAbi frame_abi(Architecture architecture, BinaryFormat format) {
   FrameAbi abi;
   if (architecture == Architecture::AArch64) {
     abi.stack_pointer = "sp";
@@ -114,6 +114,16 @@ FrameAbi frame_abi(Architecture architecture) {
       abi.arguments.insert("x" + std::to_string(n));
     }
     abi.result = "x0";
+  } else if (format == BinaryFormat::Pe) {
+    // Win64 (Microsoft x64): rbx, rbp, rdi, rsi, r12-r15 and the low 64 bits of xmm6-xmm15 are
+    // callee-saved. The XMM registers are not in `callee_saved`: the check follows only 8-byte
+    // values and the caller-saved set keeps them, so a caller that reads one after a call is
+    // Partial rather than trusting a save the check cannot prove (see win64_caller_saved_families).
+    abi.stack_pointer = "rsp";
+    abi.callee_saved = {"rbx", "rbp", "rdi", "rsi", "r12", "r13", "r14", "r15"};
+    abi.caller_saved = win64_caller_saved_families();
+    abi.arguments = {"rcx", "rdx", "r8", "r9"};
+    abi.result = "rax";
   } else {
     abi.stack_pointer = "rsp";
     abi.callee_saved = {"rbx", "rbp", "r12", "r13", "r14", "r15"};
@@ -238,8 +248,9 @@ ByteMask spread_up(ByteMask mask, std::uint8_t width) {
 
 class FrameCheck {
  public:
-  FrameCheck(const IrFunction& function, Architecture architecture, FrameContract contract)
-      : function_(function), abi_(frame_abi(architecture)), contract_(contract) {}
+  FrameCheck(const IrFunction& function, Architecture architecture, FrameContract contract,
+             BinaryFormat format)
+      : function_(function), abi_(frame_abi(architecture, format)), contract_(contract) {}
 
   std::optional<std::string> run() {
     const std::size_t count = function_.blocks.size();
@@ -831,6 +842,16 @@ std::set<std::string> sysv_caller_saved_families() {
   return out;
 }
 
+std::set<std::string> win64_caller_saved_families() {
+  // xmm6-xmm15 are nonvolatile under Win64; they stay in this set because the frame check follows
+  // only their low 64 bits (see lift_internal.h).
+  std::set<std::string> out = {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"};
+  for (int n = 0; n < 16; ++n) {
+    out.insert("xmm" + std::to_string(n));
+  }
+  return out;
+}
+
 std::set<std::string> aapcs64_caller_saved_families() {
   std::set<std::string> out;
   for (int n = 0; n <= 18; ++n) {
@@ -847,11 +868,11 @@ std::set<std::string> aapcs64_caller_saved_families() {
 }
 
 std::optional<std::string> check_frame(const IrFunction& function, Architecture architecture,
-                                       FrameContract contract) {
+                                       FrameContract contract, BinaryFormat format) {
   if (architecture != Architecture::X86_64 && architecture != Architecture::AArch64) {
     return "the frame check models x86-64 and AArch64 only";
   }
-  return FrameCheck(function, architecture, contract).run();
+  return FrameCheck(function, architecture, contract, format).run();
 }
 
 }  // namespace donkey::internal
