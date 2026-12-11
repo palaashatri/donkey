@@ -251,6 +251,71 @@ TEST(R1, CountsUnresolvedCalls) {
   EXPECT_TRUE(unlifted.value().has_call_census);
 }
 
+// G21-T6-S1: unresolved calls by operand class, and the +666 upper bound of each class. A
+// function counts for a class when every reason it gives is one a resolved call would remove, and
+// every call it makes is of the class or goes to a function that is Complete or would become so.
+TEST(R1, CountsIndirectCallsByClass) {
+  const std::string note = "outgoing call arguments and return values follow no modelled ABI";
+  // 0x30 is listed before the 0x20 it calls, so its bound needs the fixpoint's second round.
+  const std::string text =
+      R"({"functions": [
+        {"address": "0x10", "status": "Complete", "notes": [], "unresolved_calls": []},
+        {"address": "0x30", "status": "Partial", "notes": [")" +
+      note +
+      R"("],
+         "unresolved_calls": [{"address": "0x31", "kind": "same_image", "target": "0x20"}]},
+        {"address": "0x20", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x21", "kind": "indirect", "class": "register"}]},
+        {"address": "0x40", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x41", "kind": "import", "name": "puts"}]},
+        {"address": "0x50", "status": "Partial", "notes": [")" +
+      note + R"(", "statement limit reached"],
+         "unresolved_calls": [{"address": "0x51", "kind": "indirect", "class": "other"}]},
+        {"address": "0x60", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x61", "kind": "indirect", "class": "bounded_table",
+                               "targets": ["0x100", "0x110"], "dropped_targets": 1}]},
+        {"address": "0x70", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x71", "kind": "indirect", "class": "vtable_slot"}]},
+        {"address": "0x80", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x81", "kind": "indirect", "class": "data_slot"}]},
+        {"address": "0x90", "status": "Partial", "notes": [")" +
+      note + R"("],
+         "unresolved_calls": [{"address": "0x91", "kind": "indirect", "class": "other"}]}]})";
+  auto measured = donkey::r1::measure_decompile("b", text);
+  ASSERT_TRUE(measured.has_value()) << measured.diagnostic().message;
+  const auto& m = measured.value();
+  EXPECT_EQ(m.calls_by_class, (std::map<std::string, std::size_t>{{"bounded_table", 1},
+                                                                  {"data_slot", 1},
+                                                                  {"import", 1},
+                                                                  {"other", 2},
+                                                                  {"register", 1},
+                                                                  {"same_image", 1},
+                                                                  {"vtable_slot", 1}}));
+  EXPECT_EQ(m.class_sites_with_targets, (std::map<std::string, std::size_t>{{"bounded_table", 1}}));
+  EXPECT_EQ(m.class_targets, (std::map<std::string, std::size_t>{{"bounded_table", 2}}));
+  EXPECT_EQ(m.class_dropped_targets, (std::map<std::string, std::size_t>{{"bounded_table", 1}}));
+  const auto bounds = m.upper_bounds();
+  // 0x20 becomes Complete (its only call is of the class), then 0x30, whose call goes to it.
+  EXPECT_EQ(bounds.at("register"), 2U);
+  // 0x30's call is of its own class; 0x20 is not resolved by resolving same_image.
+  EXPECT_EQ(bounds.at("same_image"), 1U);
+  EXPECT_EQ(bounds.at("bounded_table"), 1U);
+  EXPECT_EQ(bounds.at("vtable_slot"), 1U);
+  // 0x50 has a reason that is not the call's: it never counts, though its call is of the class.
+  EXPECT_EQ(bounds.at("other"), 1U);
+  // Output without a class counts the kind: an older CLI's census still measures.
+  auto older = donkey::r1::measure_decompile(
+      "b", R"({"functions": [{"address": "0x10", "status": "Partial", "notes": [")" + note +
+               R"("], "unresolved_calls": [{"address": "0x11", "kind": "indirect"}]}]})");
+  ASSERT_TRUE(older.has_value());
+  EXPECT_EQ(older.value().calls_by_class, (std::map<std::string, std::size_t>{{"indirect", 1}}));
+}
+
 TEST(R1, NormalisesNotes) {
   using donkey::r1::normalise_note;
   EXPECT_EQ(normalise_note("a jump at 0x1149 to sub_1234 leaves 3 blocks"),

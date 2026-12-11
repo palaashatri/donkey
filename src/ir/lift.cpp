@@ -3268,42 +3268,47 @@ struct Lifter {
 
   /// What kind of target a call has that stays without arguments and a result (G21 call census).
   [[nodiscard]] IrUnresolvedCall classify_unresolved_call(const Instruction& instruction,
-                                                          const IrOperand& target) const {
-    IrUnresolvedCall call;
-    call.address = instruction.address;
-    if (instruction.direct_target.has_value()) {
-      call.target = instruction.direct_target.value();
-      call.kind = IrUnresolvedCall::Kind::UnknownTarget;
-      for (const Function& candidate : analysis.functions) {
-        if (candidate.address != call.target) {
-          continue;
-        }
-        // Only an import name is evidence of an import: a PLT stub of a function the image
-        // defines itself (libc's `free@plt`) names that function in `stub_target`, and a call
-        // through it runs the image's own code.
-        if (!candidate.import_name.empty()) {
-          call.kind = IrUnresolvedCall::Kind::Import;
-          call.name = candidate.import_name;
-        } else {
-          call.kind = IrUnresolvedCall::Kind::SameImage;
-        }
-        break;
-      }
-      return call;
-    }
-    if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
-        target.constant != 0) {
-      if (const auto slot = analysis.import_slots.find(target.constant);
-          slot != analysis.import_slots.end()) {
-        call.kind = IrUnresolvedCall::Kind::ImportSlot;
-        call.target = target.constant;
-        call.name = slot->second;
-        return call;
-      }
-    }
-    call.kind = IrUnresolvedCall::Kind::Indirect;
-    return call;
+                                                          const IrOperand& target) {
+    return internal::classify_unresolved_call(analysis, instruction, target,
+                                              proven_indirect_targets(instruction.address));
   }
+
+  /// The targets the CFG proved for an indirect call at `site` (G24-T7), from its Call edges.
+  /// Built once per function, and only when it makes an indirect call.
+  const std::vector<std::uint64_t>& proven_indirect_targets(std::uint64_t site) {
+    if (!proven_targets_built_) {
+      proven_targets_built_ = true;
+      std::set<std::uint64_t> sites;
+      for (const BasicBlock* block : blocks) {
+        for (std::uint32_t i = 0; i < block->instruction_count; ++i) {
+          const std::size_t index = static_cast<std::size_t>(block->first_instruction) + i;
+          if (index >= analysis.instructions.size()) {
+            break;
+          }
+          const Instruction& instruction = analysis.instructions[index];
+          if (instruction.classification == InstructionClass::Call &&
+              !instruction.direct_target.has_value()) {
+            sites.insert(instruction.address);
+          }
+        }
+      }
+      for (const CfgEdge& edge : analysis.cfg.edges) {
+        if (edge.kind == CfgEdgeKind::Call && sites.count(edge.from) != 0) {
+          proven_targets_[edge.from].push_back(edge.to);
+        }
+      }
+      for (auto& [address, targets] : proven_targets_) {
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+      }
+    }
+    static const std::vector<std::uint64_t> kNone;
+    const auto found = proven_targets_.find(site);
+    return found == proven_targets_.end() ? kNone : found->second;
+  }
+
+  bool proven_targets_built_ = false;
+  std::map<std::uint64_t, std::vector<std::uint64_t>> proven_targets_;
 };
 
 /// What a returned value is, as the last definition before a return says.
@@ -3545,6 +3550,33 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
       } else if (found.float_value) {
         statement.a = IrOperand::register_ref(float_return_name(regs, found.width), found.width);
       }
+    }
+  }
+}
+
+/// The RTTI pass names a vtable slot after the lift (G10-T3), as a display name on the call
+/// statement. The census entry of that site says so (G21-T6-S1): the slot is named, and the call
+/// stays indirect with no target. A site the CFG proved through a bounded table keeps that
+/// stronger evidence.
+void mark_named_vtable_calls(IrFunction& function) {
+  if (function.unresolved_calls.empty()) {
+    return;
+  }
+  std::map<std::uint64_t, IrUnresolvedCall*> by_site;
+  for (IrUnresolvedCall& call : function.unresolved_calls) {
+    by_site.emplace(call.address, &call);
+  }
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op != IrOp::Call || statement.virtual_call_name.empty()) {
+        continue;
+      }
+      const auto found = by_site.find(statement.source_address);
+      if (found == by_site.end() ||
+          found->second->operand_class == IrUnresolvedCall::OperandClass::BoundedTable) {
+        continue;
+      }
+      found->second->operand_class = IrUnresolvedCall::OperandClass::VtableSlot;
     }
   }
 }
@@ -4357,6 +4389,69 @@ void apply_no_return_prototype(const BinaryImage& image, IrStatement& statement,
   statement.signature_source = std::string(kNoReturnPrototypeSource);
 }
 
+IrUnresolvedCall classify_unresolved_call(const AnalysisResult& analysis,
+                                          const Instruction& instruction, const IrOperand& target,
+                                          const std::vector<std::uint64_t>& proven_targets) {
+  IrUnresolvedCall call;
+  call.address = instruction.address;
+  if (instruction.direct_target.has_value()) {
+    call.target = instruction.direct_target.value();
+    call.kind = IrUnresolvedCall::Kind::UnknownTarget;
+    for (const Function& candidate : analysis.functions) {
+      if (candidate.address != call.target) {
+        continue;
+      }
+      // Only an import name is evidence of an import: a PLT stub of a function the image defines
+      // itself (libc's `free@plt`) names that function in `stub_target`, and a call through it
+      // runs the image's own code.
+      if (!candidate.import_name.empty()) {
+        call.kind = IrUnresolvedCall::Kind::Import;
+        call.name = candidate.import_name;
+      } else {
+        call.kind = IrUnresolvedCall::Kind::SameImage;
+      }
+      break;
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
+      target.constant != 0) {
+    if (const auto slot = analysis.import_slots.find(target.constant);
+        slot != analysis.import_slots.end()) {
+      call.kind = IrUnresolvedCall::Kind::ImportSlot;
+      call.operand_class = IrUnresolvedCall::OperandClass::ImportSlot;
+      call.target = target.constant;
+      call.name = slot->second;
+      return call;
+    }
+  }
+  call.kind = IrUnresolvedCall::Kind::Indirect;
+  if (!proven_targets.empty()) {
+    // The CFG proved a bounded table's targets (G24-T7). A target that is not a function start
+    // would make the record T6-S2 defines incomplete: it is counted, not listed.
+    call.operand_class = IrUnresolvedCall::OperandClass::BoundedTable;
+    for (const std::uint64_t candidate : proven_targets) {
+      const auto found = std::find_if(
+          analysis.functions.begin(), analysis.functions.end(),
+          [candidate](const Function& function) { return function.address == candidate; });
+      if (found == analysis.functions.end()) {
+        ++call.dropped_targets;
+      } else {
+        call.targets.push_back(candidate);
+      }
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Register) {
+    call.operand_class = IrUnresolvedCall::OperandClass::Register;
+  } else if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty()) {
+    call.operand_class = IrUnresolvedCall::OperandClass::DataSlot;
+  } else {
+    call.operand_class = IrUnresolvedCall::OperandClass::Other;
+  }
+  return call;
+}
+
 bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis,
                         const LiftOptions& options, const Instruction& instruction,
                         IrStatement& statement) {
@@ -5099,6 +5194,7 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
     if (options.rtti && (image.architecture == Architecture::X86_64 ||
                          image.architecture == Architecture::AArch64)) {
       name_vtable_calls(lifted.value(), *options.rtti, image.architecture, image.format);
+      mark_named_vtable_calls(lifted.value());
     }
     // An import stub prints under its import's own name (`abort`, not `abort@plt`), so the
     // pseudocode stays C; the note says what the function is.

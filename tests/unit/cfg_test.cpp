@@ -6,6 +6,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <iterator>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/plt.h"
+#include "donkey/ir/lift.h"
 #include "test_io.h"
 
 namespace {
@@ -550,6 +552,16 @@ X86IndirectCall x86_indirect_call(std::initializer_list<std::uint64_t> entries) 
     ++index;
   }
   out.image = synthetic_image(out.data.size());
+  // The table's entries are functions, as they are in real code (the entries of one table are
+  // read several times, so one symbol per distinct address).
+  for (const std::uint64_t entry : std::set<std::uint64_t>(entries.begin(), entries.end())) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(entry);
+    symbol.address = entry;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    out.image.symbols.push_back(symbol);
+  }
   return out;
 }
 
@@ -684,6 +696,26 @@ std::vector<std::uint64_t> indirect_call_targets(const X86IndirectCall& dispatch
 TEST(Cfg, X86IndirectCallThroughABoundedTableGetsItsTargets) {
   const X86IndirectCall dispatch = x86_indirect_call({0x1020, 0x1030, 0x1040, 0x1040});
   EXPECT_EQ(indirect_call_targets(dispatch), (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+  // The lift's census says the call's targets were proven, and lists them as functions
+  // (G21-T6-S1).
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* entry = nullptr;
+  for (const donkey::Function& function : result.value().functions) {
+    if (function.address == 0x1000) {
+      entry = &function;
+    }
+  }
+  ASSERT_NE(entry, nullptr);
+  auto lifted = donkey::lift_function(dispatch.image, result.value(), *entry);
+  ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  ASSERT_EQ(lifted.value().unresolved_calls.size(), 1U);
+  const donkey::IrUnresolvedCall& call = lifted.value().unresolved_calls.front();
+  EXPECT_EQ(call.address, 0x100cU);
+  EXPECT_EQ(call.kind, donkey::IrUnresolvedCall::Kind::Indirect);
+  EXPECT_EQ(call.operand_class, donkey::IrUnresolvedCall::OperandClass::BoundedTable);
+  EXPECT_EQ(call.targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+  EXPECT_EQ(call.dropped_targets, 0U);
 }
 
 TEST(Cfg, X86IndirectCallWithOneBadEntryKeepsTheProvenOnes) {

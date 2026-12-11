@@ -422,7 +422,18 @@ is a call site too; the jump of an import stub through its own slot is not. The 
 - `indirect`: a call through a register or memory that is no import slot;
 - `unknown_target`: a direct call of an address that is no function;
 - on AArch64, `aarch64_import` for an unresolved call of an import stub with no C library model, and `aarch64_other` for any other unresolved call (a same-image callee whose summary did not
-  resolve, for the reasons above, or a call through a register).
+  resolve, for the reasons above, or a call through a register). This is an output from before G21-T6-S1, which classifies an AArch64 call by target kind as x86-64 does.
+
+A call through a register or memory also carries its operand class (G21-T6-S1), the evidence that
+would resolve it:
+
+- `import_slot`: the address is an import's GOT or IAT slot; the import paths own it;
+- `bounded_table`: the CFG proved the targets of a bounded table (G24-T7). `targets` lists the proven
+  targets that are function starts, and `dropped_targets` counts the ones that are not;
+- `vtable_slot`: the RTTI pass named the slot (G10-T3); display only, the call stays indirect;
+- `data_slot`: a fixed data address that is no import slot;
+- `register`: the operand is a register;
+- `other`: memory through registers, with no proof.
 
 A Partial function counts as Partial only because of calls when every specific reason it gives comes from an
 unresolved call: the call note, a tail call's note, or the clobber check's read of a register after a call that
@@ -481,6 +492,38 @@ The 20 imports those functions call most (a function counted once per import):
 | 12 | `strncmp` |
 | 11 | `__fprintf_chk` |
 | 11 | `lseek64` |
+
+#### Unresolved calls by class and each class's upper bound (G21-T6-S1)
+
+`donkey-r1 measure` also counts every unresolved call by operand class and computes, for each
+class, how many functions could become Complete if it resolved: a function with at least one
+unresolved call counts when every specific note it carries is one a resolved call would remove,
+and every call it makes is of the class or goes to a function that is Complete or would become so
+(a fixpoint; the +666 method of the G21 section of the ledger). It is an upper bound: nothing is
+lifted or executed for it. `R1.CountsIndirectCallsByClass` checks the counting and the fixpoint on
+a synthetic output.
+
+Measured on 2026-12-11 for this table: R1's x86-64 glibc builds only (libz, lua and sqlite3 at
+-O0 and -O2), rebuilt on the measuring host with WSL gcc 15.2, because the host has no ELF cross
+toolchain for R1's pinned gcc-13 or for the AArch64 and musl builds. The six unstripped binaries
+have 7,448 functions, 1,106 Complete. These are not the pinned R1 bytes, so the counts are not
+comparable with the ones above, and the AArch64 classes are not measured.
+
+| Class | Sites | With proven targets | Proven targets | Dropped targets | Functions that could become Complete |
+|---|---|---|---|---|---|
+| `same_image` | 30330 | 0 | 0 | 0 | +2846 |
+| `import` | 4513 | 0 | 0 | 0 | +373 |
+| `register` | 695 | 0 | 0 | 0 | +394 |
+| `data_slot` | 506 | 0 | 0 | 0 | +105 |
+| `other` | 438 | 0 | 0 | 0 | +38 |
+| `import_slot` | 4 | 0 | 0 | 0 | +0 |
+
+No `bounded_table` or `vtable_slot` site was measured here: the CFG proved no indirect call
+target on these binaries, and no vtable call was named. Among the indirect operand classes,
+`register` is the largest (695 sites, +394), then `data_slot` (506, +105) and `other` (438, +38),
+which sets T6-S2's first shape: the value set of a register. The finer reasons a value set can
+give (an unbounded index, a join, disagreeing targets, a non-function value) need T6-S2's
+resolver; this step records only the class, the targets G24-T7 proves, and the targets it drops.
 
 With the AArch64 sysroot, the no-return imports of the AArch64 builds bind (G24-T3): their blocks end at the
 call, which turns 483 more functions into ones Partial only because of calls (4,793), and Complete is unchanged.

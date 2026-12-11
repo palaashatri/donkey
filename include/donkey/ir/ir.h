@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -314,18 +315,48 @@ struct IrUnresolvedCall {
     UnknownTarget,
     /// A call through a register or memory that is no import slot.
     Indirect,
-    /// An AArch64 call: no AArch64 call is resolved yet.
+    /// An AArch64 call, as output of a CLI before G21-T6-S1 classified AArch64 calls by target
+    /// kind like every other architecture. Kept so old census output still reads.
     AArch64,
+  };
+  /// The operand class of a call through a register or memory (G21-T6-S1): the evidence that
+  /// would resolve it, or why it cannot be resolved. None for a direct call.
+  enum class OperandClass : std::uint8_t {
+    None,
+    /// The address is an import's GOT or IAT slot: the import paths own it.
+    ImportSlot,
+    /// The analysis proved the targets of a bounded table (G24-T7).
+    BoundedTable,
+    /// The RTTI proof names the slot (G10-T3). Display only: the call stays indirect.
+    VtableSlot,
+    /// A fixed data address that is no import slot.
+    DataSlot,
+    /// The operand is a register.
+    Register,
+    /// Anything else: memory through registers, with no proof.
+    Other,
   };
   std::uint64_t address = 0;  ///< the call instruction
   std::uint64_t target = 0;   ///< the called address, or the slot address; 0 when indirect
   Kind kind = Kind::Indirect;
+  OperandClass operand_class = OperandClass::None;
+  /// The targets the analysis proved for this site (a bounded table), sorted and unique; empty
+  /// otherwise.
+  std::vector<std::uint64_t> targets;
+  /// The targets of the bounded table that are not function starts: they would make the record
+  /// T6-S2 defines incomplete.
+  std::size_t dropped_targets = 0;
   std::string name;  ///< the import's name for Import and ImportSlot; empty otherwise
 };
 
 /// A stable name for a kind: "import", "import_slot", "same_image", "unknown_target", "indirect",
 /// "aarch64".
 [[nodiscard]] const char* unresolved_call_kind_name(IrUnresolvedCall::Kind kind) noexcept;
+
+/// A stable name for an operand class: "import_slot", "bounded_table", "vtable_slot", "data_slot",
+/// "register", "other", and "" for None.
+[[nodiscard]] const char* unresolved_call_class_name(
+    IrUnresolvedCall::OperandClass operand_class) noexcept;
 
 struct IrFunction {
   std::uint64_t address = 0;

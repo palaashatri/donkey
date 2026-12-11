@@ -1337,6 +1337,11 @@ TEST(Ir, LiftsExtensionsLeaAndIndirectCall) {
   EXPECT_NE(code.find("rcx = (u64)(0x"), std::string::npos) << code;
   EXPECT_EQ(code.find("(u64)&*"), std::string::npos) << code;
   EXPECT_NE(code.find("((void (*)(void))rax)();"), std::string::npos) << code;
+  // The census records the call through the register as such (G21-T6-S1).
+  ASSERT_EQ(lifted.value().unresolved_calls.size(), 1U);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].kind, donkey::IrUnresolvedCall::Kind::Indirect);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].operand_class,
+            donkey::IrUnresolvedCall::OperandClass::Register);
 }
 
 TEST(Ir, LiftsHighByteRegistersWithoutInvalidWidths) {
