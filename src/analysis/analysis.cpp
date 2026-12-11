@@ -1530,47 +1530,52 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
     return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
   });
 
-  // Jump tables in executable code are data (G24-T5): their bytes are not decoded, and no
-  // function starts inside them. The graph that recovered a table gives its range; decode
+  // Data in executable code (G24-T5): jump-table bytes and literal pools are not decoded,
+  // and no function starts inside them. The graph that proved a range gives it; decode
   // again without it. Ranges only grow, so the passes reach a fixed point.
   ByteRanges next = proven_data;
   bool added = false;
+  const auto add_proven = [&](std::uint64_t address, std::uint64_t length) {
+    if (length == 0 || address > std::numeric_limits<std::uint64_t>::max() - length) {
+      return;
+    }
+    const std::uint64_t end = address + length;
+    const bool decoded_as_code = std::any_of(
+        result.instructions.begin(), result.instructions.end(),
+        [&](const Instruction& instruction) {
+          return instruction.address < end && address < instruction.address + instruction.length;
+        });
+    if (!decoded_as_code) {
+      return;  // a range outside the decoded code changes nothing
+    }
+    const bool covered = std::any_of(next.begin(), next.end(), [&](const auto& range) {
+      return range.first <= address && end <= range.second;
+    });
+    if (!covered) {
+      next.emplace_back(address, end);
+      added = true;
+    }
+  };
   for (const JumpTable& table : result.cfg.jump_tables) {
     if (table.entry_size == 0 || table.targets.empty()) {
       continue;
     }
-    const std::uint64_t length = table.entry_size * table.targets.size();
-    if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
-      continue;
-    }
-    const std::uint64_t end = table.table_address + length;
-    const bool decoded_as_code =
-        std::any_of(result.instructions.begin(), result.instructions.end(),
-                    [&](const Instruction& instruction) {
-                      return instruction.address < end &&
-                             table.table_address < instruction.address + instruction.length;
-                    });
-    if (!decoded_as_code) {
-      continue;  // a table outside the decoded code changes nothing
-    }
-    const bool covered = std::any_of(next.begin(), next.end(), [&](const auto& range) {
-      return range.first <= table.table_address && end <= range.second;
-    });
-    if (!covered) {
-      next.emplace_back(table.table_address, end);
-      added = true;
-    }
+    add_proven(table.table_address,
+               static_cast<std::uint64_t>(table.entry_size) * table.targets.size());
+  }
+  for (const LiteralPool& pool : result.cfg.literal_pools) {
+    add_proven(pool.address, pool.size);
   }
   if (!added) {
     return result;
   }
   if (depth >= 3) {
     result.partial = true;
-    result.diagnostics.push_back(Diagnostic::make(
-        Status::Partial, "analysis.jump_table_data_limit",
-        "jump-table data was found after the last decoding pass; its bytes are still "
-        "disassembled as code",
-        std::nullopt));
+    result.diagnostics.push_back(
+        Diagnostic::make(Status::Partial, "analysis.data_in_code_limit",
+                         "data in code was found after the last decoding pass; its bytes are still "
+                         "disassembled as code",
+                         std::nullopt));
     return result;
   }
   return analyze_pass(image, file, options, merged_ranges(next, {}), depth + 1);
@@ -1741,7 +1746,8 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   const ByteRanges new_user_data = merged_user_data(new_options.user_data_ranges);
 
   // The previous instructions must tile every executable section under the old data ranges:
-  // a hole is a jump-table pass's proven data, or any other input this slice does not model.
+  // a hole is a jump-table or literal-pool pass's proven data, or any other input this slice
+  // does not model.
   struct Strip {
     const Section* section = nullptr;
     std::vector<CodePiece> old_pieces;
@@ -2162,6 +2168,9 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     ControlFlowGraph& restricted = built.value();
     if (has_limit_diagnostic(restricted)) {
       return 1;
+    }
+    if (!restricted.literal_pools.empty()) {
+      return 1;  // a full pass excludes their bytes and decodes again without them
     }
     std::vector<std::uint64_t> traversed;
     for (const Function& seed : seed_records) {

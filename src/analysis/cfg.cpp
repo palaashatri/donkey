@@ -1126,6 +1126,418 @@ std::optional<JumpTable> resolve_jump_table(
   return table;
 }
 
+// ---- literal pools in code -------------------------------------------------
+
+constexpr int kPoolWindow = 64;  // instructions a tracked address survives
+
+/// Width in bytes of an AArch64 register operand: x/d 8, w/s 4, q 16, h 2, b 1.
+/// 0 for a name this does not know (vN with an arrangement, zN).
+std::uint8_t aarch64_register_width(const std::string& name) {
+  if (name.empty()) {
+    return 0;
+  }
+  if (name == "sp" || name == "xzr") {
+    return 8;
+  }
+  if (name == "wsp" || name == "wzr") {
+    return 4;
+  }
+  switch (name[0]) {
+    case 'x':
+    case 'd':
+      return 8;
+    case 'w':
+    case 's':
+      return 4;
+    case 'q':
+      return 16;
+    case 'h':
+      return 2;
+    case 'b':
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/// The key two register names share when one write changes the other: xN and wN are the
+/// same register (a 32-bit write zeroes the upper half). Other names are their own key.
+std::string aarch64_register_key(const std::string& name) {
+  const auto reg = parse_aarch64_register(name);
+  if (reg.has_value() && reg->index >= 0) {
+    return "x" + std::to_string(reg->index);
+  }
+  return name;
+}
+
+/// Bytes an AArch64 load, store or literal load accesses, from its mnemonic and
+/// registers: the exact width of a byte/half/word/doubleword/quad form, 0 when the form
+/// is not one this bounds (prfm, SIMD structure accesses, writeback of an unknown size).
+std::uint8_t aarch64_access_width(const Instruction& instruction) {
+  const std::string& m = instruction.mnemonic;
+  const auto& ops = instruction.structured_operands;
+  if (m == "ldrb" || m == "ldurb" || m == "ldrsb" || m == "ldursb" || m == "strb" || m == "sturb") {
+    return 1;
+  }
+  if (m == "ldrh" || m == "ldurh" || m == "ldrsh" || m == "ldursh" || m == "strh" || m == "sturh") {
+    return 2;
+  }
+  if (m == "ldrsw" || m == "ldursw" || m == "ldpsw") {
+    return m == "ldpsw" ? 8 : 4;
+  }
+  if (m == "ldr" || m == "ldur" || m == "str" || m == "stur") {
+    return ops.empty() ? 0 : aarch64_register_width(ops[0].reg);
+  }
+  if (m == "ldp" || m == "ldnp" || m == "stp" || m == "stnp") {
+    if (ops.size() < 2) {
+      return 0;
+    }
+    const std::uint8_t first = aarch64_register_width(ops[0].reg);
+    const std::uint8_t second = aarch64_register_width(ops[1].reg);
+    return first != 0 && first == second ? static_cast<std::uint8_t>(first * 2) : 0;
+  }
+  return 0;
+}
+
+/// Whether an AArch64 instruction writes its first operand register (a load or an
+/// arithmetic instruction), and its second too for a pair load. Stores, compares,
+/// branches and prefetches write no register.
+bool aarch64_writes_destination(const std::string& mnemonic) {
+  if (mnemonic.rfind("st", 0) == 0 || mnemonic.rfind("prfm", 0) == 0) {
+    return false;
+  }
+  return mnemonic != "cmp" && mnemonic != "cmn" && mnemonic != "tst" && mnemonic != "br" &&
+         mnemonic != "blr" && mnemonic != "b" && mnemonic != "bl" && mnemonic != "ret" &&
+         mnemonic != "nop" && mnemonic.rfind("b.", 0) != 0 && mnemonic.rfind("cb", 0) != 0 &&
+         mnemonic.rfind("tb", 0) != 0;
+}
+
+/// Whether an instruction can be stepped over while a tracked address stays in a
+/// register: an address setter, a compare, a `nop`, or a plain memory access that
+/// updates no base. Everything else may write a register the scan does not model (an
+/// implicit `mul`/`pop`/`rep` write, a second destination), so the scan forgets every
+/// address after it.
+bool keeps_tracked_registers(const Instruction& instruction) {
+  const std::string& m = instruction.mnemonic;
+  if (m == "nop" || m == "cmp" || m == "test" || m == "cmn" || m == "tst" || m == "lea" ||
+      m == "adr" || m == "adrp" || m == "add" || m == "mov") {
+    return true;
+  }
+  if (m.rfind("pop", 0) == 0 || m.rfind("push", 0) == 0 || m.rfind("movs", 0) == 0 ||
+      m.rfind("stos", 0) == 0 || m.rfind("lods", 0) == 0 || m.rfind("scas", 0) == 0 ||
+      m.rfind("cmps", 0) == 0 || m.rfind("rep", 0) == 0 || m.rfind("xlat", 0) == 0 || m == "xchg" ||
+      m == "xadd" || m == "cmpxchg") {
+    return false;
+  }
+  bool memory = false;
+  for (const Operand& operand : instruction.structured_operands) {
+    if (operand.kind != OperandKind::Memory) {
+      continue;
+    }
+    if (operand.memory.writeback) {
+      return false;
+    }
+    memory = true;
+  }
+  return memory;
+}
+
+/// One word read as constant data through an address the code computed.
+struct PoolRead {
+  std::uint64_t address = 0;         ///< first byte read
+  std::uint8_t width = 0;            ///< bytes read, 1..64
+  std::uint64_t from = 0;            ///< the reading instruction
+  std::uint64_t function_start = 0;  ///< start of the function whose block holds it
+};
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> merged_reads(
+    const std::vector<PoolRead>& reads) {
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
+  spans.reserve(reads.size());
+  for (const PoolRead& read : reads) {
+    spans.emplace_back(read.address, read.address + read.width);
+  }
+  std::sort(spans.begin(), spans.end());
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+  for (const auto& [start, end] : spans) {
+    if (!merged.empty() && start <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, end);
+    } else {
+      merged.emplace_back(start, end);
+    }
+  }
+  return merged;
+}
+
+bool range_holds(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges,
+                 std::uint64_t address) {
+  return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+    return range.first <= address && address < range.second;
+  });
+}
+
+/// Finds literal pools in executable code (G24-T5), block by block of the graph's
+/// reached functions. An address is tracked only across a straight-line run of one
+/// block, at most `kPoolWindow` instructions, and only while it is held by a register a
+/// `lea`/`adr`/`adrp`/`add`/`mov` set; any other write to the register forgets it. A read
+/// counts only when it is fully inside the same executable section as the reading
+/// instruction, does not overlap that instruction, and is not the only support of its own
+/// range. Anything less keeps the bytes as code and makes the result Partial.
+class LiteralPoolScan {
+ public:
+  LiteralPoolScan(const BinaryImage& image, std::span<const Instruction> instructions)
+      : image_(image), instructions_(instructions) {}
+
+  void scan_block(const BasicBlock& block, std::uint64_t function_start) {
+    known_.clear();
+    window_ = kPoolWindow;
+    for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+      const Instruction& instruction =
+          instructions_[static_cast<std::size_t>(block.first_instruction) + i];
+      if (image_.architecture == Architecture::X86_64) {
+        step_x86(instruction, function_start);
+      } else if (image_.architecture == Architecture::AArch64) {
+        step_aarch64(instruction, function_start);
+      }
+    }
+  }
+
+  /// Merges the reads into ranges and appends them to `graph`. A read whose range holds
+  /// the code that supports it - the reading instruction or its function's start - is
+  /// dropped: a function seeded inside a pool cannot prove the pool that would delete it.
+  /// Ranges only shrink as reads are dropped, and a chain of reads supporting each other
+  /// could take one round per link, so the rounds are capped; an unconverged chain proves
+  /// nothing and keeps all its bytes as code.
+  void finish(ControlFlowGraph& graph) {
+    std::vector<PoolRead> kept = std::move(reads_);
+    bool changed = true;
+    for (int round = 0; changed; ++round) {
+      if (round == 8) {
+        kept.clear();  // not converged: no read is trusted
+        break;
+      }
+      const auto ranges = merged_reads(kept);
+      changed = false;
+      std::vector<PoolRead> next;
+      next.reserve(kept.size());
+      for (const PoolRead& read : kept) {
+        if (range_holds(ranges, read.from) || range_holds(ranges, read.function_start)) {
+          changed = true;
+          continue;
+        }
+        next.push_back(read);
+      }
+      kept = std::move(next);
+    }
+    for (const auto& [start, end] : merged_reads(kept)) {
+      graph.literal_pools.push_back(LiteralPool{start, end - start});
+    }
+    if (!ambiguous_.empty()) {
+      graph.partial = true;
+      graph.diagnostics.push_back(Diagnostic::make(
+          Status::Partial, "analysis.literal_pool_ambiguous",
+          "a constant reference in code could not be bounded by its width inside the "
+          "section; its bytes stay code",
+          ambiguous_.front()));
+    }
+  }
+
+ private:
+  /// A read of `width` bytes at `address`, by `instruction`. It counts only when the
+  /// whole word is inside the instruction's own executable section, does not overlap
+  /// the instruction, and the width is known; otherwise the bytes stay code, and a
+  /// target inside that section makes the result Partial.
+  void record(std::uint64_t address, std::uint8_t width, const Instruction& instruction,
+              std::uint64_t function_start) {
+    const Section* target = image_.section_for_va(address);
+    if (target == nullptr || !target->executable) {
+      return;  // ordinary data (a string, a global): nothing in code is excluded
+    }
+    const Section* source = image_.section_for_va(instruction.address);
+    if (source == nullptr || target != source) {
+      return;  // only a pool in the same section as the code that reads it
+    }
+    const std::uint64_t offset = address >= target->address ? address - target->address : 0;
+    const bool bounded = address >= target->address && offset < target->file_size && width != 0 &&
+                         width <= target->file_size - offset &&
+                         (address >= instruction.address + instruction.length ||
+                          instruction.address >= address + width);
+    if (!bounded) {
+      ambiguous_.push_back(address);
+      return;
+    }
+    reads_.push_back(PoolRead{address, width, instruction.address, function_start});
+  }
+
+  /// x86-64: a rip-relative memory operand, or one based on a register a `lea` set.
+  /// Only 64-bit registers are tracked: a 32-bit write truncates the address.
+  void step_x86(const Instruction& instruction, std::uint64_t function_start) {
+    const auto& ops = instruction.structured_operands;
+    const std::string& m = instruction.mnemonic;
+    const bool accesses = m != "lea" && m.rfind("nop", 0) != 0 && m.rfind("prefetch", 0) != 0;
+    std::optional<std::uint64_t> lea_target;
+    for (const Operand& operand : ops) {
+      if (operand.kind != OperandKind::Memory) {
+        continue;
+      }
+      const MemoryOperand& mem = operand.memory;
+      if (!mem.segment.empty() || !mem.index.empty()) {
+        continue;  // thread-block offset, or an address that is not one constant
+      }
+      std::optional<std::uint64_t> target;
+      if (mem.base == "rip") {
+        target =
+            instruction.address + instruction.length + static_cast<std::uint64_t>(mem.displacement);
+      } else if (!mem.base.empty()) {
+        const auto known = known_.find(x86_family(mem.base));
+        if (known != known_.end()) {
+          target = known->second + static_cast<std::uint64_t>(mem.displacement);
+        }
+      }
+      if (!target.has_value()) {
+        continue;
+      }
+      if (m == "lea") {
+        lea_target = target;
+      } else if (accesses) {
+        record(*target, operand.size, instruction, function_start);
+      }
+    }
+    // Writes: a `lea` sets the address it computed (or forgets it), a `mov` copies a
+    // tracked address, an `add` of an immediate advances it, and every other write,
+    // a narrow one included, forgets the register.
+    if (!ops.empty() && ops[0].kind == OperandKind::Register) {
+      const std::string family = x86_family(ops[0].reg);
+      const bool wide = ops[0].reg == family;
+      if (m == "lea") {
+        if (wide && lea_target.has_value()) {
+          known_[family] = *lea_target;
+        } else {
+          known_.erase(family);
+        }
+      } else if (wide && m == "add" && ops.size() >= 2 && ops[1].kind == OperandKind::Immediate) {
+        if (auto known = known_.find(family); known != known_.end()) {
+          known->second += static_cast<std::uint64_t>(ops[1].immediate);
+        }
+      } else if (wide && m == "mov" && ops.size() == 2 && ops[1].kind == OperandKind::Register) {
+        const auto source = known_.find(x86_family(ops[1].reg));
+        if (source != known_.end()) {
+          known_[family] = source->second;
+        } else {
+          known_.erase(family);
+        }
+      } else {
+        known_.erase(family);
+      }
+    }
+    if (instruction.classification != InstructionClass::Other || --window_ <= 0 ||
+        !keeps_tracked_registers(instruction)) {
+      known_.clear();  // a call, a branch, an unmodelled write, or the window's end
+      window_ = kPoolWindow;
+    }
+  }
+
+  /// AArch64: a literal load (`ldr xN, #pool`), or a load/store through a register set
+  /// by `adr`, `adrp`, `add` or `mov`.
+  void step_aarch64(const Instruction& instruction, std::uint64_t function_start) {
+    const auto& ops = instruction.structured_operands;
+    const std::string& m = instruction.mnemonic;
+    // A literal load names its target as the immediate operand.
+    if (ops.size() == 2 && ops[1].kind == OperandKind::Immediate && (m == "ldr" || m == "ldrsw")) {
+      record(static_cast<std::uint64_t>(ops[1].immediate), aarch64_access_width(instruction),
+             instruction, function_start);
+    }
+    for (const Operand& operand : ops) {
+      if (operand.kind != OperandKind::Memory) {
+        continue;
+      }
+      const MemoryOperand& mem = operand.memory;
+      if (!mem.index.empty() || mem.base.empty()) {
+        continue;  // register-indexed: the address is not one constant
+      }
+      const auto base = known_.find(aarch64_register_key(mem.base));
+      if (base == known_.end()) {
+        continue;
+      }
+      record(base->second + static_cast<std::uint64_t>(mem.displacement),
+             aarch64_access_width(instruction), instruction, function_start);
+      if (mem.writeback) {
+        known_.erase(aarch64_register_key(mem.base));  // the base is updated after the access
+      }
+    }
+    if ((m == "adr" || m == "adrp") && ops.size() == 2 && ops[0].kind == OperandKind::Register &&
+        ops[1].kind == OperandKind::Immediate) {
+      if (ops[0].reg.front() == 'x') {
+        known_[aarch64_register_key(ops[0].reg)] = static_cast<std::uint64_t>(ops[1].immediate);
+      } else {
+        known_.erase(aarch64_register_key(ops[0].reg));
+      }
+    } else if (m == "add" && ops.size() == 3 && ops[0].kind == OperandKind::Register &&
+               ops[1].kind == OperandKind::Register && ops[2].kind == OperandKind::Immediate &&
+               ops[0].reg.front() == 'x') {
+      const auto source = known_.find(aarch64_register_key(ops[1].reg));
+      if (source != known_.end()) {
+        known_[aarch64_register_key(ops[0].reg)] =
+            source->second + static_cast<std::uint64_t>(ops[2].immediate);
+      } else {
+        known_.erase(aarch64_register_key(ops[0].reg));
+      }
+    } else if (m == "mov" && ops.size() == 2 && ops[0].kind == OperandKind::Register &&
+               ops[0].reg.front() == 'x' && ops[1].kind == OperandKind::Register) {
+      const auto source = known_.find(aarch64_register_key(ops[1].reg));
+      if (source != known_.end()) {
+        known_[aarch64_register_key(ops[0].reg)] = source->second;
+      } else {
+        known_.erase(aarch64_register_key(ops[0].reg));
+      }
+    } else if (aarch64_writes_destination(m) && !ops.empty() &&
+               ops[0].kind == OperandKind::Register) {
+      known_.erase(aarch64_register_key(ops[0].reg));
+    }
+    if (m.rfind("ld", 0) == 0) {
+      // Every register before the memory operand is a destination (one, a pair, or the
+      // exchange registers of an atomic load): none holds its old address afterwards.
+      for (const Operand& operand : ops) {
+        if (operand.kind == OperandKind::Memory) {
+          break;
+        }
+        if (operand.kind == OperandKind::Register) {
+          known_.erase(aarch64_register_key(operand.reg));
+        }
+      }
+    }
+    if (instruction.classification != InstructionClass::Other || --window_ <= 0 ||
+        !keeps_tracked_registers(instruction)) {
+      known_.clear();  // a call, a branch, an unmodelled write, or the window's end
+      window_ = kPoolWindow;
+    }
+  }
+
+  const BinaryImage& image_;
+  std::span<const Instruction> instructions_;
+  std::unordered_map<std::string, std::uint64_t> known_;
+  std::vector<PoolRead> reads_;
+  std::vector<std::uint64_t> ambiguous_;
+  int window_ = kPoolWindow;
+};
+
+/// Records the literal pools of the graph's reached code (G24-T5).
+void collect_literal_pools(const BinaryImage& image, std::span<const Instruction> instructions,
+                           ControlFlowGraph& graph) {
+  if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) {
+    return;  // other instruction sets are not scanned: no read is proven
+  }
+  LiteralPoolScan scan(image, instructions);
+  for (const BasicBlock& block : graph.blocks) {
+    const std::uint64_t index = block.function.value();
+    if (index == 0 || index > graph.functions.size()) {
+      continue;
+    }
+    scan.scan_block(block, graph.functions[index - 1].address);
+  }
+  scan.finish(graph);
+}
+
 }  // namespace
 
 const char* cfg_edge_kind_name(CfgEdgeKind kind) noexcept {
@@ -1708,6 +2120,8 @@ Result<ControlFlowGraph> build_control_flow_graph(
             "and the seeds after it are not traversed",
         work_limited_function));
   }
+  // Constant data embedded in code (G24-T5): only code the graph reached can prove it.
+  collect_literal_pools(image, instructions, graph);
   return graph;
 }
 

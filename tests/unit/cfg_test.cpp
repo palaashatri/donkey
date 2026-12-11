@@ -666,6 +666,267 @@ TEST(Cfg, AArch64JumpTableInTextIsDataNotCode) {
   }
 }
 
+/// An image whose one executable section is `size` bytes at 0x1000, filled with `fill`.
+struct CodeImage {
+  BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+CodeImage code_image(Architecture architecture, std::size_t size, std::uint8_t fill) {
+  CodeImage out;
+  out.data.assign(size, static_cast<std::byte>(fill));
+  BinaryImage& image = out.image;
+  image.path = "<synthetic>";
+  image.architecture = architecture;
+  image.format = donkey::BinaryFormat::Raw;
+  image.bits = 64;
+  image.file_size = size;
+  image.entry_point = 0x1000;
+  Section text;
+  text.id = donkey::SectionId{1};
+  text.name = ".text";
+  text.type = "synthetic";
+  text.file_offset = 0;
+  text.file_size = size;
+  text.address = 0x1000;
+  text.virtual_size = size;
+  text.readable = true;
+  text.executable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  donkey::Segment segment;
+  segment.index = 0;
+  segment.name = ".text";
+  segment.file_offset = 0;
+  segment.file_size = size;
+  segment.virtual_address = 0x1000;
+  segment.virtual_size = size;
+  segment.readable = true;
+  segment.executable = true;
+  image.segments.push_back(segment);
+  return out;
+}
+
+CodeImage aarch64_code_image(std::size_t size) {
+  CodeImage out = code_image(Architecture::AArch64, size, 0);
+  for (std::size_t offset = 0; offset + 4 <= size; offset += 4) {
+    const std::uint32_t nop = 0xd503201fU;  // nop
+    for (std::size_t i = 0; i < 4; ++i) {
+      out.data[offset + i] = static_cast<std::byte>((nop >> (8 * i)) & 0xff);
+    }
+  }
+  return out;
+}
+
+void put_bytes(std::vector<std::byte>& data, std::size_t offset,
+               std::initializer_list<std::uint8_t> bytes) {
+  for (const std::uint8_t byte : bytes) {
+    data[offset++] = static_cast<std::byte>(byte);
+  }
+}
+
+void put_word(std::vector<std::byte>& data, std::size_t offset, std::uint32_t word) {
+  for (std::size_t i = 0; i < 4; ++i) {
+    data[offset + i] = static_cast<std::byte>((word >> (8 * i)) & 0xff);
+  }
+}
+
+/// True when [begin, end) holds no function start, in the seed list or the CFG.
+bool no_function_start_in(const donkey::AnalysisResult& result, std::uint64_t begin,
+                          std::uint64_t end) {
+  for (const donkey::Function& function : result.functions) {
+    if (function.address >= begin && function.address < end) {
+      return false;
+    }
+  }
+  for (const donkey::Function& function : result.cfg.functions) {
+    if (function.address >= begin && function.address < end) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// True when no decoded instruction overlaps [begin, end).
+bool no_instruction_in(const donkey::AnalysisResult& result, std::uint64_t begin,
+                       std::uint64_t end) {
+  for (const donkey::Instruction& instruction : result.instructions) {
+    if (instruction.address < end && begin < instruction.address + instruction.length) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// A rip-relative load reads a constant word embedded after its function (G24-T5). The word is
+// data: its bytes are not decoded as instructions, and the function seeded at 0x1044 by the call
+// is refused, because a start inside the pool does not survive.
+TEST(Cfg, X86RipRelativeConstantIsDataNotCode) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x50, 0x90);
+  put_bytes(fixture.data, 0x00, {0x48, 0x8b, 0x05, 0x39, 0x00, 0x00, 0x00});  // mov rax, [rip+0x39]
+  put_bytes(fixture.data, 0x07, {0xe8, 0x38, 0x00, 0x00, 0x00});              // call 0x1044
+  put_bytes(fixture.data, 0x0c, {0xc3});                                      // ret
+  put_bytes(fixture.data, 0x40, {0x55, 0x48, 0x89, 0xe5, 0xc3, 0x90, 0x90, 0x90});  // pool
+  put_bytes(fixture.data, 0x48, {0xc3});                                            // ret
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1040U);
+  EXPECT_EQ(analysis.cfg.literal_pools.front().size, 8U);
+  EXPECT_TRUE(no_instruction_in(analysis, 0x1040, 0x1048));
+  EXPECT_TRUE(no_function_start_in(analysis, 0x1040, 0x1048));
+  // The call still proposes 0x1044 as a target; only the pool keeps a function from starting there.
+  const CfgEdge* call = edge_between(analysis.cfg, 0x1007, 0x1044);
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->kind, CfgEdgeKind::Call);
+}
+
+// A `lea` only computes an address; it reads nothing. The function at the address it names stays
+// code, unlike the pool of the test above.
+TEST(Cfg, X86LeaTargetStaysCode) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x50, 0x90);
+  put_bytes(fixture.data, 0x00, {0x48, 0x8d, 0x05, 0x39, 0x00, 0x00, 0x00});  // lea rax, [rip+0x39]
+  put_bytes(fixture.data, 0x07, {0xe8, 0x34, 0x00, 0x00, 0x00});              // call 0x1040
+  put_bytes(fixture.data, 0x0c, {0xc3});                                      // ret
+  put_bytes(fixture.data, 0x40, {0xb8, 0x2a, 0x00, 0x00, 0x00, 0xc3});        // mov eax, 42; ret
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  EXPECT_TRUE(analysis.cfg.literal_pools.empty());
+  bool function_at_target = false;
+  for (const donkey::Function& function : analysis.functions) {
+    function_at_target = function_at_target || function.address == 0x1040;
+  }
+  EXPECT_TRUE(function_at_target);
+  bool decoded_at_target = false;
+  for (const donkey::Instruction& instruction : analysis.instructions) {
+    decoded_at_target = decoded_at_target || instruction.address == 0x1040;
+  }
+  EXPECT_TRUE(decoded_at_target);
+}
+
+// A `lea` of a pool address followed by a load through that register proves the word too.
+TEST(Cfg, X86LeaThenLoadIsDataNotCode) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x50, 0x90);
+  put_bytes(fixture.data, 0x00, {0x48, 0x8d, 0x05, 0x39, 0x00, 0x00, 0x00});  // lea rax, [rip+0x39]
+  put_bytes(fixture.data, 0x07, {0x8b, 0x10});                                // mov edx, [rax]
+  put_bytes(fixture.data, 0x09, {0xc3});                                      // ret
+  put_bytes(fixture.data, 0x40, {0xb8, 0x2a, 0x00, 0x00});                    // pool
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1040U);
+  EXPECT_EQ(analysis.cfg.literal_pools.front().size, 4U);
+  EXPECT_TRUE(no_instruction_in(analysis, 0x1040, 0x1044));
+}
+
+// `adr` names a nearby constant directly; the load through the register proves the word.
+TEST(Cfg, AArch64AdrRelativeConstantIsDataNotCode) {
+  CodeImage fixture = aarch64_code_image(0x50);
+  put_word(fixture.data, 0x00, 0x10000240U);  // adr x0, 0x1048
+  put_word(fixture.data, 0x04, 0xb9400001U);  // ldr w1, [x0]
+  put_word(fixture.data, 0x08, 0xd65f03c0U);  // ret
+  put_word(fixture.data, 0x48, 0xd503201fU);  // pool: nop
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1048U);
+  EXPECT_EQ(analysis.cfg.literal_pools.front().size, 4U);
+  EXPECT_TRUE(no_instruction_in(analysis, 0x1048, 0x104c));
+}
+
+// A word decoded from a pool that reads real code must not delete that code: the read is
+// dropped when the range proving it holds the instruction itself (G24-T5).
+TEST(Cfg, AMisdecodedPoolWordDoesNotDeleteCodeItReads) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x50, 0x90);
+  // mov eax, [rip+0x3a]: reads the 4-byte pool at 0x1040.
+  put_bytes(fixture.data, 0x00, {0x8b, 0x05, 0x3a, 0x00, 0x00, 0x00});
+  put_bytes(fixture.data, 0x06, {0x75, 0x38});  // jne 0x1040: the walk enters the pool
+  put_bytes(fixture.data, 0x08, {0xc3});        // ret
+  put_bytes(fixture.data, 0x20, {0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3});  // mov eax, 7; ret
+  // 0x1040: mov rax, [rip-0x27] - it reads 0x1020, real code, but the instruction itself
+  // starts inside the pool, so its read is dropped.
+  put_bytes(fixture.data, 0x40, {0x48, 0x8b, 0x05, 0xd9, 0xff, 0xff, 0xff});
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1040U);
+  // The real code the misdecoded word read is still decoded.
+  bool decoded_at_target = false;
+  for (const donkey::Instruction& instruction : analysis.instructions) {
+    decoded_at_target = decoded_at_target || instruction.address == 0x1020;
+  }
+  EXPECT_TRUE(decoded_at_target);
+}
+
+// A read whose word crosses the end of its section is not a pool: the bytes stay code and the
+// result says the reference could not be bounded.
+TEST(Cfg, X86UnboundedConstantReferenceStaysCode) {
+  CodeImage fixture = code_image(Architecture::X86_64, 0x40, 0x90);
+  // mov rax, [rip+0x33]: target 0x1007 + 0x33 = 0x103a, an 8-byte read past the section end.
+  put_bytes(fixture.data, 0x00, {0x48, 0x8b, 0x05, 0x33, 0x00, 0x00, 0x00});
+  put_bytes(fixture.data, 0x07, {0xc3});  // ret
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  EXPECT_TRUE(analysis.cfg.literal_pools.empty());
+  EXPECT_TRUE(analysis.partial);
+  bool reported = false;
+  for (const donkey::Diagnostic& diagnostic : analysis.diagnostics) {
+    reported = reported || diagnostic.code == "analysis.literal_pool_ambiguous";
+  }
+  EXPECT_TRUE(reported);
+}
+
+// `ldr x0, #literal` reads the pool after the function (G24-T5): its bytes are data and the
+// function seeded at 0x1044 by the `bl` is refused.
+TEST(Cfg, AArch64LiteralLoadIsDataNotCode) {
+  CodeImage fixture = aarch64_code_image(0x50);
+  put_word(fixture.data, 0x00, 0x58000200U);  // ldr x0, #0x1040
+  put_word(fixture.data, 0x04, 0x94000010U);  // bl 0x1044
+  put_word(fixture.data, 0x08, 0xd65f03c0U);  // ret
+  put_word(fixture.data, 0x40, 0xd65f03c0U);  // pool: ret
+  put_word(fixture.data, 0x44, 0xd503201fU);  // nop
+  put_word(fixture.data, 0x48, 0xd65f03c0U);  // ret
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1040U);
+  EXPECT_EQ(analysis.cfg.literal_pools.front().size, 8U);
+  EXPECT_TRUE(no_instruction_in(analysis, 0x1040, 0x1048));
+  EXPECT_TRUE(no_function_start_in(analysis, 0x1040, 0x1048));
+}
+
+// The `adrp`/`ldr` pair names the pool through the page register (G24-T5): the 4-byte word at
+// 0x1048 is data.
+TEST(Cfg, AArch64AdrpRelativeConstantIsDataNotCode) {
+  CodeImage fixture = aarch64_code_image(0x50);
+  put_word(fixture.data, 0x00, 0x90000001U);  // adrp x1, 0x1000
+  put_word(fixture.data, 0x04, 0xb9404821U);  // ldr w1, [x1, #0x48]
+  put_word(fixture.data, 0x08, 0xd65f03c0U);  // ret
+  put_word(fixture.data, 0x48, 0xd503201fU);  // pool: nop
+
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto& analysis = result.value();
+  ASSERT_FALSE(analysis.cfg.literal_pools.empty());
+  EXPECT_EQ(analysis.cfg.literal_pools.front().address, 0x1048U);
+  EXPECT_EQ(analysis.cfg.literal_pools.front().size, 4U);
+  EXPECT_TRUE(no_instruction_in(analysis, 0x1048, 0x104c));
+}
+
 std::vector<std::uint64_t> indirect_call_targets(const X86IndirectCall& dispatch) {
   auto result = donkey::analyze(dispatch.image, dispatch.data);
   EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
