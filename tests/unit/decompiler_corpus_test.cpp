@@ -1120,18 +1120,16 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       };
       donkey::IrFunction piped = raw.value();
       donkey::run_ir_passes(piped, pass_options);
-      // The call-clobber check runs after the passes in lift_function, so it runs here too.
-      if (loaded.value().image.architecture == donkey::Architecture::X86_64 ||
-          loaded.value().image.architecture == donkey::Architecture::AArch64) {
-        donkey::internal::check_call_clobbers(piped, loaded.value().image.architecture);
-      }
       if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
-        // The lift without passes ran this check on the raw IR; production runs it on the final IR.
+        // The raw lift ran the sign-only check before the passes; production runs it on the
+        // final IR, so drop the raw note and let the shared post-pass steps re-add it.
         std::erase_if(piped.notes, [](const std::string& note) {
           return note.find("strcmp, strncmp or memcmp") != std::string::npos;
         });
-        donkey::internal::check_sign_only_results(piped);
       }
+      // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
+      // sign-only-result checks) run here too, through the same helper.
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1184,6 +1182,29 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
   }
 }
 
+// The replay in EveryPassPreservesSemantics must see the same post-pass IR production
+// does. This pins the shared helper's mixed-parameter rule: a signature with both integer
+// and floating-point parameters is Partial with its note (the source order is not
+// recoverable from the registers), and an all-integer one is left alone. Linux corpus
+// codegen infers such a signature for c_fill/c_count_eq/c_bytes_sum, which is where a
+// replay missing this step failed (the note was in production but not in the replay).
+TEST(DecompilerCorpus, ThePostPassStepsMarkMixedParametersPartial) {
+  donkey::IrFunction mixed;
+  mixed.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, "", ""});
+  mixed.parameters.push_back(donkey::IrParameter{"a1", 8, "xmm0", true, "", ""});
+  donkey::internal::finish_lifted_function(mixed, donkey::Architecture::X86_64);
+  EXPECT_TRUE(mixed.partial);
+  ASSERT_FALSE(mixed.notes.empty());
+  EXPECT_NE(mixed.notes.back().find("integer and floating-point parameters"), std::string::npos)
+      << mixed.notes.back();
+
+  donkey::IrFunction integer_only;
+  integer_only.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, "", ""});
+  donkey::internal::finish_lifted_function(integer_only, donkey::Architecture::X86_64);
+  EXPECT_FALSE(integer_only.partial);
+  EXPECT_TRUE(integer_only.notes.empty());
+}
+
 TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
 #if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
   GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
@@ -1227,18 +1248,16 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       };
       donkey::IrFunction piped = raw.value();
       donkey::run_ir_passes(piped, pass_options);
-      // The call-clobber check runs after the passes in lift_function, so it runs here too.
-      if (loaded.value().image.architecture == donkey::Architecture::X86_64 ||
-          loaded.value().image.architecture == donkey::Architecture::AArch64) {
-        donkey::internal::check_call_clobbers(piped, loaded.value().image.architecture);
-      }
       if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
-        // The lift without passes ran this check on the raw IR; production runs it on the final IR.
+        // The raw lift ran the sign-only check before the passes; production runs it on the
+        // final IR, so drop the raw note and let the shared post-pass steps re-add it.
         std::erase_if(piped.notes, [](const std::string& note) {
           return note.find("strcmp, strncmp or memcmp") != std::string::npos;
         });
-        donkey::internal::check_sign_only_results(piped);
       }
+      // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
+      // sign-only-result checks) run here too, through the same helper.
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
 
       std::vector<std::string> passes;
       for (const PassSnapshot& version : versions) {

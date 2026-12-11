@@ -3551,6 +3551,8 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
 
 }  // namespace
 
+namespace internal {
+
 /// Integer and floating-point parameters are placed by their own registers, so the order
 /// the source gives them is not recoverable from the registers they arrive in. The
 /// evaluator places parameters in the order it has, so a function with both kinds is
@@ -3568,6 +3570,18 @@ void mark_mixed_parameters(IrFunction& function) {
         "not recoverable from the registers, so the signature is Partial");
   }
 }
+
+void finish_lifted_function(IrFunction& function, Architecture architecture) {
+  mark_mixed_parameters(function);
+  if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
+    check_call_clobbers(function, architecture);
+  }
+  if (architecture == Architecture::X86_64) {
+    check_sign_only_results(function);
+  }
+}
+
+}  // namespace internal
 
 namespace {
 
@@ -4400,9 +4414,9 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       }
       if (options.run_passes) {
         run_ir_passes(lifted.value(), PassOptions{image.architecture, image.format, {}});
-        mark_mixed_parameters(lifted.value());
         // After the passes, as on x86-64: copy propagation changes which registers are read.
-        internal::check_call_clobbers(lifted.value(), image.architecture);
+        // The corpus test's replayed pipeline calls the same helper.
+        internal::finish_lifted_function(lifted.value(), image.architecture);
       }
     }
     return lifted;
@@ -4965,15 +4979,13 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
   internal::canonicalise_registers(lifter.out, image.architecture);
   if (options.run_passes) {
     run_ir_passes(lifter.out, PassOptions{image.architecture, image.format, {}});
-    mark_mixed_parameters(lifter.out);
-    // After the passes: copy propagation changes which registers a statement reads, so the check
-    // is only sound on the final IR. Tests that lift without passes see the lifter's output as is.
-    if (image.architecture == Architecture::X86_64) {
-      internal::check_call_clobbers(lifter.out);
-    }
-  }
-  // With the passes or without them: the model's result must not be read as a value in either form.
-  if (image.architecture == Architecture::X86_64) {
+    // After the passes: copy propagation changes which registers a statement
+    // reads, so the checks are only sound on the final IR. The corpus test's
+    // replayed pipeline calls the same helper, so it sees exactly this IR.
+    internal::finish_lifted_function(lifter.out, image.architecture);
+  } else if (image.architecture == Architecture::X86_64) {
+    // With the passes or without them: the model's result must not be read as
+    // a value in either form.
     internal::check_sign_only_results(lifter.out);
   }
   return lifter.out;
