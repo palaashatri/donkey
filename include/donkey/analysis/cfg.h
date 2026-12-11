@@ -143,12 +143,27 @@ struct JumpTable {
   std::uint8_t entry_size = 0;
 };
 
+/// A range of constant data embedded in executable code (G24-T5): bytes a decoded
+/// instruction of a reached function read through an address it computed - an x86-64
+/// rip-relative memory operand, an AArch64 literal load, or a load through a register set
+/// from `lea`/`adr`/`adrp`/`add`. Every read word is bounded by the access width, the
+/// whole read lies in the same section as the reading instruction, and the read does not
+/// overlap code that supports it (the reading instruction or its function's start). Such
+/// a range is excluded from decoding like declared data: no instruction is decoded from
+/// it and no function starts inside it.
+struct LiteralPool {
+  std::uint64_t address = 0;  ///< first byte of the range
+  std::uint64_t size = 0;     ///< bytes in the range
+};
+
 struct ControlFlowGraph {
   /// Seeded functions with estimated extents, in the order they were seeded.
   std::vector<Function> functions;
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
   std::vector<JumpTable> jump_tables;
+  /// Constant data read out of executable code (G24-T5), merged and in address order.
+  std::vector<LiteralPool> literal_pools;
   /// True when a limit was hit, code overlapped, or an indirect branch left
   /// successors unknown. Extents are then lower bounds, never exact.
   bool partial = false;

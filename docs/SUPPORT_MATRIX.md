@@ -104,13 +104,21 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
-- Jump tables are data (G24-T5): when a table is recovered, the entries its dispatch read must be
-  one contiguous block of equal-sized entries (`JumpTable::table_address`, `entry_size`), and that
-  range is excluded from decoding like declared data: no instruction is decoded from it and no
-  function starts inside it. A table in `.text` is therefore not read as code, and the gap-start
-  heuristic cannot seed a function at its bytes. Tested on x86-64 and AArch64 fixtures
-  (`Cfg.X86JumpTableInTextIsDataNotCode`, `Cfg.AArch64JumpTableInTextIsDataNotCode`). Not done:
-  literal pools in code.
+- Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
+  dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
+  `entry_size`), and that range is excluded from decoding like declared data: no instruction is
+  decoded from it and no function starts inside it. A table in `.text` is therefore not read as
+  code, and the gap-start heuristic cannot seed a function at its bytes. Tested on x86-64 and
+  AArch64 fixtures (`Cfg.X86JumpTableInTextIsDataNotCode`, `Cfg.AArch64JumpTableInTextIsDataNotCode`).
+  A constant word read through a PC-relative address is data the same way
+  (`ControlFlowGraph::literal_pools`): an x86-64 rip-relative memory operand, an AArch64 literal
+  load, or a load through a register a `lea`/`adr`/`adrp`/`add`/`mov` set in the same block, with
+  the whole word inside the same executable section and not overlapping the reading instruction
+  (`Cfg.X86RipRelativeConstantIsDataNotCode`, `Cfg.AArch64LiteralLoadIsDataNotCode`,
+  `Cfg.AArch64AdrpRelativeConstantIsDataNotCode`; a `lea` alone proves nothing,
+  `Cfg.X86LeaTargetStaysCode`; an unbounded word stays code and is Partial,
+  `Cfg.X86UnboundedConstantReferenceStaysCode`). Not done: x86-32 and other architectures, an
+  address carried across blocks or calls, and a pointer loaded from memory then dereferenced.
 - Import stubs and thunks named (G24-T4): ELF stubs in `.plt` and `.plt.sec` (x86-64 and AArch64,
   BTI entries included) and in x86-64 `.plt.got` are functions named `<import>@plt`; the PLT0 header
   is not named. A `-fno-plt` call through a GLOB_DAT slot and a PE call through an IAT slot are
