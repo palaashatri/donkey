@@ -9819,6 +9819,98 @@ TEST(IrEval, AnAArch64NestedCallRunsOnTheCallersStack) {
   EXPECT_EQ(run_with_callees(program, caller, {50, 8}), std::optional<std::uint64_t>(42));
 }
 
+namespace {
+
+/// A caller whose block loads `runtime_target` into rax, calls it indirectly with
+/// `proven_targets` as the proven set, and returns the result.
+IrFunction indirect_call_caller(std::uint64_t runtime_target,
+                                std::vector<std::uint64_t> proven_targets) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  IrBlock block = make_block(0x1000);
+  IrStatement load;
+  load.op = IrOp::Assign;
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::constant_value(runtime_target, 8);
+  load.width = 8;
+  block.statements.push_back(load);
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::register_ref("rax", 8);
+  call.dest = IrOperand::register_ref("rax", 8);
+  call.width = 8;
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(proven_targets);
+  block.statements.push_back(call);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::register_ref("rax", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+/// A callee that returns `value`.
+IrFunction returns_constant(std::uint64_t address, std::uint64_t value) {
+  IrFunction function;
+  function.address = address;
+  function.name = "callee";
+  IrBlock block = make_block(address);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::constant_value(value, 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+}  // namespace
+
+TEST(IrEval, AResolvedIndirectCallRunsItsRuntimeTarget) {
+  // Two proven targets: the runtime value selects which one runs, and each returns its own value.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto first = run_program(indirect_call_caller(0x1010, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(first.has_value()) << first.diagnostic().message;
+  EXPECT_EQ(first.value().return_value, 11u);
+  auto second = run_program(indirect_call_caller(0x1020, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(second.has_value()) << second.diagnostic().message;
+  EXPECT_EQ(second.value().return_value, 22u);
+}
+
+TEST(IrEval, AResolvedIndirectCallToAnUnlistedTargetFails) {
+  // 0x1030 has callee IR, but it is not in the proven set: the call fails rather than running it.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)},
+                                                    {0x1030, returns_constant(0x1030, 33)}};
+  auto result = run_program(indirect_call_caller(0x1030, {0x1010, 0x1020}), callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_indirect_target");
+}
+
+TEST(IrEval, AnUnresolvedIndirectCallKeepsItsRuntimeLookup) {
+  // No proven set: today's behaviour, the runtime target is looked up in the callees and runs.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)}};
+  auto result = run_program(indirect_call_caller(0x1010, {}), callees);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 11u);
+}
+
+TEST(IrEval, AResolvedIndirectCallWithNoRuntimeValueFails) {
+  // The call's operand cannot be read (rbx is 0 and nothing is mapped there): the call fails
+  // with the read's error, and never falls back to a target from the proven list.
+  IrFunction function = indirect_call_caller(0, {0x1010, 0x1020});
+  function.blocks[0].statements[0].a = IrOperand::memory_reference("rbx", "", 1, 0, 8);
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto result = run_program(function, callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_memory");
+}
+
 TEST(Ir, AnOptimisedSysVCallPassesItsStackArguments) {
   // The shape GCC -O2 emits for `k_many(a..h) + 1` under System V (read from a sysv_abi build of
   // the corpus source, where Linux's long is 64-bit):
