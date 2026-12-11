@@ -593,6 +593,21 @@ different fails the test. **Partial** results are run too and recorded. The
 full outcome table is `tests/decompiler-corpus-report.json` in the build
 tree.
 
+The call section also has four indirect dispatches (G21-T6-S6):
+`c_call_table` (a read-only three-entry table with a masked, then bounded
+index), `c_call_choice` (a conditional function pointer), `c_call_unbounded`
+(a masked index with no bound) and `c_call_mixed` (targets whose signatures
+disagree). `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` requires
+that a target set the analysis proves is the set the lifted call claims, that
+the function is then Complete, that the target the IR resolves at runtime is
+the one the compiled code called (identified by the targets' distinct
+results) on every vector, and that every proven target is executed by some
+vector; a dispatch whose set is not proven must stay Partial. Measured on
+Windows x86-64 with MinGW GCC 16.2.0: `c_call_table` is Complete and verified
+at -O2, -O3 and -O3-x86-64-v2 with its three targets all executed, and Partial
+at -O0 (the pointer comes from a stack slot); `c_call_choice`,
+`c_call_unbounded` and `c_call_mixed` are Partial at every level.
+
 `tests/corpus/jump_table.c` is a separate library, so the counts above stay as
 they are. It has one function, `jt_dispatch16`, a 16-case switch built at -O2
 whose cases compute from the second argument (a case that returns a constant

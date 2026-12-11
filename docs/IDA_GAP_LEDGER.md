@@ -3588,6 +3588,30 @@ display, and only a value the analysis computed is evidence.
   that selects each target, and the test fails if a target of a Complete case never ran. Test:
   `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` plus the Partial assertions in
   `DecompilerCorpus.CompleteResultsAgreeWithTheCompiledCode`.
+  Status (2026-12-11): **PARTIAL**. Done: `corpus.c` has the four indirect cases.
+  `c_call_table` dispatches through a read-only three-entry table with a 64-bit index that is
+  masked and then bounded, so the x86-64 code is `and; cmp; ja; call *table(,index,8)`; its
+  targets take no argument (a callee summary requires the ABI's first argument registers in
+  order, which is known for System V and AAPCS64 only, so a call with arguments stays
+  unresolved on Win64). `c_call_choice` is a conditional function pointer, `c_call_unbounded`
+  a masked index with no bound, `c_call_mixed` a table whose targets disagree (no argument
+  against two); the last two tables are not `const`, so no compiler folds the dispatch into
+  direct calls. `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` reads each function's
+  complete records, requires the IR's claimed set to be the record's, requires Complete when it
+  claims one, runs all 48 vectors plus one forced vector per in-range selector, runs the real
+  function pointer natively and the same target at runtime in the IR, identifies the executed
+  target from the targets' distinct results, requires the IR's target to equal the native one
+  and to be in the proven set, and requires every proven target to be executed. The unbounded
+  and mixed variants are asserted Partial at every level in both tests, and the four cases are
+  excluded from the AArch64 "every `c_call_*` is Complete" assertion until T6-S7.
+  Measured on Windows x86-64 with MinGW GCC 16.2.0 (the only host run): `c_call_table` is
+  Complete and verified at -O2, -O3 and -O3-x86-64-v2, with the three targets proven, claimed
+  and each executed; Partial at -O0 (the pointer is loaded from a stack slot, which S2 does not
+  track). `c_call_choice`, `c_call_unbounded` and `c_call_mixed` are Partial at every level.
+  Not done: `c_call_choice` is not Complete, though the plan expected it "where the convention
+  resolves": S2's conservative join rule keeps paths that prove different constants incomplete,
+  and at -O2 GCC selects the pointer with `cmov`, which S2 does not model. `c_call_table` is not
+  proven at -O0 either. No AArch64 record exists (T6-S7), and no Complete count moved.
 - **T6-S7 AArch64.** Files: `src/ir/lift_aarch64.cpp`, `src/ir/lift.cpp` (the shared merge) and
   `tests/unit/decompiler_corpus_test.cpp`. `blr xN` and `br xN` (a tail call) use the same
   agreement rule; the caller-saved set at a call is AAPCS64. The resolver's AArch64 bound shape
