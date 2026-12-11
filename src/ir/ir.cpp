@@ -953,6 +953,17 @@ IrOperand IrOperand::block_ref(std::uint32_t index) {
 }
 
 Result<bool> verify_ir(const IrFunction& function) {
+  return verify_ir(function, IrVerifyContext{});
+}
+
+Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& context) {
+  if (context.function_starts != nullptr &&
+      !std::is_sorted(context.function_starts->begin(), context.function_starts->end())) {
+    // The lookup is a binary search: an unsorted list would make it lie about a target.
+    return make_error<bool>(Status::InternalError, "ir.bad_function_starts",
+                            "the function starts given to the verifier are not sorted",
+                            function.address);
+  }
   for (const IrParameter& parameter : function.parameters) {
     if (parameter.name.empty()) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
@@ -1023,6 +1034,11 @@ Result<bool> verify_ir(const IrFunction& function) {
       }
       if (statement.op != IrOp::Return && statement.unreachable) {
         return fail("ir.unreachable_on_non_return", "only a return can be marked unreachable");
+      }
+      // G21-T6-S5: proven indirect targets belong to a call and nothing else.
+      if (statement.op != IrOp::Call && !statement.indirect_targets.empty()) {
+        return fail("ir.indirect_targets_on_non_call",
+                    "only a call can carry proven indirect targets");
       }
       auto check_operand = [&](const IrOperand& operand,
                                const char* role) -> std::optional<Diagnostic> {
@@ -1412,6 +1428,42 @@ Result<bool> verify_ir(const IrFunction& function) {
               return fail("ir.call_signature", "a call argument must be 1 to 8 bytes");
             }
           }
+          // G21-T6-S5: the proven target set is the evidence the evaluator's membership check
+          // (G21-T6-S4) relies on. It is sorted, unique, non-zero, exclusive with a named
+          // signature, and the operand stays indirect; an indirect call with an inferred
+          // signature must carry it, or the evaluator would run a target nothing proved.
+          if (!statement.indirect_targets.empty()) {
+            if (!statement.signature_inferred) {
+              return fail("ir.indirect_targets_without_signature",
+                          "proven indirect targets need an inferred signature");
+            }
+            if (!statement.call_model.empty() || !statement.signature_source.empty()) {
+              return fail("ir.indirect_targets_with_a_named_signature",
+                          "proven indirect targets are exclusive with a modelled or library "
+                          "signature");
+            }
+            if (statement.a.kind == IrOperandKind::Constant) {
+              return fail("ir.indirect_targets_on_direct_call",
+                          "a call with proven indirect targets keeps its indirect operand");
+            }
+            for (std::size_t i = 0; i < statement.indirect_targets.size(); ++i) {
+              const std::uint64_t target = statement.indirect_targets[i];
+              if (target == 0 || (i != 0 && target <= statement.indirect_targets[i - 1])) {
+                return fail("ir.bad_indirect_target",
+                            "proven indirect targets must be non-zero, sorted and unique");
+              }
+              if (context.function_starts != nullptr &&
+                  !std::binary_search(context.function_starts->begin(),
+                                      context.function_starts->end(), target)) {
+                return fail("ir.indirect_target_is_not_a_function",
+                            "a proven indirect target is not a decoded function start");
+              }
+            }
+          } else if (statement.signature_inferred && statement.a.kind != IrOperandKind::Constant) {
+            return fail("ir.indirect_signature_without_targets",
+                        "an indirect call with an inferred signature needs its proven target "
+                        "set");
+          }
           break;
         case IrOp::Return:
           break;
@@ -1657,7 +1709,9 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function) {
 
 Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
                                            const PseudocodeOptions& options) {
-  auto verified = verify_ir(function);
+  IrVerifyContext context;
+  context.function_starts = options.function_starts;
+  auto verified = verify_ir(function, context);
   if (!verified) {
     return make_error<Pseudocode>(verified.diagnostic().status, verified.diagnostic().code,
                                   verified.diagnostic().message, verified.diagnostic().offset);
