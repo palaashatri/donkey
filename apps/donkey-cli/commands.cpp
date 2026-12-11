@@ -280,11 +280,11 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
   return false;
 }
 
-/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z` or MSVC `?`), or an empty string
-/// when `name` is not a mangled name or the demangler does not read it. The raw name is
-/// always printed too. Rust is tried before Itanium because a legacy Rust name is also
-/// `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather than
-/// an Itanium one.
+/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z`, MSVC `?` or Swift `$s`/`$S`), or
+/// an empty string when `name` is not a mangled name or the demangler does not read it. The
+/// raw name is always printed too. Rust is tried before Itanium because a legacy Rust name
+/// is also `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather
+/// than an Itanium one. Swift is tried last: its prefix is disjoint from `_Z` and `?`.
 std::string demangled_name(const std::string& name) {
   if (is_rust_name(name)) {
     const auto demangled = demangle_rust(name);
@@ -294,11 +294,17 @@ std::string demangled_name(const std::string& name) {
     const auto demangled = demangle_msvc(name);
     return demangled.has_value() ? demangled.value() : std::string();
   }
-  if (!is_itanium_name(name)) {
-    return {};
+  if (is_itanium_name(name)) {
+    const auto demangled = demangle_itanium(name);
+    if (demangled.has_value()) {
+      return demangled.value();
+    }
   }
-  const auto demangled = demangle_itanium(name);
-  return demangled.has_value() ? demangled.value() : std::string();
+  if (is_swift_name(name)) {
+    const auto swift = demangle_swift(name);
+    return swift.has_value() ? swift.value() : std::string();
+  }
+  return {};
 }
 
 void print_human_info(const BinaryImage& image, std::size_t max_symbols) {

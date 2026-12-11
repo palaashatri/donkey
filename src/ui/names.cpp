@@ -23,6 +23,12 @@ std::string readable_name(std::string_view raw) {
       return demangled.value();
     }
   }
+  // Swift last: its `$s`/`$S` prefix is disjoint from `_Z` and `?`, and a Swift name the
+  // Swift demangler refuses stays raw (G25-T4).
+  if (is_swift_name(raw)) {
+    auto demangled = demangle_swift(raw);
+    return demangled ? demangled.value() : std::string(raw);
+  }
   return std::string(raw);
 }
 
