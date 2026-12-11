@@ -1,10 +1,10 @@
 #pragma once
 
-// The arguments a printf-family format string reads (G21-T4). A variadic call
-// through an import stub with a library prototype can only be given the
-// arguments its caller passes when the count is known: the prototype gives the
-// fixed part, and a constant format string gives the rest. This reads the
-// format, bounded, and says what it does not understand instead of guessing.
+// The arguments a printf- or scanf-family format string reads (G21-T4). A
+// variadic call through an import stub with a library prototype can only be
+// given the arguments its caller passes when the count is known: the prototype
+// gives the fixed part, and a constant format string gives the rest. This reads
+// the format, bounded, and says what it does not understand instead of guessing.
 
 #include <cstdint>
 #include <string>
@@ -42,5 +42,14 @@ struct FormatAnalysis {
 /// precision reads an int each. `known` says whether the whole format was
 /// read.
 [[nodiscard]] FormatAnalysis analyze_printf_format(std::string_view format);
+
+/// Read a scanf-family format string. Every conversion stores through a
+/// pointer, so every argument is 8 bytes wide, whatever its length modifier
+/// (`%hhd` is a `signed char *`, `%lf` a `double *`). `%%` reads no argument,
+/// and a `%*` conversion suppresses the store, so it reads none either; a
+/// field width is a maximum, never an argument. Stops at the first conversion
+/// it does not model: a positional argument (`%1$d`), an unknown conversion, a
+/// scanset without its closing `]`.
+[[nodiscard]] FormatAnalysis analyze_scanf_format(std::string_view format);
 
 }  // namespace donkey::internal
