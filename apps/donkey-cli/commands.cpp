@@ -791,6 +791,37 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
   }
 
   if (mode == "functions") {
+    // The indirect call records of each function (G21-T6-S5): a function whose indirect call
+    // was resolved says so, instead of reading like one that has no indirect call at all. An
+    // incomplete record is a lower bound and stays marked [estimated] on the function.
+    std::map<std::uint64_t, std::vector<const IndirectCallTargets*>> indirect_of_function;
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      for (const BasicBlock& block : analysis.cfg.blocks) {
+        if (record.site >= block.address && record.site < block.end_address) {
+          indirect_of_function[block.function.value()].push_back(&record);
+          break;
+        }
+      }
+    }
+    const auto indirect_json = [&](const Function& function) {
+      std::string out = "[";
+      const auto found = indirect_of_function.find(function.id.value());
+      if (found != indirect_of_function.end()) {
+        for (std::size_t i = 0; i < found->second.size(); ++i) {
+          const IndirectCallTargets& record = *found->second[i];
+          out += i == 0 ? "" : ", ";
+          out += "{\"site\": " + quote(hex(record.site)) +
+                 ", \"state\": " + quote(indirect_call_targets_state_name(record.state)) +
+                 ", \"complete\": " + (record.complete() ? "true" : "false") + ", \"targets\": [";
+          for (std::size_t t = 0; t < record.targets.size(); ++t) {
+            out += (t == 0 ? "" : ", ") + quote(hex(record.targets[t]));
+          }
+          out += "]}";
+        }
+      }
+      out += "]";
+      return out;
+    };
     if (request.json) {
       std::string out;
       out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
@@ -828,7 +859,8 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                ", \"thunk\": " + (function.thunk ? "true" : "false") +
                ", \"no_return\": " + (function.no_return ? "true" : "false") +
                ", \"no_return_reason\": " +
-               (function.no_return ? quote(function.no_return_reason) : std::string("null")) + "}";
+               (function.no_return ? quote(function.no_return_reason) : std::string("null")) +
+               ", \"indirect_calls\": " + indirect_json(function) + "}";
       }
       out += analysis.functions.empty() ? "]\n" : "\n  ]\n";
       out += "}\n";
@@ -844,6 +876,19 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                     function.thunk ? " [thunk]" : "");
         if (function.no_return) {
           std::printf("%-18s   no return: %s\n", "", function.no_return_reason.c_str());
+        }
+        if (const auto found = indirect_of_function.find(function.id.value());
+            found != indirect_of_function.end()) {
+          for (const IndirectCallTargets* record : found->second) {
+            if (!record->complete()) {
+              continue;  // a lower bound: the function already shows [estimated]
+            }
+            std::printf("%-18s   indirect call %s resolved:", "", hex(record->site).c_str());
+            for (const std::uint64_t target : record->targets) {
+              std::printf(" %s", hex(target).c_str());
+            }
+            std::printf("\n");
+          }
         }
       }
       std::printf("(%zu functions)\n", analysis.functions.size());
@@ -1883,6 +1928,32 @@ std::string structure_json(const IrFunction& function) {
          ", \"oracle_detail\": " + quote(verdict.oracle_detail) + "}";
 }
 
+/// The calls of a lifted function that carry a proven indirect target set (G21-T6-S5), as JSON:
+/// the call's address, its sorted targets and that its signature was inferred from their
+/// agreement. A call the analysis did not resolve is not listed: it keeps its indirect operand
+/// and no signature, exactly as before.
+std::string indirect_calls_json(const IrFunction& function) {
+  std::string out = "[";
+  bool first = true;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op != IrOp::Call || statement.indirect_targets.empty()) {
+        continue;
+      }
+      out += first ? "" : ", ";
+      first = false;
+      out += "{\"address\": " + quote(hex(statement.source_address)) + ", \"targets\": [";
+      for (std::size_t i = 0; i < statement.indirect_targets.size(); ++i) {
+        out += (i == 0 ? "" : ", ") + quote(hex(statement.indirect_targets[i]));
+      }
+      out += "], \"signature_inferred\": " +
+             std::string(statement.signature_inferred ? "true" : "false") + "}";
+    }
+  }
+  out += "]";
+  return out;
+}
+
 /// A library prototype as the lifter takes it (G22-T4), or nothing when a parameter or the result
 /// is not an integer, enum or pointer (donkey::register_prototype).
 std::optional<donkey::CallPrototype> call_prototype_of(const donkey::TypeTable& table,
@@ -2001,6 +2072,17 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
   std::map<std::uint64_t, donkey::CallPrototype> call_prototypes;
   // The strings the project defines, as the literals the pseudocode prints (G12-T2).
   PseudocodeOptions pseudo_options;
+  // The function starts of the image, for the verifier that guards the printer (G21-T6-S5): a
+  // proven indirect call target must be one of them. Sorted and unique for its binary search.
+  std::vector<std::uint64_t> function_starts;
+  function_starts.reserve(analysis.value().functions.size());
+  for (const Function& function : analysis.value().functions) {
+    function_starts.push_back(function.address);
+  }
+  std::sort(function_starts.begin(), function_starts.end());
+  function_starts.erase(std::unique(function_starts.begin(), function_starts.end()),
+                        function_starts.end());
+  pseudo_options.function_starts = &function_starts;
   if (!request.project_path.empty()) {
     auto project = Project::open(request.project_path);
     if (!project) {
@@ -2248,6 +2330,8 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       out += "    {\"address\": " + quote(hex(function->address)) +
              ", \"name\": " + quote(display_name(function->name)) +
              ", \"status\": " + quote(lifted.value().partial ? "Partial" : "Complete") +
+             ", \"signature_inferred\": " + (lifted.value().signature_inferred ? "true" : "false") +
+             ", \"indirect_calls\": " + indirect_calls_json(lifted.value()) +
              ", \"blocks\": " + std::to_string(lifted.value().blocks.size()) +
              ", \"structure\": " + structure_json(lifted.value()) + ", \"notes\": " + notes +
              ", \"unsupported\": " + unsupported + ", \"unresolved_calls\": " + unresolved;
