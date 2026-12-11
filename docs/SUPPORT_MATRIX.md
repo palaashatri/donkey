@@ -670,6 +670,12 @@ compare, because GCC's table code overwrites `x0`.
   `Ir.WideMemoryAccess16RoundTripsAndChecksBounds`), while every other
   width-16 statement and a 16-byte constant, parameter or return stays
   rejected or unsupported (`Ir.Wide16OutsideLoadAssignStoreStaysRejected`).
+  Stage 2 of G08-T3 (the register file) holds a 16-byte register whole in the
+  interpreter: one 128-bit cell whose 8-byte views are its halves (`xmm0`
+  low, `xmm0_hi` high), with the passes tracking both halves at width 16 and
+  signature inference keeping a width-16-read register an 8-byte `Partial`
+  parameter until vector arguments are seeded whole
+  (`Ir.Wide16RegisterFile*`, `Ir.Wide16ArgumentReadStaysAnEightBytePartialParameter`).
   No lifter emits width 16 yet, so no corpus result changes.
   Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, AVX, NEON, x87,
@@ -678,7 +684,7 @@ compare, because GCC's table code overwrites `x0`.
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (a
-  width-16 move reads and writes both slots as one value). A vector argument
+  width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument
   by value is not seeded above its low lane by the evaluator, so a packed store of an
   unwritten high lane is Partial. The scalar view of a
   SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against

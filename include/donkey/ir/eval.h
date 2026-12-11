@@ -15,7 +15,9 @@
 namespace donkey {
 
 /// A 16-byte value as its two 64-bit halves (G08-T3 stage 1): `low` is the
-/// first eight bytes in memory (little-endian, as both x86-64 ABIs are).
+/// first eight bytes in memory (little-endian, as both x86-64 ABIs are). The
+/// interpreter's register file holds such a value whole (stage 2); an 8-byte
+/// read of a vector register sees one half (`xmm0` the low, `xmm0_hi` the high).
 struct IrWideValue {
   std::uint64_t low = 0;
   std::uint64_t high = 0;

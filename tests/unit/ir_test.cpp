@@ -5117,6 +5117,292 @@ TEST(Ir, WideMemoryAccess16RoundTripsAndChecksBounds) {
   EXPECT_FALSE(memory.read_wide(0x30000, read_back));  // unmapped
 }
 
+// G08-T3 stage 2 (the register file): a wide register is one 128-bit cell
+// whose 8-byte views are its low half (`xmm0`) and its high half (`xmm0_hi`),
+// not two independent registers. The stage 1 interim model held the halves in
+// the canonical slot and a sibling `<canonical>_hi` slot, which the passes
+// treated as unrelated registers: dead-write elimination could delete a
+// high-half write a later width-16 store needs, copy propagation kept a
+// high-half copy fact across a width-16 write, and slot forwarding kept a
+// stored high half across a width-16 load into the base register. Each test
+// below evaluates the hand-built IR directly (correct on the interim model)
+// and after run_ir_passes (wrong there), so the failure is the passes'
+// split-half view of the register file, not the interpreter's values.
+
+// G08-T3 stage 2: a width-16 store after separate width-8 writes to the low
+// and high views of xmm0 stores both halves, before and after the passes.
+TEST(Ir, Wide16RegisterFileKeepsTheHighHalfThroughThePasses) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  auto assign8 = [](const char* reg, std::uint64_t value) {
+    IrStatement statement;
+    statement.op = IrOp::Assign;
+    statement.dest = IrOperand::register_ref(reg, 8);
+    statement.a = IrOperand::constant_value(value, 8);
+    statement.width = 8;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_halves_first";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(assign8("xmm0_hi", 0x1f1e1d1c1b1a1918ULL));
+  block.statements.push_back(assign8("xmm0", 0x1716151413121110ULL));
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 16);
+  store.b = IrOperand::register_ref("xmm0", 16);
+  store.width = 16;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x30000, 0x20000};
+  auto evaluate = [&arguments, &options](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    return out == nullptr ? std::vector<std::uint8_t>() : *out;
+  };
+  EXPECT_EQ(evaluate(function), pattern);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), pattern)
+      << "the passes must not delete the xmm0_hi write a width-16 store reads";
+}
+
+// G08-T3 stage 2: a width-16 write to xmm0 replaces the whole cell, so a copy
+// fact recorded for its high half (`xmm0_hi = xmm1_hi`) must not survive it:
+// the width-8 read of xmm0_hi afterwards is the wide write's high half.
+TEST(Ir, Wide16RegisterFileWideWriteForgetsHalfCopyFacts) {
+  auto assign8 = [](const char* reg, std::uint64_t value) {
+    IrStatement statement;
+    statement.op = IrOp::Assign;
+    statement.dest = IrOperand::register_ref(reg, 8);
+    statement.a = IrOperand::constant_value(value, 8);
+    statement.width = 8;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_copy_fact";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(assign8("xmm1_hi", 0xc1c1c1c1c1c1c1c1ULL));
+  block.statements.push_back(assign8("xmm2", 0x2222222222222222ULL));
+  block.statements.push_back(assign8("xmm2_hi", 0x2b2b2b2b2b2b2b2bULL));
+  IrStatement copy_hi;
+  copy_hi.op = IrOp::Assign;
+  copy_hi.dest = IrOperand::register_ref("xmm0_hi", 8);
+  copy_hi.a = IrOperand::register_ref("xmm1_hi", 8);
+  copy_hi.width = 8;
+  block.statements.push_back(copy_hi);
+  IrStatement wide;
+  wide.op = IrOp::Assign;
+  wide.dest = IrOperand::register_ref("xmm0", 16);
+  wide.a = IrOperand::register_ref("xmm2", 16);
+  wide.width = 16;
+  block.statements.push_back(wide);
+  IrStatement read_hi;
+  read_hi.op = IrOp::Assign;
+  read_hi.dest = IrOperand::register_ref("rax", 8);
+  read_hi.a = IrOperand::register_ref("xmm0_hi", 8);
+  read_hi.width = 8;
+  block.statements.push_back(read_hi);
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store.b = IrOperand::register_ref("rax", 8);
+  store.width = 8;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  const std::vector<std::uint8_t> expected(8, 0x2b);
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x30000, 0x20000};
+  auto evaluate = [&arguments, &options](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(8, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    return out == nullptr ? std::vector<std::uint8_t>() : *out;
+  };
+  EXPECT_EQ(evaluate(function), expected);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), expected)
+      << "a width-16 write must forget the xmm0_hi copy fact it overwrites";
+}
+
+// G08-T3 stage 2: a slot holding xmm0's high half keeps that value across a
+// width-16 load into xmm0 (the load changes the register, not the slot), so
+// forwarding must forget the slot fact at the wide write, not keep reloading
+// the register's new high half in place of the stored one.
+TEST(Ir, Wide16RegisterFileSlotForwardingForgetsWideWrites) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+                                          0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                          0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_slot_fact";
+  IrBlock block;
+  block.address = 0x1000;
+  // The high half comes from memory, so no constant or copy fact can stand in
+  // for the slot's contents later; only the slot forwarding below can.
+  IrStatement set_hi;
+  set_hi.op = IrOp::Load;
+  set_hi.dest = IrOperand::register_ref("xmm0_hi", 8);
+  set_hi.a = IrOperand::memory_reference("rdi", "", 1, 8, 8);
+  set_hi.width = 8;
+  block.statements.push_back(set_hi);
+  IrStatement store_slot;
+  store_slot.op = IrOp::Store;
+  store_slot.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store_slot.b = IrOperand::register_ref("xmm0_hi", 8);
+  store_slot.width = 8;
+  block.statements.push_back(store_slot);
+  // The width-16 load changes xmm0's high half (to the fourth pattern block)
+  // but not the slot, which still holds the second block.
+  IrStatement load;
+  load.op = IrOp::Load;
+  load.dest = IrOperand::register_ref("xmm0", 16);
+  load.a = IrOperand::memory_reference("rdi", "", 1, 16, 16);
+  load.width = 16;
+  block.statements.push_back(load);
+  IrStatement load_slot;
+  load_slot.op = IrOp::Load;
+  load_slot.dest = IrOperand::register_ref("rax", 8);
+  load_slot.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  load_slot.width = 8;
+  block.statements.push_back(load_slot);
+  IrStatement store_out;
+  store_out.op = IrOp::Store;
+  store_out.a = IrOperand::memory_reference("rsi", "", 1, 16, 8);
+  store_out.b = IrOperand::register_ref("rax", 8);
+  store_out.width = 8;
+  block.statements.push_back(store_out);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  const std::vector<std::uint8_t> expected{0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x10000, 0x20000};
+  auto evaluate = [&arguments, &options, &pattern](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x10000, pattern));
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(32, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    if (out == nullptr || out->size() < 24) {
+      return std::vector<std::uint8_t>();
+    }
+    return std::vector<std::uint8_t>(out->begin() + 16, out->begin() + 24);
+  };
+  EXPECT_EQ(evaluate(function), expected);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), expected)
+      << "slot forwarding must forget the stored high half at a width-16 write to xmm0";
+}
+
+// G08-T3 stage 2 (decision (1), signature inference): a register read at
+// width 16 before any write is a vector argument read, not a 16-byte scalar
+// parameter. Until vector arguments are seeded whole (a later stage) the
+// inferred parameter stays 8 bytes (the seeded low half) and the function is
+// Partial, instead of carrying a 16-byte parameter the verifier rejects.
+TEST(Ir, Wide16ArgumentReadStaysAnEightBytePartialParameter) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_argument";
+  IrBlock block;
+  block.address = 0x1000;
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 16);
+  store.b = IrOperand::register_ref("xmm0", 16);
+  store.width = 16;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(function, pass_options);
+  const auto verified = donkey::verify_ir(function);
+  ASSERT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  EXPECT_TRUE(function.partial);
+  ASSERT_GE(function.parameters.size(), 2U);
+  EXPECT_EQ(function.parameters[1].abi_register, "xmm0");
+  EXPECT_EQ(function.parameters[1].width, 8);
+
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0xcc)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x20000, 0x0706050403020100ULL}, memory, options);
+  ASSERT_TRUE(result.has_value()) << (result.has_value() ? ""
+                                                         : result.diagnostic().code + ": " +
+                                                               result.diagnostic().message);
+  const std::vector<std::uint8_t>* out = memory.region(0x20000);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(*out, (std::vector<std::uint8_t>{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00,
+                                             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}));
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());

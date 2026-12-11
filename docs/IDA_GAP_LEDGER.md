@@ -1426,6 +1426,44 @@ moves and wrap-around add/subtract done; the rest below stays open.
   x86-64 GCC host. `src/ir/abi.cpp` and the frame check still assume at most
   8 bytes; width 16 reaches neither from the lifter, and stage 2/3 must
   revisit them before any lifter adoption.
+- **Stage 2 status:** PARTIAL — the register file only, stacked on stage 1.
+  The interpreter's register file now holds each register whole as one
+  128-bit cell (`IrWideValue` per canonical register in `src/ir/eval.cpp`):
+  an 8-byte read of `xmm0` sees the cell's low half and of `xmm0_hi` its high
+  half, an 8-byte write touches only the named half, and a width-16 move
+  reads or writes the whole cell whatever view the operand spells (stage 1
+  paired the canonical slot with a sibling `<canonical>_hi` slot, so the
+  halves were two independent registers to every pass). The passes track the
+  halves of a cell the same way (`src/ir/optimize.cpp`): a width-16 read
+  keeps both halves live, a width-16 write kills both and forgets copy and
+  slot facts for both, while width-8 accesses keep their previous per-view
+  behaviour exactly. Signature inference (`src/ir/abi.cpp`) no longer
+  infers a rejected 16-byte parameter for a register read at width 16 before
+  any write: the parameter stays 8 bytes (the seeded low half) and the
+  function is Partial, until vector arguments are seeded whole (a later
+  stage). Fail-before evidence on stage 1 (`d86b767`, hand-built IR evaluated
+  directly and after `run_ir_passes`): the high half of a width-16 store
+  came back zeroed (dead-write elimination dropped the `xmm0_hi` write),
+  a width-8 read of `xmm0_hi` after a width-16 write returned the stale
+  copy source's bytes (`0xc1` throughout), slot forwarding replaced a
+  width-8 slot load by the register's new high half (`0x28`..`0x2f` for the
+  stored `0x18`..`0x1f`), and a width-16 argument read made `verify_ir`
+  reject the function (`ir.bad_parameter`). After this stage all four pass
+  (`Ir.Wide16RegisterFileKeepsTheHighHalfThroughThePasses`,
+  `Ir.Wide16RegisterFileWideWriteForgetsHalfCopyFacts`,
+  `Ir.Wide16RegisterFileSlotForwardingForgetsWideWrites`,
+  `Ir.Wide16ArgumentReadStaysAnEightBytePartialParameter`), with the stage 1
+  `Ir.Wide16*` tests, `Ir.Packed*` and `DecompilerCorpus.*` unchanged on the
+  Windows x86-64 GCC host (26 packed corpus functions; the two corpus
+  failures on this host fail identically on stage 1). Still rejected or
+  unsupported: width-16 arithmetic and every other non-move width-16
+  statement, 16-byte constants, parameters and returns, the printer's
+  intrinsic forms (stage 3), VEX/AVX and vector arguments and results (later
+  stages). No lifter emits width 16 yet — packed forms still lower to two
+  8-byte views, now of one cell — so no corpus result changes. The frame
+  check (`src/ir/frame_check.cpp`) still assumes 64-bit register values;
+  width 16 reaches it only from hand-built IR, and it must be revisited
+  before any lifter adoption, as stage 1 recorded.
 
 **G08-T4 AArch64 NEON subset** (depends: G08-T3's value model, or a
 lane decomposition of the `v` register's two 64-bit halves if that proves

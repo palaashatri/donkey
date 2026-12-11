@@ -90,13 +90,50 @@ std::string family(const std::string& name) {
   return is_temporary(name) ? name : register_family(name);
 }
 
+/// Whether `name` is the high-half view of a vector register (`xmm0_hi` for
+/// `xmm0`): the two 64-bit halves of one 128-bit cell (G08-T3 stage 2). The
+/// interpreter's register file holds the cell whole, so the passes below
+/// track the halves of a cell separately for width-8 accesses and together
+/// for a width-16 access, which reads or writes both.
+bool is_high_half_view(const std::string& name) {
+  if (name.size() < 5 || name.compare(name.size() - 3, 3, "_hi") != 0 ||
+      name.rfind("xmm", 0) != 0) {
+    return false;
+  }
+  for (std::size_t i = 3; i + 3 < name.size(); ++i) {
+    if (name[i] < '0' || name[i] > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The cell a register operand names: its low-half view (`xmm0` for both
+/// `xmm0` and `xmm0_hi`).
+std::string cell_of(const std::string& name) {
+  return is_high_half_view(name) ? name.substr(0, name.size() - 3) : family(name);
+}
+
+/// The view names a register operand touches. At width 16 it touches both
+/// halves of its cell; narrower, only the view it spells. Every other width
+/// keeps the single family name the passes have always used.
+std::vector<std::string> touched_views(const IrOperand& operand) {
+  if (operand.width == 16) {
+    const std::string cell = cell_of(operand.reg);
+    return {cell, cell + "_hi"};
+  }
+  return {family(operand.reg)};
+}
+
 /// Calls every register and memory-base name the operand reads, and the selector and
 /// the memory address of a store.
 template <typename Visit>
 void for_each_read_name(const IrStatement& statement, Visit&& visit) {
   for (const IrOperand* operand : {&statement.a, &statement.b, &statement.c}) {
     if (operand->kind == IrOperandKind::Register && !operand->reg.empty()) {
-      visit(family(operand->reg));
+      for (const std::string& view : touched_views(*operand)) {
+        visit(view);
+      }
     } else if (operand->kind == IrOperandKind::Memory) {
       if (!operand->reg.empty()) visit(family(operand->reg));
       if (!operand->index.empty()) visit(family(operand->index));
@@ -110,7 +147,9 @@ void for_each_read_name(const IrStatement& statement, Visit&& visit) {
     visit(family(statement.dest.reg));
   }
   if (statement.op == IrOp::CondAssign && statement.dest.kind == IrOperandKind::Register) {
-    visit(family(statement.dest.reg));  // the value kept when the condition fails
+    for (const std::string& view : touched_views(statement.dest)) {
+      visit(view);  // the value kept when the condition fails
+    }
   }
 }
 
@@ -123,10 +162,17 @@ struct Copy {
 /// The facts of one block: a register that holds a copy of another or a constant.
 using Copies = std::unordered_map<std::string, Copy>;
 
-void forget(Copies& copies, const std::string& written) {
-  copies.erase(written);
+/// Forgets the copy facts a write to any of `written` views invalidates: a
+/// fact held under a written view, or copied from one. A width-16 write
+/// passes both halves of its cell, so a fact about either half is forgotten
+/// (G08-T3 stage 2); a width-8 write passes only its own view, as before.
+void forget(Copies& copies, const std::vector<std::string>& written) {
   for (auto it = copies.begin(); it != copies.end();) {
-    if (!it->second.is_constant && it->second.source == written) {
+    const bool key_written = std::find(written.begin(), written.end(), it->first) != written.end();
+    const bool source_written =
+        !it->second.is_constant &&
+        std::find(written.begin(), written.end(), it->second.source) != written.end();
+    if (key_written || source_written) {
       it = copies.erase(it);
     } else {
       ++it;
@@ -198,7 +244,7 @@ void propagate_copies(IrFunction& function) {
         continue;
       }
       const std::string written = family(statement.dest.reg);
-      forget(copies, written);
+      forget(copies, touched_views(statement.dest));
       if (statement.op != IrOp::Assign || statement.dest.width != 8 || statement.width != 8) {
         continue;
       }
@@ -358,14 +404,23 @@ Live walk_block(const IrBlock& block, Live live, std::vector<bool>* dead) {
     if (dead != nullptr && is_pure(statement.op) &&
         statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
         !is_temporary(statement.dest.reg)) {
-      const std::string name = family(statement.dest.reg);
-      if (!live.contains(name)) {
+      // Dead only when no view the write touches is live: a width-16 write
+      // whose low half is read still provides that half (G08-T3 stage 2).
+      bool any_live = false;
+      for (const std::string& view : touched_views(statement.dest)) {
+        any_live = any_live || live.contains(view);
+      }
+      if (!any_live) {
         (*dead)[i] = true;
         continue;  // a dead write reads nothing that is needed
       }
     }
     if (kills_family(statement)) {
-      live.remove(family(statement.dest.reg));
+      // A width-16 write replaces the whole cell, so it kills both halves;
+      // a narrower write kills only its own view, as before.
+      for (const std::string& view : touched_views(statement.dest)) {
+        live.remove(view);
+      }
     }
     for_each_read_name(statement, [&live](const std::string& name) { live.add(name); });
   }
@@ -477,9 +532,10 @@ void forward_compare_loads(IrFunction& function) {
       const IrStatement& compare = block.statements[i + 1];
       if ((load.op != IrOp::Assign && load.op != IrOp::Load) || !is_named_register(load.dest) ||
           load.a.kind != IrOperandKind::Memory || load.dest.width != load.a.width ||
-          compare.op != IrOp::Compare || compare.a.kind != IrOperandKind::Register ||
+          load.dest.width == 16 || compare.op != IrOp::Compare ||
+          compare.a.kind != IrOperandKind::Register ||
           family(compare.a.reg) != family(load.dest.reg) || compare.a.width != load.dest.width) {
-        continue;
+        continue;  // a width-16 load is not forwarded into a compare (G08-T3 stage 2)
       }
       const std::string name = family(load.dest.reg);
       if (compare.b.kind == IrOperandKind::Register && family(compare.b.reg) == name) {
@@ -565,12 +621,18 @@ std::vector<SlotValue> transfer_slots(IrStatement& statement, std::vector<SlotVa
   }
   if (writes_destination(statement.op) && statement.dest.kind == IrOperandKind::Register &&
       !statement.dest.reg.empty()) {
-    const std::string written = family(statement.dest.reg);
+    // A width-16 write replaces both halves of its cell, so it forgets a
+    // slot fact sourced from either half (G08-T3 stage 2); narrower writes
+    // forget only their own view, as before.
+    const std::vector<std::string> written = touched_views(statement.dest);
+    const auto in_written = [&written](const std::string& name) {
+      return std::find(written.begin(), written.end(), name) != written.end();
+    };
     known.erase(
         std::remove_if(known.begin(), known.end(),
-                       [&written](const SlotValue& value) {
-                         return value.source == written || family(value.slot.reg) == written ||
-                                (!value.slot.index.empty() && family(value.slot.index) == written);
+                       [&in_written](const SlotValue& value) {
+                         return in_written(value.source) || in_written(family(value.slot.reg)) ||
+                                (!value.slot.index.empty() && in_written(family(value.slot.index)));
                        }),
         known.end());
   }
