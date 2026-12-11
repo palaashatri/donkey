@@ -207,3 +207,73 @@ CORPUS void simd_xor_i(const int32_t* a, const int32_t* b, int32_t* out) {
   _mm_storeu_si128((__m128i*)out, _mm_xor_si128(_mm_loadu_si128((const __m128i*)a),
                                                 _mm_loadu_si128((const __m128i*)b)));
 }
+
+/* Packed shifts (G08-T2 shifts slice): variable counts taken from the low
+ * 64 bits of the b operand, immediate counts, and the byte shifts. pshufb
+ * (_mm_shuffle_epi8) is SSSE3 and this library builds at -msse2, so it is
+ * proved by the hand-encoded lanes test instead of a function here. */
+
+CORPUS void simd_srl_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_srl_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sra_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sra_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sll_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sll_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_srl_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_srl_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sra_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sra_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sll_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sll_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_srl_i64(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_srl_epi64(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_sll_i64(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_sll_epi64(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_srli_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_srli_epi32(_mm_loadu_si128((const __m128i*)a), 1));
+}
+
+CORPUS void simd_srai_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_srai_epi32(_mm_loadu_si128((const __m128i*)a), 1));
+}
+
+CORPUS void simd_srli_i64(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_srli_epi64(_mm_loadu_si128((const __m128i*)a), 32));
+}
+
+CORPUS void simd_srldq_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_srli_si128(_mm_loadu_si128((const __m128i*)a), 2));
+}
+
+CORPUS void simd_slldq_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  (void)b;
+  _mm_storeu_si128((__m128i*)out, _mm_slli_si128(_mm_loadu_si128((const __m128i*)a), 2));
+}

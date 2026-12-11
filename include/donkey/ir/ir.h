@@ -107,6 +107,29 @@ enum class IrOp : std::uint8_t {
   /// otherwise. Whole 16- or 32-byte statements only, with a lane width of
   /// 1, 2 or 4 bytes.
   CompareEqualMask,
+  /// Packed per-lane shifts (psrlw/psllw/psraw, psrld/pslld/psrad,
+  /// psrlq/psllq): each lane of `a` is shifted by the count in `b` (the low
+  /// 64 bits of a 128-bit count operand, or an immediate constant), within
+  /// its lane. A count at or past the lane width in bits shifts a logical
+  /// or left lane to zero and an arithmetic lane to its sign fill; the
+  /// count is never masked to the lane width. Whole 16- or 32-byte
+  /// statements only, with a lane width of 2, 4 or 8 bytes (arithmetic
+  /// right shifts at 2 and 4 only: no psraq exists).
+  PackedShiftLeft,
+  PackedShiftRightLogical,
+  PackedShiftRightArithmetic,
+  /// Packed byte shifts (pslldq/psrldq): the whole 128-bit lane of `a` is
+  /// shifted by `b` bytes (an immediate constant), zero filling; a count
+  /// of 16 or more bytes gives zero. Whole 16- or 32-byte statements only,
+  /// with lane width 16 naming the 128-bit lane (one per 128-bit half).
+  PackedByteShiftLeft,
+  PackedByteShiftRightLogical,
+  /// Packed byte shuffle (pshufb): each result byte comes from the same
+  /// 128-bit lane of `a` at the index in the corresponding byte of `b`,
+  /// or is zero when that index byte's high bit is set; the other index
+  /// bits wrap within the lane. Whole 16- or 32-byte statements only,
+  /// with lane width 1.
+  PackedShuffleBytes,
 };
 
 const char* ir_op_name(IrOp op) noexcept;

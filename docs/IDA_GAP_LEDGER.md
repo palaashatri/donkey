@@ -166,8 +166,7 @@ P0 is the most important, P3 the least.
 | G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, base classes, vfptrs and vftable shapes, member functions, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). A class with a virtual base class is reported and left out (its offset is not fixed); `LF_DERIVED` lists are read but no fixture contains one | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and C++ classes with non-virtual bases, from the MSVC fixture; virtual-base layouts are left out and `LF_DERIVED` is untested) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
-| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating add/subtract, `pmullw`/`pmulld`/`pmuludq` multiplies, `pcmpeqb/w/d` compares-to-mask and `pand`/`por`/`pxor` memory forms lift as whole 16-byte values and are Complete (G08-T2 remainder slice, partial; `pshufb`, high multiplies, `pmaddwd`, `pcmpeqq`, the VEX forms of the slice, NEON and vectorised loops stay Partial); 16-byte values, the whole-cell register file, intrinsic printing and VEX 256-bit forms with `__m128`/`__m256` arguments (G08-T3 stages 1-4) | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves, wrap add/sub, saturating arithmetic, multiplies, compare-to-mask and integer logicals done, rest open; T3 to T5 TODO) |
-
+| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating add/subtract, `pmullw`/`pmulld`/`pmuludq` multiplies, `pcmpeqb/w/d` compares-to-mask and `pand`/`por`/`pxor` memory forms lift as whole 16-byte values and are Complete (G08-T2 remainder slice, partial; high multiplies, `pmaddwd`, `pcmpeqq`, the VEX forms of the slice, NEON and vectorised loops stay Partial); packed shifts (`psrlw`/`psllw`/`psraw`, `psrld`/`pslld`/`psrad`, `psrlq`/`psllq`, `psrldq`/`pslldq`) and `pshufb` lift whole at widths 16/32, legacy and VEX, and are Complete (G08-T2 shifts slice, partial; the five -O3 vectorised loops now have no Unsupported instruction and stay Partial only for their undetermined return register); 16-byte values, the whole-cell register file, intrinsic printing and VEX 256-bit forms with `__m128`/`__m256` arguments (G08-T3 stages 1-4) | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves, wrap add/sub, saturating arithmetic, multiplies, compare-to-mask, integer logicals, packed shifts and `pshufb` done, rest open; T3 stages 1-4 done; T4 to T5 TODO) |
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
@@ -1338,8 +1337,8 @@ the shuffle/unpack lane lines remain (see the stage 3 status below).
 
 **G08-T2 x86 SSE2 integer packed subset** (depends: G08-T1) — PARTIAL:
 moves, wrap-around add/subtract, saturating arithmetic,
-the low/widening multiplies, compare-to-mask and the integer logicals done;
-the rest below stays open.
+the low/widening multiplies, compare-to-mask, the integer logicals, the
+packed shifts and `pshufb` done; the rest below stays open.
 
 - **Goal:** `movdqa`/`movdqu`, `paddd`/`psubd` and the other integer packed
   arithmetic at 8/16/32/64-bit lanes, `pand`/`por`/`pxor` with a memory
@@ -1414,11 +1413,10 @@ the rest below stays open.
   verifies now, lanes 1/8 and every other remainder lane width stay
   rejected, as does a scalar-width remainder operation). Not done, still
   Unsupported by test
-  (`Ir.PackedRemainingIntegerFormsStayUnsupported` pins `pshufb`,
-  `pmulhw`, `pmulhuw`, `pmaddwd` and `pcmpeqq`): `pshufb`, the high
-  multiplies, `pmaddwd`, `pcmpeqq`, horizontal and shift forms, and the
-  VEX forms of this slice's instructions.
-Measured effect on the -O3 integer
+  (`Ir.PackedRemainingIntegerFormsStayUnsupported` pins `pmulhw`,
+  `pmulhuw`, `pmaddwd` and `pcmpeqq` — `pshufb` and the shifts have since
+  been done, next paragraph): the high multiplies, `pmaddwd`, `pcmpeqq`,
+  horizontal forms, and the VEX forms of this slice's instructions. Measured effect on the -O3 integer
   corpus (Windows GCC host): of its 42 packed moves, 35 (`movdqa` 29,
   `movdqu` 6) and of its 36 packed integer arithmetic instructions, 32
   (`paddd` 31, `psubd` 1) now lift; the vectorised loops stay Partial,
@@ -1441,7 +1439,63 @@ Re-counted for the remainder slice on this host (objdump over
   `psrldq` (`c_sum_array`, `c_count_eq`, `c_bytes_sum`) and `psrlq`
   (`c_dot`, `c_bytes_sum`), and `c_fill` has no unsupported instruction
   but stays Partial for its undetermined return register. The corpus
-  Complete counts do not change with this slice.
+  Complete counts do not change with this slice. Also done (the G08-T2
+  shifts slice, stacked on the remainder slice): the packed shifts
+  `psrlw`/`psllw`/`psraw`, `psrld`/`pslld`/`psrad`, `psrlq`/`psllq`, the
+  byte shifts `psrldq`/`pslldq`, and `pshufb` (SSSE3), legacy forms at
+  width 16 and VEX forms at widths 16/32 (three-operand; a variable count
+  is the low 64 bits of a 128-bit XMM register or memory operand, loaded
+  at 16 bytes for the 256-bit forms). They get their own wide IR
+  operations (`PackedShiftLeft`, `PackedShiftRightLogical`,
+  `PackedShiftRightArithmetic`, `PackedByteShiftLeft`,
+  `PackedByteShiftRightLogical`, `PackedShuffleBytes`), modelled only at
+  widths 16/32 with the lane widths their instructions define (per-lane
+  2/4/8, arithmetic right at 2/4 since no `psraq` exists, byte shifts at
+  lane width 16, `pshufb` at 1). The count is never masked to the lane
+  width: at or past it a logical or left lane shifts to zero and an
+  arithmetic lane to its sign fill, a byte count of 16 or more gives zero
+  in its 128-bit lane (the two lanes of a 256-bit value shift within
+  themselves, and `pshufb` indexes within its own lane, zeroing the byte
+  when the index high bit is set). Evidence (Windows GCC host, MinGW GCC
+  16.2, i7-14700F with SSSE3/AVX2): expected bytes from a native
+  intrinsics program (`_mm_srli_epi16` and friends, the `_mm256_` forms
+  for VEX, `_mm_shuffle_epi8`) over counts 0, 1, 15, 16, 31, 32, 63, 64,
+  255, 2^63 and 2^64-1, re-derived independently in Python from the Intel
+  per-lane rules (143 legacy cases and the VEX-256 cases agreed byte for
+  byte), with encodings and Capstone operand shapes confirmed by the
+  assembler (the `66 0f 71/72/73` immediate groups, the `66 0f
+  d1/e1/f1`, `d2/e2/f2`, `d3/f3` variable forms, the byte-shift groups and
+  `66 0f 38 00`; the assembler rejects a GP-register count for these
+  forms, so none is modelled) —
+  `Ir.PackedShiftImmediateFormsMatchNativeLanes`,
+  `Ir.PackedShiftVariableCountFormsMatchNativeLanes`,
+  `Ir.PackedShuffleBytesMatchNativeLanes` and
+  `Ir.PackedShiftVexFormsMatchNativeLanes` (hand-encoded bytes;
+  immediate, memory, register-count and self-source forms), and thirteen
+  new `simd_*` shift corpus functions of
+  `DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode` (55 packed
+  corpus functions in all, the new ones Complete; `pshufb` has no corpus
+  function because the packed corpus builds at `-msse2`, so the
+  hand-encoded lanes test carries it, like `pmulld`). Fail-before on the
+  remainder-slice base: those four tests and the corpus test failed
+  (`psrlw` unsupported), and pass now; the wide boundary pins hold the
+  new operations to their lane widths (`Ir.Wide16PackedArithmeticBoundariesStayRejected`
+  and `Ir.Wide32BoundariesStayRejected`). Not done, still Unsupported by
+  test (`Ir.PackedRemainingIntegerFormsStayUnsupported` now pins the MMX
+  `psrlw mm0, mm1`, `pmulhw`, `pmulhuw`, `pmaddwd` and `pcmpeqq`): the
+  high multiplies, `pmaddwd`, `pcmpeqq`, horizontal forms, the VEX forms
+  of the remainder slice's instructions, and every MMX form. Measured
+  effect on the -O3 integer corpus (Windows GCC host, objdump over
+  `libdonkey_corpus_O3.dll`, 3,340 instructions before and after — the
+  integer corpus source is unchanged): its 19 packed shift instructions
+  (`psrldq` 13, `psrlq` 5, `psrld` 1) are still present and now all lift
+  (no `pshufb`, left shift, arithmetic shift or variable-count shift
+  occurs in it). The five vectorised loops stay Partial (checked with
+  the CLI on this build), but no longer for any unmodelled instruction:
+  `c_sum_array`, `c_dot`, `c_count_eq` and `c_bytes_sum` (and `c_fill`,
+  which never had a shift) now have no Unsupported statement and stay
+  Partial only for their undetermined return register (rax vs xmm0).
+  The corpus Complete counts do not change with this slice.
 
 **G08-T3 true vector values, AVX, vector arguments** (depends: G08-T1)
 
@@ -1702,7 +1756,12 @@ The G08-T2 remainder slice then lifted the
 instructions and both compares now lift, and no saturating, low-multiply
 or `pcmpeqb`/`pcmpeqw` instruction occurs in that build), leaving the
 shift/reduction forms (`psrldq`, `psrlq`) as the five loops' first
-unmodelled instructions; the loops still stay Partial.
+unmodelled instructions; the loops still stay Partial. The G08-T2 shifts
+slice then lifted all 19 of that build's packed shift instructions
+(re-counted on this host: `psrldq` 13, `psrlq` 5, `psrld` 1 of the same
+3,340, the corpus source unchanged), and the five vectorised loops now
+have no Unsupported instruction left; they stay Partial only for their
+undetermined return register.
 
 ### G09 Library function identification
 
