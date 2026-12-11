@@ -34,6 +34,18 @@ void check_call_clobbers(IrFunction& function, Architecture architecture = Archi
 /// nothing but a test against zero (G21-T7). x86-64.
 void check_sign_only_results(IrFunction& function);
 
+/// Marks a function with both integer and floating-point parameters Partial: the evaluator
+/// places parameters in the order it has, and the source order is not recoverable from the
+/// registers they arrive in.
+void mark_mixed_parameters(IrFunction& function);
+
+/// The steps lift_function runs after run_ir_passes: mixed integer/floating parameters are
+/// marked Partial, the call-clobber check runs on x86-64 and AArch64, and the sign-only-result
+/// check on x86-64. Exposed so the corpus test's replayed pass pipeline produces exactly the IR
+/// production does (it was missing mark_mixed_parameters, which failed the replay comparison on
+/// Linux corpus codegen).
+void finish_lifted_function(IrFunction& function, Architecture architecture);
+
 /// The registers a call may change under System V x86-64 (rax, rcx, rdx, rsi, rdi, r8-r11 and
 /// xmm0-xmm15, which hold every Win64 caller-saved register too) and under AAPCS64 (x0-x18, x30,
 /// v0-v7 and v16-v31; v8-v15 keep their low 64 bits), as register families.
