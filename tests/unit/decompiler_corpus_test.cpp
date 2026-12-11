@@ -110,6 +110,10 @@ constexpr CorpusFunction kCorpus[] = {
     {"c_call_chain", 'i', "ii"},
     {"c_call_nested", 'i', "ii"},
     {"c_call_stack", 'l', "llllllll"},
+    {"c_call_table", 'i', "U"},
+    {"c_call_choice", 'i', "ii"},
+    {"c_call_unbounded", 'i', "ui"},
+    {"c_call_mixed", 'i', "ui"},
     {"c_lib_strlen", 'U', "Z"},
     {"c_lib_strlen_scaled", 'l', "Zl"},
     {"c_lib_strchr_index", 'l', "Za"},
@@ -856,6 +860,12 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         if (o.function.rfind("c_call_", 0) != 0) {
           continue;
         }
+        // The indirect dispatches (G21-T6-S6) have no AArch64 target record yet (T6-S7): they
+        // stay Partial, and IndirectCallsAgreeWithTheCompiledCode checks them where one is proved.
+        if (o.function == "c_call_table" || o.function == "c_call_choice" ||
+            o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
+          continue;
+        }
         ++seen;
         EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
         EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
@@ -881,6 +891,14 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     }
   }
 #endif
+  // G21-T6-S6: a dispatch with no bound on its index, and one whose targets disagree on their
+  // signature, are never Complete, at any level: a proven set there would be a guess. The two
+  // tables are not read-only and the index is masked, so no record can prove them.
+  for (const Outcome& o : outcomes) {
+    if (o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
+      EXPECT_EQ(o.lift, "Partial") << o.level << " " << o.function << ": " << o.detail;
+    }
+  }
 }
 
 // A corpus library is a shared library: without the program that loads it, where its imports bind
@@ -1043,6 +1061,227 @@ TEST(DecompilerCorpus, JumpTableFixtureAgreesWithTheCompiledCode) {
                  in.native_args[8]);
       const std::uint64_t m = width_mask(entry.returns);
       EXPECT_EQ(ir.value().return_value & m, got_native & m) << entry.name << " vector " << vector;
+    }
+  }
+}
+
+// G21-T6-S6: the indirect-call oracle. For every corpus level and every dispatch case:
+//  - a target set the analysis proved (a complete record, G21-T6-S2) is exactly the set the
+//    lifted call statements claim, the function is Complete, and its IR runs;
+//  - on every vector the native call runs the real function pointer, and the target it ran
+//    (identified by the targets' distinct results) is the one the IR resolved at runtime, and
+//    is in the proven set;
+//  - every target of a proven set is executed by some vector: a claimed-but-never-executed
+//    target fails the test;
+//  - an indirect call the record does not prove leaves its function Partial, never Complete.
+// The unbounded and disagreeing variants must be Partial at every level.
+struct IndirectCorpusCase {
+  const char* name;
+  char returns;
+  const char* arguments;
+  int selector;         ///< the argument that selects the target
+  int selector_values;  ///< in-range selector values, each forced on its own vector
+  int bias;             ///< what the case adds to the target's result
+  /// The result when the selector is out of range and no target runs, in the return width;
+  /// nullopt when the dispatch always calls a target.
+  std::optional<std::uint64_t> no_call_result;
+};
+
+const IndirectCorpusCase kIndirectCases[] = {
+    {"c_call_table", 'i', "U", 0, 3, 1, 0xffffffffULL},
+    {"c_call_choice", 'i', "ii", 0, 2, 1, std::nullopt},
+    {"c_call_unbounded", 'i', "ui", 0, 4, 1, std::nullopt},
+    {"c_call_mixed", 'i', "ui", 0, 2, 1, std::nullopt},
+};
+
+using TargetCall = std::uint64_t (*)(std::uint64_t);
+
+/// The targets whose result (plus the case's bias) is `observed`. The corpus targets give
+/// distinct results on purpose, so a vector with a call has exactly one.
+std::vector<std::uint64_t> matching_targets(const std::map<std::uint64_t, TargetCall>& targets,
+                                            std::uint64_t x, std::uint64_t observed, int bias) {
+  std::vector<std::uint64_t> matches;
+  for (const auto& [address, call] : targets) {
+    if (call(x) + static_cast<std::uint64_t>(bias) == observed) {
+      matches.push_back(address);
+    }
+  }
+  return matches;
+}
+
+/// A symbol of a loaded corpus library by its analysis name, with or without the leading
+/// underscore a Mach-O symbol table has.
+void* find_export(void* library, const std::string& name) {
+  const auto lookup = [library](const std::string& candidate) {
+    return find_symbol(library, candidate.c_str());
+  };
+  if (void* symbol = lookup(name)) {
+    return symbol;
+  }
+  if (!name.empty() && name.front() == '_') {
+    if (void* symbol = lookup(name.substr(1))) {
+      return symbol;
+    }
+  }
+  return lookup("_" + name);
+}
+
+TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
+  GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
+#endif
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    void* handle = open_library(library.path);
+    ASSERT_NE(handle, nullptr) << "cannot load " << library.path;
+
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    eval_options.callees = callees.get();
+
+    for (const IndirectCorpusCase& entry : kIndirectCases) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      void* symbol = find_symbol(handle, entry.name);
+      ASSERT_NE(function, nullptr) << library.level << " " << entry.name << " not analysed";
+      ASSERT_NE(symbol, nullptr) << library.level << " " << entry.name << " not exported";
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      ASSERT_TRUE(lifted.has_value()) << entry.name << ": " << lifted.diagnostic().code;
+      auto verified = donkey::verify_ir(lifted.value());
+      ASSERT_TRUE(verified.has_value()) << entry.name << ": " << verified.diagnostic().code << ": "
+                                        << verified.diagnostic().message;
+
+      // What the analysis proved: every target of a complete record at a site of this function.
+      std::set<std::uint64_t> proven;
+      for (const donkey::IndirectCallTargets& record : analysis.value().cfg.indirect_calls) {
+        if (record.site >= function->address && record.site < function->end_address &&
+            record.complete()) {
+          proven.insert(record.targets.begin(), record.targets.end());
+        }
+      }
+      // What the IR claims: the target sets its call statements carry, and whether the dispatch
+      // is still indirect.
+      std::set<std::uint64_t> claimed;
+      bool indirect_call = false;
+      for (const donkey::IrBlock& block : lifted.value().blocks) {
+        for (const donkey::IrStatement& statement : block.statements) {
+          if (statement.op != donkey::IrOp::Call) {
+            continue;
+          }
+          indirect_call = indirect_call || statement.a.kind != donkey::IrOperandKind::Constant;
+          claimed.insert(statement.indirect_targets.begin(), statement.indirect_targets.end());
+        }
+      }
+      EXPECT_TRUE(std::includes(proven.begin(), proven.end(), claimed.begin(), claimed.end()))
+          << library.level << " " << entry.name
+          << ": the IR claims a target no complete record proved";
+      if (indirect_call && claimed.empty()) {
+        // No agreement signature: the call keeps its operand and the function stays Partial.
+        EXPECT_TRUE(lifted.value().partial)
+            << library.level << " " << entry.name << " is Complete with an unproven indirect call";
+      }
+      if (!claimed.empty()) {
+        EXPECT_FALSE(lifted.value().partial)
+            << library.level << " " << entry.name << " has a proven target set but is Partial: "
+            << (lifted.value().notes.empty() ? std::string() : lifted.value().notes.back());
+      }
+
+      // The native functions the proven targets name, to identify which one ran from its result.
+      std::map<std::uint64_t, TargetCall> target_calls;
+      for (const std::uint64_t address : proven) {
+        std::string name;
+        for (const donkey::Function& candidate : analysis.value().functions) {
+          if (candidate.address == address) {
+            name = candidate.name;
+          }
+        }
+        ASSERT_FALSE(name.empty()) << entry.name << ": no function at " << address;
+        void* target_symbol = find_export(handle, name);
+        ASSERT_NE(target_symbol, nullptr) << entry.name << ": target " << name << " not exported";
+        target_calls.emplace(address, reinterpret_cast<TargetCall>(target_symbol));
+      }
+
+      const auto native = reinterpret_cast<Native>(symbol);
+      const CorpusFunction corpus_entry{entry.name, entry.returns, entry.arguments};
+      std::set<std::uint64_t> executed;
+      const auto run = [&](const VectorInputs& in) {
+        const std::uint64_t got_native =
+            native(in.native_args[0], in.native_args[1], in.native_args[2], in.native_args[3],
+                   in.native_args[4], in.native_args[5], in.native_args[6], in.native_args[7],
+                   in.native_args[8]);
+        donkey::IrEvalMemory memory = vector_memory(loaded.value().image, loaded.value().data, in);
+        auto ir = donkey::evaluate_ir(lifted.value(), std::span(in.ir_args, in.count), memory,
+                                      eval_options);
+        if (!ir.has_value()) {
+          EXPECT_TRUE(lifted.value().partial)
+              << library.level << " " << entry.name
+              << " is Complete but its IR does not run: " << ir.diagnostic().code;
+          return;
+        }
+        const std::uint64_t mask = width_mask(entry.returns);
+        EXPECT_EQ(ir.value().return_value & mask, got_native & mask)
+            << library.level << " " << entry.name;
+        if (target_calls.empty()) {
+          return;  // no proven set on this level: nothing to identify
+        }
+        const std::uint64_t x = in.native_args[1];
+        const std::uint64_t native_masked = got_native & mask;
+        const std::vector<std::uint64_t> native_matches =
+            matching_targets(target_calls, x, native_masked, entry.bias);
+        if (native_matches.empty()) {
+          ASSERT_TRUE(entry.no_call_result.has_value() &&
+                      native_masked == (*entry.no_call_result & mask))
+              << entry.name << ": the compiled code's result is no target's";
+          return;  // the selector was out of range: no target ran
+        }
+        ASSERT_EQ(native_matches.size(), 1U) << entry.name << ": ambiguous target";
+        const std::uint64_t native_target = native_matches.front();
+        const std::vector<std::uint64_t> ir_matches =
+            matching_targets(target_calls, x, ir.value().return_value & mask, entry.bias);
+        ASSERT_EQ(ir_matches.size(), 1U) << entry.name << ": the IR's result is no target's";
+        EXPECT_EQ(ir_matches.front(), native_target)
+            << entry.name << ": the IR resolved a different target than the compiled code";
+        EXPECT_TRUE(proven.contains(native_target))
+            << entry.name << ": the compiled code called a target outside the proven set";
+        executed.insert(native_target);
+      };
+      Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
+      for (int vector = 0; vector < kVectorCount; ++vector) {
+        VectorInputs in;
+        fill_vector_inputs(in, corpus_entry, rng, vector);
+        run(in);
+      }
+      // One vector per in-range selector value: every target of a proven set is reached.
+      for (int forced = 0; forced < entry.selector_values; ++forced) {
+        Rng forced_rng(0xF0CEDULL + static_cast<std::uint64_t>(forced));
+        VectorInputs in;
+        fill_vector_inputs(in, corpus_entry, forced_rng, forced);
+        in.native_args[entry.selector] = in.ir_args[entry.selector] =
+            static_cast<std::uint64_t>(forced);
+        run(in);
+      }
+      if (!proven.empty()) {
+        EXPECT_EQ(executed, proven)
+            << library.level << " " << entry.name << ": a target of the proven set never ran";
+      }
+      // Measured on Windows x86-64 with MinGW GCC 16.2: at -O2 and -O3 the bounded table
+      // dispatch of c_call_table is proven (three targets), claimed and Complete. Recorded,
+      // not required: another host or compiler may keep it a lower bound until T6-S2's
+      // abstract interpretation lands.
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+      if (std::strcmp(entry.name, "c_call_table") == 0 &&
+          std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
+        EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+#endif
     }
   }
 }

@@ -427,6 +427,71 @@ CORPUS long c_call_stack(long a, long b, long c, long d, long e, long f, long g,
   return k_many(a, b, c, d, e, f, g, h) + 1;
 }
 
+/* ---- indirect calls (G21-T6-S6) ----
+ * The targets are exported and each returns a distinct constant, so the corpus oracle can tell
+ * which one ran from the result alone, and check that the target the IR resolves at runtime is
+ * the one the compiled code called. The dispatch cases exercise the shapes the target record
+ * (G21-T6-S2) proves, and the variants that must stay Partial. */
+CORPUS int k_ind_a(void) {
+  return 0x10001;
+}
+CORPUS int k_ind_b(void) {
+  return 0x20002;
+}
+CORPUS int k_ind_c(void) {
+  return 0x30003;
+}
+
+/* A read-only table with a masked, then bounded index: on x86-64 the compiled dispatch is
+ * `and; cmp; ja; call *table(,index,8)` with the index in one 64-bit register, the shape the
+ * record proves at -O2 and -O3. Every entry is reachable. The index is 64-bit so that the
+ * compiler does not narrow it before the bound (a 32-bit index is zero-extended after it).
+ * The targets take no argument: a callee summary requires the ABI's first argument registers
+ * in order, which is known for System V and AAPCS64 only, so a call with arguments stays
+ * unresolved on Win64 (G21). */
+static int (*const k_ind_table[3])(void) = {k_ind_a, k_ind_b, k_ind_c};
+
+CORPUS int c_call_table(uint64_t which) {
+  which &= 7u;
+  if (which > 2u) {
+    return -1;
+  }
+  return k_ind_table[which]() + 1;
+}
+
+/* One-argument targets for the variants with arguments: their results also tell them apart. */
+CORPUS int k_ind_arg_a(int x) {
+  return (int)(((unsigned)x & 0xffffu) | 0x10000u);
+}
+CORPUS int k_ind_arg_b(int x) {
+  return (int)(((unsigned)x & 0xffffu) | 0x20000u);
+}
+
+/* A conditional function pointer: each path proves one constant, the join disagrees, so the
+ * record keeps the union as a lower bound (joined, incomplete). */
+CORPUS int c_call_choice(int which, int x) {
+  int (*fn)(int) = which ? k_ind_arg_a : k_ind_arg_b;
+  return fn(x) + 1;
+}
+
+/* A masked index with no bound: nothing proves the whole set. The table is not const, so no
+ * compiler may fold the dispatch into direct calls. */
+int (*k_ind_unbounded[4])(int) = {k_ind_arg_a, k_ind_arg_b, k_ind_arg_a, k_ind_arg_b};
+
+CORPUS int c_call_unbounded(unsigned which, int x) {
+  return k_ind_unbounded[which & 3u](x) + 1;
+}
+
+/* The targets disagree on their signature (no argument against two): never Complete. */
+CORPUS int k_ind_two(int a, int b) {
+  return (int)(((unsigned)a & 0xffffu) | (((unsigned)b & 1u) << 20));
+}
+int (*k_ind_mixed[2])(int, int) = {k_ind_two, (int (*)(int, int))k_ind_b};
+
+CORPUS int c_call_mixed(unsigned which, int x) {
+  return k_ind_mixed[which & 1u](x, x + 1);
+}
+
 /* ---- C library calls (G21-T7) ----
    Each calls C library functions that have executable models: the interpreter runs the model,
    the compiled code runs the C library. A pointer result is returned as an index, so the compiled
