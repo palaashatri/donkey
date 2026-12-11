@@ -66,8 +66,13 @@ CORPUS void simd_div_pd(const double* a, const double* b, double* out) {
 
 /* Integer packed lanes (G08-T2): the same pointer shape, 16 bytes viewed as
  * int32 lanes; the lane width each function operates on is the intrinsic's.
- * Only wrap-around add/subtract and moves: saturating forms, pmuludq/pmullw
- * and shuffles are not modelled and have no function here. */
+/* Integer packed lanes (G08-T2): the same pointer shape, 16 bytes viewed as
+ * int32 lanes; the lane width each function operates on is the intrinsic's.
+ * Wrap-around add/subtract and moves are modelled; saturating forms, the
+ * low/widening multiplies and the compare-to-mask forms follow below
+ * (G08-T2 remainder slice). pmulld (_mm_mullo_epi32) is SSE4.1 and this
+ * library builds at -msse2, so it is proved by the hand-encoded lanes test
+ * instead of a function here. */
 
 CORPUS void simd_copy_i(const int32_t* a, const int32_t* b, int32_t* out) {
   (void)b;
@@ -111,5 +116,94 @@ CORPUS void simd_add_i64(const int32_t* a, const int32_t* b, int32_t* out) {
 
 CORPUS void simd_sub_i64(const int32_t* a, const int32_t* b, int32_t* out) {
   _mm_storeu_si128((__m128i*)out, _mm_sub_epi64(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+/* Saturating packed add/subtract (G08-T2 remainder): each lane clamps to
+ * its signed or unsigned range instead of wrapping. */
+
+CORPUS void simd_adds_i8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_adds_epi8(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_adds_u8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_adds_epu8(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_adds_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_adds_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                 _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_adds_u16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_adds_epu16(_mm_loadu_si128((const __m128i*)a),
+                                                 _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_subs_i8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_subs_epi8(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_subs_u8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_subs_epu8(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_subs_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_subs_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                 _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_subs_u16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_subs_epu16(_mm_loadu_si128((const __m128i*)a),
+                                                 _mm_loadu_si128((const __m128i*)b)));
+}
+
+/* Packed multiplies: pmullw keeps the low 16 bits of each product;
+ * pmuludq widens the even 32-bit lanes' unsigned products to 64 bits. */
+
+CORPUS void simd_mullo_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_mullo_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                  _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_mul_epu32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_mul_epu32(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+/* Compare-to-mask: each lane is all ones when the lanes are equal. */
+
+CORPUS void simd_cmpeq_i8(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)a),
+                                                 _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_cmpeq_i16(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_cmpeq_epi16(_mm_loadu_si128((const __m128i*)a),
+                                                  _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_cmpeq_i32(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_cmpeq_epi32(_mm_loadu_si128((const __m128i*)a),
+                                                  _mm_loadu_si128((const __m128i*)b)));
+}
+
+/* Packed logicals, register and memory source forms alike. */
+
+CORPUS void simd_and_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_and_si128(_mm_loadu_si128((const __m128i*)a),
+                                                _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_or_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_or_si128(_mm_loadu_si128((const __m128i*)a),
+                                               _mm_loadu_si128((const __m128i*)b)));
+}
+
+CORPUS void simd_xor_i(const int32_t* a, const int32_t* b, int32_t* out) {
+  _mm_storeu_si128((__m128i*)out, _mm_xor_si128(_mm_loadu_si128((const __m128i*)a),
                                                 _mm_loadu_si128((const __m128i*)b)));
 }

@@ -1645,6 +1645,22 @@ constexpr PackedFunction kPackedFunctions[] = {
     {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
     {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
     {"simd_sub_i64", false, true, true},
+    {"simd_adds_i8", false, true, true},
+    {"simd_adds_u8", false, true, true},
+    {"simd_adds_i16", false, true, true},
+    {"simd_adds_u16", false, true, true},
+    {"simd_subs_i8", false, true, true},
+    {"simd_subs_u8", false, true, true},
+    {"simd_subs_i16", false, true, true},
+    {"simd_subs_u16", false, true, true},
+    {"simd_mullo_i16", false, true, true},
+    {"simd_mul_epu32", false, true, true},
+    {"simd_cmpeq_i8", false, true, true},
+    {"simd_cmpeq_i16", false, true, true},
+    {"simd_cmpeq_i32", false, true, true},
+    {"simd_and_i", false, false, true},
+    {"simd_or_i", false, false, true},
+    {"simd_xor_i", false, false, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
@@ -1776,14 +1792,21 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     // is not asserted here). The FP entries print no per-lane float lines.
     {
       static const std::pair<const char*, const char*> kIntrinsics[] = {
-          {"simd_add_ps", "v_add_ps("},     {"simd_sub_ps", "v_sub_ps("},
-          {"simd_mul_ps", "v_mul_ps("},     {"simd_div_ps", "v_div_ps("},
-          {"simd_add_pd", "v_add_pd("},     {"simd_sub_pd", "v_sub_pd("},
-          {"simd_mul_pd", "v_mul_pd("},     {"simd_div_pd", "v_div_pd("},
-          {"simd_add_i8", "v_add_epi8("},   {"simd_sub_i8", "v_sub_epi8("},
-          {"simd_add_i16", "v_add_epi16("}, {"simd_sub_i16", "v_sub_epi16("},
-          {"simd_add_i32", "v_add_epi32("}, {"simd_sub_i32", "v_sub_epi32("},
-          {"simd_add_i64", "v_add_epi64("}, {"simd_sub_i64", "v_sub_epi64("},
+          {"simd_add_ps", "v_add_ps("},         {"simd_sub_ps", "v_sub_ps("},
+          {"simd_mul_ps", "v_mul_ps("},         {"simd_div_ps", "v_div_ps("},
+          {"simd_add_pd", "v_add_pd("},         {"simd_sub_pd", "v_sub_pd("},
+          {"simd_mul_pd", "v_mul_pd("},         {"simd_div_pd", "v_div_pd("},
+          {"simd_add_i8", "v_add_epi8("},       {"simd_sub_i8", "v_sub_epi8("},
+          {"simd_add_i16", "v_add_epi16("},     {"simd_sub_i16", "v_sub_epi16("},
+          {"simd_add_i32", "v_add_epi32("},     {"simd_sub_i32", "v_sub_epi32("},
+          {"simd_add_i64", "v_add_epi64("},     {"simd_sub_i64", "v_sub_epi64("},
+          {"simd_adds_i8", "v_adds_epi8("},     {"simd_adds_u8", "v_adds_epu8("},
+          {"simd_adds_i16", "v_adds_epi16("},   {"simd_adds_u16", "v_adds_epu16("},
+          {"simd_subs_i8", "v_subs_epi8("},     {"simd_subs_u8", "v_subs_epu8("},
+          {"simd_subs_i16", "v_subs_epi16("},   {"simd_subs_u16", "v_subs_epu16("},
+          {"simd_mullo_i16", "v_mullo_epi16("}, {"simd_mul_epu32", "v_mul_epu32("},
+          {"simd_cmpeq_i8", "v_cmpeq_epi8("},   {"simd_cmpeq_i16", "v_cmpeq_epi16("},
+          {"simd_cmpeq_i32", "v_cmpeq_epi32("},
       };
       const auto pseudocode = donkey::format_pseudocode(ir_function);
       ASSERT_TRUE(pseudocode.has_value()) << entry.name << ": " << pseudocode.diagnostic().message;
@@ -1896,7 +1919,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 19);
+  EXPECT_EQ(total, 35);
 #endif
 }
 #else

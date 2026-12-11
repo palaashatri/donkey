@@ -351,6 +351,15 @@ class Renderer {
                  std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
                  operand(statement.a) + ", " + operand(statement.b) + ");";
         }
+        // A width-16/32 packed low multiply (pmullw/pmulld, G08-T2
+        // remainder) keeps the low bits of each lane product, at lane
+        // widths 2 and 4 only.
+        if (statement.op == IrOp::Mul && (statement.width == 16 || statement.width == 32) &&
+            (statement.lane_width == 2 || statement.lane_width == 4)) {
+          return destination(statement.dest) + " = v_mullo_epi" +
+                 std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+                 operand(statement.a) + ", " + operand(statement.b) + ");";
+        }
         const char* symbol = "?";
         switch (statement.op) {
           case IrOp::Add:
@@ -386,6 +395,33 @@ class Renderer {
         return destination(statement.dest) + " = " + operand(statement.a) + " " + symbol + " " +
                operand(statement.b) + ";";
       }
+      case IrOp::SaturatingAddSigned:
+      case IrOp::SaturatingAddUnsigned:
+      case IrOp::SaturatingSubSigned:
+      case IrOp::SaturatingSubUnsigned:
+        // Whole-value packed saturating arithmetic (G08-T2 remainder) prints
+        // as the intrinsic it lifts from, at its lane width: `epi` lanes
+        // clamp signed, `epu` lanes unsigned.
+        return destination(statement.dest) + " = " +
+               ((statement.op == IrOp::SaturatingAddSigned ||
+                 statement.op == IrOp::SaturatingAddUnsigned)
+                    ? "v_adds_"
+                    : "v_subs_") +
+               ((statement.op == IrOp::SaturatingAddUnsigned ||
+                 statement.op == IrOp::SaturatingSubUnsigned)
+                    ? "epu"
+                    : "epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::MultiplyUnsignedDwords:
+        // pmuludq widens even 32-bit lanes to 64-bit products.
+        return destination(statement.dest) + " = v_mul_epu32(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::CompareEqualMask:
+        // pcmpeqb/w/d compare lanes to an all-ones mask.
+        return destination(statement.dest) + " = v_cmpeq_epi" +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
       case IrOp::ZeroExtend:
         return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
                operand(statement.a) + ";";
@@ -825,6 +861,18 @@ const char* ir_op_name(IrOp op) noexcept {
       return "popcount";
     case IrOp::ByteSwap:
       return "byte_swap";
+    case IrOp::SaturatingAddSigned:
+      return "saturating_add_signed";
+    case IrOp::SaturatingAddUnsigned:
+      return "saturating_add_unsigned";
+    case IrOp::SaturatingSubSigned:
+      return "saturating_sub_signed";
+    case IrOp::SaturatingSubUnsigned:
+      return "saturating_sub_unsigned";
+    case IrOp::MultiplyUnsignedDwords:
+      return "multiply_unsigned_dwords";
+    case IrOp::CompareEqualMask:
+      return "compare_equal_mask";
   }
   return "unknown";
 }
@@ -1061,7 +1109,12 @@ Result<bool> verify_ir(const IrFunction& function) {
       // floating point at lane widths 4 and 8, integer add/subtract at 1, 2,
       // 4 and 8 -- and for a vector return operand. Every other statement
       // kind at a wide width (or with a lane width at any other width) would
-      // truncate to 64 bits in the interpreter.
+      // truncate to 64 bits in the interpreter. The G08-T2 remainder slice
+      // adds its packed forms to the same gate, each at the lane widths
+      // its instruction defines: saturating add/subtract at 1 and 2, a
+      // packed low multiply (`Mul`) at 2 and 4, the widening unsigned
+      // dword multiply at 4 (its input lanes; the results are 8 bytes),
+      // and compare-to-mask at 1, 2 and 4.
       const bool wide = statement.width == 16 || statement.width == 32;
       const bool wide_move =
           statement.op == IrOp::Assign || statement.op == IrOp::Load || statement.op == IrOp::Store;
@@ -1072,6 +1125,21 @@ Result<bool> verify_ir(const IrFunction& function) {
       const bool packed_int = wide && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
                               (statement.lane_width == 1 || statement.lane_width == 2 ||
                                statement.lane_width == 4 || statement.lane_width == 8);
+      const bool packed_saturating = wide &&
+                                     (statement.op == IrOp::SaturatingAddSigned ||
+                                      statement.op == IrOp::SaturatingAddUnsigned ||
+                                      statement.op == IrOp::SaturatingSubSigned ||
+                                      statement.op == IrOp::SaturatingSubUnsigned) &&
+                                     (statement.lane_width == 1 || statement.lane_width == 2);
+      const bool packed_mul_low = wide && statement.op == IrOp::Mul &&
+                                  (statement.lane_width == 2 || statement.lane_width == 4);
+      const bool packed_mul_wide_dwords =
+          wide && statement.op == IrOp::MultiplyUnsignedDwords && statement.lane_width == 4;
+      const bool packed_compare_mask =
+          wide && statement.op == IrOp::CompareEqualMask &&
+          (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4);
+      const bool packed_remainder =
+          packed_saturating || packed_mul_low || packed_mul_wide_dwords || packed_compare_mask;
       const bool vector_return = statement.op == IrOp::Return &&
                                  statement.a.kind == IrOperandKind::Register &&
                                  (statement.a.width == 16 || statement.a.width == 32);
@@ -1079,14 +1147,29 @@ Result<bool> verify_ir(const IrFunction& function) {
                                 statement.a.width == 16 || statement.a.width == 32 ||
                                 statement.b.width == 16 || statement.b.width == 32 ||
                                 statement.c.width == 16 || statement.c.width == 32;
-      if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !vector_return) {
+      if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !packed_remainder &&
+          !vector_return) {
         return fail("ir.bad_width",
                     "16- and 32-byte widths are only modelled for assign, load and store, for "
                     "packed arithmetic with a lane width, and for a vector return");
       }
-      if (statement.lane_width != 0 && !packed_fp && !packed_int) {
+      if (statement.lane_width != 0 && !packed_fp && !packed_int && !packed_remainder) {
         return fail("ir.bad_width",
                     "a lane width is only modelled for 16- and 32-byte packed arithmetic");
+      }
+      // The remainder slice's operations exist only as wide packed forms:
+      // at a scalar width there is no lane to saturate, widen or mask, and
+      // running them at 64 bits would invent a scalar semantics.
+      const bool packed_remainder_op = statement.op == IrOp::SaturatingAddSigned ||
+                                       statement.op == IrOp::SaturatingAddUnsigned ||
+                                       statement.op == IrOp::SaturatingSubSigned ||
+                                       statement.op == IrOp::SaturatingSubUnsigned ||
+                                       statement.op == IrOp::MultiplyUnsignedDwords ||
+                                       statement.op == IrOp::CompareEqualMask;
+      if (packed_remainder_op && !packed_remainder) {
+        return fail("ir.bad_width",
+                    "saturating, widening-multiply and compare-to-mask operations are only "
+                    "modelled as 16- and 32-byte packed forms with a lane width");
       }
       switch (statement.op) {
         case IrOp::Nop:
@@ -1316,6 +1399,15 @@ Result<bool> verify_ir(const IrFunction& function) {
         case IrOp::Shl:
         case IrOp::Shr:
         case IrOp::Sar:
+        // The G08-T2 remainder slice's packed forms are binary operations
+        // of the same shape (the gate above has confined them to wide
+        // packed statements at their lane widths).
+        case IrOp::SaturatingAddSigned:
+        case IrOp::SaturatingAddUnsigned:
+        case IrOp::SaturatingSubSigned:
+        case IrOp::SaturatingSubUnsigned:
+        case IrOp::MultiplyUnsignedDwords:
+        case IrOp::CompareEqualMask:
           if (statement.dest.kind != IrOperandKind::Register ||
               statement.a.kind == IrOperandKind::None || statement.b.kind == IrOperandKind::None) {
             return fail("ir.malformed_binary",
@@ -1330,7 +1422,12 @@ Result<bool> verify_ir(const IrFunction& function) {
           // A 16-byte packed integer add/subtract (G08-T3 stage 3) has no
           // 16-byte constant to read (a constant operand is 64 bits), so its
           // sources are registers or memory, loaded whole by the lifter.
-          if (statement.width >= 16 && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+          // The remainder slice's wide forms (a packed low multiply and
+          // the saturating, widening and compare-to-mask forms) read the
+          // same way.
+          if (statement.width >= 16 &&
+              (statement.op == IrOp::Add || statement.op == IrOp::Sub ||
+               statement.op == IrOp::Mul || packed_remainder_op) &&
               (statement.a.kind == IrOperandKind::Constant ||
                statement.b.kind == IrOperandKind::Constant)) {
             return fail("ir.type_width_mismatch",
