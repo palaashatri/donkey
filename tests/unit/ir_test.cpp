@@ -8560,15 +8560,17 @@ struct AnalysedCode {
 };
 
 /// Analyses `raw` (at 0x1000). `starts` are function starts the user gives, for functions that no
-/// call reaches.
-std::optional<AnalysedCode> analyse_code(const std::vector<std::uint8_t>& raw,
-                                         std::vector<std::uint64_t> starts = {}) {
+/// call reaches. `architecture` selects the decoder of the synthetic image.
+std::optional<AnalysedCode> analyse_code(
+    const std::vector<std::uint8_t>& raw, std::vector<std::uint64_t> starts = {},
+    donkey::Architecture architecture = donkey::Architecture::X86_64) {
   std::vector<std::byte> data;
   data.reserve(raw.size());
   for (const std::uint8_t b : raw) {
     data.push_back(static_cast<std::byte>(b));
   }
   AnalysedCode out{synthetic_image(data.size()), {}};
+  out.image.architecture = architecture;
   donkey::AnalysisOptions options;
   options.user_function_starts = std::move(starts);
   auto analyzed = donkey::analyze(out.image, data, options);
@@ -9094,6 +9096,64 @@ TEST(Ir, IndirectTargetCommentIsBounded) {
   EXPECT_NE(text.value().find("sub_1010 | sub_1020 | sub_1030 | sub_1040 and 2 more"),
             std::string::npos)
       << text.value();
+}
+
+// G21-T6-S7: the AArch64 `blr` through a bounded table gets the same record and the same
+// agreement rule as x86-64.
+namespace {
+/// Writes one little-endian AArch64 instruction word.
+void put_aarch64_word(CodeLayout& code, std::uint64_t address, std::uint32_t word) {
+  code.put(address, {static_cast<std::uint8_t>(word), static_cast<std::uint8_t>(word >> 8),
+                     static_cast<std::uint8_t>(word >> 16), static_cast<std::uint8_t>(word >> 24)});
+}
+}  // namespace
+
+TEST(Ir, AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature) {
+  // stp x29, x30, [sp, #-16]!; mov x29, sp; cmp w0, #3; b.hi 0x1028;
+  // adrp x2, 0x1000; add x2, x2, #0x100; ldr x1, [x2, w0, uxtw #3]; blr x1;
+  // ldp x29, x30, [sp], #16; ret; (out of range: mov w0, #0; ldp; ret)
+  // The table at 0x1100 holds two targets, each `add w0, w0, #k; ret`: their summaries agree.
+  CodeLayout code(0x1000);
+  put_aarch64_word(code, 0x1000, 0xa9bf7bfdU);  // stp x29, x30, [sp, #-16]!
+  put_aarch64_word(code, 0x1004, 0x910003fdU);  // mov x29, sp
+  put_aarch64_word(code, 0x1008, 0x71000c1fU);  // cmp w0, #3
+  put_aarch64_word(code, 0x100c, 0x540000e8U);  // b.hi 0x1028
+  put_aarch64_word(code, 0x1010, 0x90000002U);  // adrp x2, 0x1000
+  put_aarch64_word(code, 0x1014, 0x91040042U);  // add x2, x2, #0x100
+  put_aarch64_word(code, 0x1018, 0xf8605841U);  // ldr x1, [x2, w0, uxtw #3]
+  put_aarch64_word(code, 0x101c, 0xd63f0020U);  // blr x1
+  put_aarch64_word(code, 0x1020, 0xa8c17bfdU);  // ldp x29, x30, [sp], #16
+  put_aarch64_word(code, 0x1024, 0xd65f03c0U);  // ret
+  put_aarch64_word(code, 0x1028, 0x52800000U);  // mov w0, #0
+  put_aarch64_word(code, 0x102c, 0xa8c17bfdU);  // ldp x29, x30, [sp], #16
+  put_aarch64_word(code, 0x1030, 0xd65f03c0U);  // ret
+  put_aarch64_word(code, 0x1040, 0x11000400U);  // add w0, w0, #1
+  put_aarch64_word(code, 0x1044, 0xd65f03c0U);  // ret
+  put_aarch64_word(code, 0x1050, 0x11000800U);  // add w0, w0, #2
+  put_aarch64_word(code, 0x1054, 0xd65f03c0U);  // ret
+  code.put_qword(0x1100, 0x1040);
+  code.put_qword(0x1108, 0x1050);
+  code.put_qword(0x1110, 0x1040);
+  code.put_qword(0x1118, 0x1050);
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050}, donkey::Architecture::AArch64);
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x101c);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+  ASSERT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_FALSE(caller->partial) << (caller->notes.empty() ? "" : caller->notes.back());
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  EXPECT_EQ(call->indirect_targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  // The call is never rewritten to a direct one: its operand stays the register.
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Register);
+  EXPECT_EQ(call->a.reg, "x1");
+  ASSERT_EQ(call->call_arguments.size(), 1u);
+  EXPECT_EQ(donkey::internal::register_family(call->call_arguments[0].reg), "x0");
 }
 
 // G21-T6-S5: the verifier checks the proven target record of a resolved indirect call, and the
