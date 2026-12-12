@@ -652,6 +652,7 @@ void Session::save_project(const std::string& path) {
     // connection (and its WAL checkpoint) is released before busy_ is cleared.
     std::string failure;
     std::int64_t saved_image_id = 0;
+    std::size_t skipped_types = 0;
     {
       auto project = Project::create(path);
       if (generation_.load() != generation) {
@@ -660,7 +661,16 @@ void Session::save_project(const std::string& path) {
       if (!project) {
         failure = project.diagnostic().message + " [" + project.diagnostic().code + "]";
       } else {
-        auto image_id = project.value().import(document->loaded, document->analysis);
+        // The document's DWARF types (G05-T1) go into the project's type store with the image.
+        ImportOptions import_options;
+        DebugTypeAttach attached_types;
+        if (document->debug_info) {
+          import_options.debug_info = document->debug_info.get();
+          import_options.types = &attached_types;
+        }
+        auto image_id =
+            project.value().import(document->loaded, document->analysis, import_options);
+        skipped_types = attached_types.skipped;
         if (!image_id) {
           failure = image_id.diagnostic().message + " [" + image_id.diagnostic().code + "]";
         } else {
@@ -700,6 +710,9 @@ void Session::save_project(const std::string& path) {
       image_id_ = saved_image_id;
       dirty_ = false;
       status_ = "Saved project " + path;
+      if (skipped_types != 0) {
+        status_ += " (" + std::to_string(skipped_types) + " DWARF types skipped)";
+      }
       busy_.store(false);
     }
   });

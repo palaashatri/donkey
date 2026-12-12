@@ -84,6 +84,14 @@ if(NOT MSVC)
   add_library(donkey_ranges_fixture SHARED fixtures/dwarf/ranges.c)
   target_compile_options(donkey_ranges_fixture PRIVATE -O2 -g)
 endif()
+# DWARF types for the G05-T1 attach test: two compilation units describe the same types, and one
+# struct has a _Atomic member that GCC describes with a DIE the reader does not record.
+if(NOT MSVC)
+  add_library(donkey_dwarf_types_fixture SHARED fixtures/dwarf/types_a.c fixtures/dwarf/types_b.c)
+  target_include_directories(donkey_dwarf_types_fixture
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dwarf)
+  target_compile_options(donkey_dwarf_types_fixture PRIVATE -O0 -g)
+endif()
 
 # Decompiler differential corpus (M8): the same source at three
 # optimisation levels, built with the host C compiler.
@@ -268,6 +276,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_HIERARCHY_NOPIE_PATH="$<TARGET_FILE:donkey_test_hierarchy_nopie>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_LOCALS_PATH="$<TARGET_FILE:donkey_test_locals>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_RANGES_FIXTURE_PATH="$<TARGET_FILE:donkey_ranges_fixture>">
+  $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_DWARF_TYPES_PATH="$<TARGET_FILE:donkey_dwarf_types_fixture>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_R1_PURE_FIXTURE_PATH="$<TARGET_FILE:donkey_r1_pure_fixture>">
   DONKEY_CORPUS_O0_PATH="$<TARGET_FILE:donkey_corpus_O0>"
   DONKEY_CORPUS_O2_PATH="$<TARGET_FILE:donkey_corpus_O2>"
@@ -284,7 +293,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"
 )
 if(NOT MSVC)
-  add_dependencies(donkey_unit_tests donkey_ranges_fixture)
+  add_dependencies(donkey_unit_tests donkey_ranges_fixture donkey_dwarf_types_fixture)
 endif()
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)

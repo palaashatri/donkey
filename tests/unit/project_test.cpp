@@ -2490,6 +2490,168 @@ TEST(Types, DwarfSubroutineTypesKeepTheirParameters) {
   EXPECT_FALSE(table.names_function(donkey::TypeId(0x11)));
 }
 
+// G05-T1: a type that refers to a DIE the reader did not record is skipped with a diagnostic,
+// and everything that depends on it goes too; the rest is merged into the existing table, with a
+// second unit's copy of a type kept once.
+TEST(Types, AttachSkipsTypesThatCannotBeRepresented) {
+  donkey::DebugInfo info;
+  donkey::DebugType int_type;
+  int_type.kind = donkey::DebugTypeKind::Base;
+  int_type.name = "int";
+  int_type.byte_size = 4;
+  int_type.encoding = 5;
+  info.types[0x10] = int_type;
+  donkey::DebugType good;
+  good.kind = donkey::DebugTypeKind::Struct;
+  good.name = "good";
+  good.byte_size = 4;
+  good.members = {donkey::DebugMember{"n", 0x10, 0}};
+  info.types[0x20] = good;
+  donkey::DebugType broken;
+  broken.kind = donkey::DebugTypeKind::Struct;
+  broken.name = "broken";
+  broken.byte_size = 4;
+  broken.members = {donkey::DebugMember{"absent", 0x99, 0}};  // 0x99 was not recorded
+  info.types[0x30] = broken;
+  donkey::DebugType holds_broken;
+  holds_broken.kind = donkey::DebugTypeKind::Struct;
+  holds_broken.name = "holds_broken";
+  holds_broken.byte_size = 4;
+  holds_broken.members = {donkey::DebugMember{"b", 0x30, 0}};
+  info.types[0x38] = holds_broken;
+  donkey::DebugType mis_sized;
+  mis_sized.kind = donkey::DebugTypeKind::Struct;
+  mis_sized.name = "mis_sized";
+  mis_sized.byte_size = 5;  // an int member needs 4, padded to 4
+  mis_sized.members = {donkey::DebugMember{"n", 0x10, 0}};
+  info.types[0x48] = mis_sized;
+  info.types[0x50] = good;  // the second unit describes `good` again
+
+  donkey::TypeTable existing;
+  existing.put(scalar(donkey::TypeId(1), donkey::TypeKind::Integer, "int", 4, true));
+  donkey::DebugTypeAttach attached;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable merged =
+      donkey::attach_debug_types(existing, info, &attached, &diagnostics);
+
+  EXPECT_TRUE(merged.validate().has_value());
+  EXPECT_EQ(attached.added, 1U);
+  EXPECT_EQ(attached.reused, 2U);   // the base type and the second `good`
+  EXPECT_EQ(attached.skipped, 3U);  // broken, holds_broken and mis_sized
+  EXPECT_EQ(diagnostics.size(), 3U);
+  EXPECT_NE(merged.find(donkey::TypeId(1)), nullptr);
+  std::size_t named_good = 0;
+  for (const donkey::TypeDefinition& type : merged.list()) {
+    named_good += type.name == "good" ? 1U : 0U;
+    EXPECT_NE(type.name, "broken");
+    EXPECT_NE(type.name, "holds_broken");
+    EXPECT_NE(type.name, "mis_sized");
+  }
+  EXPECT_EQ(named_good, 1U);
+}
+
+// G05-T1: importing an image with DWARF attaches its struct, union, enum, typedef and base types
+// to the project's type store. The fixture (tests/fixtures/dwarf/types_*.c) has two compilation
+// units describing the same types, one entry each, and a struct whose _Atomic member the reader
+// does not record: it is skipped with a diagnostic while the import still succeeds.
+#if defined(DONKEY_TEST_DWARF_TYPES_PATH)
+TEST(Types, ImportAttachesDwarfTypesDeduplicatedAcrossUnits) {
+  auto loaded = donkey::load_binary(DONKEY_TEST_DWARF_TYPES_PATH);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto info = donkey::read_debug_info(loaded.value().image, loaded.value().data);
+  if (!info && info.diagnostic().code == "dwarf.not_present") {
+    GTEST_SKIP() << "the toolchain put no DWARF in the fixture";
+  }
+  ASSERT_TRUE(info.has_value()) << info.diagnostic().code;
+  auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analysis.has_value());
+
+  TempPath path("dwarf-attach");
+  donkey::DebugTypeAttach attached;
+  std::vector<donkey::Diagnostic> diagnostics;
+  donkey::ImportOptions options;
+  options.debug_info = &info.value();
+  options.types = &attached;
+  options.type_diagnostics = &diagnostics;
+  {
+    auto project = Project::create(path.str());
+    ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+    auto imported = project.value().import(loaded.value(), analysis.value(), options);
+    ASSERT_TRUE(imported.has_value()) << imported.diagnostic().message;
+    // The malformed type is reported, never a reason to fail the import.
+    EXPECT_GT(attached.added, 0U);
+    EXPECT_GT(attached.reused, 0U);
+    EXPECT_GT(attached.skipped, 0U);
+    EXPECT_FALSE(diagnostics.empty());
+  }
+
+  auto reopened = Project::open(path.str());
+  ASSERT_TRUE(reopened.has_value()) << reopened.diagnostic().message;
+  auto stored = reopened.value().types();
+  ASSERT_TRUE(stored.has_value()) << stored.diagnostic().message;
+  EXPECT_TRUE(stored.value().validate().has_value());
+
+  const auto named = [&stored](const char* name,
+                               donkey::TypeKind kind) -> const donkey::TypeDefinition* {
+    for (const donkey::TypeDefinition& type : stored.value().list()) {
+      if (type.kind == kind && type.name == name) {
+        return stored.value().find(type.id);
+      }
+    }
+    return nullptr;
+  };
+  const auto named_count = [&stored](const char* name, donkey::TypeKind kind) {
+    std::size_t count = 0;
+    for (const donkey::TypeDefinition& type : stored.value().list()) {
+      count += type.kind == kind && type.name == name ? 1U : 0U;
+    }
+    return count;
+  };
+
+  // A struct with its members, and the nested struct behind one of them.
+  const donkey::TypeDefinition* nested = named("fixture_nested", donkey::TypeKind::Struct);
+  ASSERT_NE(nested, nullptr);
+  ASSERT_EQ(nested->fields.size(), 2U);
+  EXPECT_EQ(nested->fields[0].name, "number");
+  EXPECT_EQ(nested->fields[1].name, "inner");
+  const donkey::TypeDefinition* inner = stored.value().find(nested->fields[1].type);
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(inner->kind, donkey::TypeKind::Struct);
+  ASSERT_EQ(inner->fields.size(), 2U);
+  EXPECT_EQ(inner->fields[0].name, "letter");
+  EXPECT_EQ(inner->fields[1].name, "count");
+
+  // The enum, the union, and the typedef resolving to its underlying unsigned integer.
+  const donkey::TypeDefinition* color = named("fixture_color", donkey::TypeKind::Enum);
+  ASSERT_NE(color, nullptr);
+  EXPECT_TRUE(color->size == 1 || color->size == 2 || color->size == 4 || color->size == 8);
+  EXPECT_NE(named("fixture_numbers", donkey::TypeKind::Union), nullptr);
+  EXPECT_NE(named("int", donkey::TypeKind::Integer), nullptr);
+  const donkey::TypeDefinition* word = named("fixture_word", donkey::TypeKind::Typedef);
+  ASSERT_NE(word, nullptr);
+  const donkey::TypeDefinition* underlying = stored.value().find(word->target);
+  ASSERT_NE(underlying, nullptr);
+  EXPECT_EQ(underlying->kind, donkey::TypeKind::Integer);
+  EXPECT_FALSE(underlying->is_signed);
+
+  // Described by both compilation units: one entry each.
+  EXPECT_EQ(named_count("fixture_shared", donkey::TypeKind::Struct), 1U);
+  EXPECT_EQ(named_count("fixture_color", donkey::TypeKind::Enum), 1U);
+  EXPECT_EQ(named_count("fixture_word", donkey::TypeKind::Typedef), 1U);
+
+  // The struct with the _Atomic member is skipped, and the diagnostic says which one.
+  EXPECT_EQ(named("fixture_malformed", donkey::TypeKind::Struct), nullptr);
+  bool reported = false;
+  for (const donkey::Diagnostic& diagnostic : diagnostics) {
+    if (diagnostic.code == "type.dwarf_skipped" &&
+        diagnostic.message.find("fixture_malformed") != std::string::npos) {
+      reported = true;
+    }
+  }
+  EXPECT_TRUE(reported);
+}
+#endif
+
 // The v5 fixture was saved by the v5 build (tests/fixtures/projects/PROVENANCE.md): one image with
 // a rename, a comment and a bookmark at 0x400109. Opening it must migrate to v6, keep all three,
 // and accept the new kinds.
