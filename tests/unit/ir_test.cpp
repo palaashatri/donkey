@@ -9096,6 +9096,127 @@ TEST(Ir, IndirectTargetCommentIsBounded) {
       << text.value();
 }
 
+// G21-T6-S5: the verifier checks the proven target record of a resolved indirect call, and the
+// printer's verifier checks the targets against the analysis' function starts when given them.
+namespace {
+
+/// One block: a call (through rax when `through_register`, else to 0x2000), then `return;`.
+IrFunction call_function(bool through_register) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  function.blocks.push_back(make_block(0x1000));
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a =
+      through_register ? IrOperand::register_ref("rax", 8) : IrOperand::constant_value(0x2000, 8);
+  call.width = 8;
+  function.blocks[0].statements.push_back(call);
+  function.blocks[0].statements.push_back(return_statement());
+  return function;
+}
+
+/// The one-call function made resolved with `targets`.
+IrFunction resolved_call(std::vector<std::uint64_t> targets) {
+  IrFunction function = call_function(true);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(targets);
+  return function;
+}
+
+}  // namespace
+
+TEST(Ir, VerifierAcceptsAResolvedIndirectCall) {
+  IrFunction function = resolved_call({0x1040, 0x1050});
+  EXPECT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1000, 0x1040, 0x1050};
+  context.function_starts = &starts;
+  EXPECT_TRUE(donkey::verify_ir(function, context).has_value());
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithoutASignature) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_without_signature");
+}
+
+TEST(Ir, VerifierRejectsAnUnsortedOrDuplicatedTarget) {
+  for (const std::vector<std::uint64_t>& targets :
+       {std::vector<std::uint64_t>{0x1050, 0x1040}, std::vector<std::uint64_t>{0x1040, 0x1040},
+        std::vector<std::uint64_t>{0}}) {
+    const auto rejected = donkey::verify_ir(resolved_call(targets));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "ir.bad_indirect_target");
+  }
+}
+
+TEST(Ir, VerifierRejectsAnIndirectTargetThatIsNotAFunctionStart) {
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1040};  // 0x1050 is not a function start
+  context.function_starts = &starts;
+  const auto rejected = donkey::verify_ir(resolved_call({0x1040, 0x1050}), context);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, VerifierRejectsAnInferredSignatureWithoutTargets) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].signature_inferred = true;
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_signature_without_targets");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithANamedSignature) {
+  IrFunction function = resolved_call({0x1040});
+  function.blocks[0].statements[0].signature_source = "a library prototype";
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_with_a_named_signature");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOnADirectCall) {
+  IrFunction function = call_function(false);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_direct_call");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOutsideACall) {
+  IrFunction function = call_function(false);
+  IrStatement statement = assign_register_statement("rax", 1);
+  statement.indirect_targets = {0x1040};
+  function.blocks[0].statements.insert(function.blocks[0].statements.begin(), statement);
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_non_call");
+}
+
+TEST(Ir, PrinterChecksIndirectTargetsAgainstFunctionStartsWhenGiven) {
+  donkey::PseudocodeOptions options;
+  const std::vector<std::uint64_t> starts = {0x1040};
+  options.function_starts = &starts;
+  const auto text = donkey::format_pseudocode(resolved_call({0x1050}), options);
+  ASSERT_FALSE(text.has_value());
+  EXPECT_EQ(text.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, AnUnresolvedIndirectCallPrintsNoTargetComment) {
+  // No proven set, no signature: the call prints as it did before G21-T6, with the indirect
+  // operand and no target comment.
+  auto text = donkey::format_pseudocode(call_function(true));
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("((void (*)(void))rax)();"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("proven target"), std::string::npos) << text.value();
+}
+
 // ---- fs/gs-relative memory (thread-local storage) is not lifted as an absolute address ----
 
 TEST(Ir, FsRelativeLoadIsNotLiftedAsAnAbsoluteAddress) {
