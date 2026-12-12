@@ -1,14 +1,17 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
 #include "donkey/analysis/analysis.h"
 #include "donkey/analysis/diff.h"
 #include "donkey/binary/image.h"
+#include "donkey/binary/separate_debug.h"
 #include "donkey/decode/decode.h"
 
 namespace {
@@ -415,6 +418,225 @@ TEST(Diff, TinyAndTruncatedImagesAreCountedNotPaired) {
   ASSERT_TRUE(truncated.has_value()) << truncated.diagnostic().message;
   EXPECT_EQ(truncated.value().excluded_no_extent, 1U);
   EXPECT_TRUE(truncated.value().matches.empty());
+}
+
+TEST(Diff, Crc32CollisionInMaskedTailDoesNotPairIdentical) {
+  // The Stage A grouping key is length + wildcards + the first 32 bytes + the CRC-32 of the
+  // masked tail. These two 43-byte bodies share all of it: 32 NOPs (the whole prefix), then
+  // `mov eax, imm32; mov ecx, imm32; ret` with immediates chosen so the tail CRC-32
+  // collides (verified below with the production CRC). Only a full masked-byte comparison
+  // tells them apart, so they must not pair as identical by masked_hash.
+  const auto body = [](std::uint32_t first, std::uint32_t second) {
+    std::vector<std::byte> bytes(32, std::byte{0x90});
+    const auto append32 = [&bytes](std::byte opcode, std::uint32_t value) {
+      bytes.push_back(opcode);
+      for (std::size_t i = 0; i < 4; ++i) {
+        bytes.push_back(static_cast<std::byte>((value >> (8U * i)) & 0xFFU));
+      }
+    };
+    append32(std::byte{0xb8}, first);
+    append32(std::byte{0xb9}, second);
+    bytes.push_back(std::byte{0xc3});
+    return bytes;
+  };
+  const std::vector<std::byte> old_body = body(0x62a68382U, 0xbe7d5b03U);
+  const std::vector<std::byte> new_body = body(0xf51d4cafU, 0x5e0943caU);
+  ASSERT_EQ(old_body.size(), 43U);
+  ASSERT_NE(old_body, new_body);
+  const std::span<const std::byte> old_tail(old_body.data() + 32, old_body.size() - 32);
+  const std::span<const std::byte> new_tail(new_body.data() + 32, new_body.size() - 32);
+  ASSERT_EQ(donkey::gnu_crc32(old_tail), donkey::gnu_crc32(new_tail))
+      << "the crafted pair no longer collides; the test premise is gone";
+
+  const BinaryImage old_image = make_image(Architecture::X86_64, 64, 0x1000, 0x1000);
+  const BinaryImage new_image = make_image(Architecture::X86_64, 64, 0x1000, 0x1000);
+  std::vector<std::byte> old_file(0x1000, std::byte{0});
+  std::vector<std::byte> new_file(0x1000, std::byte{0});
+  std::copy(old_body.begin(), old_body.end(), old_file.begin());
+  std::copy(new_body.begin(), new_body.end(), new_file.begin());
+  const AnalysisResult old_analysis =
+      synthetic_analysis(old_image, old_file, {make_function("crc_old", 0x1000, 0x102b)});
+  const AnalysisResult new_analysis =
+      synthetic_analysis(new_image, new_file, {make_function("crc_new", 0x1000, 0x102b)});
+
+  auto result =
+      donkey::diff_images(old_image, old_file, old_analysis, new_image, new_file, new_analysis);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_TRUE(result.value().matches.empty())
+      << "a CRC-32 collision in the masked tail paired different functions";
+  ASSERT_EQ(result.value().removed.size(), 1U);
+  EXPECT_EQ(result.value().removed[0].name, "crc_old");
+  ASSERT_EQ(result.value().added.size(), 1U);
+  EXPECT_EQ(result.value().added[0].name, "crc_new");
+}
+
+TEST(Diff, InternalBranchTargetMustAgreeButRelocatedInternalTargetPairs) {
+  // `call rel32; nop x10; ret` (16 bytes). The call target is inside the extent, so it is
+  // normalized to its offset from the function start rather than masked away outright.
+  const auto body = [](std::int32_t relative) {
+    std::vector<std::byte> bytes(16, std::byte{0x90});
+    bytes[0] = std::byte{0xe8};
+    put32(bytes, 1, static_cast<std::uint32_t>(relative));
+    bytes[15] = std::byte{0xc3};
+    return bytes;
+  };
+  const BinaryImage image = make_image(Architecture::X86_64, 64, 0x1000, 0x1000);
+
+  {  // Differing internal targets (offsets 6 and 10): no identical pairing.
+    std::vector<std::byte> old_file(0x1000, std::byte{0});
+    std::vector<std::byte> new_file(0x1000, std::byte{0});
+    const std::vector<std::byte> old_body = body(1);
+    const std::vector<std::byte> new_body = body(5);
+    std::copy(old_body.begin(), old_body.end(), old_file.begin());
+    std::copy(new_body.begin(), new_body.end(), new_file.begin());
+    const AnalysisResult old_analysis =
+        synthetic_analysis(image, old_file, {make_function("internal_old", 0x1000, 0x1010)});
+    const AnalysisResult new_analysis =
+        synthetic_analysis(image, new_file, {make_function("internal_new", 0x1000, 0x1010)});
+    auto result = donkey::diff_images(image, old_file, old_analysis, image, new_file, new_analysis);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    EXPECT_TRUE(result.value().matches.empty())
+        << "functions differing only in an internal call target paired";
+    EXPECT_EQ(result.value().removed.size(), 1U);
+    EXPECT_EQ(result.value().added.size(), 1U);
+  }
+
+  {  // Same internal offset after relocation (absolute targets 0x1006 and 0x1106): identical.
+    std::vector<std::byte> old_file(0x1000, std::byte{0});
+    std::vector<std::byte> new_file(0x1000, std::byte{0});
+    const std::vector<std::byte> old_body = body(1);
+    const std::vector<std::byte> new_body = body(1);
+    std::copy(old_body.begin(), old_body.end(), old_file.begin());
+    std::copy(new_body.begin(), new_body.end(), new_file.begin() + 0x100);
+    const AnalysisResult old_analysis =
+        synthetic_analysis(image, old_file, {make_function("internal_old", 0x1000, 0x1010)});
+    const AnalysisResult new_analysis =
+        synthetic_analysis(image, new_file, {make_function("internal_new", 0x1100, 0x1110)});
+    auto result = donkey::diff_images(image, old_file, old_analysis, image, new_file, new_analysis);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    ASSERT_EQ(result.value().matches.size(), 1U);
+    EXPECT_EQ(result.value().matches[0].status, DiffStatus::Identical);
+    EXPECT_EQ(result.value().matches[0].evidence, "masked_hash");
+  }
+}
+
+TEST(Diff, GeneratedCallChainMatchesPromptly) {
+  // A generated chain at scale: 320 links, each calling a shared helper (paired identical
+  // by Stage A) and, in the old build only, the previous link. Each link's body carries a
+  // unique mnemonic multiset (its own Stage C group) and a different unmapped immediate
+  // per build, so only Stage C can pair old and new links (`changed`). The candidate test
+  // passes per link: the still-unpaired chain neighbours are excluded from the translated
+  // caller/callee sets, matching the new build's helper-only call graph, and the unique
+  // equal symbol name completes the candidate. Stage C must work through the whole chain
+  // promptly on its dirty-group worklist, not by rescanning every group per round.
+  constexpr std::size_t kChain = 320;
+  constexpr std::uint64_t kBase = 0x10000;
+  constexpr std::size_t kSlot = 0x40;
+  constexpr std::size_t kTextSize = (kChain + 1) * kSlot;
+  const std::uint64_t helper = kBase + kChain * kSlot;
+  const BinaryImage image = make_image(Architecture::X86_64, 64, kBase, kTextSize);
+
+  // The i-th composition of 20 into (nop, inc eax, mov eax,eax, xor eax,eax) counts.
+  const auto composition = [](std::size_t index) {
+    std::array<std::size_t, 4> counts{0, 0, 0, 0};
+    std::size_t seen = 0;
+    for (std::size_t a = 0; a <= 20; ++a) {
+      for (std::size_t b = 0; b + a <= 20; ++b) {
+        for (std::size_t c = 0; c + a + b <= 20; ++c) {
+          if (seen++ == index) {
+            return std::array<std::size_t, 4>{a, b, c, 20 - a - b - c};
+          }
+        }
+      }
+    }
+    return counts;
+  };
+  const auto body = [&composition, helper](std::size_t index, std::uint64_t at,
+                                           std::uint32_t immediate) {
+    const std::array<std::size_t, 4> counts = composition(index);
+    std::vector<std::byte> bytes;
+    const auto append = [&bytes](std::initializer_list<std::byte> part) {
+      bytes.insert(bytes.end(), part.begin(), part.end());
+    };
+    for (std::size_t i = 0; i < counts[0]; ++i) {
+      append({std::byte{0x90}});  // nop
+    }
+    for (std::size_t i = 0; i < counts[1]; ++i) {
+      append({std::byte{0xff}, std::byte{0xc0}});  // inc eax
+    }
+    for (std::size_t i = 0; i < counts[2]; ++i) {
+      append({std::byte{0x89}, std::byte{0xc0}});  // mov eax, eax
+    }
+    for (std::size_t i = 0; i < counts[3]; ++i) {
+      append({std::byte{0x31}, std::byte{0xc0}});  // xor eax, eax
+    }
+    append({std::byte{0xb8}});  // mov eax, imm32 (differs per build: no Stage A/B pair)
+    for (std::size_t i = 0; i < 4; ++i) {
+      bytes.push_back(static_cast<std::byte>((immediate >> (8U * i)) & 0xFFU));
+    }
+    append({std::byte{0xe8}});  // call helper
+    const std::uint64_t call_end = at + bytes.size() + 4;
+    const std::uint32_t relative = static_cast<std::uint32_t>(helper - call_end);
+    for (std::size_t i = 0; i < 4; ++i) {
+      bytes.push_back(static_cast<std::byte>((relative >> (8U * i)) & 0xFFU));
+    }
+    append({std::byte{0xc3}});  // ret
+    return bytes;
+  };
+
+  std::vector<std::byte> old_file(kTextSize, std::byte{0});
+  std::vector<std::byte> new_file(kTextSize, std::byte{0});
+  std::vector<Function> old_functions;
+  std::vector<Function> new_functions;
+  for (std::size_t i = 0; i < kChain; ++i) {
+    const std::uint64_t at = kBase + i * kSlot;
+    const std::string name = "chain_" + std::to_string(i);
+    const std::vector<std::byte> old_body = body(i, at, 0x21000U + static_cast<std::uint32_t>(i));
+    const std::vector<std::byte> new_body = body(i, at, 0x31000U + static_cast<std::uint32_t>(i));
+    ASSERT_LE(old_body.size(), kSlot);
+    ASSERT_LE(new_body.size(), kSlot);
+    std::copy(old_body.begin(), old_body.end(),
+              old_file.begin() + static_cast<std::ptrdiff_t>(i * kSlot));
+    std::copy(new_body.begin(), new_body.end(),
+              new_file.begin() + static_cast<std::ptrdiff_t>(i * kSlot));
+    old_functions.push_back(make_function(name, at, at + old_body.size(), true));
+    new_functions.push_back(make_function(name, at, at + new_body.size(), true));
+  }
+  const std::vector<std::byte> helper_body = {std::byte{0x89}, std::byte{0xc0}, std::byte{0xc3}};
+  std::copy(helper_body.begin(), helper_body.end(),
+            old_file.begin() + static_cast<std::ptrdiff_t>(kChain * kSlot));
+  std::copy(helper_body.begin(), helper_body.end(),
+            new_file.begin() + static_cast<std::ptrdiff_t>(kChain * kSlot));
+  old_functions.push_back(make_function("chain_helper", helper, helper + helper_body.size(), true));
+  new_functions.push_back(make_function("chain_helper", helper, helper + helper_body.size(), true));
+
+  AnalysisResult old_analysis = synthetic_analysis(image, old_file, old_functions);
+  AnalysisResult new_analysis = synthetic_analysis(image, new_file, new_functions);
+  for (std::size_t i = 0; i < kChain; ++i) {
+    const std::uint64_t at = kBase + i * kSlot;
+    if (i > 0) {
+      old_analysis.call_graph.edges.push_back(
+          donkey::CallGraphEdge{kBase + (i - 1) * kSlot, at, 0});
+    }
+    old_analysis.call_graph.edges.push_back(donkey::CallGraphEdge{at, helper, 0});
+    new_analysis.call_graph.edges.push_back(donkey::CallGraphEdge{at, helper, 0});
+  }
+
+  auto result = donkey::diff_images(image, old_file, old_analysis, image, new_file, new_analysis);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_FALSE(result.value().partial);
+  ASSERT_EQ(result.value().matches.size(), kChain + 1);
+  EXPECT_TRUE(result.value().added.empty());
+  EXPECT_TRUE(result.value().removed.empty());
+  const donkey::DiffPair* helper_pair = find_pair(result.value(), "chain_helper");
+  ASSERT_NE(helper_pair, nullptr);
+  EXPECT_EQ(helper_pair->status, DiffStatus::Identical);
+  for (std::size_t i = 0; i < kChain; ++i) {
+    const donkey::DiffPair* pair = find_pair(result.value(), "chain_" + std::to_string(i));
+    ASSERT_NE(pair, nullptr) << "chain link " << i << " is not paired";
+    EXPECT_EQ(pair->status, DiffStatus::Changed) << "chain link " << i;
+    EXPECT_EQ(pair->evidence, "call_graph_cfg") << "chain link " << i;
+  }
 }
 
 #ifdef DONKEY_DIFF_V1_PATH

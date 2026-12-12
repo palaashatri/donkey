@@ -5,6 +5,20 @@
 // ambiguous at that stage and is never paired by a later stage. Import stubs are never paired.
 // Nothing is written and no input is executed; both images pass through load_binary and analyze
 // in the caller, and this function only compares the results it is given.
+//
+// Masking: address fields that point outside the function (a direct call/jump target, a
+// RIP-relative target, a mapped `mov` immediate) are left out of the masked bytes, because
+// relocation moves them legitimately between builds. Two functions that differ only in such
+// an external target -- for example only in which external callee they call -- therefore
+// report `identical` with evidence `masked_hash`; that is what the evidence states. Targets
+// inside the function itself are not masked away: they are normalized to their offset from
+// the function start and must agree (Stage A full masked-byte verification, Stage B
+// `addr@<offset>` tokens), so functions differing in an internal branch/call target do not
+// pair as identical. Stage A's grouping key is a hash (length, wildcards, first-32-byte
+// prefix, CRC-32 of the masked tail); a one-to-one group is verified byte for byte before it
+// pairs, so a CRC-32 collision in the tail cannot pair different functions. Stage C runs on
+// a dirty-group worklist under a total candidate-evaluation budget; exhausting it leaves
+// the remaining candidates unpaired and marks the result partial.
 
 #include <cstddef>
 #include <cstdint>
@@ -57,9 +71,10 @@ struct DiffFunctionRef {
 struct DiffResult {
   std::size_t old_functions = 0;  ///< every function the old analysis seeded
   std::size_t new_functions = 0;
-  std::size_t excluded_stubs = 0;        ///< both images: import stubs, never paired
-  std::size_t excluded_no_extent = 0;    ///< both images: no extent, or unreadable/oversized bytes
-  bool partial = false;                  ///< either image or analysis is partial
+  std::size_t excluded_stubs = 0;      ///< both images: import stubs, never paired
+  std::size_t excluded_no_extent = 0;  ///< both images: no extent, or unreadable/oversized bytes
+  bool partial = false;  ///< either image or analysis is partial, or Stage C stopped on its
+                         ///< evaluation budget (remaining candidates stay unpaired)
   std::vector<DiffPair> matches;         ///< sorted by old, then new, address
   std::vector<DiffAmbiguous> ambiguous;  ///< sorted by stage, then candidate addresses
   std::vector<DiffFunctionRef> added;    ///< new-only, sorted by address

@@ -5900,7 +5900,14 @@ of a program to the next.
   (a `push` of a mapped-range constant is not, and differing constants do not pair), and a
   zero-operand instruction (`ret`) counts as having structured detail (its operand list is
   genuinely empty). Branch immediate widths are proven from the encoded bytes, since
-  Capstone reports a branch operand's size as 8 on x86-64.
+  Capstone reports a branch operand's size as 8 on x86-64. Hostile-review fixes
+  (2026-12-12): a one-to-one Stage A group is verified by full masked-byte equality plus
+  in-extent target offsets before it pairs (a CRC-32 tail collision cannot pair different
+  functions); external targets stay masked, so functions differing only in an external
+  callee still report `identical` by `masked_hash`, while internal targets are normalized
+  to offsets from the function start; Stage C runs on a dirty-group worklist under a total
+  candidate-evaluation budget (exhaustion leaves candidates unpaired and marks the result
+  partial) instead of rebuilding every group each round.
 - **T2.** Carry names, comments and types from a project to a new build, with
   provenance and a list for review.
 - **T3.** A side-by-side view in the desktop app.
