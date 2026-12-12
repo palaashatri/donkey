@@ -142,8 +142,9 @@ struct IrOperand {
   /// Access/operation width in bytes. Width 16 exists only for assign, load
   /// and store moves (G08-T3 stage 1; `verify_ir` rejects every other use).
   std::uint8_t width = 0;
-  /// Display name for a memory operand that is a named frame slot (G04-T4). The access is
-  /// unchanged; only the text of the operand is replaced. Empty when the slot is unnamed.
+  /// Display name for a memory operand that is a named frame slot (G04-T4), or for a register
+  /// operand whose register the user renamed (G12-T3, `reg:<register>`). The access is
+  /// unchanged; only the text of the operand is replaced. Empty when unnamed.
   std::string name;
 
   [[nodiscard]] static IrOperand none() { return {}; }
