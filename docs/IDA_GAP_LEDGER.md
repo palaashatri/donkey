@@ -185,7 +185,7 @@ P0 is the most important, P3 the least.
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); code addresses stored in data seed functions too (a relocation of a data section that names one: ELF `.rela.dyn`/`.rel.dyn` RELATIVE, IRELATIVE, absolute and GLOB_DAT entries, PE `.reloc` DIR64 and HIGHLOW base relocations; or a pointer-aligned word of an allocated data section that lands on a decoded instruction boundary outside every known function and unwind range: `Function::from_data_pointer` with its evidence, capped at 4,096 starts with a diagnostic, Mach-O chained fixups not read, Thumb pointers with the low bit set not seeded); a pointer into a known function does not split it; tail-call targets and prologue patterns remain; seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables and literal pools in executable code are data (their bytes are not decoded and no function starts inside them; pools from x86-64 rip-relative and AArch64 literal/adr/adrp-relative reads of reached code, `Cfg.*Literal*`, `Cfg.X86RipRelativeConstantIsDataNotCode`); T6 PARTIAL (2026-12-08): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`), used by the DWARF frame-slot naming and by `recover_stack_variables`; the sample measurement was not run on Windows; T7 PARTIAL (2026-12-08): an x86 indirect call through a bounded table gets a Call edge per proven target, with an entry that is unreadable or not code dropped and the function marked estimated) |
 | G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan) and build information is not parsed (sections recorded in the fixture PROVENANCE); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` added. T2 to T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
-| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
+| G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | `donkey-cli emulate` interprets one function's lifted verified IR over a copy of the image's bytes, with `--arg`, `--register` presets and `--map` inputs, bounded steps/stack/memory, and the final registers and changed bytes read back; an unmodelled operation stops the run with its `ir.eval_*` diagnostic (T1). The image copy is read-only: no writable image, heap or import hooks (T2), no desktop panel (T3), no debugger-stop start (T4) | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 DONE (CLI subset) 2026-12-09: `Emulation.*`, `DecompilerCorpus.EmulationMatchesTheOracle`, `cli.emulate_*`; T2 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T3 TODO) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T4 and T5 need an owner decision) |
@@ -5376,14 +5376,31 @@ Complete result is one that the oracle executed.
 plug-ins. Users decrypt strings and unpack code with them.
 
 **Donkey today.** The IR interpreter (`include/donkey/ir/eval.h`) runs in the
-tests only.
+tests and, through `donkey-cli emulate`, over a copy of one function's image
+bytes (T1); the image copy is read-only.
 
 **Tasks.**
 
 - **T0.** Task-level plan.
 - **T1.** Emulate one function from the CLI with given register and memory
   inputs over the image's bytes. Bounded steps and memory. An unmodelled
-  operation stops the run with a diagnostic.
+  operation stops the run with a diagnostic. **DONE (CLI subset) 2026-12-09:**
+  `donkey-cli emulate <binary> --function A [--arg N]... [--register
+  NAME=VALUE]... [--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size
+  N] [--max-instructions N] [--json]` over `emulate_ir` (M1, M2 in
+  `include/donkey/ir/eval.h`; `evaluate_ir` reimplemented over the same core
+  with byte-identical errors); the image memory stays read-only, memory
+  writes are diffed in the core and capped at 64 KiB flagged. Evidence:
+  `Emulation.*` (8 tests: x86-64/AArch64 preset runs against `evaluate_ir`,
+  unsupported and step-limit stops with registers, an out-of-bounds read,
+  bad presets and the section/total caps refused before running, a
+  caller-provided stack untouched, the write cap), the differential
+  `DecompilerCorpus.EmulationMatchesTheOracle` (preset registers reproduce
+  the oracle's return value, steps and output regions on every corpus
+  vector; arguments past the argument registers additionally pass
+  positionally), and `cli.emulate_*` (8 tests, including `caller_add`
+  returning 43 through a resolved call and the tiny ELF `_start` stopping
+  at its unmodelled call). T2 to T4 TODO.
 - **T2.** A memory model (sections copy-on-write, a stack, a stub heap) and
   hooks for imported functions.
 - **T3.** In the desktop app: emulate a selection and keep the result as a

@@ -224,6 +224,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/ir_test.cpp
+  unit/emulation_test.cpp
   unit/local_names_test.cpp
   unit/local_types_test.cpp
   unit/stack_delta_test.cpp
@@ -810,6 +811,57 @@ add_test(NAME cli.decompile_rejects_zero_max_functions
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
                  --max-functions 0)
 set_tests_properties(cli.decompile_rejects_zero_max_functions PROPERTIES WILL_FAIL TRUE)
+
+# G27-T1: CLI emulation of one function over the lifted IR. The tiny ELF's
+# _start stops at its unmodelled call, so the run is a stopped outcome
+# document (printed, exit status 1) with registers and steps read back.
+add_test(NAME cli.emulate_tiny_elf_json
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 --function 0x400100 --json)
+set_tests_properties(cli.emulate_tiny_elf_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"lift\": \"Partial\".*\"outcome\": \"stopped\".*\"code\": \"ir\\.eval_call\".*\"return_value\": null.*\"steps\":.*\"registers\": \\[")
+
+add_test(NAME cli.emulate_unknown_function
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 --function 0x1234 --json)
+set_tests_properties(cli.emulate_unknown_function PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli.emulate_step_limit_json
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 --function 0x400100 --max-steps 1 --json)
+set_tests_properties(cli.emulate_step_limit_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"outcome\": \"stopped\".*\"code\": \"ir\\.eval_step_limit\".*\"steps\": 1, \"max_steps\": 1")
+
+# caller_add (0x1141 in the calls fixture) returns add2(40, 2) + 1 = 43
+# through a resolved direct call, with the arguments placed by ABI.
+add_test(NAME cli.emulate_returns_value_json
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/calls-x86_64
+                 --function 0x1141 --arg 40 --arg 2 --json)
+set_tests_properties(cli.emulate_returns_value_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"lift\": \"Complete\".*\"outcome\": \"returned\".*\"stop\": null.*\"return_value\": \"0x2b\"")
+
+# A preset of r8d writes four bytes: the stored value is zero-extended, so
+# 0x100000005 lands in r8 as 5.
+add_test(NAME cli.emulate_preset_width_four
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/calls-x86_64
+                 --function 0x1141 --arg 40 --arg 2 --register r8d=4294967301 --json)
+set_tests_properties(cli.emulate_preset_width_four PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"r8\", \"value\": \"0x5\"")
+
+add_test(NAME cli.emulate_rejects_unknown_register
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/calls-x86_64
+                 --function 0x1141 --register bogus=1 --json)
+set_tests_properties(cli.emulate_rejects_unknown_register PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli.emulate_map_overlap_rejected
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 --function 0x400100 --map 0x400100=aa --json)
+set_tests_properties(cli.emulate_map_overlap_rejected PROPERTIES WILL_FAIL TRUE)
+
+add_test(NAME cli.emulate_help
+         COMMAND donkey-cli --help)
+set_tests_properties(cli.emulate_help PROPERTIES
+  PASS_REGULAR_EXPRESSION "donkey-cli emulate <binary> --function")
 
 # ---------------------------------------------------------------------------
 # Project persistence CLI.
