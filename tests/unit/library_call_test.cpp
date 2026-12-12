@@ -352,6 +352,87 @@ TEST(Ir, VariadicCallFindsTheFormatInItsPrototypePosition) {
   EXPECT_FALSE(has_note(function, "variadic call"));
 }
 
+// A scanf conversion stores through a pointer, so each of its arguments is 8 bytes wide,
+// whatever the length modifier: `%d` is an int * and `%s` a char *.
+TEST(Ir, VariadicScanfCountsItsArgumentsFromAConstantFormatString) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %s"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "scanf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 3U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->call_arguments[1].reg, "rsi");
+  EXPECT_EQ(call->call_arguments[1].width, 8U);
+  EXPECT_EQ(call->call_arguments[2].reg, "rdx");
+  EXPECT_EQ(call->call_arguments[2].width, 8U);
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_TRUE(function.partial);  // the import is not executed
+  EXPECT_FALSE(has_note(function, "variadic call"));
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("rax = scanf(rdi, rsi, rdx); /* prototype from test-lib 1 */"),
+            std::string::npos)
+      << text.value();
+}
+
+// In scanf `%*d` suppresses the store: unlike printf's `*`, it reads no argument, so the next
+// conversion takes the next register.
+TEST(Ir, VariadicScanfSuppressedConversionReadsNoArgument) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%*d %d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "scanf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 2U);
+  EXPECT_EQ(call->call_arguments[1].reg, "rsi");
+}
+
+// fscanf(FILE *, const char *, ...): the format is the last fixed parameter, rsi, and the first
+// variadic argument is rdx.
+TEST(Ir, VariadicScanfFindsTheFormatInItsPrototypePosition) {
+  // lea rsi, [rip+0x39]; mov edx, 7
+  const std::vector<int> setup = {0x48, 0x8d, 0x35, 0x39, 0x00, 0x00,
+                                  0x00, 0xba, 0x07, 0x00, 0x00, 0x00};
+  const IrFunction function =
+      lift_with(printf_program(setup, "%d"), {{0x1030, prototype({8, 8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "fscanf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 3U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");  // the FILE *
+  EXPECT_EQ(call->call_arguments[1].reg, "rsi");  // the format
+  EXPECT_EQ(call->call_arguments[2].reg, "rdx");  // the %d's int *
+  EXPECT_EQ(call->call_arguments[2].width, 8U);
+}
+
+// A conversion the scanf reader does not model stops the count, and the call says where.
+TEST(Ir, VariadicScanfStopsAtAnUnmodelledConversion) {
+  const IrFunction function =
+      lift_with(printf_program(kFormatSetup, "%d %y"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "scanf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 2U);
+  EXPECT_TRUE(has_note(function, "up to the first not modelled"));
+}
+
+// A variadic scanf call whose format is not a constant keeps its fixed arguments and says why,
+// as the printf family does.
+TEST(Ir, VariadicScanfWithoutAConstantFormatKeepsItsFixedArguments) {
+  // mov rdi, rbp; nops; mov esi, 7
+  const std::vector<int> setup = {0x48, 0x89, 0xef, 0x90, 0x90, 0x90,
+                                  0x90, 0xbe, 0x07, 0x00, 0x00, 0x00};
+  const IrFunction function =
+      lift_with(printf_program(setup, "%d"), {{0x1030, prototype({8}, 4, true)}},
+                donkey::BinaryFormat::Raw, "scanf", 0x1030);
+  const IrStatement* call = the_call(function);
+  ASSERT_NE(call, nullptr);
+  EXPECT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_TRUE(has_note(function, "format string is not a constant"));
+}
+
 // `mov edx, 1` before a call to a one-parameter function, and rdx is not read before the call: the
 // prototype is applied unchanged (one argument) and the write is reported, with its address.
 TEST(Ir, UnreadArgumentRegisterWriteIsReportedAsAPossibleMismatch) {

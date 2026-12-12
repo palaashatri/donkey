@@ -24,6 +24,58 @@ bool is_wide_integer(Length length) {
          length == Length::Size || length == Length::PtrDiff || length == Length::Quad;
 }
 
+/// Consume the length modifier at `at`, if any. Both families use the same ones; for scanf they
+/// only say what the pointer points to, never how wide the argument is.
+Length read_length(std::string_view format, std::size_t& at) {
+  Length length = Length::None;
+  if (at >= format.size()) {
+    return length;
+  }
+  switch (format[at]) {
+    case 'h':
+      if (at + 1 < format.size() && format[at + 1] == 'h') {
+        length = Length::HalfHalf;
+        at += 2;
+      } else {
+        length = Length::Half;
+        ++at;
+      }
+      break;
+    case 'l':
+      if (at + 1 < format.size() && format[at + 1] == 'l') {
+        length = Length::LongLong;
+        at += 2;
+      } else {
+        length = Length::Long;
+        ++at;
+      }
+      break;
+    case 'j':
+      length = Length::IntMax;
+      ++at;
+      break;
+    case 'z':
+      length = Length::Size;
+      ++at;
+      break;
+    case 't':
+      length = Length::PtrDiff;
+      ++at;
+      break;
+    case 'L':
+      length = Length::LongDouble;
+      ++at;
+      break;
+    case 'q':
+      length = Length::Quad;
+      ++at;
+      break;
+    default:
+      break;
+  }
+  return length;
+}
+
 /// A conversion character as a reason prints it: itself when printable, else its hex code.
 std::string conversion_text(char c) {
   const unsigned char value = static_cast<unsigned char>(c);
@@ -103,51 +155,7 @@ FormatAnalysis analyze_printf_format(std::string_view format) {
         }
       }
     }
-    Length length = Length::None;
-    if (at < format.size()) {
-      switch (format[at]) {
-        case 'h':
-          if (at + 1 < format.size() && format[at + 1] == 'h') {
-            length = Length::HalfHalf;
-            at += 2;
-          } else {
-            length = Length::Half;
-            ++at;
-          }
-          break;
-        case 'l':
-          if (at + 1 < format.size() && format[at + 1] == 'l') {
-            length = Length::LongLong;
-            at += 2;
-          } else {
-            length = Length::Long;
-            ++at;
-          }
-          break;
-        case 'j':
-          length = Length::IntMax;
-          ++at;
-          break;
-        case 'z':
-          length = Length::Size;
-          ++at;
-          break;
-        case 't':
-          length = Length::PtrDiff;
-          ++at;
-          break;
-        case 'L':
-          length = Length::LongDouble;
-          ++at;
-          break;
-        case 'q':
-          length = Length::Quad;
-          ++at;
-          break;
-        default:
-          break;
-      }
-    }
+    const Length length = read_length(format, at);
     if (at >= format.size()) {
       return stop("the format ends before a conversion");
     }
@@ -189,6 +197,100 @@ FormatAnalysis analyze_printf_format(std::string_view format) {
           return stop("a long double argument is not passed in a register");
         }
         out.arguments.push_back(FormatArgument{FormatArgumentClass::FloatingPoint, 8});
+        break;
+      default:
+        return stop("the conversion %" + conversion_text(conversion) + " is not modelled");
+    }
+  }
+  out.known = true;
+  return out;
+}
+
+FormatAnalysis analyze_scanf_format(std::string_view format) {
+  FormatAnalysis out;
+  std::size_t at = 0;
+  auto stop = [&out](std::string reason) {
+    out.known = false;
+    out.reason = std::move(reason);
+    return out;
+  };
+  while (at < format.size()) {
+    if (format[at] != '%') {
+      ++at;
+      continue;
+    }
+    ++at;
+    if (at >= format.size()) {
+      return stop("the format ends with %");
+    }
+    // `*` suppresses the store, so the conversion reads no argument. `'` (grouping) and `m`
+    // (allocate the string, a GNU extension) are flags of the destination, not arguments.
+    bool suppressed = false;
+    while (at < format.size() && (format[at] == '*' || format[at] == '\'' || format[at] == 'm')) {
+      suppressed = suppressed || format[at] == '*';
+      ++at;
+    }
+    // A field width is the maximum number of characters read: never an argument (unlike
+    // printf's `*`).
+    const std::size_t digits = at;
+    while (at < format.size() && is_digit(format[at])) {
+      ++at;
+    }
+    // POSIX positional form: `%2$d`.
+    if (at < format.size() && format[at] == '$' && at != digits) {
+      return stop("a positional argument is not modelled");
+    }
+    read_length(format, at);
+    if (at >= format.size()) {
+      return stop("the format ends before a conversion");
+    }
+    const char conversion = format[at++];
+    switch (conversion) {
+      case '%':  // a literal percent: no argument
+        break;
+      case '[': {  // a scanset: an optional ^, and a ] first is part of the set
+        if (at < format.size() && format[at] == '^') {
+          ++at;
+        }
+        if (at < format.size() && format[at] == ']') {
+          ++at;
+        }
+        while (at < format.size() && format[at] != ']') {
+          ++at;
+        }
+        if (at >= format.size()) {
+          return stop("a scanset is not closed");
+        }
+        ++at;
+        if (!suppressed) {
+          out.arguments.push_back(FormatArgument{FormatArgumentClass::Integer, 8});
+        }
+        break;
+      }
+      case 'd':
+      case 'i':
+      case 'o':
+      case 'u':
+      case 'x':
+      case 'X':
+      case 'e':
+      case 'E':
+      case 'f':
+      case 'F':
+      case 'g':
+      case 'G':
+      case 'a':
+      case 'A':
+      case 'c':
+      case 's':
+      case 'p':
+      case 'n':
+        // Every scanf conversion stores its result through a pointer, whatever the length
+        // modifier says the pointed-to type is: `%d` an `int *`, `%hhd` a `signed char *`,
+        // `%lf` a `double *`, `%s` a `char *`, `%n` an `int *`.
+        if (!suppressed) {
+          out.arguments.push_back(FormatArgument{FormatArgumentClass::Integer, 8});
+        }
         break;
       default:
         return stop("the conversion %" + conversion_text(conversion) + " is not modelled");

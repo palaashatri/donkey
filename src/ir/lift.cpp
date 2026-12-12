@@ -1093,6 +1093,17 @@ bool is_printf_family(std::string_view name) {
   return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
 }
 
+/// The C library functions whose variadic arguments are a scanf-family format string, by import
+/// name (G21-T4). The format is their last fixed parameter, as for the printf family. The wide
+/// variants (`wscanf`) are not here: their format is a wide string, which a byte reader would
+/// misread.
+bool is_scanf_family(std::string_view name) {
+  static constexpr std::array<std::string_view, 7> kNames = {
+      "scanf",          "fscanf",          "sscanf",         "__scanf_chk",
+      "__isoc99_scanf", "__isoc99_fscanf", "__isoc99_sscanf"};
+  return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
+}
+
 /// The import name of the function at `address` (a PLT stub or an import thunk),
 /// or empty: a function the image defines itself is no import, even through its
 /// stub.
@@ -3167,7 +3178,9 @@ struct Lifter {
                               const CallPrototype& prototype) {
     constexpr std::size_t kMaxFormatBytes = 256;
     const std::string import = import_name_at(analysis, statement.a.constant);
-    if (!is_printf_family(import)) {
+    const bool printf_family = is_printf_family(import);
+    const bool scanf_family = is_scanf_family(import);
+    if (!printf_family && !scanf_family) {
       mark_partial_once("a variadic call shows its fixed arguments only");
       return;
     }
@@ -3195,7 +3208,8 @@ struct Lifter {
           "arguments only");
       return;
     }
-    const internal::FormatAnalysis parsed = internal::analyze_printf_format(*format);
+    const internal::FormatAnalysis parsed = scanf_family ? internal::analyze_scanf_format(*format)
+                                                         : internal::analyze_printf_format(*format);
     std::size_t next = prototype.parameter_widths.size();
     for (const internal::FormatArgument& argument : parsed.arguments) {
       if (argument.cls != internal::FormatArgumentClass::Integer) {
