@@ -1135,6 +1135,16 @@ class Machine {
             // call's stack, and its result is the destination. Without a callee the call fails.
             constexpr unsigned kMaxCallDepth = 8;
             const auto target = value_of(s.a);
+            // A proven indirect target set (G21-T6-S4): the runtime target must be one of the
+            // targets the analysis proved. A missing value or an unlisted target fails: the
+            // evaluator never picks a target from the static list instead.
+            if (!s.indirect_targets.empty() &&
+                (!target || std::find(s.indirect_targets.begin(), s.indirect_targets.end(),
+                                      *target) == s.indirect_targets.end())) {
+              fail("ir.eval_indirect_target",
+                   "the indirect call's runtime target is not one of its proven targets");
+              return std::nullopt;
+            }
             const IrFunction* callee = nullptr;
             if (target && options_.callees != nullptr && *options_.callees &&
                 options_.call_depth < kMaxCallDepth) {

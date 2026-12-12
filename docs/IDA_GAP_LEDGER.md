@@ -3528,6 +3528,19 @@ display, and only a value the analysis computed is evidence.
   and the nested run is the direct call's. A missing value fails; there is no fallback to the
   static list. Tests: `IrEval.AResolvedIndirectCallRunsItsRuntimeTarget`,
   `IrEval.AResolvedIndirectCallToAnUnlistedTargetFails`.
+  Status (2026-12-11): **DONE**. `src/ir/eval.cpp`: a Call with a non-empty `indirect_targets`
+  reads its runtime target from `value_of(a)` before the callee lookup and fails with
+  `ir.eval_indirect_target` when the target is not in the set (even when callee IR exists for
+  it). A target in the set runs through the direct call's nested run unchanged (callee lookup,
+  signature, stack arguments, depth limit); an empty set keeps the old lookup. A missing value
+  fails and keeps the first error the operand read recorded (e.g. `ir.eval_memory`); no target
+  is ever taken from the list. Tests: `IrEval.AResolvedIndirectCallRunsItsRuntimeTarget` (a
+  two-target set selects the target matching the runtime value),
+  `IrEval.AResolvedIndirectCallToAnUnlistedTargetFails`,
+  `IrEval.AResolvedIndirectCallWithNoRuntimeValueFails` and
+  `IrEval.AnUnresolvedIndirectCallKeepsItsRuntimeLookup`. The full suite passes except the two
+  known Windows failures (`DecompilerCorpus.JumpTableIsRecoveredWithEvidence`,
+  `DecompilerCorpus.ParameterNamesComeFromTheDebugInformation`); no Complete count moved.
 - **T6-S5 Verifier, printer and CLI.** Files: `src/ir/ir.cpp` and
   `apps/donkey-cli/commands.cpp`. Rules: `indirect_targets` only on a Call, sorted, unique and
   non-zero; non-empty requires `signature_inferred`; not together with `call_model` or
