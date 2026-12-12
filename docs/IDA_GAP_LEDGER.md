@@ -212,7 +212,7 @@ P0 is the most important, P3 the least.
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | None | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T3 TODO) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
-| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T4 and T5 need an owner decision) |
+| G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T2 PARTIAL: dyld cache index, `dyld list` and one-image open via `--dyld-image` implemented, subcache siblings listed but not opened and slide info reported not applied; T4 and T5 need an owner decision) |
 | G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
@@ -6254,7 +6254,14 @@ named future decisions if they are wanted.
 - **T0.** Task-level plan.
 - **T1.** COFF objects and import libraries (extends G15-T1).
 - **T2.** The dyld shared cache and Mach-O kernel collections: open one image
-  out of the container, bounded and memory-mapped.
+  out of the container, bounded and memory-mapped. (PARTIAL: the bounded cache
+  index reader, `donkey-cli dyld list` and one-image open via `--dyld-image`
+  are implemented over the mapped cache, with segments validated against the
+  mappings and refused when they disagree; slide info, the code signature and
+  local symbols are recorded, not interpreted or applied, so an image with
+  slide info present is partial; sibling subcache files are listed but never
+  opened; a kernel collection opens as one Mach-O image, with no per-kext
+  prelink extraction. Tested on a hand-built synthetic cache only.)
 - **T3.** Firmware: a raw loader with a user memory map and a vector table
   for Cortex-M, and peripheral names from a user-supplied CMSIS-SVD file.
 - **T4 [owner decision].** WebAssembly.
@@ -6343,7 +6350,8 @@ fetched, committed or needed.
    `InvalidInput` with no partial index — nothing is trustworthy; a malformed
    entry after valid ones keeps the valid prefix with `partial` and `note`,
    like `read_archive`); counts are capped (proposed: 1,024 mappings, 200,000
-   images, 4,096-byte paths, names sanitised as everywhere else); each
+   images, 4,096-byte paths and 64 MiB of retained path bytes in total,
+   names sanitised as everywhere else); each
    mapping's `address + size` and `fileOffset + size` do not wrap and lie in
    range, mappings are sorted and non-overlapping, and `initProt` bits beyond
    `maxProt` are refused; each image `address` lies inside exactly one
@@ -6380,7 +6388,13 @@ fetched, committed or needed.
    declares, and the mapping-translated file offset of that address must
    equal the header's actual file offset; a segment whose fileoff convention
    disagrees is `dyld_cache.image_inconsistent`, never a silently shifted
-   image. Slide information is **not** applied: when present the image is
+   image. (Cache-declared offsets are cache-absolute — a real cache builder
+   rewrites segment/section/linkedit offsets to cache file offsets, so
+   `__TEXT` fileoff is the header's cache offset, not 0; image-relative
+   declarations are the disagreement case. No file-backed segment of the
+   opened image may cover another listed image's header, in virtual or file
+   space: `dyld_cache_image_info` carries modTime/inode after `address`, no
+   size, so the other headers bound the attribution.) Slide information is **not** applied: when present the image is
    `partial` with diagnostic `dyld_cache.slide_not_applied` saying addresses
    are the stored cache addresses, and `format_detail` names the cache, the
    image path inside it and the cache's dyld base. `BinaryImage::path` stays
@@ -6430,6 +6444,9 @@ fetched, committed or needed.
    `DyldCache.WrappingMappingAddressIsRefused`,
    `DyldCache.ImageOutsideEveryMappingIsRefused`,
    `DyldCache.InconsistentSegmentConventionIsRefused`,
+   `DyldCache.SegmentCoveringAnotherImageHeaderIsRefused`,
+   `DyldCache.DuplicateImageAddressStopsTheList`,
+   `DyldCache.TotalPathBytesAreCapped`,
    `DyldCache.SubcacheEntriesAreListedAndTheirImagesUnavailable`,
    `DyldCache.SlideInfoIsReportedNotApplied`,
    `DyldCache.KernelCollectionOpensAsOneMachOImage`,
