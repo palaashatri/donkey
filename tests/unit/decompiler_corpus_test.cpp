@@ -860,8 +860,10 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         if (o.function.rfind("c_call_", 0) != 0) {
           continue;
         }
-        // The indirect dispatches (G21-T6-S6) have no AArch64 target record yet (T6-S7): they
-        // stay Partial, and IndirectCallsAgreeWithTheCompiledCode checks them where one is proved.
+        // The indirect dispatches (G21-T6-S6): the bounded table is checked by
+        // IndirectCallsAgreeWithTheCompiledCode wherever the AArch64 resolver (G21-T6-S7)
+        // produces a record; the others stay Partial and are asserted there. -O0 loads the
+        // pointer from a stack slot, so no record is produced.
         if (o.function == "c_call_table" || o.function == "c_call_choice" ||
             o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
           continue;
@@ -1278,6 +1280,16 @@ TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
       if (std::strcmp(entry.name, "c_call_table") == 0 &&
           std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
         EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+      // G21-T6-S7: where the AArch64 resolver produces the bounded table's record, its three
+      // targets agree, so the IR must claim exactly that set and the function must be
+      // Complete. The level is recorded, not required, until the AArch64 corpus measures
+      // which levels produce the record (-O0 loads the pointer from a stack slot).
+      if (std::strcmp(entry.name, "c_call_table") == 0 && !proven.empty()) {
         EXPECT_EQ(claimed, proven) << library.level;
         EXPECT_FALSE(lifted.value().partial) << library.level;
       }

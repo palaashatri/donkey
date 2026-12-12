@@ -3520,7 +3520,7 @@ display, and only a value the analysis computed is evidence.
   Not done: no corpus case (the call-heavy corpus has no function-pointer dispatch, and the
   target-coverage oracle is T6-S6's `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode`);
   the S2 resolver records `call` sites only, so no record feeds the tail-call paths yet; the
-  AArch64 record is never produced yet (T6-S2's AArch64 shape, T6-S7); the vtable slot name and
+  AArch64 record was not produced at S3 (T6-S7 adds its resolver); the vtable slot name and
   the target list are not cross-checked; the evaluator's membership check is T6-S4; the
   verifier rules and CLI output are T6-S5. No Complete count moved.
 - **T6-S4 The evaluator.** File: `src/ir/eval.cpp`. A call with `indirect_targets` takes its
@@ -3611,7 +3611,8 @@ display, and only a value the analysis computed is evidence.
   Not done: `c_call_choice` is not Complete, though the plan expected it "where the convention
   resolves": S2's conservative join rule keeps paths that prove different constants incomplete,
   and at -O2 GCC selects the pointer with `cmov`, which S2 does not model. `c_call_table` is not
-  proven at -O0 either. No AArch64 record exists (T6-S7), and no Complete count moved.
+  proven at -O0 either. No AArch64 record existed at S6 (T6-S7 adds one), and no Complete count
+  moved.
 - **T6-S7 AArch64.** Files: `src/ir/lift_aarch64.cpp`, `src/ir/lift.cpp` (the shared merge) and
   `tests/unit/decompiler_corpus_test.cpp`. `blr xN` and `br xN` (a tail call) use the same
   agreement rule; the caller-saved set at a call is AAPCS64. The resolver's AArch64 bound shape
@@ -3619,6 +3620,30 @@ display, and only a value the analysis computed is evidence.
   the unit test injects the record and the qemu corpus requires Complete only where the record is
   produced. Tests: `Ir.AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature` and the
   AArch64 half of `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode`.
+  Status (2026-12-12): **PARTIAL**. Done: the AArch64 record comes from
+  `resolve_aarch64_indirect_call_targets` in `src/analysis/cfg.cpp`, dispatched by
+  `resolve_indirect_call_targets`: a `blr xN` whose register the path loads from a table
+  (`ldr`/`ldrsw` indexed by the bounded register, or an `add` of such a load's offset), whose
+  index a `cmp`/`b.cond` pair bounds (the bounds check is now one `Aarch64BoundsCheck` helper
+  shared with G24-T5's jump-table resolver, and `Aarch64TableSlice` evaluates every entry), and
+  whose table base is formed by `adrp`/`add`, `adr` or `mov` after the check or seeded from a
+  constant computed before it. The index may be the load's own destination (GCC reuses it), and a
+  call between the base and the load stops the constant search (AAPCS64 clobbers). Every entry
+  is read from the file; an entry that is not decoded code makes the path partial, never
+  complete. Tests: `Cfg.AArch64IndirectCallThroughABoundedTableIsAgreed`,
+  `Cfg.AArch64IndirectCallWithOneTargetIsSingle`,
+  `Cfg.AArch64IndirectCallWhoseLoadOverwritesTheIndexIsProven`,
+  `Cfg.AArch64IndirectCallWithOneBadEntryIsNotComplete`,
+  `Cfg.AArch64IndirectCallWithoutABoundHasNoInformation`,
+  `Cfg.AArch64JoinedPathsThatDisagreeKeepTheUnionButStayIncomplete`,
+  `Ir.AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature`; the AArch64 corpus now
+  requires `c_call_table` to be claimed and Complete wherever its record is produced, and the
+  unbounded and mixed variants stay asserted Partial. Not measured: this host is Windows x86-64,
+  so no AArch64 corpus library ran (native or qemu); which levels produce the record is recorded,
+  not required, until the AArch64 CI measures it. Not done: `br` tail-call sites get no record
+  (S2 records `call` sites only), `csel`/mask selection (`c_call_choice`) is not modelled, and
+  G24-T7's own AArch64 form is open as PR #205: this branch shares its `Aarch64TableSlice`
+  evidence and bound rule, and the two resolvers must be reconciled when both land.
 - **T6-S8 R1 and the docs.** Measure R1 before and after on x86-64 and AArch64, run the ratchet,
   put the gain and the resolved-site count in the PR, and update the G21 row,
   `docs/SUPPORT_MATRIX.md`, `docs/DESIGN.md` §17.2 and `docs/PARITY.md` row 6.

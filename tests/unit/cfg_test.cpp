@@ -1310,6 +1310,172 @@ TEST(Cfg, ATargetThatIsNotAFunctionStartIsNotComplete) {
   EXPECT_TRUE(indirect_call_edges(result.value(), 0x100c).empty());
 }
 
+// ---- AArch64 indirect call records (G21-T6-S7) ----
+
+/// An AArch64 dispatch image whose `.text` holds `words` and whose table at 0x2010 holds
+/// `entries` as 64-bit values, with a function symbol at every address in `starts`.
+AArch64DispatchImage aarch64_record_image(const std::vector<std::uint32_t>& words,
+                                          std::initializer_list<std::uint64_t> entries,
+                                          std::initializer_list<std::uint64_t> starts) {
+  std::vector<std::uint8_t> table;
+  for (const std::uint64_t entry : entries) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      table.push_back(static_cast<std::uint8_t>((entry >> (8U * i)) & 0xffU));
+    }
+  }
+  AArch64DispatchImage out = aarch64_dispatch_image(words, table);
+  for (const std::uint64_t start : starts) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(start);
+    symbol.address = start;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    out.image.symbols.push_back(symbol);
+  }
+  return out;
+}
+
+/// The words of `cmp w0, #3; b.hi 0x1018; adrp x2, 0x2000; add x2, x2, #0x10; <load>; <call>;
+/// ret`, with `mov w0, #1; ret` at 0x1040 and `mov w0, #2; ret` at 0x1050. `load`/`call`
+/// default to `ldr x1, [x2, w0, uxtw #3]` / `blr x1`.
+std::vector<std::uint32_t> aarch64_call_dispatch(std::uint32_t load = 0xf8605841U,
+                                                 std::uint32_t call = 0xd63f0020U) {
+  std::vector<std::uint32_t> words = {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U,
+                                      load,        call,        0xd65f03c0U};
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;  // 0x1040: mov w0, #1
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;  // 0x1050: mov w0, #2
+  words[0x15] = 0xd65f03c0U;
+  return words;
+}
+
+TEST(Cfg, AArch64IndirectCallThroughABoundedTableIsAgreed) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1014),
+            (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+TEST(Cfg, AArch64IndirectCallWithOneTargetIsSingle) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x1040, 0x1040, 0x1040}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Single);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+}
+
+// The load's destination is the bounded index itself: the load reads the index for its address
+// and then overwrites it, so the bound still proves the set.
+TEST(Cfg, AArch64IndirectCallWhoseLoadOverwritesTheIndexIsProven) {
+  const AArch64DispatchImage dispatch =
+      aarch64_record_image(aarch64_call_dispatch(0xf8605840U, 0xd63f0000U),
+                           {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+// An entry outside the code: the set is a lower bound, no edge is resolved, and the function is
+// estimated.
+TEST(Cfg, AArch64IndirectCallWithOneBadEntryIsNotComplete) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x2000, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1014).empty());
+  bool estimated = false;
+  for (const donkey::Function& function : result.value().cfg.functions) {
+    if (function.address == 0x1000) {
+      estimated = function.estimated;
+    }
+  }
+  EXPECT_TRUE(estimated);
+}
+
+// No bounds check on the index: nothing proves the set, so the record says so.
+TEST(Cfg, AArch64IndirectCallWithoutABoundHasNoInformation) {
+  std::vector<std::uint32_t> words = {0xb0000002U, 0x91004042U, 0xf8605841U, 0xd63f0020U,
+                                      0xd65f03c0U};
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;
+  words[0x15] = 0xd65f03c0U;
+  const AArch64DispatchImage dispatch =
+      aarch64_record_image(words, {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+  bool estimated = false;
+  for (const donkey::Function& function : result.value().cfg.functions) {
+    if (function.address == 0x1000) {
+      estimated = function.estimated;
+    }
+  }
+  EXPECT_TRUE(estimated);
+}
+
+// Two paths reach the call with different table bases: the join keeps the union as a lower
+// bound and resolves no edge.
+TEST(Cfg, AArch64JoinedPathsThatDisagreeKeepTheUnionButStayIncomplete) {
+  std::vector<std::uint32_t> words = {
+      0x7100041fU,  // 0x1000: cmp w0, #1
+      0x540000a8U,  // 0x1004: b.hi 0x1018
+      0xb0000002U,  // 0x1008: adrp x2, 0x2000
+      0x91004042U,  // 0x100c: add x2, x2, #0x10
+      0x14000004U,  // 0x1010: b 0x1020
+      0xd503201fU,  // 0x1014: nop
+      0xb0000002U,  // 0x1018: adrp x2, 0x2000
+      0x91008042U,  // 0x101c: add x2, x2, #0x20
+      0x71000c1fU,  // 0x1020: cmp w0, #3
+      0x54000088U,  // 0x1024: b.hi 0x1034
+      0xf8605841U,  // 0x1028: ldr x1, [x2, w0, uxtw #3]
+      0xd63f0020U,  // 0x102c: blr x1
+      0xd65f03c0U,  // 0x1030: ret
+      0xd65f03c0U,  // 0x1034: ret
+  };
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;
+  words[0x15] = 0xd65f03c0U;
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      words, {0x1040, 0x1040, 0x1040, 0x1040, 0x1050, 0x1050, 0x1050, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x102c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x102c).empty());
+}
+
 TEST(Cfg, RespectsInstructionLimit) {
   const auto data = branchy_function();
   const auto image = synthetic_image(data.size());
