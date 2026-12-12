@@ -995,14 +995,21 @@ TEST(Cfg, X86IndirectCallThroughABoundedTableGetsItsTargets) {
   ASSERT_NE(entry, nullptr);
   auto lifted = donkey::lift_function(dispatch.image, result.value(), *entry);
   ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
-  ASSERT_EQ(lifted.value().unresolved_calls.size(), 1U);
-  const donkey::IrUnresolvedCall& call = lifted.value().unresolved_calls.front();
-  EXPECT_EQ(call.address, 0x100cU);
-  EXPECT_EQ(call.kind, donkey::IrUnresolvedCall::Kind::Indirect);
-  EXPECT_EQ(call.operand_class, donkey::IrUnresolvedCall::OperandClass::BoundedTable);
-  EXPECT_EQ(call.targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
-  EXPECT_EQ(call.dropped_targets, 0U);
-  EXPECT_EQ(call.dropped_targets, 0U);
+  // G21-T6-S3: when the record is complete and every target's summary agrees, the
+  // call resolves: it leaves the unresolved census and carries the proven set and an
+  // inferred signature (its operand is never rewritten to a direct one).
+  EXPECT_TRUE(lifted.value().unresolved_calls.empty());
+  const donkey::IrStatement* resolved = nullptr;
+  for (const donkey::IrBlock& block : lifted.value().blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (!statement.indirect_targets.empty()) {
+        resolved = &statement;
+      }
+    }
+  }
+  ASSERT_NE(resolved, nullptr);
+  EXPECT_TRUE(resolved->signature_inferred);
+  EXPECT_EQ(resolved->indirect_targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
   // The join-aware record (G21-T6-S2) agrees with the proven targets.
   auto record_result = donkey::analyze(dispatch.image, dispatch.data);
   ASSERT_TRUE(record_result.has_value()) << record_result.diagnostic().message;
