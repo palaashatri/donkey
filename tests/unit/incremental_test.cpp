@@ -591,8 +591,9 @@ TEST(Incremental, PreviousGapNoEditMatchesFull) {
 
   donkey::IncrementalAnalysis captured;
   expect_matches_full(image, data, previous, previous_options, previous_options, &captured);
-  // Only the gap function is re-walked (as a final seed); the entry slice is carried.
-  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+  // The surviving gap function's previous slice is carried, not re-walked; the entry slice
+  // is carried too, so nothing is re-walked.
+  EXPECT_EQ(captured.stats.functions_reanalysed, 0u);
 }
 
 TEST(Incremental, PreviousGapInvalidatedByDataRangeMatchesFull) {
@@ -676,6 +677,138 @@ TEST(Incremental, PreviousGapTargetBecomesStartMatchesFull) {
   donkey::IncrementalAnalysis captured;
   expect_matches_full(image, data, previous, previous_options, options, &captured);
   EXPECT_EQ(captured.stats.functions_reanalysed, 2u);
+}
+
+TEST(Incremental, PreviousGapSurvivesUnrelatedEditIsCarried) {
+  // Removing an unrelated function's start (the nop-slide filler at 0x1040, a user code
+  // start in the previous options) touches no instruction, seed boundary, edge or table
+  // target of the gap function at 0x1010, so its previous slice is carried: no function
+  // is re-walked at all, and the gap start survives with its provenance.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_code_starts.push_back(0x1040);
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+  ASSERT_TRUE(has_function_at(previous, 0x1040));
+
+  const donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_FALSE(has_function_at(full, 0x1040));
+  ASSERT_TRUE(has_gap_at(full, 0x1010));
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 0u);
+  EXPECT_EQ(captured.stats.instructions_decoded_again, 0u);
+}
+
+TEST(Incremental, PreviousGapInstructionChangeIsRewalked) {
+  // Declaring the first byte of the gap function's jump-target block (0x1030, `push rbx`)
+  // data changes an instruction inside its slice, so the slice cannot be carried: the
+  // gap start itself survives (its straight run still ends in the jump at 0x1011), but
+  // it is re-walked, and it is the only function re-walked.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1030, 0, 1});
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_gap_at(full, 0x1010)) << "the fixture edit must keep the gap start";
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+}
+
+TEST(Incremental, PreviousGapTurnedCollectedStartIsRewalked) {
+  // Defining the old gap address as a user function start makes it a collected seed: the
+  // gap scan no longer claims it, its record provenance changes (from_gap cleared in both
+  // the function list and the CFG entry), and its slice is re-walked under the collected
+  // record — the only function re-walked.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.user_function_starts.push_back(0x1010);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1010));
+  for (const donkey::Function& function : full.functions) {
+    if (function.address == 0x1010) {
+      EXPECT_FALSE(function.from_gap);
+    }
+  }
+  for (const donkey::Function& function : full.cfg.functions) {
+    if (function.address == 0x1010) {
+      EXPECT_FALSE(function.from_gap);
+    }
+  }
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+  for (const donkey::Function& function : captured.result.functions) {
+    if (function.address == 0x1010) {
+      EXPECT_FALSE(function.from_gap);
+    }
+  }
+  for (const donkey::Function& function : captured.result.cfg.functions) {
+    if (function.address == 0x1010) {
+      EXPECT_FALSE(function.from_gap);
+    }
+  }
+}
+
+TEST(Incremental, PreviousGapRemovedByStartListIsDropped) {
+  // Listing the old gap address among the removed starts invalidates it in a full pass
+  // (the gap scan erases it), so the incremental result drops the function entirely.
+  // Nothing is re-walked to do so: the entry slice is carried and the gap slice is
+  // simply absent from the final records.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions options;
+  options.removed_function_starts.push_back(0x1010);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_FALSE(has_function_at(full, 0x1010));
+  ASSERT_FALSE(std::any_of(full.functions.begin(), full.functions.end(),
+                           [](const donkey::Function& function) { return function.from_gap; }));
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_EQ(captured.stats.functions_reanalysed, 0u);
+  EXPECT_FALSE(has_function_at(captured.result, 0x1010));
+}
+
+TEST(Incremental, PreviousGapCarriedSliceSurvivesUndo) {
+  // Declaring one padding byte (0x1050, after the gap target's ret) data is an unrelated
+  // edit: no slice owns that byte and the gap's instructions, boundaries and targets are
+  // unchanged, so the gap slice is carried (0 re-walks). Undoing the
+  // data range restores the byte from the carried result, again carrying the gap slice
+  // (its block indices are remapped back to the restored instruction stream), again
+  // with 0 re-walks, and ending field for field at the original full analysis.
+  auto data = gap_layout();
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = gap_previous(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+
+  donkey::AnalysisOptions edited_options;
+  edited_options.user_data_ranges.push_back(donkey::UserDataRange{0x1050, 0, 1});
+  donkey::IncrementalAnalysis edited;
+  expect_matches_full(image, data, previous, previous_options, edited_options, &edited);
+  EXPECT_EQ(edited.stats.functions_reanalysed, 0u);
+  ASSERT_TRUE(has_gap_at(edited.result, 0x1010));
+
+  donkey::IncrementalAnalysis restored;
+  expect_matches_full(image, data, edited.result, edited_options, previous_options, &restored);
+  EXPECT_EQ(restored.stats.functions_reanalysed, 0u);
+  EXPECT_TRUE(has_gap_at(restored.result, 0x1010));
 }
 
 TEST(Incremental, JumpTableUnrelatedEditMatchesFull) {
