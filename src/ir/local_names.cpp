@@ -180,7 +180,7 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
       return make_error<LocalNameResult>(
           Status::InvalidInput, "ir.local_key_invalid",
           "local key '" + entry.variable +
-                                          "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
+              "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
     }
     if (!seen_keys.insert(entry.variable).second) {
       return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_name_duplicate",
@@ -471,7 +471,7 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
       return make_error<LocalNameResult>(
           Status::InvalidInput, "ir.local_key_invalid",
           "local key '" + entry.variable +
-                                          "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
+              "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
     }
     if (key.is_register) {
       return make_error<LocalNameResult>(

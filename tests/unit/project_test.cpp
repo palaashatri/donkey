@@ -2605,9 +2605,9 @@ TEST(Project, StoresLocalNamesAndRefusesBadKeysAndNames) {
   // A later name for the same key replaces the first.
   ASSERT_TRUE(project.value().set_local_name(image_id, 0x400100, "arg:0", "items").has_value());
 
-  for (const char* variable : {"arg:", "arg:x", "arg:1024", "frame:rbp", "frame:rbp:08",
-                               "frame:rbp:-0", "frame::8", "frame:r-p:8", "local:1", "reg:",
-                               "reg:var_0", "reg:r-p"}) {
+  for (const char* variable :
+       {"arg:", "arg:x", "arg:1024", "frame:rbp", "frame:rbp:08", "frame:rbp:-0", "frame::8",
+        "frame:r-p:8", "local:1", "reg:", "reg:var_0", "reg:r-p"}) {
     EXPECT_FALSE(project.value().set_local_name(image_id, 0x400100, variable, "name").has_value())
         << variable;
     EXPECT_FALSE(donkey::local_variable_key_valid(variable)) << variable;
@@ -2737,8 +2737,8 @@ TEST(Project, StoresRegisterLocalNamesAndRefusesRegisterTypes) {
   ASSERT_FALSE(refused_type.has_value());
   EXPECT_EQ(refused_type.diagnostic().code, "project.local_type_unsupported");
   EXPECT_FALSE(project.value()
-                   .replace_local_types(
-                       image_id, {donkey::LocalType{0x400100, "reg:rbx", "u64 __donkey_local_type__"}})
+                   .replace_local_types(image_id, {donkey::LocalType{0x400100, "reg:rbx",
+                                                                     "u64 __donkey_local_type__"}})
                    .has_value());
   // Clearing a register type that was never stored still succeeds.
   ASSERT_TRUE(project.value().set_local_type(image_id, 0x400100, "reg:rbx", "").has_value());

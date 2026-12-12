@@ -1366,8 +1366,9 @@ Result<void> Project::set_local_name(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!name.empty() && !local_name_valid(name)) {
     return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -1466,8 +1467,9 @@ Result<void> Project::set_local_type(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!type.empty() && variable.rfind("reg:", 0) == 0) {
     return make_void_error(Status::InvalidInput, "project.local_type_unsupported",
@@ -2073,8 +2075,9 @@ Result<void> Project::replace_local_names(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_name_valid(entry.name)) {
       return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -2148,8 +2151,9 @@ Result<void> Project::replace_local_types(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_type_valid(entry.type)) {
       return make_void_error(

@@ -307,8 +307,7 @@ IrFunction register_sample_function() {
 
 TEST(LocalNames, ARegisterNameAppliesToEveryOperandOfTheRegister) {
   IrFunction function = register_sample_function();
-  const auto applied =
-      donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "acc"}});
+  const auto applied = donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "acc"}});
   ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
   EXPECT_EQ(applied.value().applied, 1U);
   EXPECT_EQ(applied.value().stale, 0U);
@@ -329,8 +328,7 @@ TEST(LocalNames, ARegisterNameAppliesToEveryOperandOfTheRegister) {
 TEST(LocalNames, ARegisterAliasKeyNamesTheOneRegisterFamily) {
   // reg:ebx names the rbx family, as the operands final IR carries them are canonicalised.
   IrFunction function = register_sample_function();
-  const auto applied =
-      donkey::apply_user_local_names(function, {UserLocalName{"reg:ebx", "acc"}});
+  const auto applied = donkey::apply_user_local_names(function, {UserLocalName{"reg:ebx", "acc"}});
   ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
   EXPECT_EQ(applied.value().applied, 1U);
   EXPECT_EQ(function.blocks[0].statements[0].dest.name, "acc");
@@ -346,8 +344,7 @@ TEST(LocalNames, ARegisterNameDoesNotRenameAMemoryAddressBase) {
   load.a = IrOperand::memory_reference("rbx", "", 1, 8, 8);
   load.width = 8;
   function.blocks[0].statements.insert(function.blocks[0].statements.begin(), load);
-  const auto applied =
-      donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "acc"}});
+  const auto applied = donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "acc"}});
   ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
   EXPECT_EQ(function.blocks[0].statements[0].a.name, "");
   const auto printed = donkey::format_pseudocode(function);
@@ -357,8 +354,7 @@ TEST(LocalNames, ARegisterNameDoesNotRenameAMemoryAddressBase) {
 
 TEST(LocalNames, AnUnusedRegisterKeyIsStaleAndVarKeysAreMalformed) {
   IrFunction function = register_sample_function();
-  const auto applied =
-      donkey::apply_user_local_names(function, {UserLocalName{"reg:r12", "acc"}});
+  const auto applied = donkey::apply_user_local_names(function, {UserLocalName{"reg:r12", "acc"}});
   ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
   EXPECT_EQ(applied.value().applied, 0U);
   EXPECT_EQ(applied.value().stale, 1U);
@@ -377,8 +373,7 @@ TEST(LocalNames, AnUnusedRegisterKeyIsStaleAndVarKeysAreMalformed) {
 
 TEST(LocalNames, ARegisterNameThatCollidesIsRefusedWithoutChangingTheFunction) {
   IrFunction function = register_sample_function();
-  const auto collide =
-      donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "a1"}});
+  const auto collide = donkey::apply_user_local_names(function, {UserLocalName{"reg:rbx", "a1"}});
   ASSERT_FALSE(collide.has_value());
   EXPECT_EQ(collide.diagnostic().code, "ir.local_name_collision");
   EXPECT_EQ(function.blocks[0].statements[0].dest.name, "");

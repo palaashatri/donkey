@@ -1203,8 +1203,9 @@ Reply local_rename_method(const JsonValue& params, Session& session) {
     return failure(kInvalidParams, "rpc.invalid_params", "name must be a string");
   }
   if (!local_variable_key_valid(variable->text)) {
-    return failure(kInvalidParams, "rpc.invalid_params",
-                   "variable must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+    return failure(
+        kInvalidParams, "rpc.invalid_params",
+        "variable must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!name->text.empty() && !user_local_name_usable(name->text)) {
     return failure(kInvalidParams, "rpc.invalid_params",
