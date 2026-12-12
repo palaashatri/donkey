@@ -6297,7 +6297,8 @@ fetched, committed or needed.
    `InvalidInput` with no partial index — nothing is trustworthy; a malformed
    entry after valid ones keeps the valid prefix with `partial` and `note`,
    like `read_archive`); counts are capped (proposed: 1,024 mappings, 200,000
-   images, 4,096-byte paths, names sanitised as everywhere else); each
+   images, 4,096-byte paths and 64 MiB of retained path bytes in total,
+   names sanitised as everywhere else); each
    mapping's `address + size` and `fileOffset + size` do not wrap and lie in
    range, mappings are sorted and non-overlapping, and `initProt` bits beyond
    `maxProt` are refused; each image `address` lies inside exactly one
@@ -6334,7 +6335,13 @@ fetched, committed or needed.
    declares, and the mapping-translated file offset of that address must
    equal the header's actual file offset; a segment whose fileoff convention
    disagrees is `dyld_cache.image_inconsistent`, never a silently shifted
-   image. Slide information is **not** applied: when present the image is
+   image. (Cache-declared offsets are cache-absolute — a real cache builder
+   rewrites segment/section/linkedit offsets to cache file offsets, so
+   `__TEXT` fileoff is the header's cache offset, not 0; image-relative
+   declarations are the disagreement case. No file-backed segment of the
+   opened image may cover another listed image's header, in virtual or file
+   space: `dyld_cache_image_info` carries modTime/inode after `address`, no
+   size, so the other headers bound the attribution.) Slide information is **not** applied: when present the image is
    `partial` with diagnostic `dyld_cache.slide_not_applied` saying addresses
    are the stored cache addresses, and `format_detail` names the cache, the
    image path inside it and the cache's dyld base. `BinaryImage::path` stays
@@ -6384,6 +6391,9 @@ fetched, committed or needed.
    `DyldCache.WrappingMappingAddressIsRefused`,
    `DyldCache.ImageOutsideEveryMappingIsRefused`,
    `DyldCache.InconsistentSegmentConventionIsRefused`,
+   `DyldCache.SegmentCoveringAnotherImageHeaderIsRefused`,
+   `DyldCache.DuplicateImageAddressStopsTheList`,
+   `DyldCache.TotalPathBytesAreCapped`,
    `DyldCache.SubcacheEntriesAreListedAndTheirImagesUnavailable`,
    `DyldCache.SlideInfoIsReportedNotApplied`,
    `DyldCache.KernelCollectionOpensAsOneMachOImage`,

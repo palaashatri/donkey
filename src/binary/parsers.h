@@ -15,13 +15,17 @@ namespace donkey::binary::detail {
                                        Architecture preferred_architecture = Architecture::Unknown);
 
 /// Where a thin Mach-O header sits inside the reader it is parsed from, and how its
-/// declared (image-relative) file offsets become stored offsets. A thin file is the
-/// header at 0 with storage base 0; a fat slice passes a reader over the slice with
-/// the slice offset as the storage base; a dyld cache image passes the whole-cache
-/// reader with the header's cache offset as both, plus the validated cache mappings
-/// and the image-info address, which turn segment translation into a hard check
-/// (`dyld_cache.image_inconsistent`) instead of an assumption. `read_limit` is the
-/// exclusive end of this image's bytes in reader coordinates (0: the whole reader).
+/// declared file offsets become stored offsets. A thin file is the header at 0 with
+/// storage base 0; a fat slice passes a reader over the slice with the slice offset
+/// as the storage base; both declare image-relative offsets. A dyld cache image
+/// passes the whole-cache reader with the header's cache offset and the validated
+/// cache mappings plus the image-info address: its declared offsets are
+/// cache-absolute (the cache builder rewrites them to cache file offsets, so
+/// __TEXT fileoff is the header's cache offset, not 0), stored offsets are the
+/// declared offsets themselves, and segment translation against the mappings is a
+/// hard check (`dyld_cache.image_inconsistent`) instead of an assumption.
+/// `read_limit` is the exclusive end of this image's bytes in reader coordinates
+/// (0: the whole reader).
 struct MachoContainerContext {
   std::uint64_t header_offset = 0;
   std::uint64_t storage_base = 0;

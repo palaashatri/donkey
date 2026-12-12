@@ -45,6 +45,13 @@ struct DyldCacheImageInfo {
   std::uint64_t address = 0;  ///< virtual address of the image's Mach-O header (unslid)
   std::uint64_t file_offset =
       0;  ///< cache offset of that header, through the mapping holding `address`
+  /// The entry's `modTime`/`inode` fields (the two words after `address` in
+  /// `dyld_cache_image_info`): recorded for completeness, never used as bounds.
+  /// There are no size/vm-offset fields in that layout (Apple's
+  /// `dyld_cache_format.h`, `dyld_cache_image_info {address, modTime, inode,
+  /// pathFileOffset, pad}`), so an image's extent is not taken from its entry.
+  std::uint64_t mod_time = 0;
+  std::uint64_t inode = 0;
 };
 
 struct DyldCacheSubcache {
@@ -75,6 +82,11 @@ struct DyldCacheOptions {
   std::uint64_t max_mappings = 1024;
   std::uint64_t max_images = 200'000;
   std::uint64_t max_path_bytes = 4096;
+  /// Cap on the summed image-path bytes kept in an index, in addition to the
+  /// per-path `max_path_bytes`: path strings are retained in memory, so their
+  /// total is bounded separately (a cache cannot keep more than this many path
+  /// bytes however many images it declares).
+  std::uint64_t max_total_path_bytes = 64ULL << 20;
   std::uint64_t max_subcaches = 64;
   CancellationToken cancellation_token;
 };
@@ -104,9 +116,13 @@ struct DyldCacheOptions {
 /// sibling subcache file, which T2 never opens). `cache_path` becomes the
 /// image's `path` (project identity and SHA-256 are the cache's); the
 /// selector is named in `format_detail` only. The chosen image's segments
-/// must lie inside the cache mappings with their declared file offsets
-/// agreeing with the mapping translation, or the open is refused with
-/// `dyld_cache.image_inconsistent` — segments are never guess-translated.
+/// must lie inside the cache mappings with their declared (cache-absolute)
+/// file offsets agreeing with the mapping translation — a header declaring
+/// image-relative offsets (`__TEXT` fileoff 0) is refused — and no segment of
+/// the opened image may cover another listed image's header in virtual or
+/// file space, or the open is refused with `dyld_cache.image_inconsistent`:
+/// a malformed entry cannot attribute the following image's bytes to this
+/// one, and segments are never guess-translated.
 [[nodiscard]] Result<BinaryImage> parse_dyld_cache_image(std::span<const std::byte> data,
                                                          const std::string& cache_path,
                                                          std::string_view selector,

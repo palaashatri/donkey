@@ -84,9 +84,13 @@ TEST(DyldCache, ListsBothImagesWithPathsAndAddresses) {
   EXPECT_EQ(index.value().images[0].path, "/usr/lib/libAlpha.dylib");
   EXPECT_EQ(index.value().images[0].address, kImg1Base);
   EXPECT_EQ(index.value().images[0].file_offset, kImg1Off);
+  EXPECT_EQ(index.value().images[0].mod_time, 1700000000ULL);
+  EXPECT_EQ(index.value().images[0].inode, 111ULL);
   EXPECT_EQ(index.value().images[1].path, "/usr/lib/libBeta.dylib");
   EXPECT_EQ(index.value().images[1].address, kImg2Base);
   EXPECT_EQ(index.value().images[1].file_offset, kImg2Off);
+  EXPECT_EQ(index.value().images[1].mod_time, 1700000100ULL);
+  EXPECT_EQ(index.value().images[1].inode, 222ULL);
   EXPECT_TRUE(index.value().slide_info_present);
   EXPECT_TRUE(index.value().code_signature_present);
   EXPECT_FALSE(index.value().local_symbols_present);
@@ -110,8 +114,12 @@ TEST(DyldCache, OpensOneImageIdenticalToTheStandaloneOne) {
       << from_cache.format_detail;
 
   // Ground truth: same segments, sections and symbols as the standalone file.
-  // File offsets differ by exactly the header's cache offset; file_size, path
-  // and format_detail are the cache's, everything else must match.
+  // The standalone file declares image-relative offsets (__TEXT fileoff 0); the
+  // cache copy declares cache-absolute offsets (__TEXT fileoff == its header's
+  // cache offset, the mapping translation, as a real cache builder writes
+  // them). Stored offsets therefore differ by exactly the header's cache
+  // offset; file_size, path and format_detail are the cache's, everything
+  // else must match.
   ASSERT_EQ(from_cache.segments.size(), alone.segments.size());
   for (std::size_t i = 0; i < alone.segments.size(); ++i) {
     const auto& upto = alone.segments[i];
@@ -280,18 +288,75 @@ TEST(DyldCache, ImageOutsideEveryMappingIsRefused) {
 }
 
 TEST(DyldCache, InconsistentSegmentConventionIsRefused) {
+  // __TEXT's LC_SEGMENT_64.fileoff (header + 32-byte mach_header + 40) declares
+  // the cache-absolute 0x2000 in the fixture (the mapping translation of its
+  // vmaddr, as a real cache builder writes it). Both the standalone
+  // image-relative 0 and any other value disagree with the translation and
+  // must be refused, never guess-shifted.
+  for (const std::uint64_t wrong_fileoff : {0ULL, 0x1000ULL}) {
+    auto cache = read_fixture("dyld_shared_cache");
+    write_u64(cache, kImg1Off + 32 + 40, wrong_fileoff);
+    const auto opened =
+        donkey::parse_dyld_cache_image(cache, "dyld_shared_cache", "/usr/lib/libAlpha.dylib");
+    ASSERT_FALSE(opened.has_value()) << "fileoff " << wrong_fileoff;
+    EXPECT_EQ(opened.diagnostic().code, "dyld_cache.image_inconsistent");
+
+    // The other image is untouched and still opens.
+    const auto beta = donkey::parse_dyld_cache_image(cache, "dyld_shared_cache", "#1");
+    ASSERT_TRUE(beta.has_value()) << beta.diagnostic().message;
+  }
+}
+
+TEST(DyldCache, SegmentCoveringAnotherImageHeaderIsRefused) {
   auto cache = read_fixture("dyld_shared_cache");
-  // __TEXT's LC_SEGMENT_64.fileoff (header + 32-byte mach_header + 40) patched from
-  // 0 to 0x1000: its declared range no longer agrees with the mapping translation.
-  write_u64(cache, kImg1Off + 32 + 40, 0x1000);
+  // Repoint libAlpha's __DATA segment (second LC_SEGMENT_64: header + 32 +
+  // 72-byte segment + 80-byte section) at libBeta's header, with vmaddr and
+  // cache-absolute fileoff kept translation-consistent so the mapping check
+  // alone passes. The open must still be refused: alpha's segment would
+  // attribute beta's bytes (its header, in both virtual and file space) to
+  // alpha, and image-info entries carry no size to bound alpha by.
+  constexpr std::uint64_t kDataSegment = kImg1Off + 32 + 152;
+  write_u64(cache, kDataSegment + 24, kImg2Base);  // vmaddr
+  write_u64(cache, kDataSegment + 40, kImg2Off);   // fileoff (translation of kImg2Base)
   const auto opened =
       donkey::parse_dyld_cache_image(cache, "dyld_shared_cache", "/usr/lib/libAlpha.dylib");
   ASSERT_FALSE(opened.has_value());
   EXPECT_EQ(opened.diagnostic().code, "dyld_cache.image_inconsistent");
 
-  // The other image is untouched and still opens.
+  // libBeta's own segments cover no other header and still open.
   const auto beta = donkey::parse_dyld_cache_image(cache, "dyld_shared_cache", "#1");
   ASSERT_TRUE(beta.has_value()) << beta.diagnostic().message;
+}
+
+TEST(DyldCache, DuplicateImageAddressStopsTheList) {
+  auto cache = read_fixture("dyld_shared_cache");
+  write_u64(cache, kImagesOff + 32, kImg1Base);  // second entry claims alpha's address
+  const auto index = donkey::read_dyld_cache_index(cache);
+  ASSERT_TRUE(index.has_value()) << index.diagnostic().message;
+  EXPECT_TRUE(index.value().partial);
+  ASSERT_EQ(index.value().images.size(), 1U);
+  EXPECT_EQ(index.value().images.front().path, "/usr/lib/libAlpha.dylib");
+}
+
+TEST(DyldCache, TotalPathBytesAreCapped) {
+  const auto cache = read_fixture("dyld_shared_cache");
+  // "/usr/lib/libAlpha.dylib" is 23 bytes, "/usr/lib/libBeta.dylib" 22: a
+  // 23-byte total cap (in addition to the per-path cap) keeps the first image
+  // and stops the list at the second; a 45-byte cap keeps both.
+  donkey::DyldCacheOptions tight;
+  tight.max_total_path_bytes = 23;
+  const auto stopped = donkey::read_dyld_cache_index(cache, tight);
+  ASSERT_TRUE(stopped.has_value()) << stopped.diagnostic().message;
+  EXPECT_TRUE(stopped.value().partial);
+  ASSERT_EQ(stopped.value().images.size(), 1U);
+  EXPECT_EQ(stopped.value().images.front().path, "/usr/lib/libAlpha.dylib");
+
+  donkey::DyldCacheOptions roomy;
+  roomy.max_total_path_bytes = 45;
+  const auto both = donkey::read_dyld_cache_index(cache, roomy);
+  ASSERT_TRUE(both.has_value()) << both.diagnostic().message;
+  EXPECT_FALSE(both.value().partial) << both.value().note;
+  EXPECT_EQ(both.value().images.size(), 2U);
 }
 
 TEST(DyldCache, SubcacheEntriesAreListedAndTheirImagesUnavailable) {

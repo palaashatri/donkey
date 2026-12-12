@@ -241,7 +241,14 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
   }
 
   // Image entries: a malformed entry stops the list with the valid prefix kept.
+  // `dyld_cache_image_info` is {address, modTime, inode, pathFileOffset, pad}:
+  // the modTime/inode words are read and recorded (they are not bounds — see
+  // dyld_cache.h), and a duplicate header address stops the list so two entries
+  // cannot claim the same header bytes. Retained path bytes are capped in
+  // total (`max_total_path_bytes`) as well as per path.
   std::unordered_set<std::string> seen_paths;
+  std::unordered_set<std::uint64_t> seen_addresses;
+  std::uint64_t total_path_bytes = 0;
   for (std::uint64_t i = 0; i < images_count; ++i) {
     if (options.cancellation_token.is_cancelled()) {
       return make_error<DyldCacheIndex>(Status::Cancelled, "io.cancelled",
@@ -249,10 +256,12 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
     }
     const std::uint64_t at = images_offset + i * kImageSize;
     const auto address = reader.u64(at, Endian::Little);
+    const auto mod_time = reader.u64(at + 8, Endian::Little);
+    const auto inode = reader.u64(at + 16, Endian::Little);
     const auto path_offset = reader.u32(at + 24, Endian::Little);
     std::string stop;
     std::string path;
-    if (!address || !path_offset) {
+    if (!address || !mod_time || !inode || !path_offset) {
       stop = "an image entry could not be read";
     } else {
       const auto raw_path = reader.c_string(path_offset.value(), options.max_path_bytes);
@@ -260,7 +269,10 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
         stop = "an image path is not NUL-terminated within the limit";
       } else if (raw_path.value().empty()) {
         stop = "an image path is empty";
+      } else if (raw_path.value().size() > options.max_total_path_bytes - total_path_bytes) {
+        stop = "the total image path bytes exceed the limit";
       } else {
+        total_path_bytes += raw_path.value().size();
         path = sanitize_name(raw_path.value());
       }
     }
@@ -271,6 +283,8 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
         stop = "an image address lies outside every mapping";
       } else if (!seen_paths.insert(path).second) {
         stop = "a duplicate image path";
+      } else if (!seen_addresses.insert(address.value()).second) {
+        stop = "a duplicate image address";
       }
     }
     if (!stop.empty()) {
@@ -281,6 +295,8 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
     info.path = std::move(path);
     info.address = address.value();
     info.file_offset = mapping->file_offset + (info.address - mapping->address);
+    info.mod_time = mod_time.value();
+    info.inode = inode.value();
     index.images.push_back(std::move(info));
   }
 
@@ -467,12 +483,46 @@ Result<BinaryImage> parse_dyld_cache_image(std::span<const std::byte> data,
 
   binary::detail::MachoContainerContext context;
   context.header_offset = chosen->file_offset;
-  context.storage_base = chosen->file_offset;
+  // Cache mode: declared offsets are cache-absolute, so there is no storage
+  // base to add to them (see MachoContainerContext).
+  context.storage_base = 0;
   context.read_limit = static_cast<std::uint64_t>(data.size());
   context.cache_mappings = &index.value().mappings;
   context.cache_image_address = chosen->address;
   if (auto parsed = binary::detail::parse_macho_at(ByteReader(data), image, context); !parsed) {
     return parsed.diagnostic();
+  }
+
+  // Cross-check the opened image against the rest of the index: no segment of
+  // this image may cover another listed image's header, in virtual space
+  // ([vmaddr, vmaddr+filesize)) or in file space ([file_offset, +filesize)).
+  // The mappings span the whole cache (macho.cpp has already checked each
+  // segment against them), so without this a malformed header/entry could
+  // attribute the following image's bytes to this one. Image-info entries
+  // carry no size to bound an image by (see dyld_cache.h), so the other
+  // images' headers are the bound. File-backed ranges only: zerofill and
+  // __PAGEZERO carry no bytes of another image.
+  for (const DyldCacheImageInfo& other : index.value().images) {
+    if (other.address == chosen->address) {
+      continue;
+    }
+    for (const Segment& segment : image.segments) {
+      if (segment.file_size == 0) {
+        continue;
+      }
+      const bool covers_address = other.address >= segment.virtual_address &&
+                                  other.address - segment.virtual_address < segment.file_size;
+      const bool covers_offset = other.file_offset >= segment.file_offset &&
+                                 other.file_offset - segment.file_offset < segment.file_size;
+      if (covers_address || covers_offset) {
+        return make_error<BinaryImage>(
+            Status::InvalidInput, "dyld_cache.image_inconsistent",
+            "segment '" + segment.name + "' of image '" + chosen->path +
+                "' covers the header of image '" + other.path +
+                "'; the entry/header attributes another image's bytes to this one",
+            other.file_offset);
+      }
+    }
   }
 
   image.format_detail += " [dyld cache '" + chosen->path + "' at " + hex64(chosen->address) +
