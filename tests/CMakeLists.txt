@@ -239,6 +239,13 @@ add_executable(donkey_unit_tests
   unit/session_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
+# G21-T1: the native callee probe (tests/corpus/call_probe.S) calls a compiled callee and captures
+# its registers, so the summary the lifter inferred is checked against the real callee.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+  enable_language(ASM)
+  target_sources(donkey_unit_tests PRIVATE corpus/call_probe.S)
+  target_compile_definitions(donkey_unit_tests PRIVATE DONKEY_NATIVE_CALL_PROBE=1)
+endif()
 # G20-T2: the R1 measurement library, and a shared library with an IFUNC symbol (ELF hosts with GCC
 # or Clang) whose symbols the R1 ground truth is compared with readelf on.
 if(TARGET donkey_r1)

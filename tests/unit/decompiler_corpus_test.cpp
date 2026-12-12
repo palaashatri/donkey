@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -2509,5 +2510,380 @@ TEST(DecompilerCorpus, ThePrintedStatementGuardDoesNotCountALabelAsAStatement) {
   const auto missing = unprinted_statements(function, without_first, checked);
   ASSERT_EQ(missing.size(), 1U);
   EXPECT_EQ(missing.front()->source_address, 0x1000U);
+}
+// ---- G21-T1: the native callee oracle ----
+// The summary of a resolved call (the registers the callee writes and its result) must describe the
+// real compiled callee, not only its lifted IR. The probe in tests/corpus/call_probe.S calls the
+// compiled function with the ABI's integer arguments and records every integer register before and
+// after it; these tests compare that record with the summary the lifter inferred.
+
+#if defined(DONKEY_NATIVE_CALL_PROBE)
+
+struct CallProbeInput {
+  void* function;
+  std::uint64_t argument_count;
+  std::uint64_t arguments[10];
+};
+
+struct CallProbeOutput {
+  std::uint64_t before[32];
+  std::uint64_t after[32];
+  std::uint64_t return_value;
+};
+
+static_assert(offsetof(CallProbeInput, function) == 0);
+static_assert(offsetof(CallProbeInput, argument_count) == 8);
+static_assert(offsetof(CallProbeInput, arguments) == 16);
+static_assert(offsetof(CallProbeOutput, before) == 0);
+static_assert(offsetof(CallProbeOutput, after) == 256);
+static_assert(offsetof(CallProbeOutput, return_value) == 512);
+
+extern "C" void donkey_call_probe(const CallProbeInput*, CallProbeOutput*);
+
+/// One captured register: the family the summary names it by, whether the ABI keeps it across a
+/// call, and whether the probe compares it at all (x30 is written by every `bl`, and x18 is the
+/// platform register on some OSes).
+struct ProbeRegister {
+  std::string family;
+  bool callee_saved = false;
+  bool checked = true;
+};
+
+const std::vector<ProbeRegister>& probe_registers(donkey::IrCallingConvention convention) {
+  // The x86-64 slots, in the probe's order: rax rbx rcx rdx rsi rdi rbp r8-r15 rsp.
+  static const std::vector<ProbeRegister> sysv = {
+      {"rax", false}, {"rbx", true}, {"rcx", false}, {"rdx", false}, {"rsi", false}, {"rdi", false},
+      {"rbp", true},  {"r8", false}, {"r9", false},  {"r10", false}, {"r11", false}, {"r12", true},
+      {"r13", true},  {"r14", true}, {"r15", true},  {"rsp", true}};
+  // Windows x64 keeps rsi and rdi as well.
+  static const std::vector<ProbeRegister> win64 = {
+      {"rax", false}, {"rbx", true}, {"rcx", false}, {"rdx", false}, {"rsi", true},  {"rdi", true},
+      {"rbp", true},  {"r8", false}, {"r9", false},  {"r10", false}, {"r11", false}, {"r12", true},
+      {"r13", true},  {"r14", true}, {"r15", true},  {"rsp", true}};
+  static const std::vector<ProbeRegister> aapcs64 = [] {
+    std::vector<ProbeRegister> registers;
+    for (int n = 0; n <= 30; ++n) {
+      registers.push_back({"x" + std::to_string(n), n >= 19 && n <= 29, n != 18 && n != 30});
+    }
+    registers.push_back({"sp", true});
+    return registers;
+  }();
+  switch (convention) {
+    case donkey::IrCallingConvention::Win64:
+      return win64;
+    case donkey::IrCallingConvention::Aapcs64:
+      return aapcs64;
+    default:
+      return sysv;
+  }
+}
+
+/// The register families the convention passes integer arguments in, in order.
+std::vector<std::string> probe_argument_registers(donkey::IrCallingConvention convention) {
+  switch (convention) {
+    case donkey::IrCallingConvention::Win64:
+      return {"rcx", "rdx", "r8", "r9"};
+    case donkey::IrCallingConvention::Aapcs64:
+      return {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+    default:
+      return {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  }
+}
+
+CallProbeOutput run_native_callee(void* function, std::span<const std::uint64_t> arguments) {
+  CallProbeInput in{};
+  in.function = function;
+  in.argument_count = std::min<std::size_t>(arguments.size(), std::size(in.arguments));
+  // The registers past the arguments are loaded too: give them distinct values, so a
+  // callee that writes one is seen to change it.
+  for (std::size_t i = 0; i < std::size(in.arguments); ++i) {
+    in.arguments[i] = 0xCA11AB1E00001000ULL + i;
+  }
+  std::copy_n(arguments.begin(), in.argument_count, in.arguments);
+  CallProbeOutput out{};
+  donkey_call_probe(&in, &out);
+  return out;
+}
+
+std::optional<std::size_t> probe_register_index(const std::vector<ProbeRegister>& registers,
+                                                const std::string& family) {
+  for (std::size_t i = 0; i < registers.size(); ++i) {
+    if (registers[i].family == family) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+/// Checks one call's summary against runs of the real callee: a caller-saved register the summary
+/// names must change on some run, a register it does not name must never change, and a
+/// callee-saved register must never change whatever the summary says. "" when they agree,
+/// otherwise the first disagreement.
+std::string check_summary_against_native(const std::vector<std::string>& summary_writes,
+                                         const std::vector<CallProbeOutput>& runs,
+                                         donkey::IrCallingConvention convention) {
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  for (std::size_t r = 0; r < registers.size(); ++r) {
+    const ProbeRegister& reg = registers[r];
+    if (!reg.checked) {
+      continue;
+    }
+    bool preserved = true;
+    for (const CallProbeOutput& run : runs) {
+      preserved = preserved && run.before[r] == run.after[r];
+    }
+    const bool named =
+        std::find(summary_writes.begin(), summary_writes.end(), reg.family) != summary_writes.end();
+    if (reg.callee_saved) {
+      if (!preserved) {
+        return "the real callee changed " + reg.family + ", which the ABI keeps";
+      }
+    } else if (named && preserved) {
+      return "the summary names " + reg.family + " but the real callee never changed it";
+    } else if (!named && !preserved) {
+      return "the real callee changed " + reg.family + " but the summary does not name it";
+    }
+  }
+  return "";
+}
+
+/// Finds the analysed function at `address`.
+const donkey::Function* find_function_at(const donkey::AnalysisResult& analysis,
+                                         std::uint64_t address) {
+  for (const donkey::Function& function : analysis.functions) {
+    if (function.address == address) {
+      return &function;
+    }
+  }
+  return nullptr;
+}
+
+/// The number of argument vectors for a callee's summary check. The "must change" rule needs
+/// several: one input can leave a written register with the value it had.
+constexpr int kCalleeVectorCount = 16;
+
+#endif  // DONKEY_NATIVE_CALL_PROBE
+
+TEST(DecompilerCorpus, TheNativeCallProbeSeesTheRealCallee) {
+#if !defined(DONKEY_NATIVE_CALL_PROBE)
+  GTEST_SKIP() << "the native callee probe is built only for x86-64 and AArch64 with GCC or Clang";
+#else
+  auto loaded = donkey::load_binary(DONKEY_CORPUS_O0_PATH);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analysis =
+      donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  void* handle = open_library(DONKEY_CORPUS_O0_PATH);
+  ASSERT_NE(handle, nullptr);
+  void* add3 = find_symbol(handle, "c_add3");
+  ASSERT_NE(add3, nullptr);
+
+  const donkey::IrCallingConvention convention = host_convention();
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  const std::vector<std::string> argument_registers = probe_argument_registers(convention);
+  const std::uint64_t arguments[] = {0x1234, 0x5678, 0x9abc};
+  const CallProbeOutput run = run_native_callee(add3, arguments);
+  EXPECT_EQ(run.return_value & 0xffffffffULL,
+            (arguments[0] + arguments[1] + arguments[2]) & 0xffffffffULL);
+  // The arguments reached the registers the ABI passes them in.
+  for (std::size_t i = 0; i < std::size(argument_registers) && i < std::size(arguments); ++i) {
+    const auto index = probe_register_index(registers, argument_registers[i]);
+    ASSERT_TRUE(index.has_value());
+    EXPECT_EQ(run.before[*index], arguments[i]) << argument_registers[i];
+  }
+  // The probe sees a real call: the ABI's registers hold, and rax changed from its canary.
+  for (std::size_t r = 0; r < registers.size(); ++r) {
+    if (registers[r].callee_saved) {
+      EXPECT_EQ(run.before[r], run.after[r]) << registers[r].family;
+    }
+  }
+  const auto rax = probe_register_index(registers, "rax");
+  ASSERT_TRUE(rax.has_value());
+  EXPECT_NE(run.before[*rax], run.after[*rax]);
+
+  // Stack arguments: the probe passes the arguments past the register count where the ABI puts
+  // them, so a nine-argument function returns what a direct call through the same uniform integer
+  // signature returns.
+  void* many = find_symbol(handle, "c_many_args");
+  ASSERT_NE(many, nullptr);
+  constexpr std::uint64_t kManyArguments[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::uint64_t direct = reinterpret_cast<Native>(many)(
+      kManyArguments[0], kManyArguments[1], kManyArguments[2], kManyArguments[3], kManyArguments[4],
+      kManyArguments[5], kManyArguments[6], kManyArguments[7], kManyArguments[8]);
+  const CallProbeOutput many_run = run_native_callee(many, kManyArguments);
+  EXPECT_EQ(many_run.return_value, direct);
+  // The stack pointer is back where it was after the call, whatever was pushed.
+  const auto stack = probe_register_index(
+      registers, convention == donkey::IrCallingConvention::Aapcs64 ? "sp" : "rsp");
+  ASSERT_TRUE(stack.has_value());
+  EXPECT_EQ(many_run.before[*stack], many_run.after[*stack]);
+#endif
+}
+
+TEST(DecompilerCorpus, CalleeClobbersMatchTheLiftedSummary) {
+#if !defined(DONKEY_NATIVE_CALL_PROBE)
+  GTEST_SKIP() << "the native callee probe is built only for x86-64 and AArch64 with GCC or Clang";
+#else
+  const donkey::IrCallingConvention convention = host_convention();
+  if (convention == donkey::IrCallingConvention::Win64) {
+    GTEST_SKIP() << "Win64 call summaries are not modelled yet (the Win64 ABI table is another "
+                    "change); the probe itself is checked by TheNativeCallProbeSeesTheRealCallee";
+  }
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  std::size_t checked_calls = 0;
+  bool summary_mutation_checked = false;
+  bool missing_mutation_checked = false;
+
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    void* handle = open_library(library.path);
+    ASSERT_NE(handle, nullptr) << "cannot load " << library.path;
+
+    // The analysed address and the loaded address of one exported function give the
+    // relocation delta for every other function of this image.
+    const donkey::Function* anchor = find_corpus_function(analysis.value(), "c_add3");
+    ASSERT_NE(anchor, nullptr);
+    void* anchor_symbol = find_symbol(handle, "c_add3");
+    ASSERT_NE(anchor_symbol, nullptr);
+    const std::uint64_t native_delta =
+        reinterpret_cast<std::uintptr_t>(anchor_symbol) - anchor->address;
+
+    donkey::LiftOptions lift_options;
+    lift_options.call_summaries = std::make_shared<donkey::CallSummaryCache>();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = convention;
+    eval_options.thread_canary = host_thread_canary();
+    eval_options.callees = callees.get();
+
+    for (const CorpusFunction& entry : kCorpus) {
+      if (std::string_view(entry.name).rfind("c_call_", 0) != 0) {
+        continue;
+      }
+      const donkey::Function* caller = find_corpus_function(analysis.value(), entry.name);
+      if (caller == nullptr) {
+        continue;
+      }
+      auto lifted =
+          donkey::lift_function(loaded.value().image, analysis.value(), *caller, lift_options);
+      ASSERT_TRUE(lifted.has_value()) << entry.name;
+      for (const donkey::IrBlock& block : lifted.value().blocks) {
+        for (const donkey::IrStatement& call : block.statements) {
+          if (call.op != donkey::IrOp::Call || !call.signature_inferred ||
+              !call.call_model.empty() || call.a.kind != donkey::IrOperandKind::Constant ||
+              call.call_arguments.size() > 10) {
+            continue;
+          }
+          const donkey::Function* callee = find_function_at(analysis.value(), call.a.constant);
+          if (callee == nullptr) {
+            continue;
+          }
+          auto lifted_callee =
+              donkey::lift_function(loaded.value().image, analysis.value(), *callee, lift_options);
+          ASSERT_TRUE(lifted_callee.has_value()) << callee->name;
+          void* native =
+              reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.a.constant + native_delta));
+          Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name) ^ call.a.constant);
+          std::vector<std::vector<std::uint64_t>> argument_sets;
+          std::vector<CallProbeOutput> runs;
+          for (int vector = 0; vector < kCalleeVectorCount; ++vector) {
+            std::vector<std::uint64_t> arguments;
+            for (std::size_t i = 0; i < call.call_arguments.size(); ++i) {
+              // Full 64-bit values even for a narrower parameter: the ABI leaves the bits
+              // above it unspecified, and a callee that writes the argument back through a
+              // narrower register then changes them (which a value already zero-extended
+              // would hide).
+              arguments.push_back(rng.next());
+            }
+            argument_sets.push_back(arguments);
+            runs.push_back(run_native_callee(native, arguments));
+          }
+          const std::string mismatch =
+              check_summary_against_native(call.call_writes, runs, convention);
+          EXPECT_EQ(mismatch, "") << entry.name << " at " << library.level << ", call to "
+                                  << callee->name << ": " << mismatch;
+          ++checked_calls;
+
+          // The return value: the lifted callee, run on the same arguments, must give the real
+          // callee's result, masked to the width the summary infers.
+          const std::uint8_t return_width = lifted_callee.value().return_width;
+          if (return_width != 0) {
+            const std::uint64_t mask =
+                return_width >= 8 ? ~0ULL : ((1ULL << (return_width * 8U)) - 1U);
+            for (std::size_t vector = 0; vector < runs.size(); ++vector) {
+              donkey::IrEvalMemory memory;
+              auto interpreted = donkey::evaluate_ir(lifted_callee.value(), argument_sets[vector],
+                                                     memory, eval_options);
+              ASSERT_TRUE(interpreted.has_value())
+                  << callee->name << ": " << interpreted.diagnostic().code << ": "
+                  << interpreted.diagnostic().message;
+              EXPECT_EQ(interpreted.value().return_value & mask, runs[vector].return_value & mask)
+                  << entry.name << " at " << library.level << ", call to " << callee->name
+                  << ", vector " << vector;
+            }
+          }
+
+          // The oracle must be able to fail: a summary that names a register the callee never
+          // changed, or drops one it did change, is reported as a mismatch.
+          if (!summary_mutation_checked) {
+            std::vector<std::string> extra = call.call_writes;
+            for (std::size_t r = 0; r < registers.size(); ++r) {
+              const ProbeRegister& reg = registers[r];
+              if (!reg.checked || reg.callee_saved ||
+                  std::find(extra.begin(), extra.end(), reg.family) != extra.end()) {
+                continue;
+              }
+              bool preserved = true;
+              for (const CallProbeOutput& run : runs) {
+                preserved = preserved && run.before[r] == run.after[r];
+              }
+              if (preserved) {
+                extra.push_back(reg.family);
+                EXPECT_FALSE(check_summary_against_native(extra, runs, convention).empty())
+                    << "a summary with " << reg.family << " added was accepted";
+                summary_mutation_checked = true;
+                break;
+              }
+            }
+          }
+          if (!missing_mutation_checked) {
+            std::vector<std::string> missing = call.call_writes;
+            for (std::size_t r = 0; r < registers.size(); ++r) {
+              const ProbeRegister& reg = registers[r];
+              if (!reg.checked || reg.callee_saved) {
+                continue;
+              }
+              const auto named = std::find(missing.begin(), missing.end(), reg.family);
+              if (named == missing.end()) {
+                continue;
+              }
+              bool changed = false;
+              for (const CallProbeOutput& run : runs) {
+                changed = changed || run.before[r] != run.after[r];
+              }
+              if (changed) {
+                missing.erase(named);
+                EXPECT_FALSE(check_summary_against_native(missing, runs, convention).empty())
+                    << "a summary without " << reg.family << " was accepted";
+                missing_mutation_checked = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  std::printf("[callee summary] %zu resolved calls checked against the real callee\n",
+              checked_calls);
+  EXPECT_GT(checked_calls, 0U) << "no resolved call was checked";
+  EXPECT_TRUE(summary_mutation_checked);
+  EXPECT_TRUE(missing_mutation_checked);
+#endif
 }
 }  // namespace
