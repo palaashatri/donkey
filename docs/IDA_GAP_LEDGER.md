@@ -3549,6 +3549,35 @@ display, and only a value the analysis computed is evidence.
   `Ir.VerifierRejectsIndirectTargetsWithoutASignature`,
   `Ir.VerifierRejectsAnUnsortedOrDuplicatedTarget`,
   `cli.decompile_prints_an_indirect_call_with_proven_targets`.
+  Status (2026-12-11): **PARTIAL**. Done: `IrVerifyContext` and the
+  `verify_ir(function, context)` overload; the verifier rejects `indirect_targets` outside a
+  Call, a zero, unsorted or duplicated target, a set without `signature_inferred`, a set with
+  `call_model` or `signature_source`, a set on a constant (direct) operand, and an indirect call
+  with an inferred signature but no target set (the evaluator's membership contract of
+  T6-S4); with the analysis' function starts it rejects a target that is not a decoded function
+  start. `PseudocodeOptions::function_starts` lets the printer's own verifier apply that check,
+  and `decompile` passes the image's starts. `decompile --json` prints each function's
+  `signature_inferred` and its `indirect_calls` (address, targets, signature_inferred);
+  `functions` prints each indirect call's record in JSON and marks a resolved site in text.
+  Tests: `Ir.VerifierAcceptsAResolvedIndirectCall`,
+  `Ir.VerifierRejectsIndirectTargetsWithoutASignature`,
+  `Ir.VerifierRejectsAnUnsortedOrDuplicatedTarget`,
+  `Ir.VerifierRejectsAnIndirectTargetThatIsNotAFunctionStart`,
+  `Ir.VerifierRejectsAnInferredSignatureWithoutTargets`,
+  `Ir.VerifierRejectsIndirectTargetsWithANamedSignature`,
+  `Ir.VerifierRejectsIndirectTargetsOnADirectCall`,
+  `Ir.VerifierRejectsIndirectTargetsOutsideACall`,
+  `Ir.PrinterChecksIndirectTargetsAgainstFunctionStartsWhenGiven`,
+  `Ir.AnUnresolvedIndirectCallPrintsNoTargetComment`,
+  `cli.decompile_prints_an_indirect_call_with_proven_targets`,
+  `cli.decompile_json_records_indirect_targets`,
+  `cli.functions_shows_a_resolved_indirect_call`,
+  `cli.functions_json_shows_a_resolved_indirect_call`, on
+  `tests/fixtures/calls/indirect_dispatch-x86_64` (an ELF64 laid out by
+  `make_indirect_dispatch.py`). Not done: the verifier checks the target list's shape, not that
+  the call's arguments equal the targets' agreed summaries (a summary is not part of the IR;
+  T6-S3's lifter rule enforces that at construction), and it does not cross-check the vtable
+  slot name against the target list. No Complete count moved.
 - **T6-S6 The corpus oracle.** Files: `tests/corpus/corpus.c`,
   `tests/unit/decompiler_corpus_test.cpp`, `docs/SUPPORT_MATRIX.md` (the corpus count).
   `c_call_choice` (a conditional function pointer: the join of two constants) must be Complete

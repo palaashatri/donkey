@@ -758,6 +758,38 @@ set_tests_properties(cli.decompile_prints_call_arguments PROPERTIES
   PASS_REGULAR_EXPRESSION
     "// caller_add\n[^\n]*\n[^\n]*\n[^\n]*\n.*rax = sub_[0-9a-f]+\\(\\(u32\\)rdi, \\(u32\\)rsi\\); /\\* arguments inferred from callee \\*/")
 
+# G21-T6-S5: a proven indirect call keeps its indirect operand, prints the agreed arguments and the
+# bounded target comment, records its targets in JSON, and the functions listing shows the site as
+# resolved. The fixture is tests/fixtures/calls/indirect_dispatch-x86_64, laid out by
+# make_indirect_dispatch.py (see PROVENANCE.md): the caller dispatches through a bounded table of
+# target_a (0x1040) and target_b (0x1050), both function starts.
+add_test(NAME cli.decompile_prints_an_indirect_call_with_proven_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000)
+set_tests_properties(cli.decompile_prints_an_indirect_call_with_proven_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\\(\\(void \\(\\*\\)\\(void\\)\\)rax\\)\\(\\(u32\\)rdi\\); /\\* 2 proven targets: target_a \\| target_b; signature agreed \\*/")
+
+add_test(NAME cli.decompile_json_records_indirect_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000 --json)
+set_tests_properties(cli.decompile_json_records_indirect_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"signature_inferred\": true, \"indirect_calls\": \\[\\{\"address\": \"0x1011\", \"targets\": \\[\"0x1040\", \"0x1050\"\\], \"signature_inferred\": true\\}\\]")
+
+add_test(NAME cli.functions_json_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --json)
+set_tests_properties(cli.functions_json_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"indirect_calls\": \\[\\{\"site\": \"0x1011\", \"state\": \"agreed\", \"complete\": true, \"targets\": \\[\"0x1040\", \"0x1050\"\\]\\}\\]")
+
+add_test(NAME cli.functions_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64)
+set_tests_properties(cli.functions_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "caller[^\n]*\n[^\n]*indirect call 0x1011 resolved: 0x1040 0x1050")
+
 add_test(NAME cli.decompile_elf_i386
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-i386 --json)
 set_tests_properties(cli.decompile_elf_i386 PROPERTIES

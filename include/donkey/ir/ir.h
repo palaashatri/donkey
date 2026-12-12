@@ -427,10 +427,22 @@ struct PassOptions {
 /// (DecompilerCorpus.EveryPassPreservesSemantics).
 void run_ir_passes(IrFunction& function, const PassOptions& options);
 
+/// What the verifier checks against besides the function itself (G21-T6-S5).
+struct IrVerifyContext {
+  /// Every function start the analysis found, sorted and unique. When set, a proven indirect
+  /// call target must be one of them: a target the analysis did not decode as a function start
+  /// is a verifier error, never a warning. Null: the check is skipped (a hand-built function has
+  /// no analysis behind it).
+  const std::vector<std::uint64_t>* function_starts = nullptr;
+};
+
 /// Check structural invariants: operand widths, block indices, def-use order
 /// within each block, and required block terminators. Returns InvalidData with
 /// a precise message; never throws.
 [[nodiscard]] Result<bool> verify_ir(const IrFunction& function);
+/// The same, plus the checks that need what the analysis knows (G21-T6-S5): every proven
+/// indirect call target is a decoded function start.
+[[nodiscard]] Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& context);
 
 /// True for `r ^ r` and `r - r` of one register at one width (`xor eax, eax`, `sub rax, rax`): the
 /// result is 0 whatever the register holds, so the statement reads no value of it. A check of
@@ -457,6 +469,9 @@ struct PseudocodeOptions {
   /// exactly that address (a `mov` of an absolute address), prints the literal in place of the
   /// address. Other uses of the address print as before.
   std::map<std::uint64_t, std::string> string_literals;
+  /// Function starts of the image, sorted and unique (G21-T6-S5). When set, the verifier that
+  /// guards the printer also checks that every proven indirect call target is one of them.
+  const std::vector<std::uint64_t>* function_starts = nullptr;
 };
 
 /// Verified C-like rendering of an IR function broken into line records with source addresses.
