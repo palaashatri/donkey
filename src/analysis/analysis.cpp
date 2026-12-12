@@ -2626,7 +2626,10 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         // the instruction stream and function starts, so an instruction added at an entry
         // address outside this slice can change it without touching a block, edge or
         // listed target above: any instruction change re-walks a slice carrying one.
-        if (carry && !changed_instructions.empty() && !slice.indirect_calls.empty()) {
+        // A function start added or removed (the boundary set) changes which targets that join
+        // keeps, with no instruction changed: the stored record cannot say what it discarded.
+        if (carry && (!changed_instructions.empty() || !boundary_changed.empty()) &&
+            !slice.indirect_calls.empty()) {
           carry = false;
         }
         // As for a collected owner above, an added instruction at a table entry address
@@ -2780,6 +2783,30 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
                 final_traverse.insert(gap);
                 break;
               }
+            }
+            if (final_traverse.contains(gap)) {
+              continue;
+            }
+            // The walk also ends after an indirect call whose one data reference (its slot)
+            // is a no-return target, and such a call has no Call edge.
+            bool slot_marked = false;
+            for (const BasicBlock& block : found->second.blocks) {
+              for (std::uint32_t i = 0; i < block.instruction_count && !slot_marked; ++i) {
+                const std::size_t index = static_cast<std::size_t>(block.first_instruction) + i;
+                if (index >= instructions.size()) {
+                  return fallback();
+                }
+                const Instruction& call = instructions[index];
+                slot_marked = call.classification == InstructionClass::Call &&
+                              !call.direct_target.has_value() && call.data_references.size() == 1 &&
+                              newly_marked.contains(call.data_references.front());
+              }
+              if (slot_marked) {
+                break;
+              }
+            }
+            if (slot_marked) {
+              final_traverse.insert(gap);
             }
           }
         }

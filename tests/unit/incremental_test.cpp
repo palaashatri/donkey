@@ -786,29 +786,92 @@ TEST(Incremental, PreviousGapRemovedByStartListIsDropped) {
 }
 
 TEST(Incremental, PreviousGapCarriedSliceSurvivesUndo) {
-  // Declaring one padding byte (0x1050, after the gap target's ret) data is an unrelated
-  // edit: no slice owns that byte and the gap's instructions, boundaries and targets are
-  // unchanged, so the gap slice is carried (0 re-walks). Undoing the
-  // data range restores the byte from the carried result, again carrying the gap slice
-  // (its block indices are remapped back to the restored instruction stream), again
-  // with 0 re-walks, and ending field for field at the original full analysis.
+  // Declaring one padding byte (0x1020, between the gap function and its jump target) data is
+  // an unrelated edit: no slice owns that byte, and the gap's instructions, boundaries and
+  // targets are unchanged, so the gap slice is carried (0 re-walks). The byte's nop leaves
+  // the decoded stream, so every later instruction index moves down by one, including the
+  // jump target's block at 0x1030: the carried block indices must be remapped. Undoing the data
+  // range restores the byte, the indices move back, and the gap slice is carried again (0
+  // re-walks), ending field for field at the original full analysis.
   auto data = gap_layout();
   const auto image = text_image(data);
   const donkey::AnalysisOptions previous_options;
   const auto previous = gap_previous(image, data, previous_options);
   ASSERT_TRUE(has_gap_at(previous, 0x1010));
+  const auto block_index = [](const donkey::AnalysisResult& result, std::uint64_t address) {
+    for (const donkey::BasicBlock& block : result.cfg.blocks) {
+      if (block.address == address) {
+        return static_cast<std::int64_t>(block.first_instruction);
+      }
+    }
+    return std::int64_t{-1};
+  };
+  const std::int64_t original_index = block_index(previous, 0x1030);
+  ASSERT_GE(original_index, 0);
 
   donkey::AnalysisOptions edited_options;
-  edited_options.user_data_ranges.push_back(donkey::UserDataRange{0x1050, 0, 1});
+  edited_options.user_data_ranges.push_back(donkey::UserDataRange{0x1020, 0, 1});
   donkey::IncrementalAnalysis edited;
   expect_matches_full(image, data, previous, previous_options, edited_options, &edited);
   EXPECT_EQ(edited.stats.functions_reanalysed, 0u);
   ASSERT_TRUE(has_gap_at(edited.result, 0x1010));
+  EXPECT_EQ(block_index(edited.result, 0x1030), original_index - 1)
+      << "the carried block's instruction index must follow the shifted stream";
 
   donkey::IncrementalAnalysis restored;
   expect_matches_full(image, data, edited.result, edited_options, previous_options, &restored);
   EXPECT_EQ(restored.stats.functions_reanalysed, 0u);
   EXPECT_TRUE(has_gap_at(restored.result, 0x1010));
+  EXPECT_EQ(block_index(restored.result, 0x1030), original_index);
+}
+
+TEST(Incremental, AddedFunctionStartRevisitsACarriedIndirectCallRecord) {
+  // The gap function at 0x1010 is `push rbp; mov eax, 0x1040; call rax; ret`, and 0x1040 is
+  // code that no seed names (`mov eax, 1; ret` does not open like a function, so it is not a
+  // gap start either). The join drops the target 0x1040 because it is not a function start,
+  // leaving an empty record. Adding 0x1040 as a function start changes no instruction, yet a
+  // full analysis now resolves the call: the stored record cannot say what it discarded, so
+  // the slice must be re-walked.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});
+  put(data, 0x10, {0x55, 0xb8, 0x40, 0x10, 0x00, 0x00, 0xff, 0xd0, 0xc3});
+  put(data, 0x40, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+  ASSERT_FALSE(has_function_at(previous, 0x1040));
+
+  donkey::AnalysisOptions options;
+  options.user_function_starts.push_back(0x1040);
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_TRUE(has_function_at(captured.result, 0x1040));
+}
+
+TEST(Incremental, NewNoReturnSlotTargetRevisitsACarriedCallThroughIt) {
+  // 32-bit x86: the gap function at 0x1010 is `push ebp; call dword ptr [0x1040]; ret`, and
+  // 0x1040 is a self-jump no seed names. The call has no Call edge, but its one data
+  // reference is the slot address 0x1040. Adding 0x1040 as a function start changes no
+  // instruction; the new function never returns, so a full analysis stops the walk after the
+  // call and marks the gap function no-return. The carried slice must be re-walked to match.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});
+  put(data, 0x10, {0x55, 0xff, 0x15, 0x40, 0x10, 0x00, 0x00, 0xc3});
+  put(data, 0x40, {0xeb, 0xfe});
+  auto image = text_image(data);
+  image.architecture = donkey::Architecture::X86;
+  image.bits = 32;
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(has_gap_at(previous, 0x1010));
+  ASSERT_FALSE(has_function_at(previous, 0x1040));
+
+  donkey::AnalysisOptions options;
+  options.user_function_starts.push_back(0x1040);
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(image, data, previous, previous_options, options, &captured);
+  EXPECT_TRUE(has_function_at(captured.result, 0x1040));
 }
 
 TEST(Incremental, JumpTableUnrelatedEditMatchesFull) {
