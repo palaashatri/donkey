@@ -886,6 +886,82 @@ bool checked_without_layout(const TypeTable& table, TypeId id) {
   return false;
 }
 
+/// The most type pairs one shape comparison follows. Types come from untrusted DWARF, and a pair
+/// is never followed twice, so the work is bounded by this budget rather than by the input.
+constexpr std::size_t kMaxShapePairs = 100'000;
+
+/// Structural equality of two types, each read from its own table (the converted DWARF table and
+/// the table it is merged into). Recursive types are compared coinductively: a pair already on
+/// the path is assumed equal, which is what makes `struct node { struct node *next; }` from two
+/// compilation units compare equal. Names, sizes, alignment, member placement, enumerators and
+/// targets all take part, so two types that only share a name and a size are not equal. A type
+/// too large to compare within the budget is not equal: both are kept rather than merged on a
+/// guess.
+class ShapeComparer {
+ public:
+  ShapeComparer(const TypeTable& left, const TypeTable& right) : left_(left), right_(right) {}
+
+  bool same(TypeId a, TypeId b) {
+    seen_.clear();
+    budget_ = kMaxShapePairs;
+    return compare(a, b);
+  }
+
+ private:
+  bool compare(TypeId a, TypeId b) {
+    if (!a.valid() || !b.valid()) {
+      return a.valid() == b.valid();
+    }
+    if (budget_ == 0) {
+      return false;
+    }
+    --budget_;
+    if (!seen_.insert({a.value(), b.value()}).second) {
+      return true;  // assumed equal while its own comparison is in progress
+    }
+    const TypeDefinition* x = left_.find(a);
+    const TypeDefinition* y = right_.find(b);
+    if (x == nullptr || y == nullptr) {
+      return x == y;
+    }
+    if (x->kind != y->kind || x->name != y->name || x->size != y->size ||
+        x->is_signed != y->is_signed || x->count != y->count || x->count_known != y->count_known ||
+        x->variadic != y->variadic || x->alignment != y->alignment || x->complete != y->complete ||
+        x->local != y->local || x->typedef_named != y->typedef_named) {
+      return false;
+    }
+    if (!compare(x->target, y->target)) {
+      return false;
+    }
+    if (x->enumerators.size() != y->enumerators.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < x->enumerators.size(); ++i) {
+      if (x->enumerators[i].name != y->enumerators[i].name ||
+          x->enumerators[i].value != y->enumerators[i].value) {
+        return false;
+      }
+    }
+    if (x->fields.size() != y->fields.size()) {
+      return false;
+    }
+    for (std::size_t i = 0; i < x->fields.size(); ++i) {
+      const TypeField& f = x->fields[i];
+      const TypeField& g = y->fields[i];
+      if (f.name != g.name || f.offset != g.offset || f.bit_offset != g.bit_offset ||
+          f.bit_size != g.bit_size || f.padding != g.padding || !compare(f.type, g.type)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  const TypeTable& left_;
+  const TypeTable& right_;
+  std::set<std::pair<std::uint64_t, std::uint64_t>> seen_;
+  std::size_t budget_ = kMaxShapePairs;
+};
+
 /// A name short enough for a diagnostic line.
 std::string bounded_name(const std::string& name) {
   constexpr std::size_t kMaxName = 120;
@@ -996,27 +1072,49 @@ TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
     return existing;
   }
 
+  // The table is merged, not replaced: user types and type libraries stay. A type joins only a
+  // member of its (name, size, kind) bucket that is structurally equal to it, so two local
+  // `struct S` with different members are kept apart while the same struct from two compilation
+  // units keeps one entry.
   TypeTable merged = existing;
-  std::map<TypeKey, TypeId> by_key;
+  struct Candidate {
+    bool dwarf = false;
+    TypeId id{};
+  };
+  std::map<TypeKey, std::vector<Candidate>> buckets;
   for (const TypeDefinition& type : existing.list()) {
     if (auto key = type_key(type)) {
-      by_key.emplace(std::move(*key), type.id);
+      buckets[std::move(*key)].push_back({false, type.id});
     }
   }
+  ShapeComparer within_dwarf(dwarf, dwarf);
+  ShapeComparer against_existing(dwarf, existing);
   std::map<TypeId, TypeId> remap;
   std::vector<TypeId> fresh;
   TypeId next = merged.next_id();
   for (const TypeDefinition& type : dwarf.list()) {
-    if (auto key = type_key(type)) {
-      const auto found = by_key.find(*key);
-      if (found != by_key.end()) {
-        remap.emplace(type.id, found->second);
+    const auto key = type_key(type);
+    bool matched = false;
+    if (key) {
+      for (const Candidate& candidate : buckets[*key]) {
+        const bool equal = candidate.dwarf ? within_dwarf.same(type.id, candidate.id)
+                                           : against_existing.same(type.id, candidate.id);
+        if (!equal) {
+          continue;
+        }
+        remap.emplace(type.id, candidate.dwarf ? remap.at(candidate.id) : candidate.id);
         ++counts.reused;
-        continue;
+        matched = true;
+        break;
       }
-      by_key.emplace(std::move(*key), next);
+    }
+    if (matched) {
+      continue;
     }
     remap.emplace(type.id, next);
+    if (key) {
+      buckets[*key].push_back({true, type.id});
+    }
     fresh.push_back(type.id);
     next = TypeId(next.value() + 1);
   }
@@ -1033,6 +1131,24 @@ TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
     }
     merged.put(std::move(copy));
     ++counts.added;
+  }
+
+  // The merged table is validated before it is returned: if it is not valid, nothing is attached
+  // (the import still succeeds) and a diagnostic says why. A malformed type is never fatal.
+  if (auto valid = merged.validate(); !valid) {
+    if (diagnostics != nullptr) {
+      diagnostics->push_back(
+          Diagnostic::make(Status::InternalError, "type.dwarf_merge_invalid",
+                           "no DWARF type was attached: the merged table is not valid: " +
+                               valid.diagnostic().message));
+    }
+    counts.skipped += counts.added;
+    counts.added = 0;
+    counts.reused = 0;
+    if (summary != nullptr) {
+      *summary = counts;
+    }
+    return existing;
   }
   if (summary != nullptr) {
     *summary = counts;

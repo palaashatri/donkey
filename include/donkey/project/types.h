@@ -171,12 +171,14 @@ struct DebugTypeAttach {
 };
 
 /// Merges the DWARF types of `info` into `existing`, which must be valid. A type is
-/// deduplicated by (name, size, kind): the same struct or enum described by two compilation
-/// units, or already in the table, keeps one entry, and an unnamed type is never merged with
-/// another. A type that refers to a DIE the reader did not record, or whose layout the ABI rules
-/// refuse, is skipped together with everything that depends on it, and each skip is reported in
+/// deduplicated by (name, size, kind) and structural equality: the same struct or enum described
+/// by two compilation units, or already in the table, keeps one entry, while two types that only
+/// share a name and a size stay apart, and an unnamed type is never merged with another. A type
+/// that refers to a DIE the reader did not record, or whose layout the ABI rules refuse, is
+/// skipped together with everything that depends on it, and each skip is reported in
 /// `diagnostics` with code `type.dwarf_skipped`: an unknown type is dropped, never guessed. The
-/// result is valid. `summary` (when given) receives the counts.
+/// result is valid; a merge that would not be valid attaches nothing and says so in a
+/// diagnostic. `summary` (when given) receives the counts.
 [[nodiscard]] TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
                                            DebugTypeAttach* summary = nullptr,
                                            std::vector<Diagnostic>* diagnostics = nullptr);

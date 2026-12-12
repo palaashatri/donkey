@@ -2550,6 +2550,115 @@ TEST(Types, AttachSkipsTypesThatCannotBeRepresented) {
   EXPECT_EQ(named_good, 1U);
 }
 
+// G05-T1: a type is merged only with one that is structurally equal, not merely of the same
+// name, size and kind. Two local `struct S` with different members stay apart, the same struct
+// from two units keeps one entry, a recursive struct compares equal to its copy, and enumerators
+// and typedef targets take part in the comparison.
+TEST(Types, AttachMergesOnlyStructurallyEqualTypes) {
+  donkey::DebugInfo info;
+  const auto base = [&info](std::uint64_t offset, const char* name, std::uint64_t size,
+                            bool is_signed) {
+    donkey::DebugType type;
+    type.kind = donkey::DebugTypeKind::Base;
+    type.name = name;
+    type.byte_size = size;
+    type.encoding = is_signed ? 5 : 7;
+    info.types[offset] = type;
+  };
+  base(0x10, "int", 4, true);
+  base(0x18, "char", 1, true);
+  base(0x20, "unsigned int", 4, false);
+
+  // struct S { int a; int b; } and struct S { char c[4]; int b; }: same name, size and kind.
+  donkey::DebugType first_s;
+  first_s.kind = donkey::DebugTypeKind::Struct;
+  first_s.name = "S";
+  first_s.byte_size = 8;
+  first_s.members = {donkey::DebugMember{"a", 0x10, 0}, donkey::DebugMember{"b", 0x10, 4}};
+  info.types[0x30] = first_s;
+  donkey::DebugType chars;
+  chars.kind = donkey::DebugTypeKind::Array;
+  chars.target = 0x18;
+  chars.element_count = 4;
+  info.types[0x40] = chars;
+  donkey::DebugType other_s = first_s;
+  other_s.members = {donkey::DebugMember{"c", 0x40, 0}, donkey::DebugMember{"b", 0x10, 4}};
+  info.types[0x48] = other_s;
+  info.types[0x50] = first_s;  // the second unit describes the first S again
+
+  // An enum the DWARF describes without enumerators (the reader records none).
+  donkey::DebugType colour;
+  colour.kind = donkey::DebugTypeKind::Enum;
+  colour.name = "E";
+  colour.byte_size = 4;
+  info.types[0x58] = colour;
+
+  // typedef T int; and typedef T unsigned int;
+  donkey::DebugType word;
+  word.kind = donkey::DebugTypeKind::Typedef;
+  word.name = "T";
+  word.target = 0x10;
+  info.types[0x60] = word;
+  donkey::DebugType other_word = word;
+  other_word.target = 0x20;
+  info.types[0x68] = other_word;
+
+  // struct node { int v; struct node *next; }, described twice.
+  const auto node = [&info](std::uint64_t offset, std::uint64_t pointer_offset) {
+    donkey::DebugType pointer;
+    pointer.kind = donkey::DebugTypeKind::Pointer;
+    pointer.byte_size = 8;
+    pointer.target = offset;
+    info.types[pointer_offset] = pointer;
+    donkey::DebugType type;
+    type.kind = donkey::DebugTypeKind::Struct;
+    type.name = "node";
+    type.byte_size = 16;
+    type.members = {donkey::DebugMember{"v", 0x10, 0},
+                    donkey::DebugMember{"next", pointer_offset, 8}};
+    info.types[offset] = type;
+  };
+  node(0x70, 0x78);
+  node(0x80, 0x88);
+
+  donkey::TypeTable existing;
+  existing.put(scalar(donkey::TypeId(1), donkey::TypeKind::Integer, "int", 4, true));
+  donkey::TypeDefinition stored_enum = scalar(donkey::TypeId(2), donkey::TypeKind::Enum, "E", 4);
+  stored_enum.enumerators = {donkey::TypeEnumerator{"A", 1}};
+  existing.put(std::move(stored_enum));
+
+  donkey::DebugTypeAttach attached;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable merged =
+      donkey::attach_debug_types(existing, info, &attached, &diagnostics);
+
+  EXPECT_TRUE(merged.validate().has_value());
+  EXPECT_TRUE(diagnostics.empty());
+  const auto named_count = [&merged](const char* name, donkey::TypeKind kind) {
+    std::size_t count = 0;
+    for (const donkey::TypeDefinition& type : merged.list()) {
+      count += type.kind == kind && type.name == name ? 1U : 0U;
+    }
+    return count;
+  };
+  EXPECT_EQ(named_count("S", donkey::TypeKind::Struct), 2U);
+  EXPECT_EQ(named_count("T", donkey::TypeKind::Typedef), 2U);
+  EXPECT_EQ(named_count("node", donkey::TypeKind::Struct), 1U);
+  // The stored enum has an enumerator; the DWARF one has none, so they are not the same type.
+  EXPECT_EQ(named_count("E", donkey::TypeKind::Enum), 2U);
+  // Both S shapes survive: the first unit's {a, b} and the other's {c, b}.
+  bool saw_a = false;
+  bool saw_c = false;
+  for (const donkey::TypeDefinition& type : merged.list()) {
+    if (type.kind == donkey::TypeKind::Struct && type.name == "S" && !type.fields.empty()) {
+      saw_a = saw_a || type.fields.front().name == "a";
+      saw_c = saw_c || type.fields.front().name == "c";
+    }
+  }
+  EXPECT_TRUE(saw_a);
+  EXPECT_TRUE(saw_c);
+}
+
 // G05-T1: importing an image with DWARF attaches its struct, union, enum, typedef and base types
 // to the project's type store. The fixture (tests/fixtures/dwarf/types_*.c) has two compilation
 // units describing the same types, one entry each, and a struct whose _Atomic member the reader

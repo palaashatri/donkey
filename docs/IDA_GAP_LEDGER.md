@@ -1022,23 +1022,29 @@ for Partial functions.
   migration from v4 and the older schemas (`replace_types`, `types`, `set_type_application`,
   `type_applications`). `types_from_debug_info` maps the DWARF types of a debuggee; it needs
   `DW_AT_encoding` for base types, which the reader now records. `attach_debug_types` merges
-  them into an existing table, deduplicated by (name, size, kind) across compilation units and
-  against the types already stored (an unnamed type is never merged, since it has no
-  identity); a type that refers to a DIE the reader did not record, or whose layout the ABI
-  rules refuse, is dropped with everything that depends on it and reported as
-  `type.dwarf_skipped`, never guessed. `Project::import` attaches them with the image in one
-  transaction when the caller passes `ImportOptions::debug_info`; `donkey-cli project save`
-  reads the DWARF first and prints the counts (the JSON has `types_added`, `types_reused` and
-  `types_skipped`), and the desktop's Save passes the loaded document's debug information.
+  them into an existing table: a type is matched only within its (name, size, kind) bucket and
+  only when it is structurally equal to the candidate (fields with their offsets, enumerators,
+  typedef target, alignment and the rest, with recursive types compared coinductively), so two
+  local `struct S` with different members stay apart while the same struct from two compilation
+  units keeps one entry; an unnamed type is never merged, since it has no identity. A type that
+  refers to a DIE the reader did not record, or whose layout the ABI rules refuse, is dropped
+  with everything that depends on it and reported as `type.dwarf_skipped`, never guessed, and a
+  merge that would not validate attaches nothing and reports it. `Project::import` attaches
+  them with the image in one transaction when the caller passes `ImportOptions::debug_info`;
+  `donkey-cli project save` reads the DWARF first and prints the counts (the JSON has
+  `types_added`, `types_reused` and `types_skipped`), and the desktop's Save passes the loaded
+  document's debug information.
   Evidence: `Types.RoundTripThroughTheProject`, `Types.MigratesFromSchemaV4`,
   `Types.RejectsCyclesWithoutPointer`, `Types.SizeAndAlignmentFollowTheAbi`,
   `Types.DwarfStructsMatchTheirByteSize` (every struct and union of the debuggee against its
-  `DW_AT_byte_size`), `Types.AttachSkipsTypesThatCannotBeRepresented`, and
-  `Types.ImportAttachesDwarfTypesDeduplicatedAcrossUnits` (the fixture
+  `DW_AT_byte_size`), `Types.AttachSkipsTypesThatCannotBeRepresented`,
+  `Types.AttachMergesOnlyStructurallyEqualTypes` (same name and size with different members,
+  enumerators or typedef targets are kept apart; a recursive struct compares equal to its copy),
+  and `Types.ImportAttachesDwarfTypesDeduplicatedAcrossUnits` (the fixture
   `tests/fixtures/dwarf/types_a.c` and `types_b.c`: two compilation units with a struct with
   members, a nested struct, a union, an enum, a typedef and duplicate types, plus a struct
-  whose `_Atomic` member the reader does not record), all passing on Windows x64;
-  the Linux and macOS legs have not run this change. Bit-fields
+  whose `_Atomic` member the reader does not record), all passing on Windows x64, Debug and
+  Release; the Linux and macOS legs have not run this change. Bit-fields
   are not recovered from DWARF (the reader does not record their bit offsets), and enumerator
   values are not recorded either: those are DWARF reader gaps, not type-store gaps. The `C`
   declaration parser is G05-T2.
