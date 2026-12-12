@@ -3147,6 +3147,103 @@ TEST(Ir, AFollowedPointerAtAJoinNeedsBothPaths) {
   EXPECT_EQ(text.value().find("p->next->"), std::string::npos) << text.value();
 }
 
+/// A load of `width` bytes at `offset` from `base` into a register.
+donkey::IrStatement load_statement(const char* dest, std::uint8_t dest_width, const char* base,
+                                   std::int64_t offset, std::uint8_t width) {
+  donkey::IrStatement statement;
+  statement.op = donkey::IrOp::Load;
+  statement.dest = donkey::IrOperand::register_ref(dest, dest_width);
+  statement.a = donkey::IrOperand::memory_reference(base, "", 1, offset, width);
+  statement.width = width;
+  return statement;
+}
+
+/// A one-parameter function (a0 in x0) whose first statement spills x0 to [sp + 8]; `statements`
+/// follow it, and the block returns x0.
+donkey::IrFunction spilled_parameter_function(std::vector<donkey::IrStatement> statements) {
+  donkey::IrFunction function;
+  donkey::IrParameter parameter;
+  parameter.name = "a0";
+  parameter.width = 8;
+  parameter.abi_register = "x0";
+  function.parameters.push_back(parameter);
+  function.return_width = 8;
+  function.signature_inferred = true;
+  donkey::IrBlock block;
+  donkey::IrStatement store;
+  store.op = donkey::IrOp::Store;
+  store.a = donkey::IrOperand::memory_reference("sp", "", 1, 8, 8);
+  store.b = donkey::IrOperand::register_ref("x0", 8);
+  store.width = 8;
+  block.statements.push_back(store);
+  for (donkey::IrStatement& statement : statements) {
+    block.statements.push_back(std::move(statement));
+  }
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  ret.a = donkey::IrOperand::register_ref("x0", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  return function;
+}
+
+/// The prototype `long long f(struct pair *p)` of a one-parameter function.
+donkey::IrPrototype pair_prototype(const donkey::IrFunction& function,
+                                   donkey::IrTypeLayout layout) {
+  donkey::IrPrototype prototype;
+  prototype.name = "read_pair";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, std::move(layout)});
+  return prototype;
+}
+
+TEST(Ir, ASpilledParameterIsOnlyCarriedByAFullWidthReload) {
+  // str x0, [sp, 8]; ldr w0, [sp, 8]; ldr w1, [x0, 8]; ldr x0, [sp, 8]; ldr w2, [x0, 8]; ret x0.
+  // The 4-byte reload keeps only the low half of the pointer, so the access after it is not
+  // through the parameter; the 8-byte (full-width) reload restores it, and that access is.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("w0", 4, "sp", 8, 4),
+      load_statement("w1", 4, "x0", 8, 4),
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w2", 4, "x0", 8, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  std::size_t count = 0;
+  for (std::size_t at = text.value().find("p->value"); at != std::string::npos;
+       at = text.value().find("p->value", at + 1)) {
+    ++count;
+  }
+  EXPECT_EQ(count, 1U) << text.value();
+}
+
+TEST(Ir, ASpilledParameterAccessAtAnUnknownOffsetStaysUntyped) {
+  // str x0, [sp, 8]; ldr x0, [sp, 8]; ldr w1, [x0, 12]; ret x0: the reload carries the
+  // parameter, but offset 12 is no member of the layout, so the access keeps its plain form.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w1", 4, "x0", 12, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("p->"), std::string::npos) << text.value();
+}
+
 TEST(Ir, X86ReturnIsDeterminedWhenOnePathWritesFourBytes) {
   // test rsi, rsi; je zero; mov rax, rdi; jmp done; zero: mov eax, 0; done: ret
   // The 4-byte write zero-extends into rax, so both paths define the returned register and the
@@ -5135,6 +5232,89 @@ donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto lifted = donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
   EXPECT_TRUE(lifted.has_value());
   return lifted.has_value() ? lifted.value() : none;
+}
+
+TEST(Ir, AArch64SpilledStructParameterIsAccessedThroughTheParameter) {
+  // The shape an unoptimised AArch64 build makes of `long long c_point_sum(const struct
+  // corpus_point *p)`: the parameter is stored to a frame slot and reloaded into x0 before
+  // every access, and the access overwrites x0 with the member it read:
+  //   sub sp, sp, #16
+  //   str x0, [sp, #8]
+  //   ldr x0, [sp, #8]
+  //   ldr w1, [x0]          ; p->x
+  //   ldr x0, [sp, #8]
+  //   ldr x0, [x0, #8]      ; p->z, overwrites x0
+  //   add x1, x1, x0
+  //   ldr x0, [sp, #8]
+  //   ldrb w0, [x0, #16]    ; p->tag, overwrites x0
+  //   add x0, x1, x0
+  //   add sp, sp, #16
+  //   ret
+  // After each access the slot is the only home of the pointer, so the reloads must carry the
+  // parameter's type from the slot (G05-T3).
+  donkey::IrFunction function = lift_aarch64_code(aarch64_bytes({
+      0xd10043ff,  // sub sp, sp, #16
+      0xf90007e0,  // str x0, [sp, #8]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xb9400001,  // ldr w1, [x0]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xf9400400,  // ldr x0, [x0, #8]
+      0x8b000021,  // add x1, x1, x0
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0x39404000,  // ldrb w0, [x0, #16]
+      0x8b000020,  // add x0, x1, x0
+      0x910043ff,  // add sp, sp, #16
+      0xd65f03c0,  // ret
+  }));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  // struct corpus_point { int x; int y; long long z; unsigned char tag; } at 0, 4, 8, 16:
+  // x = 3, y = 5, z = 100, tag = 7. The code reads x, z and tag.
+  std::vector<std::uint8_t> point(24, 0);
+  point[0] = 3;
+  point[4] = 5;
+  point[8] = 100;
+  point[16] = 7;
+  constexpr std::uint64_t kPoint = 0x10000;
+  const std::array<std::uint64_t, 1> arguments{kPoint};
+  const auto evaluate = [&](const donkey::IrFunction& candidate) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(kPoint, point, false));
+    donkey::IrEvalOptions options;
+    options.architecture = Architecture::AArch64;
+    options.convention = donkey::IrCallingConvention::Aapcs64;
+    return donkey::evaluate_ir(candidate, arguments, memory, options);
+  };
+  auto before = evaluate(function);
+  ASSERT_TRUE(before.has_value()) << before.diagnostic().message;
+  EXPECT_EQ(before.value().return_value, 110U);  // 3 + 100 + 7
+
+  donkey::IrTypeLayout layout;
+  layout.name = "corpus_point";
+  layout.fields = {
+      donkey::IrTypeField{"x", 0, 4, nullptr},
+      donkey::IrTypeField{"y", 4, 4, nullptr},
+      donkey::IrTypeField{"z", 8, 8, nullptr},
+      donkey::IrTypeField{"tag", 16, 1, nullptr},
+  };
+  donkey::IrPrototype prototype;
+  prototype.name = "c_point_sum";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, layout});
+  auto applied = donkey::apply_prototype(function, prototype);
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("(struct corpus_point *p)"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->x"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
+
+  // Only names changed: the value is the same.
+  auto after = evaluate(function);
+  ASSERT_TRUE(after.has_value()) << after.diagnostic().message;
+  EXPECT_EQ(after.value().return_value, before.value().return_value);
 }
 
 TEST(Ir, AArch64FloatingPointParametersAndReturnAreRenderedAsDouble) {
