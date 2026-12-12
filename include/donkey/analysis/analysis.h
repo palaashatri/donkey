@@ -208,16 +208,19 @@ struct IncrementalAnalysis {
 ///
 /// Any doubt returns `std::nullopt` and the caller runs the full `analyze`: a partial
 /// previous result (other than one whose only diagnostics are the exception-data ones,
-/// which are recomputed on the merged graph), a jump table whose proven bytes lie in
-/// decoded code (in the previous result, or recovered by a re-walk: a full pass excludes
-/// those bytes and decodes again without them, which this does not model), propagated
-/// no-return marks the edit touches (or a previous propagation that stopped at its round
-/// cap rather than a fixed point), instructions that do not tile the executable sections
-/// under `previous_options`, a change to any other option, an undecodable or truncated
-/// changed piece, a changed import binding, or a resource limit the new run would reach.
-/// Previous gap starts are not a doubt: they are changed seeds for the pre-gap re-walk,
-/// the gaps are recomputed on the merged pre-gap graph, and surviving gaps are re-walked
-/// as final seeds. An engaged error is a real failure (cancellation), never a guess.
+/// which are recomputed on the merged graph), a hole in the previous instruction stream
+/// that no previous jump table proved (an in-text literal pool), a jump table whose proven
+/// bytes are in decoded code and whose owner is a gap or data-pointer function (its later
+/// walk is not modelled here), propagated no-return marks the edit touches (or a previous
+/// propagation that stopped at its round cap rather than a fixed point), instructions that
+/// do not tile the executable sections under `previous_options`, a change to any other
+/// option, an undecodable or truncated changed piece, a changed import binding, or a
+/// resource limit the new run would reach. In-text jump tables are supported: a walk that
+/// recovers one makes its bytes data, the stream is decoded again without them, and the
+/// affected walks run again, as a full pass does. Previous gap starts are not a doubt:
+/// they are changed seeds for the pre-gap re-walk, the gaps are recomputed on the merged
+/// pre-gap graph, and surviving gaps are re-walked as final seeds. An engaged error is a
+/// real failure (cancellation), never a guess.
 [[nodiscard]] std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
     const AnalysisOptions& previous_options, const AnalysisOptions& new_options);

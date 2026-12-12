@@ -825,39 +825,127 @@ TEST(Incremental, GapDispatchWithJumpTableMatchesFull) {
   expect_matches_full(image, data, previous, previous_options, options);
 }
 
-TEST(Incremental, PreviousJumpTableInTextFallsBack) {
-  // The recorded remainder: a table whose bytes sit in `.text` after its function. A full
-  // pass excludes those bytes and re-decodes, leaving a hole in the instruction stream
-  // that the incremental tiling cannot carry, so it falls back.
-  std::vector<std::byte> data(0x100, std::byte{0x90});
-  put(data, 0x00, {0x83, 0xff, 0x01});                          // cmp edi, 1
-  put(data, 0x03, {0x77, 0x6b});                                // ja 0x1070
-  put(data, 0x05, {0x48, 0x8d, 0x15, 0x74, 0x00, 0x00, 0x00});  // lea rdx, [rip+0x74]
-  put(data, 0x0c, {0xff, 0x24, 0xfa});                          // jmp [rdx+rdi*8]
-  put(data, 0x55, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1055: mov eax, 1; ret
-  put(data, 0x70, {0x31, 0xc0, 0xc3});                          // 0x1070: xor eax, eax; ret
+/// An x86-64 two-case switch whose two 8-byte table entries sit in `.text` at 0x1080,
+/// between the dispatch (0x1000-0x100e) and the filler at 0x1090: a full pass excludes the
+/// entries as data and decodes again without them, so the previous stream has a hole there.
+/// Cases at 0x1055 and 0x10b0, default at 0x1070.
+struct InTextDispatch {
+  donkey::BinaryImage image;
+  std::vector<std::byte> data;
+};
+
+InTextDispatch in_text_dispatch() {
+  InTextDispatch out;
+  out.data.assign(0x100, std::byte{0x90});
+  put(out.data, 0x00, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  put(out.data, 0x03, {0x77, 0x6b});                                // ja 0x1070
+  put(out.data, 0x05, {0x48, 0x8d, 0x15, 0x74, 0x00, 0x00, 0x00});  // lea rdx, [rip+0x74]
+  put(out.data, 0x0c, {0xff, 0x24, 0xfa});                          // jmp [rdx+rdi*8]
+  put(out.data, 0x55, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // 0x1055: mov eax, 1; ret
+  put(out.data, 0x70, {0x31, 0xc0, 0xc3});                          // 0x1070: xor eax, eax; ret
   for (std::size_t i = 0; i < 2; ++i) {
     const std::uint64_t entry = i == 0 ? 0x1055 : 0x10b0;
     for (std::size_t b = 0; b < 8; ++b) {
-      data[0x80 + i * 8 + b] = static_cast<std::byte>((entry >> (8 * b)) & 0xffU);
+      out.data[0x80 + i * 8 + b] = static_cast<std::byte>((entry >> (8 * b)) & 0xffU);
     }
   }
-  put(data, 0x90, {0x55, 0x48, 0x89, 0xe5, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3});
-  put(data, 0xb0, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x10b0: mov eax, 2; ret
-  const auto image = text_image(data);
+  put(out.data, 0x90, {0x55, 0x48, 0x89, 0xe5, 0xb8, 0x07, 0x00, 0x00, 0x00, 0x5d, 0xc3});
+  put(out.data, 0xb0, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});  // 0x10b0: mov eax, 2; ret
+  out.image = text_image(out.data);
+  return out;
+}
+
+void expect_no_instruction_in(const donkey::AnalysisResult& result, std::uint64_t start,
+                              std::uint64_t end) {
+  for (const donkey::Instruction& instruction : result.instructions) {
+    ASSERT_TRUE(instruction.address >= end || instruction.address + instruction.length <= start)
+        << "expected no instruction at " << std::hex << instruction.address << " inside [" << start
+        << ", " << end << ")";
+  }
+}
+
+TEST(Incremental, PreviousJumpTableInTextMatchesFull) {
+  // A table whose bytes sit in `.text` after its function. A full pass excludes those bytes
+  // and decodes again without them, leaving a hole in the instruction stream. The slice now
+  // replays that iteration: it decodes the hole again, the dispatch's walk recaptures the
+  // table, and its bytes are excluded and decoded again. The edit (a start at the filler
+  // right after the table) is unrelated to the table.
+  const InTextDispatch fixture = in_text_dispatch();
   const donkey::AnalysisOptions previous_options;
-  const auto previous = analyze_or_die(image, data, previous_options);
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
   ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
   ASSERT_EQ(previous.cfg.jump_tables.front().table_address, 0x1080u);
-  for (const donkey::Instruction& instruction : previous.instructions) {
-    ASSERT_TRUE(instruction.address >= 0x1090 || instruction.address + instruction.length <= 0x1080)
-        << "the fixture table bytes must be excluded in the previous result";
-  }
+  expect_no_instruction_in(previous, 0x1080, 0x1090);
 
   donkey::AnalysisOptions options;
   options.user_code_starts.push_back(0x1090);
-  auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
-  EXPECT_FALSE(incremental.has_value());
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  donkey::IncrementalAnalysis captured;
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options, &captured);
+  EXPECT_GE(captured.stats.functions_reanalysed, 1u);
+}
+
+TEST(Incremental, InTextJumpTableUnrelatedEditMatchesFull) {
+  // The table's bytes are untouched by a data range over nop padding: the dispatch is walked
+  // again (its table's bytes are code again in the first round), the table is recaptured and
+  // its bytes excluded again.
+  const InTextDispatch fixture = in_text_dispatch();
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x20, 0, 4});
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, InTextJumpTableBytesMadeDataMatchesFull) {
+  // The edit declares the table's own bytes data. They were a hole before and are user data
+  // now, so nothing there is decoded; the table stays recovered (its entries name code).
+  const InTextDispatch fixture = in_text_dispatch();
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1080, 0, 16});
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, InTextJumpTableRecoveredByUndoMatchesFull) {
+  // The previous result has no table: the second case's bytes are data, so one entry names
+  // no instruction. Undoing the range recovers it, in text, so its bytes are excluded and
+  // decoded again after the re-walk that recovers it.
+  const InTextDispatch fixture = in_text_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x10b0, 0, 6});
+  const auto previous = gap_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_TRUE(previous.cfg.jump_tables.empty());
+
+  donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
+}
+
+TEST(Incremental, InTextJumpTableUndoneMatchesFull) {
+  // The previous result already excluded the table's bytes as data; undoing the range decodes
+  // them again, so the dispatch is walked again, recaptures the table and excludes it again.
+  const InTextDispatch fixture = in_text_dispatch();
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1080, 0, 16});
+  const auto previous = clean_previous(fixture.image, fixture.data, previous_options);
+  ASSERT_EQ(previous.cfg.jump_tables.size(), 1u);
+
+  donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(fixture.image, fixture.data, options);
+  ASSERT_EQ(full.cfg.jump_tables.size(), 1u);
+  expect_matches_full(fixture.image, fixture.data, previous, previous_options, options);
 }
 
 TEST(Incremental, OptionChangeFallsBack) {
