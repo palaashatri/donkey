@@ -342,8 +342,11 @@ CALL_PROBE:
     str x28, [x19, #OUT_BEFORE+224]
     str x29, [x19, #OUT_BEFORE+232]
     str x30, [x19, #OUT_BEFORE+240]
-    mov x24, sp
-    str x24, [x19, #OUT_BEFORE+248]
+    /* x18 is not checked (it is the platform register on some OSes): use it to
+       record sp, then put it back so the callee sees the recorded value. */
+    mov x18, sp
+    str x18, [x19, #OUT_BEFORE+248]
+    ldr x18, [x19, #OUT_BEFORE+144]
 
     blr x21
 
@@ -378,8 +381,10 @@ CALL_PROBE:
     str x28, [x19, #OUT_AFTER+224]
     str x29, [x19, #OUT_AFTER+232]
     str x30, [x19, #OUT_AFTER+240]
-    mov x24, sp
-    str x24, [x19, #OUT_AFTER+248]
+    /* As before the call: record sp through x18, then restore the platform value. */
+    mov x18, sp
+    str x18, [x19, #OUT_AFTER+248]
+    ldr x18, [x19, #OUT_AFTER+144]
     str x0, [x19, #OUT_RETURN]
 
     add sp, sp, x23

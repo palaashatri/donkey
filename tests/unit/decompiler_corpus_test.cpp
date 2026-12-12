@@ -2590,6 +2590,11 @@ std::vector<std::string> probe_argument_registers(donkey::IrCallingConvention co
   }
 }
 
+/// The register family the convention returns an integer in.
+const char* probe_return_register(donkey::IrCallingConvention convention) {
+  return convention == donkey::IrCallingConvention::Aapcs64 ? "x0" : "rax";
+}
+
 CallProbeOutput run_native_callee(void* function, std::span<const std::uint64_t> arguments) {
   CallProbeInput in{};
   in.function = function;
@@ -2697,9 +2702,9 @@ TEST(DecompilerCorpus, TheNativeCallProbeSeesTheRealCallee) {
       EXPECT_EQ(run.before[r], run.after[r]) << registers[r].family;
     }
   }
-  const auto rax = probe_register_index(registers, "rax");
-  ASSERT_TRUE(rax.has_value());
-  EXPECT_NE(run.before[*rax], run.after[*rax]);
+  const auto returned = probe_register_index(registers, probe_return_register(convention));
+  ASSERT_TRUE(returned.has_value());
+  EXPECT_NE(run.before[*returned], run.after[*returned]);
 
   // Stack arguments: the probe passes the arguments past the register count where the ABI puts
   // them, so a nine-argument function returns what a direct call through the same uniform integer
