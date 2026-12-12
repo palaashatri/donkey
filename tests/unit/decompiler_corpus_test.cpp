@@ -1635,45 +1635,32 @@ struct PackedFunction {
 };
 
 constexpr PackedFunction kPackedFunctions[] = {
-    {"simd_copy_ps", true, false},       {"simd_add_ps", true, true},
-    {"simd_sub_ps", true, true},         {"simd_mul_ps", true, true},
-    {"simd_div_ps", true, true},         {"simd_copy_pd", false, false},
-    {"simd_add_pd", false, true},        {"simd_sub_pd", false, true},
-    {"simd_mul_pd", false, true},        {"simd_div_pd", false, true},
-    {"simd_copy_i", false, false, true}, {"simd_add_i8", false, true, true},
-    {"simd_sub_i8", false, true, true},  {"simd_add_i16", false, true, true},
-    {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
-    {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
-    {"simd_sub_i64", false, true, true},
-    {"simd_adds_i8", false, true, true},
-    {"simd_adds_u8", false, true, true},
-    {"simd_adds_i16", false, true, true},
-    {"simd_adds_u16", false, true, true},
-    {"simd_subs_i8", false, true, true},
-    {"simd_subs_u8", false, true, true},
-    {"simd_subs_i16", false, true, true},
-    {"simd_subs_u16", false, true, true},
-    {"simd_mullo_i16", false, true, true},
-    {"simd_mul_epu32", false, true, true},
-    {"simd_cmpeq_i8", false, true, true},
-    {"simd_cmpeq_i16", false, true, true},
-    {"simd_cmpeq_i32", false, true, true},
-    {"simd_and_i", false, false, true},
-    {"simd_or_i", false, false, true},
-    {"simd_xor_i", false, false, true},
-    {"simd_srl_i16", false, true, true},
-    {"simd_sra_i16", false, true, true},
-    {"simd_sll_i16", false, true, true},
-    {"simd_srl_i32", false, true, true},
-    {"simd_sra_i32", false, true, true},
-    {"simd_sll_i32", false, true, true},
-    {"simd_srl_i64", false, true, true},
-    {"simd_sll_i64", false, true, true},
-    {"simd_srli_i32", false, true, true},
-    {"simd_srai_i32", false, true, true},
-    {"simd_srli_i64", false, true, true},
-    {"simd_srldq_i", false, true, true},
-    {"simd_slldq_i", false, true, true},
+    {"simd_copy_ps", true, false},         {"simd_add_ps", true, true},
+    {"simd_sub_ps", true, true},           {"simd_mul_ps", true, true},
+    {"simd_div_ps", true, true},           {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},          {"simd_sub_pd", false, true},
+    {"simd_mul_pd", false, true},          {"simd_div_pd", false, true},
+    {"simd_copy_i", false, false, true},   {"simd_add_i8", false, true, true},
+    {"simd_sub_i8", false, true, true},    {"simd_add_i16", false, true, true},
+    {"simd_sub_i16", false, true, true},   {"simd_add_i32", false, true, true},
+    {"simd_sub_i32", false, true, true},   {"simd_add_i64", false, true, true},
+    {"simd_sub_i64", false, true, true},   {"simd_adds_i8", false, true, true},
+    {"simd_adds_u8", false, true, true},   {"simd_adds_i16", false, true, true},
+    {"simd_adds_u16", false, true, true},  {"simd_subs_i8", false, true, true},
+    {"simd_subs_u8", false, true, true},   {"simd_subs_i16", false, true, true},
+    {"simd_subs_u16", false, true, true},  {"simd_mullo_i16", false, true, true},
+    {"simd_mul_epu32", false, true, true}, {"simd_cmpeq_i8", false, true, true},
+    {"simd_cmpeq_i16", false, true, true}, {"simd_cmpeq_i32", false, true, true},
+    {"simd_and_i", false, false, true},    {"simd_or_i", false, false, true},
+    {"simd_xor_i", false, false, true},    {"simd_srl_i16", false, true, true},
+    {"simd_sra_i16", false, true, true},   {"simd_sll_i16", false, true, true},
+    {"simd_srl_i32", false, true, true},   {"simd_sra_i32", false, true, true},
+    {"simd_sll_i32", false, true, true},   {"simd_srl_i64", false, true, true},
+    {"simd_sll_i64", false, true, true},   {"simd_srli_i32", false, true, true},
+    {"simd_srai_i32", false, true, true},  {"simd_srli_i64", false, true, true},
+    {"simd_srldq_i", false, true, true},   {"simd_slldq_i", false, true, true},
+    {"simd_mulhi_i16", false, true, true}, {"simd_mulhi_u16", false, true, true},
+    {"simd_madd_i16", false, true, true},  {"simd_andn_i", false, false, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
@@ -1938,7 +1925,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 48);
+  EXPECT_EQ(total, 52);
 #endif
 }
 #else

@@ -130,6 +130,26 @@ enum class IrOp : std::uint8_t {
   /// bits wrap within the lane. Whole 16- or 32-byte statements only,
   /// with lane width 1.
   PackedShuffleBytes,
+  /// Packed bitwise and-not (the VEX integer logical vpandn, and the legacy
+  /// pandn lowered the same way): dest = ~a & b. Whole 16- or 32-byte
+  /// statements only, like the wide And/Or/Xor of the same group.
+  AndNot,
+  /// Packed high multiply (pmulhw/pmulhuw): each 16-bit result lane is the
+  /// high half of the product of the corresponding 16-bit input lanes,
+  /// signed (pmulhw) or unsigned (pmulhuw). Whole 16- or 32-byte statements
+  /// only, with lane width 2.
+  MultiplyHighSigned,
+  MultiplyHighUnsigned,
+  /// Packed multiply-add (pmaddwd): each 32-bit result lane is the sum of
+  /// the products of two adjacent signed 16-bit input lanes of `a` and `b`,
+  /// wrapping at 32 bits. Whole 16- or 32-byte statements only, lane width 2.
+  MultiplyAddAdjacent,
+  /// Packed horizontal add/subtract (phaddw/phaddd, phsubw/phsubd): within
+  /// each 128-bit lane, adjacent pairs of lanes of `a` are added (or
+  /// subtracted), then the same for `b`, and the results concatenated into
+  /// the lane. Whole 16- or 32-byte statements only, lane width 2 or 4.
+  PackedHorizontalAdd,
+  PackedHorizontalSub,
 };
 
 const char* ir_op_name(IrOp op) noexcept;

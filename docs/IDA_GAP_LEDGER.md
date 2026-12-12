@@ -166,7 +166,7 @@ P0 is the most important, P3 the least.
 | G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3, partial: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads and nested pointer members and slot forwarding across blocks on x86-64; project type add, list and apply in the CLI (T4, CLI part; apply records the application only). No editing UI, no undo, and the decompiler does not read the applied types | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 PARTIAL: step 3 done on x86-64, the AArch64 spilled-parameter case TODO; T4 PARTIAL: CLI only, UI and undo TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, base classes, vfptrs and vftable shapes, member functions, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). A class with a virtual base class is reported and left out (its offset is not fixed); `LF_DERIVED` lists are read but no fixture contains one | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and C++ classes with non-virtual bases, from the MSVC fixture; virtual-base layouts are left out and `LF_DERIVED` is untested) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
-| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating add/subtract, `pmullw`/`pmulld`/`pmuludq` multiplies, `pcmpeqb/w/d` compares-to-mask and `pand`/`por`/`pxor` memory forms lift as whole 16-byte values and are Complete (G08-T2 remainder slice, partial; high multiplies, `pmaddwd`, `pcmpeqq`, the VEX forms of the slice, NEON and vectorised loops stay Partial); packed shifts (`psrlw`/`psllw`/`psraw`, `psrld`/`pslld`/`psrad`, `psrlq`/`psllq`, `psrldq`/`pslldq`) and `pshufb` lift whole at widths 16/32, legacy and VEX, and are Complete (G08-T2 shifts slice, partial; the five -O3 vectorised loops now have no Unsupported instruction and stay Partial only for their undetermined return register); 16-byte values, the whole-cell register file, intrinsic printing and VEX 256-bit forms with `__m128`/`__m256` arguments (G08-T3 stages 1-4) | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves, wrap add/sub, saturating arithmetic, multiplies, compare-to-mask, integer logicals, packed shifts and `pshufb` done, rest open; T3 stages 1-4 done; T4 to T5 TODO) |
+| G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating add/subtract, `pmullw`/`pmulld`/`pmuludq` multiplies, `pcmpeqb/w/d/q` compares-to-mask and `pand`/`por`/`pxor`/`pandn` memory forms lift as whole 16-byte values and are Complete (G08-T2 remainder slice, partial; NEON and vectorised loops stay Partial), and their three-operand VEX forms at widths 16/32 too (G08-T2 VEX remainder slice), as do the high multiplies (`pmulhw`/`pmulhuw`), the paired multiply-add `pmaddwd`, the 64-bit compare `pcmpeqq`, the and-not `pandn`/`vpandn` and the horizontal `phaddw`/`phaddd`/`phsubw`/`phsubd` (G08-T2 high-multiply slice; the saturating horizontal forms stay Partial); packed shifts (`psrlw`/`psllw`/`psraw`, `psrld`/`pslld`/`psrad`, `psrlq`/`psllq`, `psrldq`/`pslldq`) and `pshufb` lift whole at widths 16/32, legacy and VEX, and are Complete (G08-T2 shifts slice, partial; the five -O3 vectorised loops now have no Unsupported instruction and stay Partial only for their undetermined return register); 16-byte values, the whole-cell register file, intrinsic printing and VEX 256-bit forms with `__m128`/`__m256` arguments (G08-T3 stages 1-4) | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves, wrap add/sub, saturating arithmetic, multiplies, compare-to-mask, integer logicals, packed shifts, `pshufb`, high multiplies, `pmaddwd` and horizontal add/sub done, rest open; T3 stages 1-4 done; T4 to T5 TODO) |
 | G09 | Library function identification | FLIRT signatures, Lumina | Signature format, reader, matcher and the naming rules (ambiguity, user names, provenance) in the library, with `docs/SIGNATURES.md` (T1, partial). The generator for x86-64 and AArch64 ELF objects and shared objects, x86-64 PE COFF objects, and static archives of them including PE import libraries, `donkey-cli sig make` (T2, partial: no Mach-O or 32-bit objects, no COFF for other machines; import stubs are reported, not signed). One shipped set, musl 1.2.4 (MIT), identifying 34 of 67 known functions of a static musl program, 0 named wrongly, 28 byte-identical aliases reported ambiguous (T3, partial; the 90 % named bar is an owner decision) | P1 | IN PROGRESS (T1 PARTIAL; T2 PARTIAL; T3 PARTIAL, owner decision open) |
 | G10 | C++ (demangling, RTTI, vtables) | Full | Itanium demangler (T1, partial: 502 of 512 corpus names match c++filt); MSVC demangler (T2, partial); Itanium and MSVC RTTI and vtables for ELF and x86/x64 PE (T3, partial: AArch64 PLT stubs are named at any stride, BTI-prefixed ones included; virtual calls through a proven vtable slot are named in the decompiler on x86-64 and AArch64; Itanium virtual bases are open); demangled names in donkey-cli info, in the desktop app's function names, call targets, Xrefs, Xref Graph and debugger frames, and the Classes window (Itanium classes of ELF images, MSVC classes of x86/x64 PE; only the Itanium display has a UI test), with the raw symbol in a tooltip (T4, DONE; the decompiler's pseudocode body keeps the engine's identifiers by rule) | P1 | IN PROGRESS (T1 to T3 PARTIAL; T4 DONE) |
 | G11 | Scripting and automation | IDAPython, IDC, plugin SDK | serve: JSON-RPC 2.0 with the read methods, decompile and annotations.list (with --project), and the write methods rename, comment and type.apply (with --project and --allow-write); batch mode; the optional Python client; a fuzz target for the request handling | P1 | DONE (G11-T1 to T3) |
@@ -1338,7 +1338,8 @@ the shuffle/unpack lane lines remain (see the stage 3 status below).
 **G08-T2 x86 SSE2 integer packed subset** (depends: G08-T1) — PARTIAL:
 moves, wrap-around add/subtract, saturating arithmetic,
 the low/widening multiplies, compare-to-mask, the integer logicals, the
-packed shifts and `pshufb` done; the rest below stays open.
+packed shifts and `pshufb` done, legacy and VEX forms; the rest below
+stays open.
 
 - **Goal:** `movdqa`/`movdqu`, `paddd`/`psubd` and the other integer packed
   arithmetic at 8/16/32/64-bit lanes, `pand`/`por`/`pxor` with a memory
@@ -1483,8 +1484,8 @@ Re-counted for the remainder slice on this host (objdump over
   and `Ir.Wide32BoundariesStayRejected`). Not done, still Unsupported by
   test (`Ir.PackedRemainingIntegerFormsStayUnsupported` now pins the MMX
   `psrlw mm0, mm1`, `pmulhw`, `pmulhuw`, `pmaddwd` and `pcmpeqq`): the
-  high multiplies, `pmaddwd`, `pcmpeqq`, horizontal forms, the VEX forms
-  of the remainder slice's instructions, and every MMX form. Measured
+  high multiplies, `pmaddwd`, `pcmpeqq`, horizontal forms, and every MMX
+  form (the VEX forms of the remainder slice are done, above). Measured
   effect on the -O3 integer corpus (Windows GCC host, objdump over
   `libdonkey_corpus_O3.dll`, 3,340 instructions before and after — the
   integer corpus source is unchanged): its 19 packed shift instructions
@@ -1495,7 +1496,71 @@ Re-counted for the remainder slice on this host (objdump over
   `c_sum_array`, `c_dot`, `c_count_eq` and `c_bytes_sum` (and `c_fill`,
   which never had a shift) now have no Unsupported statement and stay
   Partial only for their undetermined return register (rax vs xmm0).
-  The corpus Complete counts do not change with this slice.
+  The corpus Complete counts do not change with this slice. Also done (the
+  G08-T2 VEX remainder slice, stacked on the shifts slice): the
+  three-operand VEX forms of the remainder slice -- `vpaddsb`/`vpaddsw`/
+  `vpaddusb`/`vpaddusw`, `vpsubsb`/`vpsubsw`/`vpsubusb`/`vpsubusw`,
+  `vpmullw`/`vpmulld`/`vpmuludq`, `vpcmpeqb`/`vpcmpeqw`/`vpcmpeqd` and
+  `vpand`/`vpor`/`vpxor` -- at width 16 (XMM) and 32 (YMM, two 128-bit
+  lanes), reusing the legacy forms' wide IR operations and per-lane rules
+  over the whole value (the interpreter's packed helpers take the total
+  byte count; `vpmuludq` multiplies the even 32-bit lanes of each 128-bit
+  lane). The integer logicals get a wide `And`/`Or`/`Xor` statement (the
+  bitwise rule is its own per-bit rule at any width; the verifier admits it
+  at widths 16/32 with no lane width), and a VEX.128 write zeroes bits
+  255:128 of its destination as every width-16 write does. Evidence
+  (Windows GCC host, MinGW GCC 16.2, i7-14700F with AVX2): expected bytes
+  from a native intrinsics program (`_mm_`/`_mm256_` adds/subs, mullo,
+  mul_epu32, cmpeq, and/or/xor) re-derived independently in Python from the
+  Intel per-lane rules, all agreeing byte for byte, and the exact
+  hand-encoded sequences executed natively (through a Win64-to-SysV
+  argument shim) reproducing the same bytes --
+  `Ir.PackedVexRemainderFormsMatchNativeLanes` (47 cases: every form at
+  widths 16 and 32 with a register source, memory sources, self-source
+  forms and the upper-lane zeroing after a 256-bit load). Fail-before on
+  the shifts-slice base: that test failed (`vpaddsb` unsupported) and
+  passes now; no corpus function is added (the packed corpus builds at
+  `-msse2`, so it has no VEX codegen) and the packed corpus results do not
+  change (`DecompilerCorpus.PackedResultsAgreeWithTheCompiledCode`,
+  `DecompilerCorpus.EveryPassPreservesSemantics`). Not done, still
+  Unsupported by test: the saturating horizontal forms
+  (`phaddsw`/`phsubsw`), `pmaddubsw`, `pmulhrsw` and every MMX form (the IR
+  has no mm register file). Measured effect on the -O3
+  integer corpus: none -- the build has 3,340 instructions and no
+  VEX-encoded instruction at all, so its packed integer counts are
+  identical before and after this slice.
+
+  Also done (the G08-T2 high-multiply/horizontal slice, stacked on the VEX
+  remainder slice): the high multiplies `pmulhw`/`pmulhuw` (signed and
+  unsigned high halves of each 16-bit product), the paired multiply-add
+  `pmaddwd` (adjacent signed 16-bit products summed into 32-bit lanes,
+  wrapping at 0x80000000 as Intel documents), the 64-bit compare
+  `pcmpeqq` (the existing compare-to-mask operation at lane width 8), the
+  and-not logical `pandn`/`vpandn` (a wide and-not statement), and the
+  horizontal add/subtract `phaddw`/`phaddd`/`phsubw`/`phsubd` (adjacent
+  lanes paired within each operand's 128-bit lane), legacy SSE forms at
+  width 16 and VEX forms at widths 16/32. New IR operations:
+  `MultiplyHighSigned`, `MultiplyHighUnsigned`, `MultiplyAddAdjacent`,
+  `PackedHorizontalAdd`, `PackedHorizontalSub` and `AndNot`, all wide-only
+  at their instructions' lane widths (2 for the multiplies and `pmaddwd`,
+  2/4 for the horizontal forms, no lane width for and-not). Evidence
+  (Windows GCC host, MinGW GCC 16.2, i7-14700F with AVX2): expected bytes
+  from native AVX2 intrinsics (`_mm_mulhi_epi16`/`epu16`, `_mm_madd_epi16`,
+  `_mm_cmpeq_epi64`, `_mm_andnot_si128`, `_mm_hadd`/`hsub_epi16/32` and the
+  `_mm256_` forms) re-derived independently in Python from the Intel
+  per-lane rules, all agreeing byte for byte, and the exact hand-encoded
+  sequences executed natively (through the Win64-to-SysV shim)
+  reproducing the same bytes --
+  `Ir.PackedRemainingIntegerFormsMatchNativeLanes` (42 cases: legacy and
+  VEX forms, register and memory sources, self-source forms and the
+  upper-lane zeroing). Fail-before on the VEX remainder head: that test
+  failed (`pmulhw`/`pcmpeqq` unsupported) and passes now; four new
+  `simd_*` corpus functions (`simd_mulhi_i16`, `simd_mulhi_u16`,
+  `simd_madd_i16`, `simd_andn_i`; 52 packed corpus functions in all;
+  `pcmpeqq` and the horizontal forms are SSE4.1/SSSE3 and are proved by
+  the hand-encoded test, the corpus building at `-msse2`). Measured effect
+  on the -O3 integer corpus: none -- the build has 3,340 instructions and
+  no VEX-encoded instruction at all.
 
 **G08-T3 true vector values, AVX, vector arguments** (depends: G08-T1)
 
