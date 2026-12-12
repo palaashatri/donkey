@@ -824,15 +824,190 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
 }
 
 /// The targets of the indirect call `run.back()` (G24-T7): a call through a table whose index
-/// the nearest preceding `cmp`/`ja` pair bounds (the same shape the jump-table resolver
-/// recognises), and whose base register the same straight-line run sets to a constant address: a
-/// `lea` of a rip-relative table, an immediate, or a load from a rip-relative GOT slot. Each
-/// entry is read from the file and kept only when it lands on a decoded instruction.
+/// the nearest preceding bounds check limits, and whose entries the same straight-line run reads.
+/// On x86/x86-64 the check is a `cmp`/`ja` pair and the base register is set to a constant
+/// address: a `lea` of a rip-relative table, an immediate, or a load from a rip-relative GOT slot.
+/// On AArch64 it is `resolve_aarch64_indirect_call_targets`. Each entry is read from the file and
+/// kept only when it lands on a decoded instruction.
 struct IndirectCallTargets {
   std::vector<std::uint64_t> targets;
   /// An entry was unreadable or was not code: the call is resolved only in part.
   bool partial = false;
 };
+
+/// The targets of the AArch64 indirect call `run.back()` (G24-T7): a `blr` of a register that a
+/// preceding `ldr`/`ldrsw` loads from a table, whose index the nearest `cmp`/`b.cond` pair bounds
+/// (the shape and in-range side rule of the jump-table resolver), and whose base the same
+/// straight-line run forms with `adrp`/`add`, `adr` or `mov`. Each bounded entry is evaluated for
+/// its index, read from the file, and kept only when it lands on a decoded instruction; one that
+/// does not is dropped.
+std::optional<IndirectCallTargets> resolve_aarch64_indirect_call_targets(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
+  if (run.size() < 3) {
+    return std::nullopt;
+  }
+  const Instruction& call = instructions[run.back()];
+  if (call.classification != InstructionClass::Call || call.direct_target.has_value() ||
+      call.mnemonic != "blr" || call.structured_operands.size() != 1 ||
+      call.structured_operands[0].kind != OperandKind::Register) {
+    return std::nullopt;
+  }
+  const auto call_register = parse_aarch64_register(call.structured_operands[0].reg);
+  if (!call_register.has_value() || call_register->index < 0 || call_register->width != 8) {
+    return std::nullopt;
+  }
+  // The bounds check: the nearest conditional branch before the call, and the `cmp` right
+  // before it, as for a jump table.
+  std::size_t check = run.size();
+  for (std::size_t i = run.size() - 1; i-- > 0;) {
+    const Instruction& candidate = instructions[run[i]];
+    if (candidate.classification == InstructionClass::ConditionalJump) {
+      check = i;
+      break;
+    }
+    if (candidate.classification != InstructionClass::Other) {
+      return std::nullopt;
+    }
+  }
+  if (check == run.size() || check == 0 || check + 1 >= run.size()) {
+    return std::nullopt;
+  }
+  const Instruction& branch = instructions[run[check]];
+  const Instruction& cmp = instructions[run[check - 1]];
+  if (cmp.mnemonic != "cmp" || cmp.address + cmp.length != branch.address ||
+      cmp.structured_operands.size() != 2 || !is_plain_register(cmp.structured_operands[0]) ||
+      cmp.structured_operands[1].kind != OperandKind::Immediate ||
+      cmp.structured_operands[1].shift != ShiftKind::None ||
+      cmp.structured_operands[1].extend != ExtendKind::None) {
+    return std::nullopt;
+  }
+  const auto selector = parse_aarch64_register(cmp.structured_operands[0].reg);
+  const std::int64_t bound = cmp.structured_operands[1].immediate;
+  if (!selector.has_value() || selector->index < 0 || !branch.direct_target.has_value() ||
+      bound < 0 || bound > 4095) {
+    return std::nullopt;
+  }
+  // The dispatch must be on the in-range side, whichever side the branch puts it on.
+  const std::uint64_t fallthrough = branch.address + branch.length;
+  const std::uint64_t taken = *branch.direct_target;
+  if (taken == fallthrough) {
+    return std::nullopt;
+  }
+  const Instruction& next = instructions[run[check + 1]];
+  bool followed_taken = false;
+  if (next.address == taken) {
+    followed_taken = true;
+  } else if (next.address != fallthrough) {
+    return std::nullopt;
+  }
+  const std::uint64_t k = static_cast<std::uint64_t>(bound);
+  bool in_range_taken = false;
+  std::uint64_t count = 0;
+  if (branch.mnemonic == "b.hi") {
+    count = k + 1;
+  } else if (branch.mnemonic == "b.hs" || branch.mnemonic == "b.cs") {
+    count = k;
+  } else if (branch.mnemonic == "b.ls") {
+    in_range_taken = true;
+    count = k + 1;
+  } else if (branch.mnemonic == "b.lo" || branch.mnemonic == "b.cc") {
+    in_range_taken = true;
+    count = k;
+  } else {
+    return std::nullopt;
+  }
+  if (followed_taken != in_range_taken || count == 0 || count > kMaxJumpTableEntries) {
+    return std::nullopt;
+  }
+  // Nothing between the compare and the call may write the index: the bound is its value.
+  for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
+    const Instruction& step = instructions[run[i]];
+    if (step.structured_operands.empty() ||
+        step.structured_operands[0].kind != OperandKind::Register) {
+      continue;
+    }
+    const auto written = parse_aarch64_register(step.structured_operands[0].reg);
+    if (written.has_value() && written->index == selector->index) {
+      return std::nullopt;
+    }
+  }
+  // The call's register must come from the table: its nearest write is a load indexed by the
+  // bounded register, or an add of such a load's offset to the table base.
+  const auto nearest_write = [&](std::size_t before, int reg) -> std::optional<std::size_t> {
+    for (std::size_t i = before; i-- > 0;) {
+      const auto& operands = instructions[run[i]].structured_operands;
+      if (operands.empty() || operands[0].kind != OperandKind::Register) {
+        continue;
+      }
+      const auto written = parse_aarch64_register(operands[0].reg);
+      if (written.has_value() && written->index == reg) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto is_indexed_load = [&](std::size_t at) {
+    const Instruction& load = instructions[run[at]];
+    if ((load.mnemonic != "ldr" && load.mnemonic != "ldrsw") ||
+        load.structured_operands.size() != 2 ||
+        load.structured_operands[1].kind != OperandKind::Memory) {
+      return false;
+    }
+    const auto index = parse_aarch64_register(load.structured_operands[1].memory.index);
+    return index.has_value() && index->index == selector->index;
+  };
+  const auto call_write = nearest_write(run.size() - 1, call_register->index);
+  if (!call_write.has_value()) {
+    return std::nullopt;
+  }
+  bool from_table = is_indexed_load(*call_write);
+  if (!from_table && instructions[run[*call_write]].mnemonic == "add") {
+    const auto& operands = instructions[run[*call_write]].structured_operands;
+    if (operands.size() == 3 && operands[2].kind == OperandKind::Register) {
+      const auto offset = parse_aarch64_register(operands[2].reg);
+      if (offset.has_value() && offset->index >= 0) {
+        const auto offset_write = nearest_write(*call_write, offset->index);
+        from_table = offset_write.has_value() && is_indexed_load(*offset_write);
+      }
+    }
+  }
+  if (!from_table) {
+    return std::nullopt;
+  }
+  IndirectCallTargets out;
+  for (std::uint64_t value = 0; value < count; ++value) {
+    Aarch64TableSlice slice(image, file, static_cast<unsigned>(selector->index), value);
+    bool stepped = true;
+    for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
+      const Instruction& step = instructions[run[i]];
+      if (step.classification != InstructionClass::Other || !slice.step(step)) {
+        stepped = false;
+        break;
+      }
+    }
+    if (!stepped) {
+      if (value == 0) {
+        return std::nullopt;  // the dispatch code is not understood
+      }
+      out.partial = true;
+      continue;
+    }
+    const auto target = slice.jump_target(call);
+    if (!target.has_value() || !index_by_address.contains(*target)) {
+      out.partial = true;
+      continue;
+    }
+    if (std::find(out.targets.begin(), out.targets.end(), *target) == out.targets.end()) {
+      out.targets.push_back(*target);
+    }
+  }
+  if (out.targets.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
 
 std::optional<IndirectCallTargets> resolve_indirect_call_targets(
     const BinaryImage& image, std::span<const std::byte> file,
@@ -840,6 +1015,9 @@ std::optional<IndirectCallTargets> resolve_indirect_call_targets(
     const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
   if (file.empty() || run.size() < 3) {
     return std::nullopt;
+  }
+  if (image.architecture == Architecture::AArch64) {
+    return resolve_aarch64_indirect_call_targets(image, file, instructions, run, index_by_address);
   }
   if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::X86) {
     return std::nullopt;
