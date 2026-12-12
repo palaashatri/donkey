@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+﻿#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
@@ -5613,38 +5613,174 @@ TEST(Ir, PackedVexRemainderFormsMatchNativeLanes) {
   }
 }
 
-// G08-T2 boundary after the VEX remainder slice: forms this slice does not
-// model stay Unsupported (with the function Partial) rather than being
-// lowered by guesswork: the high multiply forms pmulhw/pmulhuw, the
-// widening paired pmaddwd, the 64-bit compare pcmpeqq and the logical vpandn,
-// in their VEX forms too (the legacy forms were pinned here before; VEX
-// encodings confirmed with objdump). The MMX register forms of the shifts
-// (no 66 prefix) stay Unsupported too, like every other MMX form: only the
-// XMM forms are modelled.
+// G08-T2 remainder, the forms after the VEX remainder slice: the high packed
+// multiplies pmulhw/pmulhuw (signed and unsigned high halves of each 16-bit
+// product), the paired multiply-add pmaddwd (two adjacent signed 16x16
+// products summed into a 32-bit lane, wrapping at 0x80000000), the 64-bit
+// compare pcmpeqq (SSE4.1), the and-not logical pandn, and the horizontal
+// add/subtract phaddw/phaddd/phsubw/phsubd (SSSE3, each pairing adjacent
+// lanes within an operand and concatenating the two operands per 128-bit
+// lane), legacy SSE forms and VEX forms at widths 16 and 32. Expected bytes
+// were derived independently from the Intel per-lane rules (signed or
+// unsigned 16-bit products shifted right 16, the wrap of the pmaddwd pair
+// sum, all-ones 64-bit masks, ~a & b, the in-lane pair sums), agreed byte
+// for byte with a MinGW AVX2 intrinsics program on this host (_mm_mulhi_epi16,
+// _mm_mulhi_epu16, _mm_madd_epi16, _mm_cmpeq_epi64, _mm_andnot_si128,
+// _mm_hadd/hsub_epi16/32 and the _mm256_ forms), and the exact hand-encoded
+// bytes below were then executed natively and reproduced them, so the
+// encodings are checked too (66 0F E5/E4/F5/DF and 66 0F 38 29/01/02/05/06;
+// the VEX shapes C5 F1/... for the 0F map and C4 E2 71/75 for 0F38).
+TEST(Ir, PackedRemainingIntegerFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a128{0x00, 0x80, 0x00, 0x80, 0x01, 0x7f, 0xff, 0x7f,
+                                       0x00, 0x00, 0x01, 0x00, 0x80, 0x7f, 0xff, 0xff};
+  const std::vector<std::uint8_t> b128{0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x02, 0x00,
+                                       0xff, 0xff, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00};
+  const std::vector<std::uint8_t> a256{0x00, 0x80, 0x00, 0x80, 0x01, 0x7f, 0xff, 0x7f,
+                                       0x00, 0x00, 0x01, 0x00, 0x80, 0x7f, 0xff, 0xff,
+                                       0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                       0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+  const std::vector<std::uint8_t> b256{0x00, 0x80, 0x00, 0x80, 0x00, 0x01, 0x02, 0x00,
+                                       0xff, 0xff, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00,
+                                       0x01, 0xff, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                       0x09, 0x0a, 0x0b, 0x0c, 0xdd, 0xee, 0x0f, 0x10};
+  struct Case {
+    const char* name;
+    const char* code;
+    const char* expected;
+    bool wide;
+  };
+  const Case cases[] = {
+      {"pmulhw legacy reg", "c5fa6f07c5fa6f0e660fe5c1c5fa7f02c3",
+       "004000407f000000000000000000ffff", false},
+      {"pmulhw vex128 reg", "c5fa6f0fc5fa6f16c5f1e5c2c5fa7f02c3",
+       "004000407f000000000000000000ffff", false},
+      {"pmulhw vex256 reg", "c5fe6f0fc5fe6f16c5f5e5c2c5fe7f02c3",
+       "004000407f000000000000000000fffffeff100024004000640091000fff0101", true},
+      {"pmulhuw legacy reg", "c5fa6f07c5fa6f0e660fe4c1c5fa7f02c3",
+       "004000407f0000000000000000000000", false},
+      {"pmulhuw vex128 reg", "c5fa6f0fc5fa6f16c5f1e4c2c5fa7f02c3",
+       "004000407f0000000000000000000000", false},
+      {"pmulhuw vex256 reg", "c5fe6f0fc5fe6f16c5f5e4c2c5fe7f02c3",
+       "004000407f0000000000000000000000ff01100024004000640091001c0d0101", true},
+      {"pmaddwd legacy reg", "c5fa6f07c5fa6f0e660ff5c1c5fa7f02c3",
+       "00000080fe00800001000000fffe0000", false},
+      {"pmaddwd vex128 reg", "c5fa6f0fc5fa6f16c5f1f5c2c5fa7f02c3",
+       "00000080fe00800001000000fffe0000", false},
+      {"pmaddwd vex256 reg", "c5fe6f0fc5fe6f16c5f5f5c2c5fe7f02c3",
+       "00000080fe00800001000000fffe00000a190e004aac6400cabcf5001a181100", true},
+      {"pcmpeqq legacy reg", "c5fa6f07c5fa6f0e660f3829c1c5fa7f02c3",
+       "00000000000000000000000000000000", false},
+      {"pcmpeqq vex128 reg", "c5fa6f0fc5fa6f16c4e27129c2c5fa7f02c3",
+       "00000000000000000000000000000000", false},
+      {"pcmpeqq vex256 reg", "c5fe6f0fc5fe6f16c4e27529c2c5fe7f02c3",
+       "0000000000000000000000000000000000000000000000000000000000000000", true},
+      {"pandn legacy reg", "c5fa6f07c5fa6f0e660fdfc1c5fa7f02c3", "0000000000000000ffff000002000000",
+       false},
+      {"pandn vex128 reg", "c5fa6f0fc5fa6f16c5f1dfc2c5fa7f02c3", "0000000000000000ffff000002000000",
+       false},
+      {"pandn vex256 reg", "c5fe6f0fc5fe6f16c5f5dfc2c5fe7f02c3",
+       "0000000000000000ffff00000200000000fd00000000000000000000d0e00000", true},
+      {"phaddw legacy reg", "c5fa6f07c5fa6f0e660f3801c1c5fa7f02c3",
+       "000000ff01007f7f0000020100000300", false},
+      {"phaddw vex128 reg", "c5fa6f0fc5fa6f16c4e27101c2c5fa7f02c3",
+       "000000ff01007f7f0000020100000300", false},
+      {"phaddw vex256 reg", "c5fe6f0fc5fe6f16c4e27501c2c5fe7f02c3",
+       "000000ff01007f7f000002010000030004060c0e14161c1e04030c0e1416ecfe", true},
+      {"phaddd legacy reg", "c5fa6f07c5fa6f0e660f3802c1c5fa7f02c3",
+       "01ffffff807f00000081028001000300", false},
+      {"phaddd vex128 reg", "c5fa6f0fc5fa6f16c4e27102c2c5fa7f02c3",
+       "01ffffff807f00000081028001000300", false},
+      {"phaddd vex256 reg", "c5fe6f0fc5fe6f16c4e27502c2c5fe7f02c3",
+       "01ffffff807f0000008102800100030006080a0c16181a1c06050b0ce6f81a1c", true},
+      {"phsubw legacy reg", "c5fa6f07c5fa6f0e660f3805c1c5fa7f02c3",
+       "000002ffffff817f0000fe00feff0100", false},
+      {"phsubw vex128 reg", "c5fa6f0fc5fa6f16c4e27105c2c5fa7f02c3",
+       "000002ffffff817f0000fe00feff0100", false},
+      {"phsubw vex256 reg", "c5fe6f0fc5fe6f16c4e27505c2c5fe7f02c3",
+       "000002ffffff817f0000fe00feff0100fefdfefdfefdfefdfefafefdfefdcede", true},
+      {"phsubd legacy reg", "c5fa6f07c5fa6f0e660f3806c1c5fa7f02c3",
+       "ff00010080800100007ffe7ffdff0000", false},
+      {"phsubd vex128 reg", "c5fa6f0fc5fa6f16c4e27106c2c5fa7f02c3",
+       "ff00010080800100007ffe7ffdff0000", false},
+      {"phsubd vex256 reg", "c5fe6f0fc5fe6f16c4e27506c2c5fe7f02c3",
+       "ff00010080800100007ffe7ffdff0000fcfbfbfbfcfbfbfbfcf8fcfb2c1bfbfb", true},
+      {"pmulhw legacy mem", "c5fa6f07660fe506c5fa7f02c3", "004000407f000000000000000000ffff",
+       false},
+      {"pmulhw vex128 mem", "c5fa6f0fc5f1e506c5fa7f02c3", "004000407f000000000000000000ffff",
+       false},
+      {"pmulhw vex256 mem", "c5fe6f0fc5f5e506c5fe7f02c3",
+       "004000407f000000000000000000fffffeff100024004000640091000fff0101", true},
+      {"pmaddwd legacy mem", "c5fa6f07660ff506c5fa7f02c3", "00000080fe00800001000000fffe0000",
+       false},
+      {"pmaddwd vex128 mem", "c5fa6f0fc5f1f506c5fa7f02c3", "00000080fe00800001000000fffe0000",
+       false},
+      {"pmaddwd vex256 mem", "c5fe6f0fc5f5f506c5fe7f02c3",
+       "00000080fe00800001000000fffe00000a190e004aac6400cabcf5001a181100", true},
+      {"pcmpeqq legacy mem", "c5fa6f07660f382906c5fa7f02c3", "00000000000000000000000000000000",
+       false},
+      {"pcmpeqq vex128 mem", "c5fa6f0fc4e2712906c5fa7f02c3", "00000000000000000000000000000000",
+       false},
+      {"pcmpeqq vex256 mem", "c5fe6f0fc4e2752906c5fe7f02c3",
+       "0000000000000000000000000000000000000000000000000000000000000000", true},
+      {"pandn legacy mem", "c5fa6f07660fdf06c5fa7f02c3", "0000000000000000ffff000002000000", false},
+      {"pandn vex128 mem", "c5fa6f0fc5f1df06c5fa7f02c3", "0000000000000000ffff000002000000", false},
+      {"pandn vex256 mem", "c5fe6f0fc5f5df06c5fe7f02c3",
+       "0000000000000000ffff00000200000000fd00000000000000000000d0e00000", true},
+      {"vpcmpeqq xmm dest=src1", "c5fa6f07c5fa6f0ec4e27929c1c5fa7f02c3",
+       "00000000000000000000000000000000", false},
+      {"vpandn xmm dest=src2", "c5fa6f07c5fa6f0ec5f1dfc0c5fa7f02c3",
+       "00000000017efd7f00000000807ffeff", false},
+      {"vpmulhw xmm zeroes upper lane", "c5fe6f07c5fa6f0ec5f1e5c1c5fe7f02c3",
+       "0040004001000000000000000000000000000000000000000000000000000000", true},
+  };
+  for (const Case& c : cases) {
+    const std::vector<std::byte> code = code_from_hex(c.code);
+    const std::vector<std::uint8_t> expected = bytes_from_hex(c.expected);
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": packed integer forms are exact";
+    if (c.wide) {
+      EXPECT_EQ(run_packed256(code, a256, b256), expected) << c.name;
+    } else {
+      EXPECT_EQ(run_packed(code, a128, b128), expected) << c.name;
+    }
+  }
+}
+
+// G08-T2 boundary after the high-multiply/horizontal slice: forms this slice
+// does not model stay Unsupported (with the function Partial) rather than
+// being lowered by guesswork: the saturating horizontal forms
+// phaddsw/phsubsw, the saturating pair forms pmaddubsw and pmulhrsw, and the
+// MMX register forms. MMX stays Unsupported because the IR has no 64-bit mm
+// register file at all (every MMX form's destination is outside the modelled
+// XMM cells), so mapping it onto the XMM lowering would be a guess, not a
+// cheap extension. VEX encodings confirmed with objdump.
 TEST(Ir, PackedRemainingIntegerFormsStayUnsupported) {
   const std::vector<std::byte> codes[] = {
       // psrlw mm0, mm1; ret (the MMX form, no 66 prefix)
       {std::byte{0x0f}, std::byte{0xd1}, std::byte{0xc1}, std::byte{0xc3}},
-      // pmulhw xmm0, xmm1; ret
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe5}, std::byte{0xc1}, std::byte{0xc3}},
-      // pmulhuw xmm0, xmm1; ret
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe4}, std::byte{0xc1}, std::byte{0xc3}},
-      // pmaddwd xmm0, xmm1; ret
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf5}, std::byte{0xc1}, std::byte{0xc3}},
-      // pcmpeqq xmm0, xmm1; ret
-      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x29}, std::byte{0xc1},
+      // pmulhw mm0, mm1; ret
+      {std::byte{0x0f}, std::byte{0xe5}, std::byte{0xc1}, std::byte{0xc3}},
+      // pmaddwd mm0, mm1; ret
+      {std::byte{0x0f}, std::byte{0xf5}, std::byte{0xc1}, std::byte{0xc3}},
+      // phaddsw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x03}, std::byte{0xc1},
        std::byte{0xc3}},
-      // vpmulhw ymm0, ymm1, ymm2; ret
-      {std::byte{0xc5}, std::byte{0xf5}, std::byte{0xe5}, std::byte{0xc2}, std::byte{0xc3}},
-      // vpmulhuw ymm0, ymm1, ymm2; ret
-      {std::byte{0xc5}, std::byte{0xf5}, std::byte{0xe4}, std::byte{0xc2}, std::byte{0xc3}},
-      // vpmaddwd ymm0, ymm1, ymm2; ret
-      {std::byte{0xc5}, std::byte{0xf5}, std::byte{0xf5}, std::byte{0xc2}, std::byte{0xc3}},
-      // vpcmpeqq ymm0, ymm1, ymm2; ret
-      {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x75}, std::byte{0x29}, std::byte{0xc2},
+      // phsubsw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x07}, std::byte{0xc1},
        std::byte{0xc3}},
-      // vpandn xmm0, xmm1, xmm2; ret
-      {std::byte{0xc5}, std::byte{0xf1}, std::byte{0xdf}, std::byte{0xc2}, std::byte{0xc3}},
+      // pmaddubsw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x04}, std::byte{0xc1},
+       std::byte{0xc3}},
+      // pmulhrsw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x0b}, std::byte{0xc1},
+       std::byte{0xc3}},
+      // vphaddsw ymm0, ymm1, ymm2; ret
+      {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x75}, std::byte{0x03}, std::byte{0xc2},
+       std::byte{0xc3}},
+      // vpmaddubsw ymm0, ymm1, ymm2; ret
+      {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x75}, std::byte{0x04}, std::byte{0xc2},
+       std::byte{0xc3}},
   };
   for (const auto& code : codes) {
     const donkey::IrFunction function = lift_x86_64_code(code);
@@ -6475,7 +6611,7 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
   // A packed low multiply has forms at lane widths 2 and 4 only
   // (pmullw/pmulld, G08-T2 remainder): lanes 1 and 8 stay rejected, as do
   // lane widths outside each remainder form's own set (saturating at 4,
-  // the widening multiply at 2, compare-to-mask at 8).
+  // the widening multiply at 2).
   rejects(one_statement_function(packed16(IrOp::Add, xmm0, xmm0, xmm1, 3)), "ir.bad_width");
   rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 1)), "ir.bad_width");
   rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 8)), "ir.bad_width");
@@ -6483,8 +6619,23 @@ TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
           "ir.bad_width");
   rejects(one_statement_function(packed16(IrOp::MultiplyUnsignedDwords, xmm0, xmm0, xmm1, 2)),
           "ir.bad_width");
-  rejects(one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 8)),
+  // Compare-to-mask admits pcmpeqq's 64-bit lanes (8) since the
+  // high-multiply slice; a lane width that divides no operand stays rejected.
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 8)))
+                  .has_value());
+  rejects(one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 3)),
           "ir.bad_width");
+  // The high multiplies and pmaddwd read 16-bit lanes, the horizontal
+  // forms pair lanes at 2 or 4, and the and-not logical carries no lane
+  // width (a lane width on it is rejected).
+  rejects(one_statement_function(packed16(IrOp::MultiplyHighSigned, xmm0, xmm0, xmm1, 4)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::MultiplyAddAdjacent, xmm0, xmm0, xmm1, 1)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::PackedHorizontalAdd, xmm0, xmm0, xmm1, 1)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::AndNot, xmm0, xmm0, xmm1, 4)), "ir.bad_width");
   // Packed shifts (G08-T2 shifts slice) carry their instruction's lane
   // widths only: per-lane shifts at 2, 4 and 8 (arithmetic right only at
   // 2 and 4: no psraq exists), the byte shifts at lane width 16 (one
