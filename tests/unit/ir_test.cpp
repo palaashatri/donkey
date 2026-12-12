@@ -5884,12 +5884,13 @@ bool lift_raw_x86_64_at_entry(const std::vector<std::uint8_t>& raw, std::uint64_
 }  // namespace
 
 // Goal 4, cause 1: the entry is not the lowest block, and a block below it is reached from it
-// (here `ret` at offset 0, reached by `jmp 0` from the entry at offset 2). The verifier starts at
+// (here `ret` at offset 1, reached by a backward jump from the entry at offset 3; the push before
+// it keeps it from being seeded as a tail-call target). The verifier starts at
 // block 0, so the entry used to be unreachable. The lifter now puts a trampoline at block 0 that
 // branches to the entry, and the function verifies.
 TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   donkey::IrFunction f;
-  ASSERT_TRUE(lift_raw_x86_64_at_entry({0xc3, 0x90, 0xeb, 0xfc}, 2, f));
+  ASSERT_TRUE(lift_raw_x86_64_at_entry({0x50, 0xc3, 0x90, 0xeb, 0xfc}, 3, f));
   ASSERT_GE(f.blocks.size(), 2U);
   // Block 0 is the trampoline: it only branches to the block at the entry address.
   const donkey::IrBlock& trampoline = f.blocks[0];
@@ -5897,7 +5898,7 @@ TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   ASSERT_EQ(trampoline.statements[0].op, IrOp::Branch);
   const std::uint32_t target = trampoline.statements[0].a.block;
   ASSERT_LT(target, f.blocks.size());
-  EXPECT_EQ(f.blocks[target].address, 0x1002U);
+  EXPECT_EQ(f.blocks[target].address, 0x1003U);
   auto verified = donkey::verify_ir(f);
   ASSERT_TRUE(verified.has_value()) << verified.diagnostic().message;
   auto text = donkey::format_pseudocode(f);

@@ -120,10 +120,20 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
   low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
   the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
+- Tail-call targets (G24-T2, x86, x86-64 and AArch64): a direct unconditional jump, or a
+  conditional jump whose fall-through leaves its function too, whose target lies outside every
+  known function, seeds the target marked `from_tail_call`, with the jump site
+  (`Function::tail_call_site`). The target must be executable decoded code, entered only by
+  direct jumps, laid out like a start (after a return, trap, padding or a 16-aligned jump), and
+  outside the rest of the jumping function's span; a jump into a known function, an unwind
+  range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
+  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*` and
+  `Incremental.*TailCall*`. Not measured on R1 (built on Linux).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
-  code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
+  code no function starts at stays a `Jump` unless the target is seeded as a tail-call target,
+  below). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
