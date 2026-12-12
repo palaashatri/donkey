@@ -229,6 +229,7 @@ add_executable(donkey_unit_tests
   unit/local_names_test.cpp
   unit/local_types_test.cpp
   unit/stack_delta_test.cpp
+  unit/stack_delta_measure_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
   unit/gdb_remote_test.cpp
