@@ -547,6 +547,9 @@ class Aarch64TableSlice {
     return table_reads_;
   }
 
+  /// Start `name` at `value` instead of unknown: a value proved before the slice (G21-T6-S7).
+  void seed(const std::string& name, std::uint64_t value) { write(name, value); }
+
  private:
   /// The register operand's value after its AArch64 extension and then its
   /// shift. The extension and shift amount are read from the operand, which
@@ -719,6 +722,79 @@ class Aarch64TableSlice {
   std::vector<std::pair<std::uint64_t, std::uint8_t>> table_reads_;
 };
 
+/// The constant `reg` holds at `run[before]`, from the nearest write of it on the path and the
+/// writes that feed it: `adrp`/`adr`, `mov` of an immediate or a register, and `add` of an
+/// immediate or two constants. Nullopt when the nearest write is anything else or a value comes
+/// from before the path. Used to seed a table slice with a base computed before its bounds
+/// check (G21-T6-S7).
+std::optional<std::uint64_t> aarch64_constant_before(std::span<const Instruction> instructions,
+                                                     const std::vector<std::uint32_t>& run,
+                                                     std::size_t before, int reg,
+                                                     unsigned depth = 0) {
+  if (depth > 8) {
+    return std::nullopt;
+  }
+  for (std::size_t i = before; i-- > 0;) {
+    const Instruction& instruction = instructions[run[i]];
+    // A call clobbers the caller-saved registers (AAPCS64: x0-x18 and x30): a value from
+    // before it is not the register's value after it.
+    if (instruction.classification == InstructionClass::Call && (reg < 19 || reg == 30)) {
+      return std::nullopt;
+    }
+    const auto& ops = instruction.structured_operands;
+    if (ops.empty() || ops[0].kind != OperandKind::Register) {
+      continue;
+    }
+    const auto written = parse_aarch64_register(ops[0].reg);
+    if (!written.has_value() || written->index != reg) {
+      continue;
+    }
+    // The nearest write decides, whatever it is.
+    if ((instruction.mnemonic == "adrp" || instruction.mnemonic == "adr") && ops.size() == 2 &&
+        ops[1].kind == OperandKind::Immediate && ops[1].shift == ShiftKind::None &&
+        ops[1].extend == ExtendKind::None) {
+      return static_cast<std::uint64_t>(ops[1].immediate);
+    }
+    if (instruction.mnemonic == "mov" && ops.size() == 2) {
+      if (ops[1].kind == OperandKind::Immediate) {
+        return static_cast<std::uint64_t>(ops[1].immediate);
+      }
+      if (is_plain_register(ops[1])) {
+        const auto source = parse_aarch64_register(ops[1].reg);
+        if (source.has_value() && source->index >= 0) {
+          return aarch64_constant_before(instructions, run, i, source->index, depth + 1);
+        }
+      }
+    }
+    if (instruction.mnemonic == "add" && ops.size() == 3 && ops[1].kind == OperandKind::Register) {
+      const auto base = parse_aarch64_register(ops[1].reg);
+      if (!base.has_value() || base->index < 0) {
+        return std::nullopt;
+      }
+      const auto base_value = aarch64_constant_before(instructions, run, i, base->index, depth + 1);
+      if (!base_value.has_value()) {
+        return std::nullopt;
+      }
+      if (ops[2].kind == OperandKind::Immediate) {
+        return *base_value + static_cast<std::uint64_t>(ops[2].immediate);
+      }
+      if (ops[2].kind == OperandKind::Register) {
+        const auto addend = parse_aarch64_register(ops[2].reg);
+        if (!addend.has_value() || addend->index < 0) {
+          return std::nullopt;
+        }
+        const auto addend_value =
+            aarch64_constant_before(instructions, run, i, addend->index, depth + 1);
+        if (addend_value.has_value()) {
+          return *base_value + *addend_value;
+        }
+      }
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 /// Record the table's byte range from the entries the slices read (G24-T5). The reads must be
 /// exactly one per entry, of one size, at base + i * size: then the table is one contiguous
 /// block of data. Any other set (an unrelated memory read in the dispatch code) leaves the
@@ -750,22 +826,21 @@ void record_table_bytes(JumpTable& table,
   table.entry_size = size;
 }
 
-/// Recover the jump table behind the AArch64 `br` at `run.back()`. The bounds
-/// check is the conditional branch nearest before it on the path, and the
-/// `cmp` must be the instruction immediately before that branch. The path
-/// either falls through the branch into the table (Clang: `b.hi default`) or
-/// takes the branch into it (GCC: `b.ls table`); in both cases the path must
-/// follow the in-range side. Any other shape is left unresolved.
-std::optional<JumpTable> resolve_aarch64_jump_table(
-    const BinaryImage& image, std::span<const std::byte> file,
-    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
-    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
-  if (run.size() < 2) {
-    return std::nullopt;
-  }
-  const Instruction& jump = instructions[run.back()];
-  if (jump.mnemonic != "br" || jump.structured_operands.size() != 1 ||
-      jump.structured_operands[0].kind != OperandKind::Register) {
+/// The bounds check shared by the AArch64 jump-table (G24-T5) and indirect-call (G24-T7)
+/// resolvers: the conditional branch nearest before the dispatch, the `cmp` immediately before
+/// it, and the in-range side. `count` is the number of selector values on that side;
+/// `followed_taken` says whether the path took the branch to reach the dispatch code.
+struct Aarch64BoundsCheck {
+  std::size_t branch = 0;   ///< index in `run` of the conditional branch
+  std::size_t compare = 0;  ///< index in `run` of its `cmp`
+  Aarch64Register selector;
+  std::uint64_t count = 0;
+  bool followed_taken = false;
+};
+
+std::optional<Aarch64BoundsCheck> aarch64_bounds_check(std::span<const Instruction> instructions,
+                                                       const std::vector<std::uint32_t>& run) {
+  if (run.size() < 3) {
     return std::nullopt;
   }
   std::size_t check = run.size();
@@ -779,7 +854,7 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
       return std::nullopt;
     }
   }
-  if (check == run.size() || check == 0) {
+  if (check == run.size() || check == 0 || check + 1 >= run.size()) {
     return std::nullopt;
   }
   const Instruction& branch = instructions[run[check]];
@@ -810,7 +885,7 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
     return std::nullopt;
   }
   // The compare is unsigned. `hi` and `ls` are in range for selector <= bound;
-  // `hs` and `lo` for selector < bound. Table code must follow that side.
+  // `hs` and `lo` for selector < bound. The dispatch code must follow that side.
   const auto k = static_cast<std::uint64_t>(bound);
   bool in_range_taken = false;
   std::uint64_t count = 0;
@@ -830,16 +905,44 @@ std::optional<JumpTable> resolve_aarch64_jump_table(
   if (followed_taken != in_range_taken || count == 0 || count > kMaxJumpTableEntries) {
     return std::nullopt;
   }
+  return Aarch64BoundsCheck{check, check - 1, *selector, count, followed_taken};
+}
+
+/// Recover the jump table behind the AArch64 `br` at `run.back()`. The bounds
+/// check is the conditional branch nearest before it on the path, and the
+/// `cmp` must be the instruction immediately before that branch. The path
+/// either falls through the branch into the table (Clang: `b.hi default`) or
+/// takes the branch into it (GCC: `b.ls table`); in both cases the path must
+/// follow the in-range side. Any other shape is left unresolved.
+std::optional<JumpTable> resolve_aarch64_jump_table(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
+  if (run.size() < 2) {
+    return std::nullopt;
+  }
+  const Instruction& jump = instructions[run.back()];
+  if (jump.mnemonic != "br" || jump.structured_operands.size() != 1 ||
+      jump.structured_operands[0].kind != OperandKind::Register) {
+    return std::nullopt;
+  }
+  const auto bounds = aarch64_bounds_check(instructions, run);
+  if (!bounds.has_value()) {
+    return std::nullopt;
+  }
+  const Instruction& branch = instructions[run[bounds->branch]];
+  const Instruction& cmp = instructions[run[bounds->compare]];
 
   JumpTable table;
   table.jump_address = jump.address;
   table.check_address = cmp.address;
-  table.default_target = followed_taken ? fallthrough : taken;
+  table.default_target =
+      bounds->followed_taken ? branch.address + branch.length : *branch.direct_target;
   table.selector = cmp.structured_operands[0];
   std::vector<std::pair<std::uint64_t, std::uint8_t>> reads;
-  for (std::uint64_t value = 0; value < count; ++value) {
-    Aarch64TableSlice slice(image, file, static_cast<unsigned>(selector->index), value);
-    for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
+  for (std::uint64_t value = 0; value < bounds->count; ++value) {
+    Aarch64TableSlice slice(image, file, static_cast<unsigned>(bounds->selector.index), value);
+    for (std::size_t i = bounds->branch + 1; i + 1 < run.size(); ++i) {
       const Instruction& step = instructions[run[i]];
       if (step.classification != InstructionClass::Other || !slice.step(step)) {
         return std::nullopt;
@@ -872,12 +975,153 @@ struct PathTargetSet {
   bool partial = false;
 };
 
+/// The targets of the AArch64 indirect call `run.back()` (G24-T7, feeding G21-T6-S2's record):
+/// a `blr` of a register the same straight-line run loads from a table, whose index the nearest
+/// `cmp`/`b.cond` pair bounds (the jump-table resolver's shape and in-range rule), and whose
+/// base the run forms with `adrp`/`add`, `adr` or `mov`. Each bounded entry is evaluated for
+/// its index, read from the file, and kept only when it lands on a decoded instruction; one
+/// that does not is dropped and makes the path partial. This is the AArch64 half of the
+/// instruction-level evidence G24-T7 owns (PR #205 adapts the same shape to the G24 record).
+std::optional<PathTargetSet> resolve_aarch64_indirect_call_targets(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
+  if (run.size() < 3) {
+    return std::nullopt;
+  }
+  const Instruction& call = instructions[run.back()];
+  if (call.classification != InstructionClass::Call || call.direct_target.has_value() ||
+      call.mnemonic != "blr" || call.structured_operands.size() != 1 ||
+      call.structured_operands[0].kind != OperandKind::Register) {
+    return std::nullopt;
+  }
+  const auto call_register = parse_aarch64_register(call.structured_operands[0].reg);
+  if (!call_register.has_value() || call_register->index < 0 || call_register->width != 8) {
+    return std::nullopt;
+  }
+  const auto bounds = aarch64_bounds_check(instructions, run);
+  if (!bounds.has_value()) {
+    return std::nullopt;
+  }
+  // The call's register must come from the table: its nearest write is a load indexed by the
+  // bounded register, or an add of such a load's offset to the table base.
+  const auto nearest_write = [&](std::size_t before, int reg) -> std::optional<std::size_t> {
+    for (std::size_t i = before; i-- > 0;) {
+      const Instruction& instruction = instructions[run[i]];
+      // A call clobbers the caller-saved registers (AAPCS64: x0-x18 and x30).
+      if (instruction.classification == InstructionClass::Call && (reg < 19 || reg == 30)) {
+        return std::nullopt;
+      }
+      const auto& operands = instruction.structured_operands;
+      if (operands.empty() || operands[0].kind != OperandKind::Register) {
+        continue;
+      }
+      const auto written = parse_aarch64_register(operands[0].reg);
+      if (written.has_value() && written->index == reg) {
+        return i;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto is_indexed_load = [&](std::size_t at) {
+    const Instruction& load = instructions[run[at]];
+    if ((load.mnemonic != "ldr" && load.mnemonic != "ldrsw") ||
+        load.structured_operands.size() != 2 ||
+        load.structured_operands[1].kind != OperandKind::Memory) {
+      return false;
+    }
+    const auto index = parse_aarch64_register(load.structured_operands[1].memory.index);
+    return index.has_value() && index->index == bounds->selector.index;
+  };
+  const auto call_write = nearest_write(run.size() - 1, call_register->index);
+  if (!call_write.has_value()) {
+    return std::nullopt;
+  }
+  std::optional<std::size_t> table_load;
+  if (is_indexed_load(*call_write)) {
+    table_load = *call_write;
+  } else if (instructions[run[*call_write]].mnemonic == "add") {
+    const auto& operands = instructions[run[*call_write]].structured_operands;
+    if (operands.size() == 3 && operands[2].kind == OperandKind::Register) {
+      const auto offset = parse_aarch64_register(operands[2].reg);
+      if (offset.has_value() && offset->index >= 0) {
+        const auto offset_write = nearest_write(*call_write, offset->index);
+        if (offset_write.has_value() && is_indexed_load(*offset_write)) {
+          table_load = *offset_write;
+        }
+      }
+    }
+  }
+  if (!table_load.has_value()) {
+    return std::nullopt;
+  }
+  // The table's base may be computed before the bounds check (GCC often does), so the slice is
+  // seeded with the constant the path proves for it; a write inside the slice still wins.
+  const MemoryOperand& table_memory = instructions[run[*table_load]].structured_operands[1].memory;
+  std::optional<std::uint64_t> table_base;
+  if (const auto base = parse_aarch64_register(table_memory.base);
+      base.has_value() && base->index >= 0) {
+    table_base = aarch64_constant_before(instructions, run, *table_load, base->index);
+  }
+  // Nothing between the compare and the call may write the index behind the bound's back: an
+  // indexed load consumes it for its address (the register may then be the load's own
+  // destination, a common GCC shape), anything else clobbers it.
+  for (std::size_t i = bounds->branch + 1; i + 1 < run.size(); ++i) {
+    const Instruction& step = instructions[run[i]];
+    if (step.structured_operands.empty() ||
+        step.structured_operands[0].kind != OperandKind::Register) {
+      continue;
+    }
+    const auto written = parse_aarch64_register(step.structured_operands[0].reg);
+    if (written.has_value() && written->index == bounds->selector.index && !is_indexed_load(i)) {
+      return std::nullopt;
+    }
+  }
+  PathTargetSet out;
+  for (std::uint64_t value = 0; value < bounds->count; ++value) {
+    Aarch64TableSlice slice(image, file, static_cast<unsigned>(bounds->selector.index), value);
+    if (table_base.has_value()) {
+      slice.seed(table_memory.base, *table_base);
+    }
+    bool stepped = true;
+    for (std::size_t i = bounds->branch + 1; i + 1 < run.size(); ++i) {
+      const Instruction& step = instructions[run[i]];
+      if (step.classification != InstructionClass::Other || !slice.step(step)) {
+        stepped = false;
+        break;
+      }
+    }
+    if (!stepped) {
+      if (value == 0) {
+        return std::nullopt;  // the dispatch code is not understood
+      }
+      out.partial = true;
+      continue;
+    }
+    const auto target = slice.jump_target(call);
+    if (!target.has_value() || !index_by_address.contains(*target)) {
+      out.partial = true;
+      continue;
+    }
+    if (std::find(out.targets.begin(), out.targets.end(), *target) == out.targets.end()) {
+      out.targets.push_back(*target);
+    }
+  }
+  if (out.targets.empty()) {
+    return std::nullopt;
+  }
+  return out;
+}
+
 std::optional<PathTargetSet> resolve_indirect_call_targets(
     const BinaryImage& image, std::span<const std::byte> file,
     std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
     const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
   if (run.size() < 2) {
     return std::nullopt;
+  }
+  if (image.architecture == Architecture::AArch64) {
+    return resolve_aarch64_indirect_call_targets(image, file, instructions, run, index_by_address);
   }
   if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::X86) {
     return std::nullopt;
