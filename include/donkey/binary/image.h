@@ -96,8 +96,8 @@ struct Section {
   bool executable = false;
   bool has_file_data = true;
   /// ELF (G21-T6-S2): the section lies in PT_GNU_RELRO, so the loader makes it read-only after
-  /// applying relocations. Its file bytes are then a runtime value (a relocated table), even
-  /// though the section is writable in the file.
+  /// applying relocations. The flag records the segment only: the file bytes are still the
+  /// pre-relocation values, so they prove nothing about a runtime table entry.
   bool read_only_after_relocation = false;
   /// ELF SHF_COMPRESSED: the bytes are a compression header plus zlib/zstd
   /// data, not the section contents.

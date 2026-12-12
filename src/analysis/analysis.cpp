@@ -1609,6 +1609,10 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
       graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
     }
     if (!graph) {
+      if (graph.diagnostic().status == Status::Cancelled) {
+        return make_error<AnalysisResult>(Status::Cancelled, "analysis.cancelled",
+                                          "analysis was cancelled");
+      }
       result.partial = true;
       result.diagnostics.push_back(graph.diagnostic());
     } else {
@@ -2209,6 +2213,29 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       affected.insert(function.address);
     }
   }
+  // A changed seed set can change an indirect call's proof without changing any of the
+  // caller's instructions and without a previous edge naming the seed: a constant the
+  // caller loads (or a table entry it reads) that was not a function start was dropped
+  // from the record, leaving it incomplete and edgeless. Re-walk the owner of every
+  // incomplete carried record (and of a complete one naming a changed seed) whenever
+  // the seed set moved; a complete record over unchanged targets is unaffected.
+  if (!changed_seeds.empty()) {
+    for (const auto& [seed, slice] : slices) {
+      for (const IndirectCallTargets& record : slice.indirect_calls) {
+        bool names_changed = false;
+        for (const std::uint64_t target : record.targets) {
+          if (changed_seeds.contains(target)) {
+            names_changed = true;
+            break;
+          }
+        }
+        if (!record.complete() || names_changed) {
+          affected.insert(seed);
+          break;
+        }
+      }
+    }
+  }
   // An indirect jump (or table call) the previous walk left unresolved may resolve now:
   // recovery validates every table entry against the instruction stream, so an instruction
   // the edit adds at an entry address changes this walk even though no previous block or
@@ -2391,6 +2418,29 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       }
       fresh[owner->second].indirect_calls.push_back(record);
     }
+    // A site a fresh walk now reaches may still be owned by a retained slice that this
+    // rebuild does not replace: keeping both records (and their Call edges) would publish
+    // two complete sets where a full build joins them into one incomplete record. Fall
+    // back, unless the retained copy belongs to a slice being replaced right here.
+    {
+      std::unordered_set<std::uint64_t> retained_sites;
+      for (const auto& [seed, slice] : slices) {
+        if (fresh.contains(seed)) {
+          continue;
+        }
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          retained_sites.insert(record.site);
+        }
+      }
+      for (const auto& [seed, slice] : fresh) {
+        (void)seed;
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          if (retained_sites.contains(record.site)) {
+            return 1;
+          }
+        }
+      }
+    }
     for (auto& [seed, slice] : fresh) {
       slices[seed] = std::move(slice);
       reanalysed.insert(seed);
@@ -2425,6 +2475,11 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       graph.indirect_calls.insert(graph.indirect_calls.end(), found->second.indirect_calls.begin(),
                                   found->second.indirect_calls.end());
     }
+    // Slices are appended in seed order, which need not be site order (a low function can
+    // jump to a high call): restore the full builder's site order (cfg.h promises it).
+    std::sort(
+        graph.indirect_calls.begin(), graph.indirect_calls.end(),
+        [](const IndirectCallTargets& a, const IndirectCallTargets& b) { return a.site < b.site; });
     cfg = std::move(graph);
     return cfg;
   };

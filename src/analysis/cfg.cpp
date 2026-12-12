@@ -103,16 +103,19 @@ std::uint64_t width_mask(std::uint8_t width) {
   return width >= 8 ? ~0ULL : ((1ULL << (width * 8U)) - 1U);
 }
 
-/// Reads `size` bytes at `address` from a file-backed section that is not writable, or is
-/// read-only after relocation (PT_GNU_RELRO, G21-T6-S2). Table bytes are trusted only from
-/// there: a writable table could change at run time, and memory the file does not hold cannot
-/// be read.
+/// Reads `size` bytes at `address` from a file-backed section that is not writable. Table
+/// bytes are trusted only from there: a writable table could change at run time, and memory
+/// the file does not hold cannot be read. PT_GNU_RELRO (`read_only_after_relocation`) is not
+/// an exception: the reader returns the original file bytes, but the loader applies
+/// relocations only to relocatable objects, so a relocated RELRO slot's file value is the
+/// pre-relocation addend, not the runtime pointer. A RELRO table therefore stays unresolved
+/// unless a future reader resolves its relocations.
 std::optional<std::uint64_t> read_table_entry(const BinaryImage& image,
                                               std::span<const std::byte> file,
                                               std::uint64_t address, std::size_t size) {
   for (const Section& section : image.sections) {
-    if (!section.has_file_data || (section.writable && !section.read_only_after_relocation) ||
-        address < section.address || address - section.address >= section.file_size ||
+    if (!section.has_file_data || section.writable || address < section.address ||
+        address - section.address >= section.file_size ||
         section.file_size - (address - section.address) < size) {
       continue;
     }
@@ -429,14 +432,20 @@ bool writes_register(const Instruction& instruction, const std::string& family) 
       x86_family(operands[0].reg) == family) {
     return true;
   }
+  // `xadd rbx, rax` also writes its second operand (rax receives the old rbx), so a scan
+  // for rax must stop there instead of looking past it for an older definition.
+  if (instruction.mnemonic == "xadd" && operands.size() >= 2 &&
+      operands[1].kind == OperandKind::Register && x86_family(operands[1].reg) == family) {
+    return true;
+  }
   if (instruction.classification == InstructionClass::Call && call_clobbers(family)) {
     return true;
   }
   static const char* const kImplicit[] = {
       "mul",   "div",   "idiv",    "cpuid", "rdtsc", "rdrand", "syscall", "sysenter",
-      "leave", "xchg",  "cmpxchg", "movsb", "movsd", "movsq",  "stosb",   "stosd",
-      "stosq", "lodsb", "lodsd",   "lodsq", "scasb", "scasd",  "scasq",   "cmpsb",
-      "cmpsd", "cmpsq", "popf",    "popfq", "iret",  "iretq"};
+      "leave", "xchg",  "cmpxchg", "mulx",  "movsb", "movsd",  "movsq",   "stosb",
+      "stosd", "stosq", "lodsb",   "lodsd", "lodsq", "scasb",  "scasd",   "scasq",
+      "cmpsb", "cmpsd", "cmpsq",   "popf",  "popfq", "iret",   "iretq"};
   for (const char* name : kImplicit) {
     if (instruction.mnemonic == name) {
       return true;
@@ -872,6 +881,27 @@ struct PathTargetSet {
   bool partial = false;
 };
 
+/// Whether `candidate`'s first operand defines the whole register: a pointer-width write,
+/// or on x86-64 a 32-bit write (which zero-extends). A 16/8-bit write preserves the unknown
+/// upper bits, so its immediate is not the register's value (`mov ax, 0x1040; call rax`).
+bool defines_full_register(const Instruction& candidate, bool x86_64) {
+  if (candidate.structured_operands.empty()) {
+    return false;
+  }
+  const Operand& dest = candidate.structured_operands[0];
+  if (dest.kind != OperandKind::Register) {
+    return false;
+  }
+  return dest.size == (x86_64 ? 8 : 4) || (x86_64 && dest.size == 4);
+}
+
+/// The value a full-width definition writes, narrowed to its destination width (a 32-bit
+/// definition's value is zero-extended, never sign-extended past its width).
+std::uint64_t defined_value(const Instruction& candidate, std::uint64_t value) {
+  const Operand& dest = candidate.structured_operands[0];
+  return dest.size == 4 ? (value & 0xffffffffULL) : value;
+}
+
 std::optional<PathTargetSet> resolve_indirect_call_targets(
     const BinaryImage& image, std::span<const std::byte> file,
     std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
@@ -900,16 +930,21 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
       }
       const auto& operands = candidate.structured_operands;
       PathTargetSet out;
+      if (!defines_full_register(candidate, x86_64)) {
+        return std::nullopt;  // a partial write leaves the upper bits unknown
+      }
       if (candidate.mnemonic == "mov" && operands.size() == 2 &&
           operands[1].kind == OperandKind::Immediate) {
-        out.targets.push_back(static_cast<std::uint64_t>(operands[1].immediate));
+        out.targets.push_back(
+            defined_value(candidate, static_cast<std::uint64_t>(operands[1].immediate)));
         return out;
       }
       if (candidate.mnemonic == "lea" && operands.size() == 2 &&
           operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
           operands[1].memory.index.empty()) {
-        out.targets.push_back(candidate.address + candidate.length +
-                              static_cast<std::uint64_t>(operands[1].memory.displacement));
+        out.targets.push_back(defined_value(
+            candidate, candidate.address + candidate.length +
+                           static_cast<std::uint64_t>(operands[1].memory.displacement)));
         return out;
       }
       return std::nullopt;  // the nearest write decides, whatever it is
@@ -940,8 +975,11 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
     return std::nullopt;
   }
   const Instruction& branch = instructions[run[check]];
-  // The in-range side is the fall-through of `ja`/`jae`, and the path must be on it.
-  if (!branch.direct_target.has_value() || check + 1 >= run.size() ||
+  // The in-range side is the fall-through of `ja`/`jae`, and the path must be on it. When
+  // the taken target is also the fall-through address, both outcomes reach the dispatch
+  // and the address alone cannot say which side the path took: no bound is proven.
+  if (!branch.direct_target.has_value() ||
+      *branch.direct_target == branch.address + branch.length || check + 1 >= run.size() ||
       instructions[run[check + 1]].address != branch.address + branch.length) {
     return std::nullopt;
   }
@@ -969,6 +1007,11 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
   const Operand& selector = cmp.structured_operands[0];
   const std::uint64_t bound = static_cast<std::uint64_t>(cmp.structured_operands[1].immediate) &
                               width_mask(selector.size == 0 ? 4 : selector.size);
+  // `cmp r, -1; ja`: bound+1 wraps past the selector's width. The wrapped count (zero for
+  // a 64-bit selector) would masquerade as a proved empty set, so check before adding.
+  if (branch.mnemonic == "ja" && bound == width_mask(selector.size == 0 ? 4 : selector.size)) {
+    return std::nullopt;
+  }
   const std::uint64_t count = branch.mnemonic == "ja" ? bound + 1 : bound;
   if (count > kMaxJumpTableEntries) {
     return std::nullopt;  // more entries than a table may have: no bound is proven
@@ -992,21 +1035,28 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
       continue;
     }
     const auto& operands = candidate.structured_operands;
+    if (!defines_full_register(candidate, x86_64)) {
+      break;  // a partial write leaves the base's upper bits unknown
+    }
     if (candidate.mnemonic == "lea" && operands.size() == 2 &&
         operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
         operands[1].memory.index.empty()) {
-      base = candidate.address + candidate.length +
-             static_cast<std::uint64_t>(operands[1].memory.displacement);
+      base =
+          defined_value(candidate, candidate.address + candidate.length +
+                                       static_cast<std::uint64_t>(operands[1].memory.displacement));
     } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
                operands[1].kind == OperandKind::Immediate) {
-      base = static_cast<std::uint64_t>(operands[1].immediate);
+      base = defined_value(candidate, static_cast<std::uint64_t>(operands[1].immediate));
     } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
                operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
                operands[1].memory.index.empty()) {
       // A GOT slot: the pointer the loader writes there is in the file when it is not relocated.
+      // read_table_entry refuses writable sections, so a relocated GOT slot stays unknown.
       const std::uint64_t slot = candidate.address + candidate.length +
                                  static_cast<std::uint64_t>(operands[1].memory.displacement);
-      base = read_table_entry(image, file, slot, x86_64 ? 8 : 4);
+      const auto loaded = read_table_entry(image, file, slot, x86_64 ? 8 : 4);
+      base = loaded.has_value() ? std::optional<std::uint64_t>(defined_value(candidate, *loaded))
+                                : std::nullopt;
     }
     break;  // the nearest write decides, whatever it is
   }
@@ -1124,13 +1174,15 @@ class TargetJoin {
 /// resolve_indirect_call_targets (the G24-T7 value set, reused unchanged), and join the results.
 /// Only a complete record adds Call edges; an incomplete one keeps its lower bound in the record
 /// and nothing in the graph. The function is marked estimated when one of its records is
-/// incomplete.
-void resolve_indirect_call_records(
+/// incomplete. Returns true when the cancellation token was observed cancelled (polled per
+/// call site and per path visit), so the caller can report cancellation instead of a graph.
+bool resolve_indirect_call_records(
     const BinaryImage& image, std::span<const std::byte> file,
     std::span<const Instruction> instructions, std::span<const Function> seeds,
     ControlFlowGraph& graph,
     const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address,
-    const std::unordered_set<std::uint64_t>& function_starts) {
+    const std::unordered_set<std::uint64_t>& function_starts,
+    const CancellationToken& cancellation_token) {
   std::unordered_set<std::uint64_t> indirect_sites;
   for (const Instruction& instruction : instructions) {
     if (instruction.classification == InstructionClass::Call &&
@@ -1139,7 +1191,7 @@ void resolve_indirect_call_records(
     }
   }
   if (indirect_sites.empty()) {
-    return;
+    return false;
   }
   // The records are the only source of a Call edge at an indirect site: drop edges an earlier
   // build of this graph added, so the pass is idempotent.
@@ -1150,24 +1202,35 @@ void resolve_indirect_call_records(
   // Group blocks and edges by function once: scanning the whole graph for every function
   // would be quadratic on a large image.
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> blocks_of_function;
-  std::unordered_map<std::uint64_t, std::size_t> block_of_instruction_any;
+  // Every block holding an instruction, in graph order: two functions' walks can both
+  // contain one instruction (a shared tail), and an edge from it belongs to each walk,
+  // so assigning it to the first block found would lose a path for the others.
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> blocks_of_instruction_any;
   for (std::size_t i = 0; i < graph.blocks.size(); ++i) {
     const BasicBlock& block = graph.blocks[i];
     blocks_of_function[block.function.value()].push_back(i);
     for (std::uint32_t k = 0; k < block.instruction_count; ++k) {
-      block_of_instruction_any.emplace(instructions[block.first_instruction + k].address, i);
+      blocks_of_instruction_any[instructions[block.first_instruction + k].address].push_back(i);
     }
   }
   std::unordered_map<std::uint64_t, std::vector<const CfgEdge*>> edges_of_function;
   for (const CfgEdge& edge : graph.edges) {
-    const auto block = block_of_instruction_any.find(edge.from);
-    if (block == block_of_instruction_any.end()) {
+    const auto blocks = blocks_of_instruction_any.find(edge.from);
+    if (blocks == blocks_of_instruction_any.end()) {
       continue;
     }
-    edges_of_function[graph.blocks[block->second].function.value()].push_back(&edge);
+    for (const std::size_t block_index : blocks->second) {
+      edges_of_function[graph.blocks[block_index].function.value()].push_back(&edge);
+    }
   }
+  // The owning graph-function index of each site's per-function record, for the merged
+  // estimated marking below.
+  std::unordered_map<std::uint64_t, std::vector<std::size_t>> owners_of_site;
 
   for (std::size_t fi = 0; fi < graph.functions.size(); ++fi) {
+    if (cancellation_token.is_cancelled()) {
+      return true;
+    }
     Function& function = graph.functions[fi];
     // The walk itself was incomplete (an unresolved indirect jump or branch, a truncated
     // function): a path to a call may be missing from the graph, so no record of this
@@ -1209,17 +1272,36 @@ void resolve_indirect_call_records(
         }
       }
     }
+    // A shared edge appears once per producing walk in graph.edges and is offered to
+    // every owning function above, so dedupe each successor list.
+    for (std::vector<std::size_t>& next : successors) {
+      std::sort(next.begin(), next.end());
+      next.erase(std::unique(next.begin(), next.end()), next.end());
+    }
+    // The seed this graph function was walked from: its id is the original seed index + 1,
+    // which a restricted build (traverse_only) compacts away in graph order.
     std::size_t entry = 0;
     std::uint32_t entry_offset = 0;
-    if (fi < seeds.size()) {
-      const auto seed = index_by_address.find(seeds[fi].address);
-      const auto found = block_of_instruction.find(seeds[fi].address);
-      if (seed != index_by_address.end() && found != block_of_instruction.end()) {
+    bool entry_missing = true;
+    const std::uint64_t seed_id = function.id.value();
+    if (seed_id >= 1 && seed_id - 1 < seeds.size()) {
+      const Function& seed_record = seeds[static_cast<std::size_t>(seed_id - 1)];
+      const auto found = block_of_instruction.find(seed_record.address);
+      const auto at = index_by_address.find(seed_record.address);
+      if (found != block_of_instruction.end() && at != index_by_address.end()) {
         entry = found->second;
         const BasicBlock& block = graph.blocks[own[entry]];
-        entry_offset = static_cast<std::uint32_t>(seed->second - block.first_instruction);
+        entry_offset = static_cast<std::uint32_t>(at->second - block.first_instruction);
+        entry_missing = false;
       }
     }
+    // Reused across this function's call sites: `on_path` holds a 1 only on the current
+    // path (entries a search touched are cleared after it), and `run` is emptied per site.
+    std::vector<std::uint8_t> on_path(own.size(), 0);
+    std::vector<std::size_t> touched;
+    touched.reserve(own.size());
+    std::vector<std::uint32_t> run;
+    run.reserve(kMaxJoinedPathInstructions);
 
     for (const std::size_t block_index : own) {
       const BasicBlock& block = graph.blocks[block_index];
@@ -1229,14 +1311,22 @@ void resolve_indirect_call_records(
         if (call.classification != InstructionClass::Call || call.direct_target.has_value()) {
           continue;
         }
+        if (cancellation_token.is_cancelled()) {
+          return true;
+        }
         TargetJoin join(function_starts);
-        std::vector<std::uint8_t> on_path(own.size(), 0);
-        std::vector<std::uint32_t> run;
+        run.clear();
+        touched.clear();
         std::size_t paths = 0;
         std::size_t steps = 0;
         bool budget_exhausted = false;
+        bool cancelled = false;
         std::function<void(std::size_t)> visit = [&](std::size_t at) {
-          if (budget_exhausted) {
+          if (budget_exhausted || cancelled) {
+            return;
+          }
+          if (cancellation_token.is_cancelled()) {
+            cancelled = true;
             return;
           }
           if (++steps > kMaxJoinedPathSteps || paths >= kMaxJoinedPaths) {
@@ -1249,36 +1339,57 @@ void resolve_indirect_call_records(
             return;
           }
           on_path[at] = 1;
+          touched.push_back(at);
           const std::size_t before = run.size();
           const BasicBlock& current = graph.blocks[own[at]];
           const std::uint32_t begin = run.empty() && at == entry ? entry_offset : 0;
           bool reached_call = false;
+          bool path_too_long = false;
           for (std::uint32_t i = begin; i < current.instruction_count && !reached_call; ++i) {
+            // Stop extending the path at the cap, during the walk: appending every
+            // instruction of a long block for every call in it is quadratic work the
+            // step limit (block visits) does not bound.
+            if (run.size() >= kMaxJoinedPathInstructions) {
+              path_too_long = true;
+              break;
+            }
             const std::uint32_t index = current.first_instruction + i;
             run.push_back(index);
             if (index != call_index) {
               continue;
             }
             reached_call = true;
-            if (run.size() > kMaxJoinedPathInstructions) {
-              join.capped();
-            } else {
-              join.add(
-                  resolve_indirect_call_targets(image, file, instructions, run, index_by_address));
-              ++paths;
-            }
+            join.add(
+                resolve_indirect_call_targets(image, file, instructions, run, index_by_address));
+            ++paths;
           }
-          if (!reached_call && run.size() <= kMaxJoinedPathInstructions) {
+          if (path_too_long) {
+            join.capped();
+          } else if (!reached_call) {
             for (const std::size_t next : successors[at]) {
+              if (cancelled) {
+                break;
+              }
               visit(next);
             }
-          } else if (!reached_call) {
-            join.capped();
           }
           run.resize(before);
           on_path[at] = 0;
         };
-        visit(entry);
+        if (entry_missing) {
+          // No entry block to start paths from: every record of this function is a lower
+          // bound from an unknown start, never a join over the lowest block's paths.
+          join.capped();
+        } else {
+          visit(entry);
+        }
+        for (const std::size_t at : touched) {
+          on_path[at] = 0;
+        }
+        touched.clear();
+        if (cancelled) {
+          return true;
+        }
         if (walk_incomplete) {
           join.capped();
         }
@@ -1287,6 +1398,7 @@ void resolve_indirect_call_records(
         if (!record.complete()) {
           function.estimated = true;
         }
+        owners_of_site[call.address].push_back(fi);
         graph.indirect_calls.push_back(std::move(record));
       }
     }
@@ -1318,6 +1430,22 @@ void resolve_indirect_call_records(
   }
   graph.indirect_calls = std::move(merged);
 
+  // A merged incomplete record estimates every function that owns its site, even when
+  // each owner's own record was complete (two owners set different constants before a
+  // shared call: both local records are Single, the merge is not).
+  for (const IndirectCallTargets& record : graph.indirect_calls) {
+    if (record.complete()) {
+      continue;
+    }
+    const auto owners = owners_of_site.find(record.site);
+    if (owners == owners_of_site.end()) {
+      continue;
+    }
+    for (const std::size_t owner : owners->second) {
+      graph.functions[owner].estimated = true;
+    }
+  }
+
   // Only a complete record resolves an edge, and only to a function start.
   for (const IndirectCallTargets& record : graph.indirect_calls) {
     if (!record.complete()) {
@@ -1329,6 +1457,7 @@ void resolve_indirect_call_records(
       }
     }
   }
+  return false;
 }
 
 /// Recover the jump table behind the indirect jump `run.back()`, where `run`
@@ -2500,8 +2629,11 @@ Result<ControlFlowGraph> build_control_flow_graph(
   collect_literal_pools(image, instructions, graph);
   // The joined target record of every indirect call (G21-T6-S2): after every block and edge
   // of every function exists, so a join sees all paths.
-  resolve_indirect_call_records(image, file, instructions, seeds, graph, index_by_address,
-                                function_starts);
+  if (resolve_indirect_call_records(image, file, instructions, seeds, graph, index_by_address,
+                                    function_starts, options.cancellation_token)) {
+    return make_error<ControlFlowGraph>(Status::Cancelled, "analysis.cancelled",
+                                        "control-flow analysis was cancelled");
+  }
   return graph;
 }
 
