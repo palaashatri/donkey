@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -187,6 +188,23 @@ TEST(Binary, LoadsElfMetadata) {
   EXPECT_TRUE(found_start);
   EXPECT_TRUE(found_puts);
   EXPECT_TRUE(found_message);
+}
+
+// A section inside PT_GNU_RELRO is read-only after relocation (G21-T6-S2): the analysis may
+// trust its file bytes. `cpp-exports-x86_64.so` has a RELRO segment covering .init_array,
+// .dynamic, .got and .got.plt, and .data and .text outside it.
+TEST(Elf, RelroSectionsAreMarked) {
+  auto image = donkey::load_binary_file(fixture_path("cpp-exports-x86_64.so"));
+  ASSERT_TRUE(image.has_value()) << image.diagnostic().message;
+  std::map<std::string, bool> marked;
+  for (const donkey::Section& section : image.value().sections) {
+    marked[section.name] = section.read_only_after_relocation;
+  }
+  EXPECT_TRUE(marked[".init_array"]);
+  EXPECT_TRUE(marked[".dynamic"]);
+  EXPECT_TRUE(marked[".got"]);
+  EXPECT_FALSE(marked[".data"]);
+  EXPECT_FALSE(marked[".text"]);
 }
 
 TEST(Binary, LoadsElf32Metadata) {

@@ -1795,11 +1795,12 @@ bool options_match_apart_from_annotations(const AnalysisOptions& left,
 
 /// One function's slice of a CFG: its blocks, the edges its walk and blocks produced in the
 /// order the full build appends them, the jump tables its walk recovered (in the order the
-/// build encounters them), and its CFG function entry.
+/// build encounters them), its indirect call records (G21-T6-S2), and its CFG function entry.
 struct FunctionSlice {
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
   std::vector<JumpTable> jump_tables;
+  std::vector<IndirectCallTargets> indirect_calls;
   Function cfg_function;
 };
 
@@ -2110,6 +2111,18 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     slices[owner->second].jump_tables.push_back(table);
   }
+  // Previous indirect call records ride with the slice of the function whose walk made the
+  // call (G21-T6-S2), as a jump table does. A call two walks share cannot be attributed.
+  for (const IndirectCallTargets& record : previous.cfg.indirect_calls) {
+    if (shared_instructions.contains(record.site)) {
+      return fallback();
+    }
+    const auto owner = owner_of.find(record.site);
+    if (owner == owner_of.end()) {
+      return fallback();
+    }
+    slices[owner->second].indirect_calls.push_back(record);
+  }
 
   // Import bindings, as a full pass computes them from the new seed functions. A changed
   // binding set changes walks everywhere a bound import is called, so it falls back.
@@ -2368,6 +2381,16 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       }
       fresh[owner->second].jump_tables.push_back(table);
     }
+    for (const IndirectCallTargets& record : restricted.indirect_calls) {
+      if (restricted_shared.contains(record.site)) {
+        return 1;
+      }
+      const auto owner = restricted_owner.find(record.site);
+      if (owner == restricted_owner.end()) {
+        return 1;
+      }
+      fresh[owner->second].indirect_calls.push_back(record);
+    }
     for (auto& [seed, slice] : fresh) {
       slices[seed] = std::move(slice);
       reanalysed.insert(seed);
@@ -2399,6 +2422,8 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       // whether a slice was carried or re-walked.
       graph.jump_tables.insert(graph.jump_tables.end(), found->second.jump_tables.begin(),
                                found->second.jump_tables.end());
+      graph.indirect_calls.insert(graph.indirect_calls.end(), found->second.indirect_calls.begin(),
+                                  found->second.indirect_calls.end());
     }
     cfg = std::move(graph);
     return cfg;

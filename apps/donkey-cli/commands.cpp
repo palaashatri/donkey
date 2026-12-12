@@ -1744,6 +1744,15 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
     return nullptr;
   };
 
+  auto block_of_address = [&](std::uint64_t address) -> const BasicBlock* {
+    for (const BasicBlock& block : analysis.cfg.blocks) {
+      if (address >= block.address && address < block.end_address) {
+        return &block;
+      }
+    }
+    return nullptr;
+  };
+
   if (request.json) {
     std::string out;
     out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
@@ -1786,6 +1795,28 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
              ", \"kind\": " + quote(cfg_edge_kind_name(edge.kind)) + "}";
       ++written;
     }
+    out += written == 0 ? "],\n" : "\n  ],\n";
+    // The joined target record of each indirect call (G21-T6-S2): its state says whether the
+    // targets are the whole set, and only a complete record resolved edges.
+    out += "  \"indirect_calls\": [";
+    written = 0;
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      if (function != nullptr) {
+        const BasicBlock* owner = block_of_address(record.site);
+        if (owner == nullptr || owner->function != function->id) {
+          continue;
+        }
+      }
+      out += written == 0 ? "\n" : ",\n";
+      out += "    {\"site\": " + quote(hex(record.site)) +
+             ", \"state\": " + quote(indirect_call_targets_state_name(record.state)) +
+             ", \"complete\": " + (record.complete() ? "true" : "false") + ", \"targets\": [";
+      for (std::size_t i = 0; i < record.targets.size(); ++i) {
+        out += (i == 0 ? "" : ", ") + quote(hex(record.targets[i]));
+      }
+      out += "]}";
+      ++written;
+    }
     out += written == 0 ? "]\n" : "\n  ]\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
@@ -1821,6 +1852,19 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
       std::printf("  %s -> %s  %s\n", hex(edge.from).c_str(),
                   edge.to == 0 ? "<indirect>" : hex(edge.to).c_str(),
                   cfg_edge_kind_name(edge.kind));
+    }
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      const BasicBlock* owner = block_of_address(record.site);
+      if (owner == nullptr || owner->function != candidate.id) {
+        continue;
+      }
+      std::printf("  indirect %s  %s  %s", hex(record.site).c_str(),
+                  indirect_call_targets_state_name(record.state),
+                  record.complete() ? "complete" : "incomplete");
+      for (const std::uint64_t target : record.targets) {
+        std::printf(" %s", hex(target).c_str());
+      }
+      std::printf("\n");
     }
   }
   return kExitOk;
