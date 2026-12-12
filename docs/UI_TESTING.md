@@ -45,6 +45,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `search` | G17-T2 | The Search window: bytes (with ?? wildcards) find the one `/lib64` at 0x318, an immediate number (8) finds `sub rsp, 8` at 0x1004, a regular expression finds the pushes, and refused patterns report `search.pattern`, `search.regex` and `search.value`. Hits are shown with their bytes or instruction text. Runs on Linux x86-64 only, because it asserts that debuggee's fixed offsets. |
 | `command_palette` | G17-T1 | Ctrl/Cmd+Shift+P opens the palette; words filter the commands, Down and Enter run the chosen one, Escape closes it; a "Show" command shows and focuses its window; a disabled command (Undo with nothing to undo) is listed but does not run. Checked by mutation: Undo always enabled fails it. |
 | `rename` | G12-T3 | F2 in the Decompiler renames the selected local through the session: a parameter, then a frame slot; the typed name appears in the pseudocode, undo/redo take it back and reapply it, and a C keyword is refused in the modal. |
+| `types` | G05-T4 | The Types panel lists a project's type store (`ui_point` and the `int` its fields use), shows the selected type's declaration and ABI size/alignment, and "Set Type…" from the palette applies it to main's first parameter by id: the Locals list and the pseudocode show `struct ui_point a0`, and undo/redo take it back and reapply it. The project is built from the debuggee by the CLI, so it runs on every platform. |
 | `sync` | G17-T5 | The disassembly, hex dump, decompiler and graph share one selection: a selection made in one view reaches the others, and turning Follow Selection off freezes them where they were until it is turned back on. Addresses are looked up by name, so it runs on every platform. |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
@@ -104,7 +105,8 @@ macOS and Ctrl elsewhere, `ctrl+z`, `alt+left`, `semicolon`,
 `theme_open`, `theme_close`, `theme_set_font_scale F`, `theme_reset`,
 `focus_window WINDOW`, `os_focus_lost` (an unmarked focus loss in the same
 frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
-(selects the local F2 renames), `select_in_view VIEW ADDRESS|NAME`,
+(selects the local F2 renames), `select_type NAME|-` (selects a row of the Types
+panel, `-` clears it), `select_in_view VIEW ADDRESS|NAME`,
 `follow_selection 0|1`, `screenshot NAME`,
 `debug_run_to NAME`, `debug_terminate`.
 
@@ -131,6 +133,8 @@ annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
 `assert_local_type FUNCTION ROW TEXT...|-` (the stored type template for that row),
 `assert_local_type_selected FUNCTION TEXT...|-` (for the selected row),
 `assert_local_type_shown ROW TEXT...|-` (the declaration the Locals list shows for that row),
+`assert_type_rows N` (the Types panel's rows under its filter), `assert_type_selected NAME|-`,
+`assert_type_detail TEXT...` (the summary the Types panel shows for the selected type),
 `assert_focus WINDOW`, `assert_text_input 0|1`, `assert_ime_rect`,
 `assert_scale F`, `assert_window_on_display`, `assert_graphics_resets N`,
 `assert_floating WINDOW`, `assert_docked WINDOW`,

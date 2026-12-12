@@ -1260,6 +1260,34 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
   return true;
 }
 
+bool Session::set_local_type_id(std::uint64_t function_address, const std::string& variable,
+                                TypeId type_id) {
+  if (!local_variable_key_valid(variable)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
+    return false;
+  }
+  if (!type_id.valid()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    apply_local_type_edit_locked(function_address, variable, "", true);
+    return true;
+  }
+  // Resolve against the document's type-store snapshot outside the lock, as set_local_type does.
+  const auto document_snapshot = document();
+  const TypeTable known = document_snapshot != nullptr && document_snapshot->types != nullptr
+                              ? *document_snapshot->types
+                              : TypeTable{};
+  auto resolved = resolve_local_type_id(type_id, known);
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!resolved) {
+    error_ = resolved.diagnostic().message + " [" + resolved.diagnostic().code + "]";
+    return false;
+  }
+  apply_local_type_edit_locked(function_address, variable, resolved.value().declaration_template,
+                               true);
+  return true;
+}
+
 void Session::set_local_name(std::uint64_t function_address, const std::string& variable,
                              const std::string& name) {
   const bool key_ok = local_variable_key_valid(variable);

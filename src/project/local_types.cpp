@@ -130,6 +130,22 @@ Result<ResolvedLocalType> resolve_local_type(std::string_view text, const TypeTa
   return resolved;
 }
 
+Result<ResolvedLocalType> resolve_local_type_id(TypeId id, const TypeTable& known) {
+  const TypeDefinition* type = known.find(id);
+  if (type == nullptr) {
+    return make_error<ResolvedLocalType>(
+        Status::InvalidInput, "project.local_type_unknown",
+        "the type store has no type with id " + std::to_string(id.value()));
+  }
+  const std::string_view what = type->name.empty() ? std::string_view("type") : type->name;
+  if (auto shape = check_local_shape(known, id, what); !shape) {
+    return shape.diagnostic();
+  }
+  ResolvedLocalType resolved;
+  resolved.declaration_template = c_declaration(known, id, std::string(kDeclarator));
+  return resolved;
+}
+
 CDeclarationOptions cdecl_options_for_image(std::string_view format, std::string_view architecture,
                                             unsigned bits) {
   const ImageAbi abi = image_abi(format, architecture, bits);
