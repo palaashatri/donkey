@@ -19,6 +19,30 @@ it is done.
 
 Read sections 1-3 before taking any task.
 
+**Open-PR hostile review (2026-12-12).** An adversarial review of the open
+main-based PRs (164, 168, 169, 171, 194, 205, 206, 210, 211, 213, 221, 223,
+224), read against each format/ABI ground truth, found five blocked and
+eight mergeable with notes. Blocked: #169 (dyld cache fileoff convention
+inverted vs the stated invariant; image-info `size`/`vmOffset` unchecked;
+total path bytes unbounded), #171 (Stage A pairs on CRC32 alone; Stage C
+quadratic over call chains), #194 (does not compile on macOS at head;
+`raw_write` corrupts neighbouring page protections; Mach port leak), #206
+(DWARF dedup key (name, size, kind) merges distinct same-name types;
+merged-table validation can fail the whole import), #224 (AArch64 probe
+clobbers `x24` before the call; return-register lookup hardcodes `rax`).
+Mergeable with notes: #164 (per-call memory snapshot does not bound nested
+work; unwritten registers read as 0 instead of failing; `r8w`/`r8b`
+preset widths), #168 (zero-length legacy element demangles to the empty
+string; Rust-vs-C++ hash ambiguity claim needs qualifying), #205 (`cmp wN`
+index width unchecked against the succeeding `xN` table load), #210
+near-clean (`%S`/`%C`/`%b` and `__fscanf_chk`/`__sscanf_chk` unmodelled),
+#211 (needs rebase + clang-format), #213 ("by id" can confuse same-name
+structs; per-frame deep copies; selected id persists across documents),
+#221 (combined in-text + gap/data-pointer fixtures untested), #223 (merge
+into the current G20 row; CI bytes not measured). Every one of these PRs
+was also CONFLICTING against the then-current `main`, so each merge still
+needs a rebase and green CI.
+
 ---
 
 ## 1. Rules (non-negotiable)
