@@ -182,9 +182,13 @@ for `analysis.exception_handling_not_modelled` (2 functions).
 | Define the first gap start as a code start | 4,241.5 | 1,431.3 | 1,498 of 4,621 | 0 |
 | Declare a jump-table target's bytes data | 4,225.1 | 1,711.8 | 1,505 of 4,621 | 546,839 |
 
-Every surviving gap start is re-walked as a final seed (the first slice's design for new gaps), so
-a seed edit on this program re-walks all 1,498 gap functions rather than the 0–2 of the first
-slice; carrying a surviving gap's previous slice when provably unaffected is not done. Even so
+Every surviving gap start was re-walked as a final seed in this measurement (the first slice's
+design for new gaps), so a seed edit on this program re-walked all 1,498 gap functions rather
+than the 0–2 of the first slice. Since this measurement, a surviving gap whose previous slice
+nothing the edit touched can affect is carried instead of re-walked (`Incremental.*` stats on
+fixtures: 0 re-walked for a no edit and for an unrelated seed or padding edit); this program was
+not re-measured for that change, because its generating source and harness were temporary and
+are not committed, so the identical binary cannot be rebuilt here. Even so
 the incremental run is about 3× the full run's speed here, because the full run's repeated CFG
 builds each recover all 1,500 tables. The data edit re-decodes the whole `.text` piece
 (546,839 instructions, as in the first slice) and re-walks the one dispatch whose table the edit
@@ -208,8 +212,9 @@ this program has 546,840 instructions against 221,310, and 1,500 tables to recov
   the generated program, but the fixed linear work it keeps makes that about 1.4× of wall time, and a
   data-range edit re-decodes the touched section and saves nothing there. It does not remove the
   growth above by itself. On a program whose previous result carries 1,498 gap starts and 1,500 jump
-  tables (second slice), a seed edit re-walks all 1,498 gap functions and still runs about 3× faster
-  than the full analysis (1.4 s against 4.3 s, median of 5).
+  tables (second slice), a seed edit re-walked all 1,498 gap functions and still ran about 3× faster
+  than the full analysis (1.4 s against 4.3 s, median of 5); surviving untouched gap slices are
+  carried since then, but that program has not been re-measured (see above).
 
 ## Corrections
 
