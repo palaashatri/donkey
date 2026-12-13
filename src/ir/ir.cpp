@@ -211,6 +211,32 @@ class Renderer {
     return text;
   }
 
+  /// A value read as a signed integer of its width, for a signed condition: `(i32)rsi`.
+  /// Printing it unsigned would give the opposite answer for a negative value.
+  std::string signed_operand(const IrOperand& value) const {
+    const char* type = "i64";
+    switch (value.width) {
+      case 1:
+        type = "i8";
+        break;
+      case 2:
+        type = "i16";
+        break;
+      case 4:
+        type = "i32";
+        break;
+      default:
+        break;
+    }
+    if (value.kind == IrOperandKind::Constant) {
+      const unsigned bits = (value.width >= 1 && value.width < 8) ? value.width * 8U : 64U;
+      if ((value.constant >> (bits - 1)) == 0) {
+        return operand_text(value);  // non-negative as a signed value: no cast needed
+      }
+    }
+    return std::string("(") + type + ")" + operand_text(value);
+  }
+
   std::string operand_text(const IrOperand& value) const {
     switch (value.kind) {
       case IrOperandKind::None:
@@ -296,7 +322,19 @@ class Renderer {
       }
     }
     std::string text;
-    if (previous != nullptr && previous->op == IrOp::Compare) {
+    const bool is_signed = condition_kind == IrCondition::SignedLess ||
+                           condition_kind == IrCondition::SignedGreaterEqual ||
+                           condition_kind == IrCondition::SignedGreater ||
+                           condition_kind == IrCondition::SignedLessEqual ||
+                           condition_kind == IrCondition::Negative ||
+                           condition_kind == IrCondition::Positive;
+    if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
+      text = signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
+             signed_operand(previous->b);
+    } else if (previous != nullptr && previous->op == IrOp::Test && is_signed) {
+      text = signed_operand(previous->a) + " & " + signed_operand(previous->b);
+      text = "(" + text + ") " + ir_condition_operator(condition_kind) + " 0";
+    } else if (previous != nullptr && previous->op == IrOp::Compare) {
       text = operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
              operand(previous->b);
     } else if (previous != nullptr && previous->op == IrOp::Test) {
