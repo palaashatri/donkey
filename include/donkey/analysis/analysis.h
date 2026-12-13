@@ -220,8 +220,10 @@ struct IncrementalAnalysis {
 /// under `previous_options`, a change to any other option, an undecodable or truncated
 /// changed piece, a changed import binding, or a resource limit the new run would reach.
 /// Previous gap starts are not a doubt: they are changed seeds for the pre-gap re-walk,
-/// the gaps are recomputed on the merged pre-gap graph, and surviving gaps are re-walked
-/// as final seeds. An engaged error is a real failure (cancellation), never a guess.
+/// the gaps are recomputed on the merged pre-gap graph, and a surviving gap whose previous
+/// slice no changed instruction, seed boundary or stored target touches is carried as a
+/// final slice; every other gap is re-walked as a final seed. An engaged error is a real
+/// failure (cancellation), never a guess.
 [[nodiscard]] std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
     const AnalysisOptions& previous_options, const AnalysisOptions& new_options);

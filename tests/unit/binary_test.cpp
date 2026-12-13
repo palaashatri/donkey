@@ -190,9 +190,10 @@ TEST(Binary, LoadsElfMetadata) {
   EXPECT_TRUE(found_message);
 }
 
-// A section inside PT_GNU_RELRO is read-only after relocation (G21-T6-S2): the analysis may
-// trust its file bytes. `cpp-exports-x86_64.so` has a RELRO segment covering .init_array,
-// .dynamic, .got and .got.plt, and .data and .text outside it.
+// A section inside PT_GNU_RELRO is marked read-only after relocation (G21-T6-S2).
+// `cpp-exports-x86_64.so` has a RELRO segment covering .init_array, .dynamic, .got and
+// .got.plt, and .data and .text outside it. The flag records the segment; it does not prove
+// the file bytes (the loader applies relocations to them).
 TEST(Elf, RelroSectionsAreMarked) {
   auto image = donkey::load_binary_file(fixture_path("cpp-exports-x86_64.so"));
   ASSERT_TRUE(image.has_value()) << image.diagnostic().message;
@@ -200,11 +201,39 @@ TEST(Elf, RelroSectionsAreMarked) {
   for (const donkey::Section& section : image.value().sections) {
     marked[section.name] = section.read_only_after_relocation;
   }
-  EXPECT_TRUE(marked[".init_array"]);
-  EXPECT_TRUE(marked[".dynamic"]);
-  EXPECT_TRUE(marked[".got"]);
-  EXPECT_FALSE(marked[".data"]);
-  EXPECT_FALSE(marked[".text"]);
+  const auto flag_of = [&](const char* name) {
+    const auto found = marked.find(name);
+    EXPECT_NE(found, marked.end()) << name << " section must exist";
+    return found == marked.end() ? false : found->second;
+  };
+  EXPECT_TRUE(flag_of(".init_array"));
+  EXPECT_TRUE(flag_of(".dynamic"));
+  EXPECT_TRUE(flag_of(".got"));
+  EXPECT_FALSE(flag_of(".data"));
+  EXPECT_FALSE(flag_of(".text"));
+}
+
+// The isolated loader preserves the RELRO flag, as a direct load sets it.
+TEST(Elf, IsolatedLoadPreservesRelroFlags) {
+  if (!donkey::process_isolation_available()) {
+    GTEST_SKIP() << "OS process isolation not supported on this platform";
+  }
+  const std::string path = fixture_path("cpp-exports-x86_64.so");
+  auto direct = donkey::load_binary(path);
+  ASSERT_TRUE(direct.has_value()) << direct.diagnostic().message;
+  auto isolated = donkey::load_binary_isolated(path);
+  ASSERT_TRUE(isolated.has_value()) << isolated.diagnostic().message;
+  ASSERT_EQ(isolated.value().image.sections.size(), direct.value().image.sections.size());
+  for (std::size_t i = 0; i < direct.value().image.sections.size(); ++i) {
+    EXPECT_EQ(isolated.value().image.sections[i].read_only_after_relocation,
+              direct.value().image.sections[i].read_only_after_relocation)
+        << direct.value().image.sections[i].name;
+  }
+  bool any_marked = false;
+  for (const donkey::Section& section : isolated.value().image.sections) {
+    any_marked = any_marked || section.read_only_after_relocation;
+  }
+  EXPECT_TRUE(any_marked);
 }
 
 TEST(Binary, LoadsElf32Metadata) {

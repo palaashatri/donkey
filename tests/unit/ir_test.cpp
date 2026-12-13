@@ -578,7 +578,8 @@ TEST(Ir, StructuresCountedLoopAsFor) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("for (rax = 0x0; rax < 0xa; rax = rax + 0x1) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {"), std::string::npos)
+      << code;
   EXPECT_NE(code.find("rbx = rbx + 0x2;"), std::string::npos) << code;
   const std::size_t header_init = code.find("rax = 0x0;");
   EXPECT_EQ(code.find("rax = 0x0;", header_init + 1), std::string::npos)
@@ -616,7 +617,7 @@ TEST(Ir, LoopWithoutAnInitStaysWhile) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("while (rax < 0xa) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("while ((i64)rax < 0xa) {"), std::string::npos) << code;
   EXPECT_EQ(code.find("for ("), std::string::npos) << code;
   EXPECT_NE(code.find("rdx = 0x0;"), std::string::npos) << code;
 }
@@ -1141,7 +1142,7 @@ TEST(Ir, NegatedIntegerComparisonIsWrittenAsItsComplement) {
 
   const auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("if (rdi >= 0x7) {"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("if ((i64)rdi >= 0x7) {"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("!("), std::string::npos) << text.value();
 }
 
@@ -5674,7 +5675,7 @@ std::string skip_layout_text(bool floating) {
 // G04-T3 step 3: an integer `!(a < b)` prints as `a >= b`, and no `!( )` wrapper is left.
 TEST(Ir, NegatedIntegerCompareIsPrintedAsItsComplement) {
   const std::string text = skip_layout_text(/*floating=*/false);
-  EXPECT_NE(text.find("if (rdi >= rsi) {"), std::string::npos) << text;
+  EXPECT_NE(text.find("if ((i64)rdi >= (i64)rsi) {"), std::string::npos) << text;
   EXPECT_EQ(text.find("!("), std::string::npos) << text;
 }
 

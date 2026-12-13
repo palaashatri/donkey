@@ -663,12 +663,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     return true;
   }
   if (c.name == "assert_local_kind") {
-    // assert_local_kind ROW arg|frame: the local at that row is a parameter or a stack slot.
+    // assert_local_kind ROW arg|frame|reg: the local at that row is a parameter, a stack slot
+    // or a register-resident local.
     const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
     const std::string got = workspace.local_key_at(row);
     const std::string want = arg(1);
     const bool matches = want == "arg"     ? got.rfind("arg:", 0) == 0
                          : want == "frame" ? got.rfind("frame:", 0) == 0
+                         : want == "reg"   ? got.rfind("reg:", 0) == 0
                                            : false;
     if (!matches) {
       fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted a " + want);
