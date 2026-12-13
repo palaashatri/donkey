@@ -63,6 +63,21 @@ TEST(LocalTypeResolve, StoreNamesResolveByName) {
   EXPECT_EQ(array.value().declaration_template, "scores __donkey_local_type__");
 }
 
+// A typedef named like the reserved declarator would declare it twice, so selecting it by id is
+// refused as the text resolver refuses it.
+TEST(LocalTypeResolve, ATypeNamedLikeTheReservedDeclaratorIsRefusedById) {
+  const donkey::TypeTable table = table_with("typedef int __donkey_local_type__;\n");
+  bool found = false;
+  for (const donkey::TypeDefinition& type : table.list()) {
+    if (type.name == "__donkey_local_type__") {
+      found = true;
+      const auto by_id = donkey::resolve_local_type_id(type.id, table);
+      EXPECT_FALSE(by_id.has_value());
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
 TEST(LocalTypeResolve, AStructDefinitionInASnippetIsReturnedForStorage) {
   const donkey::TypeTable empty;
   const auto resolved =
@@ -111,4 +126,47 @@ TEST(LocalTypeResolve, FunctionAndIncompleteTypesAreRefusedByValueOnly) {
   const auto pointer = donkey::resolve_local_type("struct opaque *", table, sysv_options());
   ASSERT_TRUE(pointer.has_value()) << pointer.diagnostic().message;
   EXPECT_EQ(pointer.value().declaration_template, "struct opaque *__donkey_local_type__");
+}
+
+// G05-T4: a surface that chose a row resolves the type by id, so a duplicate name cannot pick
+// another type, and an unusable type or unknown id is refused the same way as by name.
+TEST(LocalTypeResolve, ATypeResolvesByIdEvenWhenItsNameRepeats) {
+  donkey::TypeTable table = table_with("struct point { int x; int y; };\nlong long point_sum();\n");
+  donkey::TypeId point_id{};
+  donkey::TypeId function_id{};
+  for (const donkey::TypeDefinition& type : table.list()) {
+    if (type.name == "point") {
+      point_id = type.id;
+    }
+    if (type.name == "point_sum") {
+      function_id = type.id;
+    }
+  }
+  ASSERT_TRUE(point_id.valid());
+  ASSERT_TRUE(function_id.valid());
+
+  donkey::TypeDefinition other;
+  other.id = donkey::TypeId{1000};
+  other.kind = donkey::TypeKind::Integer;
+  other.name = "point";  // the same name as the struct, a different type
+  other.size = 4;
+  other.is_signed = true;
+  table.put(other);
+
+  const auto by_id = donkey::resolve_local_type_id(point_id, table);
+  ASSERT_TRUE(by_id.has_value()) << by_id.diagnostic().message;
+  EXPECT_EQ(by_id.value().declaration_template, "struct point __donkey_local_type__");
+  EXPECT_TRUE(by_id.value().added.empty());
+  const auto other_by_id = donkey::resolve_local_type_id(donkey::TypeId{1000}, table);
+  ASSERT_TRUE(other_by_id.has_value()) << other_by_id.diagnostic().message;
+  // The integer prints its own name, so the two templates differ even though the names do not.
+  EXPECT_EQ(other_by_id.value().declaration_template, "point __donkey_local_type__");
+  EXPECT_NE(other_by_id.value().declaration_template, by_id.value().declaration_template);
+
+  const auto function = donkey::resolve_local_type_id(function_id, table);
+  ASSERT_FALSE(function.has_value());
+  EXPECT_EQ(function.diagnostic().code, "project.local_type_invalid");
+  const auto unknown = donkey::resolve_local_type_id(donkey::TypeId{9999}, table);
+  ASSERT_FALSE(unknown.has_value());
+  EXPECT_EQ(unknown.diagnostic().code, "project.local_type_unknown");
 }
