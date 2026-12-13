@@ -6,6 +6,8 @@
 #include <set>
 #include <utility>
 
+#include "registers.h"
+
 namespace donkey {
 namespace {
 
@@ -66,9 +68,11 @@ bool parse_digits(const std::string& text, std::uint64_t& value) {
   return true;
 }
 
-/// A parsed key: a parameter index, or a frame base register and signed offset.
+/// A parsed key: a parameter index, a frame base register and signed offset, or a register
+/// (`base` holds the register name, `is_register` set).
 struct Key {
   bool argument = false;
+  bool is_register = false;
   std::size_t index = 0;
   std::string base;
   std::int64_t offset = 0;
@@ -106,7 +110,47 @@ bool parse_key(const std::string& variable, Key& key) {
         negative ? -static_cast<std::int64_t>(magnitude) : static_cast<std::int64_t>(magnitude);
     return true;
   }
+  if (variable.rfind("reg:", 0) == 0) {
+    // A register name is letters and digits only, so a var_N temporary (its underscore) can
+    // never be named this way: its number is allocation order, not an identity.
+    const std::string rest = variable.substr(4);
+    if (!is_register_name(rest)) {
+      return false;
+    }
+    key.is_register = true;
+    key.base = rest;
+    return true;
+  }
   return false;
+}
+
+/// Every register operand of a statement, destination and call arguments included.
+template <typename Visit>
+void for_each_register_operand(const IrStatement& statement, Visit&& visit) {
+  for (const IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+    if (operand->kind == IrOperandKind::Register && !operand->reg.empty()) {
+      visit(*operand);
+    }
+  }
+  for (const IrOperand& operand : statement.call_arguments) {
+    if (operand.kind == IrOperandKind::Register && !operand.reg.empty()) {
+      visit(operand);
+    }
+  }
+}
+
+template <typename Visit>
+void for_each_register_operand(IrStatement& statement, Visit&& visit) {
+  for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+    if (operand->kind == IrOperandKind::Register && !operand->reg.empty()) {
+      visit(*operand);
+    }
+  }
+  for (IrOperand& operand : statement.call_arguments) {
+    if (operand.kind == IrOperandKind::Register && !operand.reg.empty()) {
+      visit(operand);
+    }
+  }
 }
 
 }  // namespace
@@ -135,7 +179,8 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
     if (!parse_key(entry.variable, key)) {
       return make_error<LocalNameResult>(
           Status::InvalidInput, "ir.local_key_invalid",
-          "local key '" + entry.variable + "' is not arg:<index> or frame:<base>:<offset>");
+          "local key '" + entry.variable +
+              "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
     }
     if (!seen_keys.insert(entry.variable).second) {
       return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_name_duplicate",
@@ -150,6 +195,7 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
   std::map<std::size_t, std::string> parameter_names;
   std::map<std::size_t, std::string> local_names;
   std::map<std::pair<std::string, std::int64_t>, std::string> frame_names;
+  std::map<std::string, std::string> register_names;  // register family -> user name
   std::vector<IrLocalVariable> created;
   std::vector<std::string> stale_variables;
   for (const Plan& plan : plans) {
@@ -160,6 +206,33 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
         continue;
       }
       parameter_names[plan.key.index] = plan.name;
+      ++result.applied;
+      continue;
+    }
+    if (plan.key.is_register) {
+      // The register's family: ebx and rbx are one register. Aliases of one family named
+      // twice (reg:rbx and reg:ebx) refuse the set, as a repeated key does.
+      const std::string family = internal::register_family(plan.key.base);
+      if (register_names.count(family) != 0) {
+        return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_name_duplicate",
+                                           "register '" + family + "' is named twice");
+      }
+      bool used = false;
+      for (const IrBlock& block : function.blocks) {
+        for (const IrStatement& statement : block.statements) {
+          for_each_register_operand(statement, [&used, &family](const IrOperand& operand) {
+            if (internal::register_family(operand.reg) == family) {
+              used = true;
+            }
+          });
+        }
+      }
+      if (!used) {
+        stale_variables.push_back(plan.variable);
+        ++result.stale;
+        continue;
+      }
+      register_names[family] = plan.name;
       ++result.applied;
       continue;
     }
@@ -230,6 +303,10 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
   for (const IrLocalVariable& local : created) {
     applied_names.insert(local.name);
   }
+  for (const auto& [family, name] : register_names) {
+    (void)family;
+    applied_names.insert(name);
+  }
   std::set<std::string> staying;
   for (std::size_t i = 0; i < function.parameters.size(); ++i) {
     if (parameter_names.count(i) == 0) {
@@ -253,6 +330,14 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
           staying.insert(operand->name);
         }
       }
+      // A register operand that already carries a display name (a debug name, say) keeps it
+      // unless its register is the one being renamed.
+      for_each_register_operand(statement, [&staying, &register_names](const IrOperand& operand) {
+        if (!operand.name.empty() &&
+            register_names.count(internal::register_family(operand.reg)) == 0) {
+          staying.insert(operand.name);
+        }
+      });
     }
   }
   // A call prints its target's name bare (G24-T4), so a local of that name would shadow it.
@@ -294,6 +379,18 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
         if (found != frame_names.end()) {
           operand->name = found->second;
         }
+      }
+    }
+  }
+  if (!register_names.empty()) {
+    for (IrBlock& block : function.blocks) {
+      for (IrStatement& statement : block.statements) {
+        for_each_register_operand(statement, [&register_names](IrOperand& operand) {
+          const auto found = register_names.find(internal::register_family(operand.reg));
+          if (found != register_names.end()) {
+            operand.name = found->second;
+          }
+        });
       }
     }
   }
@@ -373,7 +470,14 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
     if (!parse_key(entry.variable, key)) {
       return make_error<LocalNameResult>(
           Status::InvalidInput, "ir.local_key_invalid",
-          "local key '" + entry.variable + "' is not arg:<index> or frame:<base>:<offset>");
+          "local key '" + entry.variable +
+              "' is not arg:<index>, frame:<base>:<offset> or reg:<register>");
+    }
+    if (key.is_register) {
+      return make_error<LocalNameResult>(
+          Status::InvalidInput, "ir.local_type_unsupported",
+          "local key '" + entry.variable +
+              "' names a register local, which can be named but not typed yet");
     }
     if (!seen_keys.insert(entry.variable).second) {
       return make_error<LocalNameResult>(Status::InvalidInput, "ir.local_type_duplicate",

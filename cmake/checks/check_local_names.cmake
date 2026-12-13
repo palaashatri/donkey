@@ -1,6 +1,7 @@
 # Checks the local names of a project end to end (G12-T3): a parameter and a frame slot are saved
 # with `donkey-cli project local-name`, `decompile --project` shows them, a name the decompiler
-# refuses fails the command, a key that names nothing leaves a note, and a cleared name goes away.
+# refuses fails the command, a key that names nothing leaves a note, a cleared name goes away, and
+# a register local (reg:<register>) is named, shown and cleared the same way.
 # Inputs: DONKEY_CLI (the binary), FIXTURE (tests/fixtures/names/add_three), WORK_DIR.
 
 if(NOT DONKEY_CLI OR NOT FIXTURE OR NOT WORK_DIR)
@@ -91,3 +92,21 @@ run_cli(decompile "${FIXTURE}" --function ${ADDRESS} --project "${DATABASE}")
 require_success("decompile after clear")
 require_output("u32 add_three(u32 value)")
 require_no_output("u32 scratch;")
+
+# A register-resident local: every rax operand takes the name, until it is cleared.
+run_cli(project local-name "${DATABASE}" 1 ${ADDRESS} reg:rax acc)
+require_success("project local-name reg:rax")
+run_cli(project local-names "${DATABASE}" 1)
+require_success("project local-names with a register")
+require_output("reg:rax")
+run_cli(decompile "${FIXTURE}" --function ${ADDRESS} --project "${DATABASE}")
+require_success("decompile with a register name")
+require_output("acc = a;")
+require_output("(u32)acc")
+require_no_output("rax = a;")
+run_cli(project local-name "${DATABASE}" 1 ${ADDRESS} reg:rax --clear)
+require_success("project local-name reg:rax --clear")
+run_cli(decompile "${FIXTURE}" --function ${ADDRESS} --project "${DATABASE}")
+require_success("decompile after clearing the register name")
+require_output("(u32)rax")
+require_no_output("(u32)acc")

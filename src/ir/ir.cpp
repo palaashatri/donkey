@@ -222,7 +222,9 @@ class Renderer {
         return buffer;
       }
       case IrOperandKind::Register:
-        return value.reg;
+        // A register the user renamed (G12-T3) prints its user name; the register itself is
+        // unchanged, as for a named frame slot.
+        return value.name.empty() ? value.reg : value.name;
       case IrOperandKind::Block: {
         char buffer[32];
         const std::uint64_t address =
