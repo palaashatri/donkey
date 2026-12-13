@@ -134,6 +134,13 @@ TEST(FormatString, ScanfWidthReadsNoArgument) {
   EXPECT_EQ(widths(parsed), (std::vector<std::uint8_t>{8}));
 }
 
+// glibc takes the allocation flag before or after the width: both read one pointer.
+TEST(FormatString, ScanfAllocationFlagAfterTheWidth) {
+  const FormatAnalysis parsed = analyze_scanf_format("%ms %5ms %d");
+  ASSERT_TRUE(parsed.known) << parsed.reason;
+  EXPECT_EQ(widths(parsed), (std::vector<std::uint8_t>{8, 8, 8}));
+}
+
 // A scanset reads one pointer; a ] right after [ or [^ is part of the set, not its end.
 TEST(FormatString, ScanfScansetReadsOnePointer) {
   const FormatAnalysis parsed = analyze_scanf_format("%[a-z] %[^]] %[]]");

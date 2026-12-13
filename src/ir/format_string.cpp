@@ -240,6 +240,10 @@ FormatAnalysis analyze_scanf_format(std::string_view format) {
     if (at < format.size() && format[at] == '$' && at != digits) {
       return stop("a positional argument is not modelled");
     }
+    // glibc also takes the allocation flag after the width: `%5ms`.
+    if (at < format.size() && format[at] == 'm') {
+      ++at;
+    }
     read_length(format, at);
     if (at >= format.size()) {
       return stop("the format ends before a conversion");
