@@ -1803,13 +1803,17 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
     return nullptr;
   };
 
-  auto block_of_address = [&](std::uint64_t address) -> const BasicBlock* {
+  // Whether any block of `function_id` contains `address`. A shared tail block can belong
+  // to two functions, so ownership is tested within the selected function's blocks, not
+  // by the first block in the graph that holds the address.
+  auto function_contains = [&](FunctionId function_id, std::uint64_t address) {
     for (const BasicBlock& block : analysis.cfg.blocks) {
-      if (address >= block.address && address < block.end_address) {
-        return &block;
+      if (block.function == function_id && address >= block.address &&
+          address < block.end_address) {
+        return true;
       }
     }
-    return nullptr;
+    return false;
   };
 
   if (request.json) {
@@ -1860,11 +1864,8 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
     out += "  \"indirect_calls\": [";
     written = 0;
     for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
-      if (function != nullptr) {
-        const BasicBlock* owner = block_of_address(record.site);
-        if (owner == nullptr || owner->function != function->id) {
-          continue;
-        }
+      if (function != nullptr && !function_contains(function->id, record.site)) {
+        continue;
       }
       out += written == 0 ? "\n" : ",\n";
       out += "    {\"site\": " + quote(hex(record.site)) +
@@ -1913,8 +1914,7 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
                   cfg_edge_kind_name(edge.kind));
     }
     for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
-      const BasicBlock* owner = block_of_address(record.site);
-      if (owner == nullptr || owner->function != candidate.id) {
+      if (!function_contains(candidate.id, record.site)) {
         continue;
       }
       std::printf("  indirect %s  %s  %s", hex(record.site).c_str(),

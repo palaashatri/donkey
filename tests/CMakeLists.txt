@@ -730,6 +730,20 @@ add_test(NAME cli.cfg_elf_json
 set_tests_properties(cli.cfg_elf_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"address\": \"0x400100\".*\"kind\": \"call\"")
 
+# G21-T6-S2 review: two functions share the tail holding `call rax` at 0x1030 (hand-assembled
+# x86-64 bytes, loaded raw at 0x1000). Filtering by the second function (0x1018, which loads
+# a different constant before the shared tail) must still list the record, in JSON and text.
+add_test(NAME cli.cfg_shared_tail_indirect_json
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018 --json)
+set_tests_properties(cli.cfg_shared_tail_indirect_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"indirect_calls\": \\[[^]]*\"site\": \"0x1030\"")
+add_test(NAME cli.cfg_shared_tail_indirect_text
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018)
+set_tests_properties(cli.cfg_shared_tail_indirect_text PROPERTIES
+  PASS_REGULAR_EXPRESSION "indirect 0x1030 ")
+
 add_test(NAME cli.decompile_elf_json
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 # _start contains a direct call, whose effects are not modelled, so it is Partial.

@@ -4,7 +4,7 @@ R1 is the set of real, permissively licensed programs on which the decompiler is
 (`docs/IDA_GAP_LEDGER.md`, G20 and its T0 plan). This directory holds the manifest and the tools.
 Nothing fetched or built here is committed.
 
-- `r1.json` is the manifest. It lists the toolchains, the pinned sources (URL, SHA-256 and licence) and
+- `r1.json` is the manifest. A source may list `mirrors`: other URLs for the same archive, tried in turn after the primary one and checked against the same pinned SHA-256 (zlib.net served the CI runners bytes that were not the pinned archive on 2026-12-12, which failed every R1 job). It lists the toolchains, the pinned sources (URL, SHA-256 and licence) and
   the builds (files, flags, levels and toolchains).
 - `build.cmake` fetches, checks, unpacks and builds R1. It needs CMake 3.25 or later. No Python is
   needed.
