@@ -205,7 +205,8 @@ class Session {
   void define_string16(std::uint64_t address);
 
   /// Name one local of the function at `function_address` (G12-T3). `variable` is a local key
-  /// ("arg:<index>" or "frame:<base>:<offset>"), `name` a C identifier that is not a keyword; an
+  /// ("arg:<index>", "frame:<base>:<offset>" or "reg:<register>"), `name` a C identifier that
+  /// is not a keyword; an
   /// empty name clears the name. An invalid key or name is refused with an error and nothing
   /// changes. Names are display-only, so no analysis re-runs. One call is one undo step.
   void set_local_name(std::uint64_t function_address, const std::string& variable,

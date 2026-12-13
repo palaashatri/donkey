@@ -1245,6 +1245,11 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
     error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
     return false;
   }
+  if (!type.empty() && variable.rfind("reg:", 0) == 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a register local (reg:<register>) can be named but not typed yet";
+    return false;
+  }
   if (type.empty()) {
     std::lock_guard<std::mutex> lock(mutex_);
     apply_local_type_edit_locked(function_address, variable, "", true);
@@ -1281,7 +1286,7 @@ void Session::set_local_name(std::uint64_t function_address, const std::string& 
   if (!key_ok || !name_ok) {
     error_ =
         "a local name must be a C identifier that is not a keyword, at most 128 bytes, and "
-        "its key must be arg:<index> or frame:<base register>:<offset>";
+        "its key must be arg:<index>, frame:<base register>:<offset> or reg:<register>";
     return;
   }
   apply_local_name_edit_locked(function_address, variable, name, true);

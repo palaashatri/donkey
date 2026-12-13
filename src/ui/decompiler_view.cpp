@@ -28,9 +28,14 @@ bool is_frame_register(const std::string& reg) {
          reg == "esp" || reg == "sp";
 }
 
-/// The parameters and frame slots of a lifted function, each with the key a user name is stored
-/// under (G12-T3). Parameters come first; frame slots follow in (base, offset) order, including
-/// slots that only a memory access names, so they can be named before they have a local.
+/// The parameters, frame slots and register-resident locals of a lifted function, each with the
+/// key a user name is stored under (G12-T3). Parameters come first; frame slots follow in (base,
+/// offset) order, including slots that only a memory access names, so they can be named before
+/// they have a local; registers follow in name order. A register row is offered for every
+/// register a statement names as a value, except the temporaries (var_N), the registers the
+/// parameters arrive in (they are the arg rows) and the frame and stack pointers. The register
+/// in the key is the operand's own name as lifted (already the family on x86-64 and AArch64);
+/// applying the name matches the whole family.
 std::vector<LocalEntry> locals_of(const IrFunction& function) {
   std::vector<LocalEntry> locals;
   std::set<std::string> seen;
@@ -74,6 +79,47 @@ std::vector<LocalEntry> locals_of(const IrFunction& function) {
     }
     entry.name = named.first;
     entry.type = named.second;
+    locals.push_back(std::move(entry));
+  }
+  std::map<std::string, std::string> registers;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      const auto offer = [&](const IrOperand& operand) {
+        if (operand.kind != IrOperandKind::Register || operand.reg.empty() ||
+            operand.reg.rfind("var_", 0) == 0 || operand.reg.rfind("tmp_", 0) == 0 ||
+            is_frame_register(operand.reg) || operand.reg == "fp") {
+          return;
+        }
+        for (const IrParameter& parameter : function.parameters) {
+          if (parameter.abi_register == operand.reg) {
+            return;
+          }
+        }
+        auto [added, inserted] = registers.emplace(operand.reg, operand.name);
+        (void)added;
+        if (!inserted && added->second.empty()) {
+          added->second = operand.name;
+        }
+      };
+      offer(statement.dest);
+      offer(statement.a);
+      offer(statement.b);
+      offer(statement.c);
+      for (const IrOperand& argument : statement.call_arguments) {
+        offer(argument);
+      }
+    }
+  }
+  for (const auto& [reg, name] : registers) {
+    if (locals.size() >= kMaxLocals) {
+      break;
+    }
+    LocalEntry entry;
+    entry.variable = "reg:" + reg;
+    if (!seen.insert(entry.variable).second) {
+      continue;
+    }
+    entry.name = name.empty() ? reg : name;
     locals.push_back(std::move(entry));
   }
   return locals;
@@ -500,8 +546,9 @@ void decompiler(const Document& document, UiState& state) {
     ImGui::EndPopup();
   }
 
-  // The locals of the lift (G12-T3): a parameter ("arg:<index>") or a frame slot
-  // ("frame:<base>:<offset>"). A row is renamed by its context menu, a double click or F2, and
+  // The locals of the lift (G12-T3): a parameter ("arg:<index>"), a frame slot
+  // ("frame:<base>:<offset>") or a register ("reg:<register>"). A row is renamed by its context
+  // menu, a double click or F2, and
   // typed from its context menu or the palette; the Type column shows the declaration the
   // pseudocode prints for a typed local.
   if (!state.pseudocode_locals.empty() &&
@@ -536,7 +583,8 @@ void decompiler(const Document& document, UiState& state) {
             state.selected_local = local.variable;
             state.request_local_rename(function->address, local.variable, "");
           }
-          if (ImGui::MenuItem("Type…")) {
+          // A register local can be named but not typed yet (G12-T3).
+          if (ImGui::MenuItem("Type…", nullptr, false, local.variable.rfind("reg:", 0) != 0)) {
             state.selected_local = local.variable;
             // Prefill with the stored snippet (the template without its declarator).
             std::string snippet;

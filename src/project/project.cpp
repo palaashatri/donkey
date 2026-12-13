@@ -1371,6 +1371,21 @@ bool local_variable_key_valid(const std::string& variable) noexcept {
     // "-0" is not a canonical offset, so each offset has exactly one text.
     return !(negative && magnitude == 0);
   }
+  if (variable.rfind("reg:", 0) == 0) {
+    // A register name (G12-T3): 1 to 16 letters or digits. The underscore is not allowed, so
+    // a var_N temporary can never be a key: its number is lifter allocation order.
+    const std::string rest = variable.substr(4);
+    if (rest.empty() || rest.size() > 16) {
+      return false;
+    }
+    for (const char c : rest) {
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      if (!alnum) {
+        return false;
+      }
+    }
+    return true;
+  }
   return false;
 }
 
@@ -1385,8 +1400,9 @@ Result<void> Project::set_local_name(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index> or frame:<base register>:<offset>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!name.empty() && !local_name_valid(name)) {
     return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -1485,8 +1501,13 @@ Result<void> Project::set_local_type(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index> or frame:<base register>:<offset>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+  }
+  if (!type.empty() && variable.rfind("reg:", 0) == 0) {
+    return make_void_error(Status::InvalidInput, "project.local_type_unsupported",
+                           "a register local (reg:<register>) can be named but not typed yet");
   }
   if (!type.empty() && !local_type_valid(type)) {
     return make_void_error(
@@ -2088,8 +2109,9 @@ Result<void> Project::replace_local_names(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index> or frame:<base register>:<offset>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_name_valid(entry.name)) {
       return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -2163,13 +2185,18 @@ Result<void> Project::replace_local_types(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index> or frame:<base register>:<offset>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_type_valid(entry.type)) {
       return make_void_error(
           Status::InvalidInput, "project.local_type_invalid",
           "local type must be a declaration around " + std::string(kLocalTypeDeclaratorText));
+    }
+    if (entry.variable.rfind("reg:", 0) == 0) {
+      return make_void_error(Status::InvalidInput, "project.local_type_unsupported",
+                             "a register local (reg:<register>) can be named but not typed yet");
     }
   }
   {
