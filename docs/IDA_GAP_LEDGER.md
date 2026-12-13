@@ -2981,8 +2981,8 @@ integer register before and after the call (`CallProbeOutput`). `DecompilerCorpu
 TheNativeCallProbeSeesTheRealCallee` checks the probe itself against the exported `c_add3` and
 `c_many_args` (the arguments reach their ABI registers, the arguments past the register count reach
 the stack, the ABI's registers hold, `rax` changes). `DecompilerCorpus.
-CalleeClobbersMatchTheLiftedSummary` checks every resolved call of every `c_call_*` corpus function
-at every corpus level: it lifts the caller, takes the summary from the call statement
+CalleeClobbersMatchTheLiftedSummary` checks the resolved calls of every `c_call_*` corpus function
+at every corpus level, except calls of a modelled library function, calls without a constant target or an analysed callee, and calls with more than ten arguments, and it leaves `x18` and `x30` out of the AArch64 register comparison: it lifts the caller, takes the summary from the call statement
 (`call_writes`), calls the real callee at the call's address through the probe with 16 argument
 vectors, and compares.
 

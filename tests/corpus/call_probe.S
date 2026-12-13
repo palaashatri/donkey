@@ -32,7 +32,9 @@
 /* System V x86-64: rdi, rsi, rdx, rcx, r8, r9, then the stack. */
     .text
     .globl CALL_PROBE
+#if defined(__ELF__)
     .type CALL_PROBE, @function
+#endif
 CALL_PROBE:
     pushq %rbx
     pushq %rbp
@@ -131,7 +133,9 @@ CALL_PROBE:
     popq %rbp
     popq %rbx
     ret
+#if defined(__ELF__)
     .size CALL_PROBE, .-CALL_PROBE
+#endif
 
 #elif defined(_WIN32) && defined(__x86_64__)
 
@@ -240,7 +244,7 @@ CALL_PROBE:
 /* AAPCS64: x0-x7, then the stack. x30 is written by bl and is not checked. */
     .text
     .globl CALL_PROBE
-#if !defined(__APPLE__)
+#if defined(__ELF__)
     .type CALL_PROBE, %function
 #endif
 CALL_PROBE:
@@ -395,7 +399,7 @@ CALL_PROBE:
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
-#if !defined(__APPLE__)
+#if defined(__ELF__)
     .size CALL_PROBE, .-CALL_PROBE
 #endif
 

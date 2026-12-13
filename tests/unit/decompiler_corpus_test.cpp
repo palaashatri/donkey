@@ -2817,6 +2817,10 @@ TEST(DecompilerCorpus, CalleeClobbersMatchTheLiftedSummary) {
           // The return value: the lifted callee, run on the same arguments, must give the real
           // callee's result, masked to the width the summary infers.
           const std::uint8_t return_width = lifted_callee.value().return_width;
+          // Every k_ fixture returns a value (none is declared void), so a missing width would
+          // silently skip the comparison below.
+          EXPECT_NE(return_width, 0) << entry.name << " at " << library.level << ", call to "
+                                     << callee->name << ": no return width was inferred";
           if (return_width != 0) {
             const std::uint64_t mask =
                 return_width >= 8 ? ~0ULL : ((1ULL << (return_width * 8U)) - 1U);
