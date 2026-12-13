@@ -26,9 +26,11 @@ void canonicalise_registers(IrFunction& function, Architecture architecture);
 
 /// Checks that no caller-saved register is read after a call without the call defining it (G21-T1),
 /// and marks the function partial when one is (see lift.cpp). The lifter runs it after the passes
-/// on x86-64 and AArch64 functions, with the caller-saved set of the architecture; the corpus test
-/// runs it on its replayed passes, so both see the same IR.
-void check_call_clobbers(IrFunction& function, Architecture architecture = Architecture::X86_64);
+/// on x86-64 and AArch64 functions, with the caller-saved set of the architecture and calling
+/// convention (`format` selects Win64 for PE x86-64); the corpus test runs it on its replayed
+/// passes, so both see the same IR.
+void check_call_clobbers(IrFunction& function, Architecture architecture = Architecture::X86_64,
+                         BinaryFormat format = BinaryFormat::Unknown);
 
 /// A caller of a sign-only model (strcmp, strncmp, memcmp) is Partial unless it uses the result in
 /// nothing but a test against zero (G21-T7). x86-64.
@@ -44,12 +46,15 @@ void mark_mixed_parameters(IrFunction& function);
 /// check on x86-64. Exposed so the corpus test's replayed pass pipeline produces exactly the IR
 /// production does (it was missing mark_mixed_parameters, which failed the replay comparison on
 /// Linux corpus codegen).
-void finish_lifted_function(IrFunction& function, Architecture architecture);
+void finish_lifted_function(IrFunction& function, Architecture architecture,
+                            BinaryFormat format = BinaryFormat::Unknown);
 
 /// The registers a call may change under System V x86-64 (rax, rcx, rdx, rsi, rdi, r8-r11 and
-/// xmm0-xmm15, which hold every Win64 caller-saved register too) and under AAPCS64 (x0-x18, x30,
-/// v0-v7 and v16-v31; v8-v15 keep their low 64 bits), as register families.
+/// xmm0-xmm15), under Win64 x86-64 (rax, rcx, rdx, r8-r11 and xmm0-xmm15, since the frame check
+/// follows only the low 64 bits of xmm6-xmm15) and under AAPCS64 (x0-x18, x30, v0-v7 and v16-v31;
+/// v8-v15 keep their low 64 bits), as register families.
 std::set<std::string> sysv_caller_saved_families();
+std::set<std::string> win64_caller_saved_families();
 std::set<std::string> aapcs64_caller_saved_families();
 
 /// What `check_frame` asks of a function's returns. `Own`: on AArch64, that `ret` jumps back to the
@@ -61,10 +66,11 @@ enum class FrameContract : std::uint8_t { Own, Callee };
 /// The frame check (G21, see frame_check.cpp): a forward dataflow over `function` (lifted without
 /// passes, registers canonicalised) that follows entry values through registers and stack slots.
 /// Returns the reason when some return does not meet `contract`, or nullopt when every one does.
-/// x86-64 and AArch64 only.
+/// x86-64 and AArch64 only; `format` selects the x86-64 calling convention (Win64 for PE).
 [[nodiscard]] std::optional<std::string> check_frame(const IrFunction& function,
                                                      Architecture architecture,
-                                                     FrameContract contract);
+                                                     FrameContract contract,
+                                                     BinaryFormat format = BinaryFormat::Unknown);
 
 /// The model of the C library function a call or tail call target runs (G21-T7), or null: the
 /// target is the stub of an import the analysis binds to the C library (`AnalysisResult::
