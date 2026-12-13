@@ -137,6 +137,12 @@ Result<ResolvedLocalType> resolve_local_type_id(TypeId id, const TypeTable& know
         Status::InvalidInput, "project.local_type_unknown",
         "the type store has no type with id " + std::to_string(id.value()));
   }
+  if (type->name == kDeclarator) {
+    // The template would declare the reserved name twice; the text resolver refuses it too.
+    return make_error<ResolvedLocalType>(
+        Status::InvalidInput, "project.local_type_invalid",
+        "a local type may not be named the reserved declarator " + std::string(kDeclarator));
+  }
   const std::string_view what = type->name.empty() ? std::string_view("type") : type->name;
   if (auto shape = check_local_shape(known, id, what); !shape) {
     return shape.diagnostic();

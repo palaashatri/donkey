@@ -189,6 +189,9 @@ struct UiState {
   /// none). The panel lists the open document's type store.
   std::string type_filter;
   TypeId selected_type{};
+  /// The type store `selected_type` belongs to: ids are only unique within one store, so a
+  /// selection from another project's store is dropped (see Workspace::sync_selected_type).
+  const void* selected_type_store = nullptr;
   /// The Symbols window filter (G17).
   std::string symbol_filter;
   /// The cross-reference graph's depth: 1 or 2 calls out (G17).
@@ -270,9 +273,11 @@ struct UiState {
     local_type_function = function;
     local_type_variable = variable;
     local_type_id = type_id;
-    local_type_initial = snippet;
     local_type_error.clear();
     std::snprintf(local_type_buffer, sizeof(local_type_buffer), "%s", snippet.c_str());
+    // The baseline is what the field shows (a long name is cut to the buffer), so an unedited
+    // field still counts as unedited.
+    local_type_initial = local_type_buffer;
     local_type_modal_requested = true;
   }
 
@@ -538,6 +543,8 @@ class Workspace {
   /// save it; the Theme window's last-save status is updated either way.
   void commit_theme(const theme::Theme& candidate, bool persist);
   [[nodiscard]] std::vector<PaletteEntry> palette_entries();
+  /// Drops the selected type when the document's type store is not the one it was chosen in.
+  void sync_selected_type();
   void draw_dockspace();
   void draw_panels();
   void build_default_layout(ImGuiID dockspace_id);

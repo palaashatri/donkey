@@ -653,13 +653,15 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   add_test(NAME ui.types_save
            COMMAND donkey-cli project save ${DONKEY_UI_TYPES_DB}
                    $<TARGET_FILE:donkey_test_debuggee> --clear --json)
-  set_tests_properties(ui.types_save PROPERTIES DEPENDS ui.types_reset)
+  set_tests_properties(ui.types_reset PROPERTIES FIXTURES_SETUP ui_types_db)
+  set_tests_properties(ui.types_save PROPERTIES DEPENDS ui.types_reset FIXTURES_SETUP ui_types_db)
   add_test(NAME ui.types_add
            COMMAND donkey-cli project type add ${DONKEY_UI_TYPES_DB}
                    ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/ui-types.h)
-  set_tests_properties(ui.types_add PROPERTIES DEPENDS ui.types_save)
+  set_tests_properties(ui.types_add PROPERTIES DEPENDS ui.types_save FIXTURES_SETUP ui_types_db)
   donkey_ui_script(types PROJECT ${DONKEY_UI_TYPES_DB})
-  set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add)
+  set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add FIXTURES_REQUIRED
+                                                  ui_types_db)
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and

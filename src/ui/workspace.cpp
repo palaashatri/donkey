@@ -597,7 +597,17 @@ void Workspace::set_theme_font_scale_for_testing(float scale) {
   commit_theme(tokens, true);
 }
 
+void Workspace::sync_selected_type() {
+  const auto document = session_.document();
+  const void* store = document && document->types ? document->types.get() : nullptr;
+  if (store != state_.selected_type_store) {
+    state_.selected_type = TypeId{};
+    state_.selected_type_store = store;
+  }
+}
+
 std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
+  sync_selected_type();
   // The commands the menus run, with the same enabling rules, so a command the menus disable is
   // not runnable from the palette either. The views are shown and focused rather than toggled.
   const bool document = session_.document() != nullptr;
@@ -1071,6 +1081,7 @@ std::size_t Workspace::type_row_count() const {
 }
 
 bool Workspace::select_type(const std::string& selector) {
+  sync_selected_type();
   const auto document = session_.document();
   if (!document || !document->types) {
     return false;
@@ -1302,6 +1313,7 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
 }
 
 void Workspace::draw_panels() {
+  sync_selected_type();
   const auto document = session_.document();
   state_.pseudocode_document_owner = document;
   // Keep the annotation snapshot alive for the whole frame; views only keep

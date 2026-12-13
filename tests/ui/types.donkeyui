@@ -14,6 +14,7 @@ key enter
 assert_selected main
 wait_idle
 frames 10
+wait_pseudocode
 assert_local_rows_min 3
 select_local 0
 assert_local_type_shown 0 -
@@ -39,6 +40,7 @@ assert_focus Type local
 key enter
 assert_local_type main 0 struct ui_point __donkey_local_type__
 frames 10
+wait_pseudocode
 assert_local_type_shown 0 struct ui_point a0
 assert_pseudocode struct ui_point a0
 
@@ -46,11 +48,13 @@ assert_pseudocode struct ui_point a0
 key shortcut+z
 assert_local_type main 0 -
 frames 10
+wait_pseudocode
 assert_local_type_shown 0 -
 assert_pseudocode_absent struct ui_point a0
 key shortcut+shift+z
 assert_local_type main 0 struct ui_point __donkey_local_type__
 frames 10
+wait_pseudocode
 assert_local_type_shown 0 struct ui_point a0
 key shortcut+z
 assert_local_type main 0 -

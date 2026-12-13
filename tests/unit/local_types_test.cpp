@@ -63,6 +63,21 @@ TEST(LocalTypeResolve, StoreNamesResolveByName) {
   EXPECT_EQ(array.value().declaration_template, "scores __donkey_local_type__");
 }
 
+// A typedef named like the reserved declarator would declare it twice, so selecting it by id is
+// refused as the text resolver refuses it.
+TEST(LocalTypeResolve, ATypeNamedLikeTheReservedDeclaratorIsRefusedById) {
+  const donkey::TypeTable table = table_with("typedef int __donkey_local_type__;\n");
+  bool found = false;
+  for (const donkey::TypeDefinition& type : table.list()) {
+    if (type.name == "__donkey_local_type__") {
+      found = true;
+      const auto by_id = donkey::resolve_local_type_id(type.id, table);
+      EXPECT_FALSE(by_id.has_value());
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
 TEST(LocalTypeResolve, AStructDefinitionInASnippetIsReturnedForStorage) {
   const donkey::TypeTable empty;
   const auto resolved =
