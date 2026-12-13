@@ -18,14 +18,23 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `gopclntab.unknown_version`), as do a bad header and a table running past its section
   (`gopclntab.bad_header`/`.truncated`); malformed entries are skipped and counted, and any
   of these leaves the analysis Partial (`analysis.gopclntab_incomplete`) with the other seeds
-  standing. A PE image yields nothing (no named section; the file is never magic-scanned),
-  and build information is not parsed. Tested on hand-built synthetic tables of all four
+  standing. A PE image yields nothing (no named section; the file is never magic-scanned).
+  Build information is parsed from the named `.go.buildinfo` (ELF) and `__go_buildinfo`
+  (Mach-O) sections at offset 0, in both the Go 1.18+ inline form and the pre-1.18 pointer
+  form (pointers resolved only inside file-backed sections): Go version, main-package path,
+  main module path/version/sum and build settings (Go-quoted keys and values unquoted;
+  `dep`/`=>` dependency lines are not surfaced). An image without the section yields an
+  empty result with no diagnostic; a refused section (bad magic, unknown flags, truncated
+  or malformed module lines) carries a `gobuildinfo.*` code. `donkey-cli info` reports the
+  result as its `go_buildinfo` JSON field (null when absent; a refused section adds the
+  diagnostic and makes that output Partial). Tested on hand-built synthetic tables of all four
   layouts and on stripped Go 1.23.0 fixtures (linux/amd64, darwin/arm64) whose starts match
-  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`;
-  `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
+  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `GoBuildInfo.*`, `Analysis.Go*`,
+  `cli.functions_go_json`, `cli.info_go_buildinfo*`; `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
   pclntab name and loses its name (start kept), which alone makes those analyses Partial.
   Fuzzed (`fuzz_gopclntab`: the harness body ran 200,000 mutated inputs clean;
-  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`).
+  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`;
+  `fuzz_gobuildinfo` likewise, 200,000 mutated inputs clean, `tests/fuzz/corpus/gobuildinfo`).
 - Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 18 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
@@ -98,12 +107,39 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   - static musl still misses 65 assembly functions.
   The 3 extra starts of static musl are `_start`, `_init` and `_fini`. musl's assembly gives them
   NOTYPE symbols, which the FUNC-only ground truth does not count.
+- Code addresses stored in data (G24-T2): a relocation that names an executable address from a
+  data section (ELF `.rela.dyn`/`.rel.dyn` RELATIVE, IRELATIVE, absolute and `GLOB_DAT` entries;
+  PE `.reloc` DIR64 and HIGHLOW base relocations), or a pointer-aligned word of an allocated data
+  section that lands on a decoded instruction boundary, seeds a function marked
+  `from_data_pointer`, with the evidence `relocation at <place>` or `word at <place>`. A candidate
+  inside a known function's blocks or an unwind range does not split it; user data and removed
+  starts are skipped. Metadata sections (relocation, symbol and string tables, `.eh_frame`,
+  `.gcc_except_table`, `.pdata`/`.xdata`, debug data, ...) are not scanned as pointer tables. The
+  scan is capped at 4,096 starts (`analysis.data_pointer_limit`, the analysis is Partial) and
+  65,536 pointer entries; a truncated relocation table gives `analysis.data_pointer_incomplete`.
+  Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
+  low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
+  the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
   code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
+- Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
+  `IndirectCallTargets` record per indirect call site (x86 and x86-64), sorted by site, joined
+  over the bounded paths from the owning function's entry: a register set by a full-width
+  immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
+  a constant and whose entries are read from a non-writable section. Only a complete record
+  (`Single`/`Agreed`) resolves `Call` edges, and only to function starts; an incomplete one
+  (`Joined`/`NoInformation`/`Empty`) keeps its lower-bound targets and no edges, and every
+  owning function is estimated. Writable sections are never trusted, including PT_GNU_RELRO
+  ones: their file bytes are pre-relocation values the reader cannot resolve (the
+  `read_only_after_relocation` flag records the segment only). Not proved: a value carried
+  across blocks or calls, stack slots, arithmetic results, partial-register definitions,
+  vtable-slot shapes beyond a bounded table in a non-writable section, x86-32 beyond the
+  same straight-line shapes, and AArch64 indirect calls. `donkey-cli cfg --json` prints every
+  record.
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
   dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
   `entry_size`), and that range is excluded from decoding like declared data: no instruction is
@@ -259,7 +295,7 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 |---|---|---|---|
 | ELF 32/64, LE/BE | headers, segments, sections | .symtab, .dynsym (ARM mapping symbols become Thumb mode hints) | DWARF 2-5, 32/64-bit; zlib- and zstd-compressed sections read (`inflate` and `zstd_decompress`, checked against zlib and the zstd library); split DWARF reported Unsupported; separate debug files found by build-id or debuglink |
 | PE32 / PE32+ | headers, sections (long names via COFF string table) | exports, imports, COFF symbols | MinGW-style DWARF in PE sections. PDB files are read separately (PDB row). |
-| Mach-O 32/64, universal | load commands (LC_UUID is read), segments, slices | symtab | `__DWARF` sections when present. A `.dSYM` bundle beside the executable is found by its UUID, and `donkey-cli debuginfo --debug-file` checks a named file the same way. Tested with `ld64.lld` and `llvm-dsymutil` output on Linux (`cli.debuginfo_dsym`, `SeparateDebug.DsymFindsTheBundleWhoseUuidMatches`); checked against Apple's `dsymutil` on macOS CI (`cli.debuginfo_json`) |
+| Mach-O 32/64, universal | load commands (LC_UUID is read), segments, slices; one image out of a dyld shared cache by exact path or `#index` (`--dyld-image`, listed by `donkey-cli dyld list`), parsed over the mapped cache with its segments validated against the cache mappings — a cache without a selector is refused, never read raw; a Mach-O kernel collection opens as one kernel image | symtab | `__DWARF` sections when present. A `.dSYM` bundle beside the executable is found by its UUID, and `donkey-cli debuginfo --debug-file` checks a named file the same way. Tested with `ld64.lld` and `llvm-dsymutil` output on Linux (`cli.debuginfo_dsym`, `SeparateDebug.DsymFindsTheBundleWhoseUuidMatches`); checked against Apple's `dsymutil` on macOS CI (`cli.debuginfo_json`). The dyld cache path is tested on the synthetic hand-built fixture in `tests/fixtures/dyld_cache/` only (`DyldCache.*`, `cli.dyld_list`, `cli.dyld_image_info`); no real cache has been tested. Slide info is reported, not applied (the opened image is then partial), sibling subcache files are listed but not opened, and per-kext extraction from a kernel collection's prelink text is not done |
 | ELF relocatable (`ET_REL`, `.o`) | laid out and linked as one image: x86-64 and AArch64 common relocations, GOT forms, COMMON symbols, x86-64 local-exec, initial-exec, global-dynamic and local-dynamic TLS, and AArch64 local-exec, initial-exec and TLSDESC (the dynamic sequences are relaxed to the static offsets as `ld` relaxes them, when the variable is defined in the object); AArch64 `-mtls-dialect=trad` DTPREL forms and the TP-relative load/store forms are reported, not applied | — | — |
 | PDB 7.00 (`pdb.h`) | procedures and code sizes, global data, struct/class/union/enum names and sizes, the instance fields of complete structs with their offsets, base classes with their offsets, vfptrs and vftable shapes, member functions, pointers, arrays, const/volatile and procedures with their parameters, sections, modules, PDB GUID and age. Mapped into the type store (`types_from_pdb`) with enumerators, base subobjects, vfptrs and method prototypes; a class with a virtual base class is reported and left out, because its offset is not fixed. `LF_DERIVED` lists are read, but no fixture contains one. Checked with the MSVC C++ fixture `tests/fixtures/pdb/cxx` (`PdbReader.ReadsCppClassesWithBasesVftablesAndMethods`, `PdbTypes.MapsCppClassLayoutsWithTheirBases`). Not line information | — | — |
 | ELF core (`ET_CORE`) | threads with x86-64 registers, process name, file mappings (`donkey-cli core`); memory is the PT_LOAD segments | — | — |
@@ -430,7 +466,18 @@ is a call site too; the jump of an import stub through its own slot is not. The 
 - `indirect`: a call through a register or memory that is no import slot;
 - `unknown_target`: a direct call of an address that is no function;
 - on AArch64, `aarch64_import` for an unresolved call of an import stub with no C library model, and `aarch64_other` for any other unresolved call (a same-image callee whose summary did not
-  resolve, for the reasons above, or a call through a register).
+  resolve, for the reasons above, or a call through a register). This is an output from before G21-T6-S1, which classifies an AArch64 call by target kind as x86-64 does.
+
+A call through a register or memory also carries its operand class (G21-T6-S1), the evidence that
+would resolve it:
+
+- `import_slot`: the address is an import's GOT or IAT slot; the import paths own it;
+- `bounded_table`: the CFG proved the targets of a bounded table (G24-T7). `targets` lists the proven
+  targets that are function starts, and `dropped_targets` counts the ones that are not;
+- `vtable_slot`: the RTTI pass named the slot (G10-T3); display only, the call stays indirect;
+- `data_slot`: a fixed data address that is no import slot;
+- `register`: the operand is a register;
+- `other`: memory through registers, with no proof.
 
 A Partial function counts as Partial only because of calls when every specific reason it gives comes from an
 unresolved call: the call note, a tail call's note, or the clobber check's read of a register after a call that
@@ -489,6 +536,38 @@ The 20 imports those functions call most (a function counted once per import):
 | 12 | `strncmp` |
 | 11 | `__fprintf_chk` |
 | 11 | `lseek64` |
+
+#### Unresolved calls by class and each class's upper bound (G21-T6-S1)
+
+`donkey-r1 measure` also counts every unresolved call by operand class and computes, for each
+class, how many functions could become Complete if it resolved: a function with at least one
+unresolved call counts when every specific note it carries is one a resolved call would remove,
+and every call it makes is of the class or goes to a function that is Complete or would become so
+(a fixpoint; the +666 method of the G21 section of the ledger). It is an upper bound: nothing is
+lifted or executed for it. `R1.CountsIndirectCallsByClass` checks the counting and the fixpoint on
+a synthetic output.
+
+Measured on 2026-12-11 for this table: R1's x86-64 glibc builds only (libz, lua and sqlite3 at
+-O0 and -O2), rebuilt on the measuring host with WSL gcc 15.2, because the host has no ELF cross
+toolchain for R1's pinned gcc-13 or for the AArch64 and musl builds. The six unstripped binaries
+have 7,448 functions, 1,106 Complete. These are not the pinned R1 bytes, so the counts are not
+comparable with the ones above, and the AArch64 classes are not measured.
+
+| Class | Sites | With proven targets | Proven targets | Dropped targets | Functions that could become Complete |
+|---|---|---|---|---|---|
+| `same_image` | 30330 | 0 | 0 | 0 | +2846 |
+| `import` | 4513 | 0 | 0 | 0 | +373 |
+| `register` | 695 | 0 | 0 | 0 | +394 |
+| `data_slot` | 506 | 0 | 0 | 0 | +105 |
+| `other` | 438 | 0 | 0 | 0 | +38 |
+| `import_slot` | 4 | 0 | 0 | 0 | +0 |
+
+No `bounded_table` or `vtable_slot` site was measured here: the CFG proved no indirect call
+target on these binaries, and no vtable call was named. Among the indirect operand classes,
+`register` is the largest (695 sites, +394), then `data_slot` (506, +105) and `other` (438, +38),
+which sets T6-S2's first shape: the value set of a register. The finer reasons a value set can
+give (an unbounded index, a join, disagreeing targets, a non-function value) need T6-S2's
+resolver; this step records only the class, the targets G24-T7 proves, and the targets it drops.
 
 With the AArch64 sysroot, the no-return imports of the AArch64 builds bind (G24-T3): their blocks end at the
 call, which turns 483 more functions into ones Partial only because of calls (4,793), and Complete is unchanged.
@@ -767,7 +846,7 @@ desktop panel, and starting from a debugger stop.
 |---|---|---|
 | `donkey-cli serve` (JSON-RPC 2.0, `donkey.rpc.v1`, stdin and stdout) | Implemented (G11-T1, G31-T1) | Read methods `hello`, `open`, `info`, `functions`, `strings`, `xrefs`, `disasm`, `callgraph`, `decompile`, `bytes`, `search.bytes`, `search.immediate`, `search.text`, `types.list`, `type.applications`, `analyze`, `annotations.list` and `local_types.list` (with `--project`), and the write methods `rename`, `comment`, `bookmark`, `type.apply`, `make_code`, `make_data`, `define_string`, `define_string16`, `undefine`, `function_edit`, `local_rename`, `local_type`, `patch.stage`, `patch.list` (read) and `patch.export` (with `--project` and `--allow-write`; the patch methods keep session state and export writes only the destination file) are tested (`cli.serve_session`, `cli.serve_project`) and fuzzed (`fuzz_rpc`). Boundary writes invalidate the cached analysis and the next read re-analyses with the project's annotations, so a write is observable in the same session. Navigation (`ui.*`) and debugger (`debug.*`) methods are live-only (G31-T2) and return `rpc.method_not_found` here. See `docs/RPC.md` for the per-action coverage table |
 | `donkey-cli batch <script.json>` | Implemented | Runs a JSON array of the same requests in one session (`cli.batch_script`) |
-| `donkey-cli project local-name` / `local-names` and `decompile --project` (local names, G12-T3) | Partial | Names a parameter (`arg:<index>`) or a frame slot (`frame:<base>:<offset>`) in a project, lists them, and shows them in the decompiler output (`cli.local_names`; over RPC the `local_rename` write method and `decompile`, `cli.serve_project`, G31-T1). A slot the decompiler did not recover gets a local from its accesses. The desktop Decompiler lists the lifted function's parameters and frame slots and renames them with F2, a row menu or a double click, undoable through the session (`ui.script_rename`). Not done: register locals, the definition address in the key |
+| `donkey-cli project local-name` / `local-names` and `decompile --project` (local names, G12-T3) | Partial | Names a parameter (`arg:<index>`), a frame slot (`frame:<base>:<offset>`) or a register (`reg:<register>`: the whole register family, wherever it appears as a value operand; memory bases and indexes keep the register name) in a project, lists them, and shows them in the decompiler output (`cli.local_names`; over RPC the `local_rename` write method and `decompile`, `cli.serve_project`, G31-T1). A slot the decompiler did not recover gets a local from its accesses. The desktop Decompiler lists the lifted function's parameters and frame slots and renames them with F2, a row menu or a double click, undoable through the session (`ui.script_rename`). A register cannot be typed (`project.local_type_unsupported`). Not done: a per-live-range key (the variable number is allocation order and a defining address is not unique, so neither is sound), and DWARF register variables (GCC -O2 emits `.debug_loclists`, which no reader handles) |
 | `donkey-cli project local-type` / `local-types`, `serve` `local_type` / `local_types.list` and `decompile --project` (local types, G12-T3) | Partial | Types a parameter or frame slot in a project (schema v10), by a type-store name or a declaration snippet (`char *`, `struct point *`) resolved through the type store and the bounded C declaration parser; unknown, function, `void` and incomplete-by-value types are refused. The decompiler prints the type in the signature and declaration lines with the local's final name (`cli.local_types`, `cli.serve_project`); untyped locals are unchanged. A slot the decompiler did not recover gets a local. The desktop Decompiler shows a Type column and types a local from the palette or a row menu, undoable through the session (`ui.script_localtype`); snippet-declared types are stored by the CLI and RPC, not from the desktop. Not done: register locals, the definition address in the key, snippet syntax for array/function-pointer declarators |
 | Python client (`bindings/python`, optional) | Implemented (optional) | Typed wrappers for every `serve` method, including the G31-T1 write methods against a `--project --allow-write` server, tested against the built tool (`python.rpc_client`) |
 

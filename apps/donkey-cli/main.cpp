@@ -78,6 +78,9 @@ int main(int argc, char** argv) {
   if (command == "archive") {
     return donkey::cli::command_archive(rest);
   }
+  if (command == "dyld") {
+    return donkey::cli::command_dyld(rest);
+  }
   if (command == "typelib") {
     return donkey::cli::command_typelib(rest);
   }

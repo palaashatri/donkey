@@ -10,6 +10,8 @@
 #include "donkey/binary/byte_reader.h"
 #include "donkey/core/checked.h"
 
+#include "elf_dynamic.h"
+
 namespace donkey {
 
 namespace {
@@ -25,21 +27,6 @@ constexpr std::uint64_t kDtPreinitArray = 32;
 constexpr std::uint64_t kDtPreinitArraySize = 33;
 constexpr std::size_t kMaxDynamicEntries = 4096;
 constexpr std::size_t kMaxRelocations = 1'000'000;
-
-/// R_*_RELATIVE for the image's machine, or 0 when it has none this reader knows.
-std::uint64_t relative_type(Architecture architecture) {
-  switch (architecture) {
-    case Architecture::X86_64:
-    case Architecture::X86:
-      return 8;  // R_X86_64_RELATIVE, R_386_RELATIVE
-    case Architecture::AArch64:
-      return 1027;  // R_AARCH64_RELATIVE
-    case Architecture::Arm:
-      return 23;  // R_ARM_RELATIVE
-    default:
-      return 0;
-  }
-}
 
 struct Reader {
   const BinaryImage& image;
@@ -91,7 +78,8 @@ Relocations read_relocations(const Reader& reader) {
   // Every record counts against the limit, whatever its type and whether or not its place repeats,
   // across all the tables: several tables may cover the same bytes.
   std::uint64_t processed = 0;
-  const std::uint64_t relative = relative_type(reader.image.architecture);
+  const std::uint64_t relative =
+      binary::detail::relative_relocation_type(reader.image.architecture);
   const bool wide = reader.pointer == 8;
   for (const Section& section : reader.image.sections) {
     const bool rela = section.name == ".rela.dyn";

@@ -102,6 +102,11 @@ struct AnalysisOptions {
   /// Seed function starts found in gaps between the code the known functions reach (G24, x86
   /// only): see Function::from_gap.
   bool gap_function_starts = true;
+  /// Seed function starts from code addresses stored in data (G24-T2): relocations that name
+  /// them (ELF RELA/REL, PE base relocations) and pointer-sized words in data sections that land
+  /// on an instruction boundary outside every known function. Bounded by a fixed cap; a start
+  /// found this way is marked Function::from_data_pointer.
+  bool data_pointer_function_starts = true;
   /// Where the libraries of an ELF image are found, to prove which library an import binds to
   /// (G24-T3). The default is a model of glibc's search rooted at this host's `/` (its
   /// /etc/ld.so.cache and default directories, read as files): it does not run the host's loader
@@ -211,8 +216,10 @@ struct IncrementalAnalysis {
 /// under `previous_options`, a change to any other option, an undecodable or truncated
 /// changed piece, a changed import binding, or a resource limit the new run would reach.
 /// Previous gap starts are not a doubt: they are changed seeds for the pre-gap re-walk,
-/// the gaps are recomputed on the merged pre-gap graph, and surviving gaps are re-walked
-/// as final seeds. An engaged error is a real failure (cancellation), never a guess.
+/// the gaps are recomputed on the merged pre-gap graph, and a surviving gap whose previous
+/// slice no changed instruction, seed boundary or stored target touches is carried as a
+/// final slice; every other gap is re-walked as a final seed. An engaged error is a real
+/// failure (cancellation), never a guess.
 [[nodiscard]] std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
     const AnalysisOptions& previous_options, const AnalysisOptions& new_options);
