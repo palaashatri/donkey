@@ -2605,8 +2605,9 @@ TEST(Project, StoresLocalNamesAndRefusesBadKeysAndNames) {
   // A later name for the same key replaces the first.
   ASSERT_TRUE(project.value().set_local_name(image_id, 0x400100, "arg:0", "items").has_value());
 
-  for (const char* variable : {"arg:", "arg:x", "arg:1024", "frame:rbp", "frame:rbp:08",
-                               "frame:rbp:-0", "frame::8", "frame:r-p:8", "local:1"}) {
+  for (const char* variable :
+       {"arg:", "arg:x", "arg:1024", "frame:rbp", "frame:rbp:08", "frame:rbp:-0", "frame::8",
+        "frame:r-p:8", "local:1", "reg:", "reg:var_0", "reg:r-p"}) {
     EXPECT_FALSE(project.value().set_local_name(image_id, 0x400100, variable, "name").has_value())
         << variable;
     EXPECT_FALSE(donkey::local_variable_key_valid(variable)) << variable;
@@ -2703,6 +2704,44 @@ TEST(Project, ReplacesEveryLocalNameAtOnceAndKeepsThePreviousSetWhenRefused) {
   auto cleared = project.value().local_names(image_id);
   ASSERT_TRUE(cleared.has_value());
   EXPECT_TRUE(cleared.value().empty());
+}
+
+// G12-T3 register locals: a reg:<register> name is stored like any other local key and
+// survives a reopen, but a type for a register local is refused (it can be named, not typed).
+TEST(Project, StoresRegisterLocalNamesAndRefusesRegisterTypes) {
+  TempPath path("register-local-names");
+  std::error_code copy_error;
+  std::filesystem::copy_file(std::string(DONKEY_FIXTURE_DIR) + "/projects/schema-v5.db", path.str(),
+                             std::filesystem::copy_options::overwrite_existing, copy_error);
+  ASSERT_FALSE(copy_error) << copy_error.message();
+  auto project = Project::open(path.str());
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto images = project.value().images();
+  ASSERT_TRUE(images.has_value());
+  const std::int64_t image_id = images.value()[0].id;
+
+  EXPECT_TRUE(donkey::local_variable_key_valid("reg:rbx"));
+  EXPECT_TRUE(donkey::local_variable_key_valid("reg:r12"));
+  ASSERT_TRUE(project.value().set_local_name(image_id, 0x400100, "reg:rbx", "acc").has_value());
+
+  project = Project::open(path.str());
+  ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+  auto reopened = project.value().local_names(image_id);
+  ASSERT_TRUE(reopened.has_value());
+  ASSERT_EQ(reopened.value().size(), 1U);
+  EXPECT_EQ(reopened.value()[0].variable, "reg:rbx");
+  EXPECT_EQ(reopened.value()[0].name, "acc");
+
+  const auto refused_type =
+      project.value().set_local_type(image_id, 0x400100, "reg:rbx", "u64 __donkey_local_type__");
+  ASSERT_FALSE(refused_type.has_value());
+  EXPECT_EQ(refused_type.diagnostic().code, "project.local_type_unsupported");
+  EXPECT_FALSE(project.value()
+                   .replace_local_types(image_id, {donkey::LocalType{0x400100, "reg:rbx",
+                                                                     "u64 __donkey_local_type__"}})
+                   .has_value());
+  // Clearing a register type that was never stored still succeeds.
+  ASSERT_TRUE(project.value().set_local_type(image_id, 0x400100, "reg:rbx", "").has_value());
 }
 
 // G12-T3: local types are stored beside the local names (schema v10), as declaration templates.

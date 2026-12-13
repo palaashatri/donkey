@@ -17,19 +17,21 @@
 namespace donkey {
 
 /// A user name for one local. `variable` is "arg:<index>" for the parameter at that index of
-/// IrFunction::parameters, or "frame:<base register>:<signed offset>" for the local whose base
-/// register and offset are those of an IrLocalVariable. The same keys are stored by the project
-/// (donkey::LocalName).
+/// IrFunction::parameters, "frame:<base register>:<signed offset>" for the local whose base
+/// register and offset are those of an IrLocalVariable, or "reg:<register>" for a register-resident
+/// local (G12-T3): every operand of that register's family in the function takes the name. The
+/// same keys are stored by the project (donkey::LocalName).
 struct UserLocalName {
   std::string variable;
   std::string name;
 };
 
 struct LocalNameResult {
-  /// Parameters and frame slots that were named.
+  /// Parameters, frame slots and registers that were named.
   std::size_t applied = 0;
-  /// Keys that name nothing: a parameter index the function does not have, or a frame slot that no
-  /// access uses. They are skipped, and the function gets a note for each one.
+  /// Keys that name nothing: a parameter index the function does not have, a frame slot that no
+  /// access uses, or a register no operand uses. They are skipped, and the function gets a note
+  /// for each one.
   std::size_t stale = 0;
 };
 
@@ -38,11 +40,17 @@ struct LocalNameResult {
 [[nodiscard]] bool user_local_name_usable(const std::string& name) noexcept;
 
 /// Applies `names` to `function`. A frame slot that the function accesses but that has no local
-/// yet becomes one, with the width of its accesses, so the decompiler declares it. The whole set is
-/// refused, and the function is left as it was, when a name is not a C identifier or is a C
-/// keyword, when a key is malformed or given twice, or when an applied name equals another
-/// parameter or local name of the function. Refusals are `InvalidInput` with a code under
-/// `ir.local_name_`.
+/// yet becomes one, with the width of its accesses, so the decompiler declares it. A `reg:` key
+/// names a register, not a recovered variable: every register operand of that register's family
+/// (aliases such as ebx for rbx included, and call arguments) takes the name, wherever it stands,
+/// and the register still prints its own name where it is part of a memory address. The key is
+/// the register alone, like a frame slot's base and offset: it survives re-analysis because the
+/// family comes from the machine operands, not from a temporary's number. No key names a
+/// `var_N` temporary, whose number is lifter allocation order and so changes when the lifter
+/// does. The whole set is refused, and the function is left as it was, when a name is not a C
+/// identifier or is a C keyword, when a key is malformed or given twice, or when an applied name
+/// equals another parameter or local name of the function. Refusals are `InvalidInput` with a
+/// code under `ir.local_name_`.
 [[nodiscard]] Result<LocalNameResult> apply_user_local_names(
     IrFunction& function, const std::vector<UserLocalName>& names);
 
@@ -76,8 +84,10 @@ struct UserLocalType {
 /// them. The whole set is refused, and the function is left as it was, when a declaration is not
 /// in the stored shape, when a key is malformed or given twice, or when a fallback name would
 /// collide with a name the function keeps. A key that names nothing is stale, noted on the
-/// function as for user names. Refusals are `InvalidInput` with a code under `ir.local_type_`
-/// (or `ir.local_key_invalid` for a malformed key).
+/// function as for user names. A `reg:` key is refused (`ir.local_type_unsupported`): a register
+/// local can be named but has nowhere for a declaration to print yet. Other refusals are
+/// `InvalidInput` with a code under `ir.local_type_` (or `ir.local_key_invalid` for a malformed
+/// key).
 [[nodiscard]] Result<LocalNameResult> apply_user_local_types(
     IrFunction& function, const std::vector<UserLocalType>& types);
 
