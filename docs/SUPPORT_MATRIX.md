@@ -126,6 +126,20 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
+- Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
+  `IndirectCallTargets` record per indirect call site (x86 and x86-64), sorted by site, joined
+  over the bounded paths from the owning function's entry: a register set by a full-width
+  immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
+  a constant and whose entries are read from a non-writable section. Only a complete record
+  (`Single`/`Agreed`) resolves `Call` edges, and only to function starts; an incomplete one
+  (`Joined`/`NoInformation`/`Empty`) keeps its lower-bound targets and no edges, and every
+  owning function is estimated. Writable sections are never trusted, including PT_GNU_RELRO
+  ones: their file bytes are pre-relocation values the reader cannot resolve (the
+  `read_only_after_relocation` flag records the segment only). Not proved: a value carried
+  across blocks or calls, stack slots, arithmetic results, partial-register definitions,
+  vtable-slot shapes beyond a bounded table in a non-writable section, x86-32 beyond the
+  same straight-line shapes, and AArch64 indirect calls. `donkey-cli cfg --json` prints every
+  record.
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
   dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
   `entry_size`), and that range is excluded from decoding like declared data: no instruction is

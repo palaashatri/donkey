@@ -427,18 +427,38 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
     image.sections.push_back(std::move(section));
   }
 
-  // A file-backed section wholly inside PT_GNU_RELRO is read-only once the loader has applied
-  // relocations (G21-T6-S2): the analysis may trust its file bytes as runtime values.
+  // A file-backed section wholly inside PT_GNU_RELRO is read-only once the loader has
+  // applied relocations (G21-T6-S2). The flag records the segment only: the file bytes are
+  // pre-relocation values, so no reader may trust them as runtime values. Ranges are
+  // indexed by start with a prefix maximum end, so each section needs one lookup instead
+  // of a scan over every range (the prefix maximum is the end of a single range whose
+  // start is at or before the section, which is exactly the containment test below).
+  std::sort(relro_ranges.begin(), relro_ranges.end());
+  std::vector<std::uint64_t> relro_prefix_end;
+  relro_prefix_end.reserve(relro_ranges.size());
+  std::uint64_t widest_end = 0;
+  for (const auto& [begin, end] : relro_ranges) {
+    (void)begin;
+    widest_end = std::max(widest_end, end);
+    relro_prefix_end.push_back(widest_end);
+  }
   for (Section& section : image.sections) {
-    if (!section.has_file_data) {
+    if (!section.has_file_data || relro_ranges.empty()) {
       continue;
     }
     const std::uint64_t size = section.virtual_size != 0 ? section.virtual_size : section.file_size;
-    for (const auto& [begin, end] : relro_ranges) {
-      if (section.address >= begin && section.address <= end && size <= end - section.address) {
-        section.read_only_after_relocation = true;
-        break;
-      }
+    const auto first_after = std::upper_bound(
+        relro_ranges.begin(), relro_ranges.end(), section.address,
+        [](std::uint64_t address, const std::pair<std::uint64_t, std::uint64_t>& known) {
+          return address < known.first;
+        });
+    if (first_after == relro_ranges.begin()) {
+      continue;
+    }
+    const std::uint64_t containing_end =
+        relro_prefix_end[static_cast<std::size_t>(first_after - relro_ranges.begin()) - 1];
+    if (section.address <= containing_end && size <= containing_end - section.address) {
+      section.read_only_after_relocation = true;
     }
   }
 

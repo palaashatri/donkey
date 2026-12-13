@@ -292,6 +292,12 @@ void expect_analysis_equal(const donkey::AnalysisResult& left,
   }
   EXPECT_EQ(left.cfg.partial, right.cfg.partial);
   expect_diagnostics_equal(left.cfg.diagnostics, right.cfg.diagnostics);
+  ASSERT_EQ(left.cfg.indirect_calls.size(), right.cfg.indirect_calls.size());
+  for (std::size_t i = 0; i < left.cfg.indirect_calls.size(); ++i) {
+    EXPECT_EQ(left.cfg.indirect_calls[i].site, right.cfg.indirect_calls[i].site);
+    EXPECT_EQ(left.cfg.indirect_calls[i].state, right.cfg.indirect_calls[i].state);
+    EXPECT_EQ(left.cfg.indirect_calls[i].targets, right.cfg.indirect_calls[i].targets);
+  }
   ASSERT_EQ(left.cfg.jump_tables.size(), right.cfg.jump_tables.size());
   for (std::size_t i = 0; i < left.cfg.jump_tables.size(); ++i) {
     const auto& a = left.cfg.jump_tables[i];
@@ -785,6 +791,11 @@ TEST(Incremental, IndirectCallTableRecoveredByUndoMatchesFull) {
   donkey::AnalysisOptions previous_options;
   previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1030, 0, 6});
   const auto previous = clean_previous(image, data, previous_options);
+  const donkey::IndirectCallTargets* previous_record = previous.cfg.indirect_call_at(0x100c);
+  ASSERT_NE(previous_record, nullptr);
+  EXPECT_EQ(previous_record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(previous_record->complete());
+  EXPECT_EQ(previous_record->targets, (std::vector<std::uint64_t>{0x1020, 0x1040}));
 
   const donkey::AnalysisResult full = analyze_or_die(image, data, {});
   std::vector<std::uint64_t> full_targets;
@@ -796,6 +807,110 @@ TEST(Incremental, IndirectCallTableRecoveredByUndoMatchesFull) {
   ASSERT_EQ(full_targets, (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}))
       << "the fixture must resolve every indirect-call entry in a full analysis";
   expect_matches_full(image, data, previous, previous_options, {});
+}
+
+// Defining the constant a `call rax` uses as a function start changes the record's proof
+// even though no previous edge or instruction names the new start: the caller's slice must
+// be re-walked, not carried.
+TEST(Incremental, NewSeedForAConstantCallTargetMatchesFull) {
+  std::vector<std::byte> data(0x50, std::byte{0x90});
+  put(data, 0x00, {0xb8, 0x40, 0x10, 0x00, 0x00});        // mov eax, 0x1040
+  put(data, 0x05, {0xff, 0xd0});                          // call rax
+  put(data, 0x07, {0xc3});                                // ret
+  put(data, 0x40, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});  // 0x1040, not a start yet
+  const donkey::BinaryImage image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.gap_function_starts = false;
+  previous_options.data_pointer_function_starts = false;
+  const auto previous = clean_previous(image, data, previous_options);
+  const donkey::IndirectCallTargets* previous_record = previous.cfg.indirect_call_at(0x1005);
+  ASSERT_NE(previous_record, nullptr);
+  EXPECT_FALSE(previous_record->complete());
+
+  donkey::AnalysisOptions options = previous_options;
+  options.user_function_starts.push_back(0x1040);
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  const donkey::IndirectCallTargets* full_record = full.cfg.indirect_call_at(0x1005);
+  ASSERT_NE(full_record, nullptr);
+  ASSERT_EQ(full_record->state, donkey::IndirectCallTargets::State::Single);
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+// Undoing a data range restores a jump in a second function into the first function's
+// indirect call, with a different constant: the site becomes shared, which the slice
+// assembly cannot carry, so the incremental pass falls back to a full analysis.
+TEST(Incremental, ACallBecomingSharedByAFreshWalkFallsBack) {
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0x48, 0x8d, 0x05, 0x39, 0x00, 0x00, 0x00});  // lea rax, X (0x1040)
+  put(data, 0x07, {0xe9, 0x24, 0x00, 0x00, 0x00});              // jmp 0x1030
+  put(data, 0x10, {0x48, 0x8d, 0x05, 0x39, 0x00, 0x00, 0x00});  // lea rax, Y (0x1050)
+  put(data, 0x17, {0xe9, 0x14, 0x00, 0x00, 0x00});              // jmp 0x1030 (data, previously)
+  put(data, 0x1c, {0xc3});                                      // ret
+  put(data, 0x30, {0xff, 0xd0, 0xc3});                          // 0x1030: call rax; ret
+  put(data, 0x40, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // X
+  put(data, 0x50, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // Y
+  donkey::BinaryImage image = text_image(data);
+  for (const std::uint64_t address : {0x1040, 0x1050}) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(address);
+    symbol.address = address;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_function_starts = {0x1010};
+  previous_options.gap_function_starts = false;
+  previous_options.data_pointer_function_starts = false;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x1017, 0, 5});
+  const auto previous = clean_previous(image, data, previous_options);
+
+  donkey::AnalysisOptions options = previous_options;
+  options.user_data_ranges.clear();
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  const donkey::IndirectCallTargets* full_record = full.cfg.indirect_call_at(0x1030);
+  ASSERT_NE(full_record, nullptr);
+  ASSERT_EQ(full_record->state, donkey::IndirectCallTargets::State::Joined)
+      << "the fixture must join both constants in a full analysis";
+
+  auto incremental = donkey::analyze_incremental(image, data, previous, previous_options, options);
+  EXPECT_FALSE(incremental.has_value())
+      << "a site shared by fresh and retained slices must fall back";
+}
+
+// Records assembled from slices in seed order need not be in site order (the entry
+// function jumps to a high call, a later seed calls low): the assembled graph sorts them.
+TEST(Incremental, AssembledIndirectCallsAreSortedBySite) {
+  std::vector<std::byte> data(0x90, std::byte{0x90});
+  put(data, 0x00, {0xe9, 0x7b, 0x00, 0x00, 0x00});              // jmp 0x1080
+  put(data, 0x10, {0x48, 0x8d, 0x05, 0x29, 0x00, 0x00, 0x00});  // lea rax, X (0x1040)
+  put(data, 0x17, {0xff, 0xd0, 0xc3});                          // call rax; ret
+  put(data, 0x40, {0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3});        // X
+  put(data, 0x50, {0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3});        // Y
+  put(data, 0x80, {0x48, 0x8d, 0x05, 0xc9, 0xff, 0xff, 0xff});  // lea rax, Y (0x1050)
+  put(data, 0x87, {0xff, 0xd0, 0xc3});                          // call rax; ret
+  donkey::BinaryImage image = text_image(data);
+  for (const std::uint64_t address : {0x1040, 0x1050}) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(address);
+    symbol.address = address;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  donkey::AnalysisOptions options;
+  options.user_function_starts = {0x1010};
+  options.gap_function_starts = false;
+  options.data_pointer_function_starts = false;
+  const auto previous = clean_previous(image, data, options);
+
+  donkey::IncrementalAnalysis incremental =
+      incremental_or_die(image, data, previous, options, options);
+  std::vector<std::uint64_t> sites;
+  for (const donkey::IndirectCallTargets& record : incremental.result.cfg.indirect_calls) {
+    sites.push_back(record.site);
+  }
+  EXPECT_EQ(sites, (std::vector<std::uint64_t>{0x1017, 0x1087}));
 }
 
 TEST(Incremental, GapDispatchWithJumpTableMatchesFull) {
