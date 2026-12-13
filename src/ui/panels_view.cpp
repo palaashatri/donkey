@@ -760,4 +760,173 @@ void diagnostics(const Document& document, UiState& state) {
   ImGui::EndTable();
 }
 
+std::string type_summary(const TypeTable& table, const TypeDefinition& type) {
+  std::string out = std::string(type_kind_name(type.kind)) + " " +
+                    (type.name.empty() ? std::string("<unnamed>") : type.name) + " (" +
+                    type_provenance_name(type.provenance) + ")";
+  const std::string declaration = c_declaration(table, type.id, "");
+  out += "; declaration: " + (declaration.empty() ? std::string("?") : declaration);
+  if (type.kind == TypeKind::Function) {
+    out += "; size: n/a (function)";
+  } else if (const auto size = table.size_of(type.id); !size) {
+    out += "; size: n/a (" + size.diagnostic().code + ")";
+  } else {
+    out += "; size " + std::to_string(size.value());
+    if (const auto alignment = table.alignment_of(type.id); alignment) {
+      out += ", alignment " + std::to_string(alignment.value());
+    }
+  }
+  if (!type.fields.empty()) {
+    out += "; " + std::to_string(type.fields.size()) + " fields";
+  }
+  if (!type.enumerators.empty()) {
+    out += "; " + std::to_string(type.enumerators.size()) + " enumerators";
+  }
+  return out;
+}
+
+std::vector<TypeDefinition> type_listing(const TypeTable& table, const std::string& filter) {
+  std::vector<TypeDefinition> shown;
+  for (const TypeDefinition& type : table.list()) {
+    // An unnamed type is listed by its declaration, so it can be filtered and chosen too.
+    const std::string label = type.name.empty() ? c_declaration(table, type.id, "") : type.name;
+    if (matches(label, filter)) {
+      shown.push_back(type);
+    }
+  }
+  return shown;
+}
+
+void types(const Document& document, UiState& state) {
+  components::search_field("##typefilter", state.type_filter, "Filter types");
+  if (!document.types) {
+    ImGui::TextWrapped(
+        "No type store in this document. Open a project to see the types it holds; the "
+        "Decompiler's Type Local command still types a local from a declaration snippet.");
+    return;
+  }
+  const TypeTable& table = *document.types;
+
+  const std::vector<TypeDefinition> shown = type_listing(table, state.type_filter);
+
+  // Keep the selection on a listed type: the first one when it is gone or was never set.
+  if (!shown.empty()) {
+    const bool listed = std::any_of(shown.begin(), shown.end(), [&state](const TypeDefinition& t) {
+      return t.id == state.selected_type;
+    });
+    if (!listed) {
+      state.selected_type = shown.front().id;
+    }
+  } else {
+    state.selected_type = TypeId{};
+  }
+
+  // Up and Down move the selection while the window has focus and no field is typing (the
+  // search box keeps the arrow keys when it has them).
+  if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+      !ImGui::GetIO().WantTextInput && !shown.empty()) {
+    auto position = std::find_if(shown.begin(), shown.end(), [&state](const TypeDefinition& t) {
+      return t.id == state.selected_type;
+    });
+    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) && position + 1 != shown.end()) {
+      state.selected_type = (position + 1)->id;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) && position != shown.begin()) {
+      state.selected_type = (position - 1)->id;
+    }
+  }
+
+  const ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                                ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV;
+  if (ImGui::BeginTable("##types", 3, flags, ImVec2(0.0f, 180.0f))) {
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+    ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthStretch, 0.9f);
+    ImGui::TableSetupColumn("Provenance", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+    ImGui::TableHeadersRow();
+    for (const TypeDefinition& type : shown) {
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      // The id is the identity: names may repeat, and an unnamed type has none.
+      const std::string id_text = std::to_string(type.id.value());
+      ImGui::PushID(id_text.c_str());
+      const std::string label = type.name.empty() ? c_declaration(table, type.id, "") : type.name;
+      if (ImGui::Selectable(label.c_str(), type.id == state.selected_type,
+                            ImGuiSelectableFlags_SpanAllColumns)) {
+        state.selected_type = type.id;
+      }
+      ImGui::TableSetColumnIndex(1);
+      ImGui::TextUnformatted(type_kind_name(type.kind));
+      ImGui::TableSetColumnIndex(2);
+      ImGui::TextUnformatted(type_provenance_name(type.provenance));
+      ImGui::PopID();
+    }
+    ImGui::EndTable();
+  }
+  ImGui::TextDisabled("%zu of %zu types%s", shown.size(), table.size(),
+                      state.type_filter.empty() ? "" : " (filtered)");
+
+  const TypeDefinition* selected = table.find(state.selected_type);
+  if (selected != nullptr) {
+    ImGui::Separator();
+    ImGui::TextWrapped("%s", type_summary(table, *selected).c_str());
+    if (!selected->fields.empty()) {
+      const ImGuiTableFlags field_flags = ImGuiTableFlags_SizingStretchProp |
+                                          ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
+                                          ImGuiTableFlags_ScrollY;
+      if (ImGui::BeginTable("##typefields", 4, field_flags, ImVec2(0.0f, 120.0f))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Member", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+        ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthStretch, 0.8f);
+        ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+        ImGui::TableSetupColumn("Bits", ImGuiTableColumnFlags_WidthStretch, 0.7f);
+        ImGui::TableHeadersRow();
+        for (const TypeField& field : selected->fields) {
+          ImGui::TableNextRow();
+          ImGui::TableSetColumnIndex(0);
+          ImGui::TextUnformatted(field.name.empty() ? "<anonymous>" : field.name.c_str());
+          ImGui::TableSetColumnIndex(1);
+          ImGui::Text("+%llu", static_cast<unsigned long long>(field.offset));
+          ImGui::TableSetColumnIndex(2);
+          ImGui::TextUnformatted(c_declaration(table, field.type, "").c_str());
+          ImGui::TableSetColumnIndex(3);
+          if (field.bit_size != 0) {
+            ImGui::Text("%u:%u", static_cast<unsigned>(field.bit_offset),
+                        static_cast<unsigned>(field.bit_size));
+          } else {
+            ImGui::TextDisabled("-");
+          }
+        }
+        ImGui::EndTable();
+      }
+    }
+    for (const TypeEnumerator& enumerator : selected->enumerators) {
+      ImGui::Text("%s = %lld", enumerator.name.c_str(), static_cast<long long>(enumerator.value));
+    }
+  }
+
+  // "Set type..." types the local the Decompiler's rename gesture would act on, with the type
+  // the panel selected. The modal is the same editor as the palette's Type Local command.
+  const LocalEntry* target = state.local_to_rename();
+  const bool can_set = selected != nullptr && target != nullptr;
+  if (!can_set) {
+    ImGui::BeginDisabled();
+  }
+  if (ImGui::Button("Set type...") && can_set) {
+    const std::string text =
+        selected->name.empty() ? c_declaration(table, selected->id, "") : selected->name;
+    state.request_local_type(state.pseudocode_address, target->variable, text, selected->id);
+  }
+  if (!can_set) {
+    ImGui::EndDisabled();
+  }
+  ImGui::SameLine();
+  if (target == nullptr) {
+    ImGui::TextDisabled("Select a local in the Decompiler first.");
+  } else {
+    ImGui::TextDisabled("for %s of %s", target->variable.c_str(),
+                        components::format_address(state.pseudocode_address).c_str());
+  }
+}
+
 }  // namespace donkey::ui::views

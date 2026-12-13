@@ -25,10 +25,20 @@
 namespace donkey {
 namespace {
 
-/// The x86-64 register families a call may change (System V's caller-saved set, which holds every
-/// Win64 caller-saved register too).
+/// The x86-64 register families a call may change under System V. Win64's caller-saved set is a
+/// subset of it except for the XMM registers it keeps (xmm6-xmm15), which are their own set
+/// (win64_caller_saved_families) because the frame check does not follow their saves.
 const std::set<std::string>& caller_saved_families() {
   static const std::set<std::string> families = internal::sysv_caller_saved_families();
+  return families;
+}
+
+/// The Win64 caller-saved families: rax, rcx, rdx, r8-r11 and xmm0-xmm5. xmm6-xmm15 are
+/// nonvolatile under Win64, but the frame check follows only their low 64 bits, so they are
+/// treated as clobbered too: a caller that reads one after a call stays Partial rather than
+/// trusting a save the check cannot prove.
+const std::set<std::string>& win64_caller_saved() {
+  static const std::set<std::string> families = internal::win64_caller_saved_families();
   return families;
 }
 
@@ -873,15 +883,22 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // The integer arguments must be the ABI's first argument registers, in order: rdi, rsi, rdx, rcx,
-  // r8 and r9 under System V; x0 to x7 (read as x<n> or w<n>) under AAPCS64.
+  // r8 and r9 under System V; rcx, rdx, r8 and r9 under Win64 (the image format selects it, not a
+  // guess); x0 to x7 (read as x<n> or w<n>) under AAPCS64. A floating-point parameter fails this
+  // check on every convention: it is placed by its own register (G01), which the call does not
+  // pass.
   const bool aarch64 = image.architecture == Architecture::AArch64;
+  const bool win64 = image.architecture == Architecture::X86_64 && image.format == BinaryFormat::Pe;
   static const std::array<std::string, 6> kSysV = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  static const std::array<std::string, 4> kWin64 = {"rcx", "rdx", "r8", "r9"};
   for (std::size_t i = 0; i < lifted.value().parameters.size(); ++i) {
     const IrParameter& parameter = lifted.value().parameters[i];
     const bool in_order =
         aarch64 ? i < 8 && !parameter.floating_point &&
                       internal::register_family(parameter.abi_register) == "x" + std::to_string(i)
-                : i < kSysV.size() && parameter.abi_register == kSysV[i];
+        : win64
+            ? i < kWin64.size() && !parameter.floating_point && parameter.abi_register == kWin64[i]
+            : i < kSysV.size() && parameter.abi_register == kSysV[i];
     if (!in_order) {
       return negative;
     }
@@ -901,15 +918,20 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // A callee that reads a stack-passed argument has more parameters than the registers show, and
-  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read.
+  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read. The first
+  // stack argument is at entry rsp + 8 on System V (the return address) and at entry rsp + 40 on
+  // Win64 (the return address and the 32-byte shadow space); AArch64 puts no return address on
+  // the stack.
   auto stack_parameters = aarch64 ? incoming_stack_parameters(raw.value(), "sp", 0)
+                          : win64 ? incoming_stack_parameters(raw.value(), "rsp", 40)
                                   : incoming_stack_parameters(raw.value(), "rsp", 8);
   if (!stack_parameters.has_value()) {
     return negative;
   }
   // A caller keeps its callee-saved registers and its stack pointer across the call, and the call
   // returns to it: the callee's own code must show that (the frame check), not the ABI's promise.
-  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee)
+  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee,
+                            image.format)
           .has_value()) {
     return negative;
   }
@@ -1210,6 +1232,17 @@ bool is_printf_family(std::string_view name) {
       "asprintf",      "syslog",         "err",           "errx",          "warn",
       "warnx",         "__printf_chk",   "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
       "__dprintf_chk", "__asprintf_chk", "__syslog_chk"};
+  return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
+}
+
+/// The C library functions whose variadic arguments are a scanf-family format string, by import
+/// name (G21-T4). The format is their last fixed parameter, as for the printf family. The wide
+/// variants (`wscanf`) are not here: their format is a wide string, which a byte reader would
+/// misread.
+bool is_scanf_family(std::string_view name) {
+  static constexpr std::array<std::string_view, 7> kNames = {
+      "scanf",          "fscanf",          "sscanf",         "__scanf_chk",
+      "__isoc99_scanf", "__isoc99_fscanf", "__isoc99_sscanf"};
   return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
 }
 
@@ -3304,7 +3337,9 @@ struct Lifter {
                               const CallPrototype& prototype) {
     constexpr std::size_t kMaxFormatBytes = 256;
     const std::string import = import_name_at(analysis, statement.a.constant);
-    if (!is_printf_family(import)) {
+    const bool printf_family = is_printf_family(import);
+    const bool scanf_family = is_scanf_family(import);
+    if (!printf_family && !scanf_family) {
       mark_partial_once("a variadic call shows its fixed arguments only");
       return;
     }
@@ -3332,7 +3367,8 @@ struct Lifter {
           "arguments only");
       return;
     }
-    const internal::FormatAnalysis parsed = internal::analyze_printf_format(*format);
+    const internal::FormatAnalysis parsed = scanf_family ? internal::analyze_scanf_format(*format)
+                                                         : internal::analyze_printf_format(*format);
     std::size_t next = prototype.parameter_widths.size();
     for (const internal::FormatArgument& argument : parsed.arguments) {
       if (argument.cls != internal::FormatArgumentClass::Integer) {
@@ -3747,10 +3783,10 @@ void mark_mixed_parameters(IrFunction& function) {
   }
 }
 
-void finish_lifted_function(IrFunction& function, Architecture architecture) {
+void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
   mark_mixed_parameters(function);
   if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
-    check_call_clobbers(function, architecture);
+    check_call_clobbers(function, architecture, format);
   }
   if (architecture == Architecture::X86_64) {
     check_sign_only_results(function);
@@ -3959,12 +3995,14 @@ void collect_reads(const IrStatement& statement, std::vector<std::string>& out) 
 }
 
 /// Checks that no caller-saved register is read after a call without a definition since that call
-/// (G21-T1), with the caller-saved set of the architecture (System V, or AAPCS64, where a `bl`
-/// also writes x30). A call clobbers them; the one register a call defines is its result. The check
-/// is a forward dataflow over the blocks (a register is clobbered on a path if some path reaches
-/// the read clobbered). A read of a clobbered register makes the function partial, with a note
-/// naming the register. A function without calls is unchanged.
-void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
+/// (G21-T1), with the caller-saved set of the architecture and calling convention (System V, Win64
+/// for PE x86-64, or AAPCS64, where a `bl` also writes x30). A call clobbers them; the one register
+/// a call defines is its result. The check is a forward dataflow over the blocks (a register is
+/// clobbered on a path if some path reaches the read clobbered). A read of a clobbered register
+/// makes the function partial, with a note naming the register. A function without calls is
+/// unchanged.
+void check_call_clobbers_impl(IrFunction& function, Architecture architecture,
+                              BinaryFormat format) {
   const std::size_t count = function.blocks.size();
   bool has_call = false;
   for (const IrBlock& block : function.blocks) {
@@ -4021,8 +4059,10 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
         // complete) clobbers only the caller-saved families that callee writes; an unknown call
         // clobbers all of them. Then the call defines its result.
         const bool aarch64 = architecture == Architecture::AArch64;
-        const std::set<std::string>& kCallerSaved =
-            aarch64 ? aapcs64_caller_saved() : caller_saved_families();
+        const bool win64 = architecture == Architecture::X86_64 && format == BinaryFormat::Pe;
+        const std::set<std::string>& kCallerSaved = aarch64 ? aapcs64_caller_saved()
+                                                    : win64 ? win64_caller_saved()
+                                                            : caller_saved_families();
         if (statement.signature_inferred) {
           for (const std::string& family : statement.call_writes) {
             if (kCallerSaved.count(family) != 0) {
@@ -4420,8 +4460,8 @@ bool end_block_at_no_return_call(const AnalysisResult& analysis, IrBlock& block,
   return true;
 }
 
-void check_call_clobbers(IrFunction& function, Architecture architecture) {
-  check_call_clobbers_impl(function, architecture);
+void check_call_clobbers(IrFunction& function, Architecture architecture, BinaryFormat format) {
+  check_call_clobbers_impl(function, architecture, format);
 }
 void check_sign_only_results(IrFunction& function) {
   check_sign_only_results_impl(function);
@@ -4666,7 +4706,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         run_ir_passes(lifted.value(), PassOptions{image.architecture, image.format, {}});
         // After the passes, as on x86-64: copy propagation changes which registers are read.
         // The corpus test's replayed pipeline calls the same helper.
-        internal::finish_lifted_function(lifted.value(), image.architecture);
+        internal::finish_lifted_function(lifted.value(), image.architecture, image.format);
       }
     }
     return lifted;
@@ -5240,7 +5280,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
     // After the passes: copy propagation changes which registers a statement
     // reads, so the checks are only sound on the final IR. The corpus test's
     // replayed pipeline calls the same helper, so it sees exactly this IR.
-    internal::finish_lifted_function(lifter.out, image.architecture);
+    internal::finish_lifted_function(lifter.out, image.architecture, image.format);
   } else if (image.architecture == Architecture::X86_64) {
     // With the passes or without them: the model's result must not be read as
     // a value in either form.
