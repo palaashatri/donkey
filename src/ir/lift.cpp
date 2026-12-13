@@ -3769,8 +3769,7 @@ void mark_mixed_parameters(IrFunction& function) {
   }
 }
 
-void finish_lifted_function(IrFunction& function, Architecture architecture,
-                            BinaryFormat format) {
+void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
   mark_mixed_parameters(function);
   if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
     check_call_clobbers(function, architecture, format);

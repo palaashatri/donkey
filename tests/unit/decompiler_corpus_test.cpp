@@ -1149,7 +1149,7 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
       donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
-                                              loaded.value().image.format);
+                                               loaded.value().image.format);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1278,7 +1278,7 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
       donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
-                                              loaded.value().image.format);
+                                               loaded.value().image.format);
 
       std::vector<std::string> passes;
       for (const PassSnapshot& version : versions) {
