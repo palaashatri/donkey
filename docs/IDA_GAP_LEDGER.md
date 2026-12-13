@@ -2155,20 +2155,27 @@ platform; do not write new, weaker ones.
     `libxul` (MPL-2.0; do not commit it, download it).
 - **G16-T2 Incremental re-analysis.** After an edit, re-analyse only the
   affected functions. Measure on the benchmark.
-  - **Status:** PARTIAL (second bounded slice, stacked on the first). `analyze_incremental`
+  - **Status:** PARTIAL (second bounded slice, stacked on the first, plus surviving
+    gap-slice carrying). `analyze_incremental`
     reuses the previous result, decodes again only the pieces an edit moved, re-walks the
     affected functions (owners of changed instructions or seeds, no-return ancestors,
     gap-start dependents) and merges the rest, returning the full result field for field
-    (`Incremental.*`, 24 tests on synthetic and tiny-ELF fixtures: define/remove starts,
+    (`Incremental.*`, 30 tests on synthetic and tiny-ELF fixtures: define/remove starts,
     interior starts, data ranges and their undo, previous gap starts — no edit, invalidated
-    by a data range, covered by a new start, turned into a user start, target made a start —
-    and previous jump tables — unrelated edit, target made data, recovered by undoing data,
-    case made a start, indirect-call table recovered by undo, a gap dispatch carrying a
-    table, and the in-text fallback below). Previous gap starts are supported: old gap seeds
-    are changed seeds for the pre-gap re-walk, the gaps are recomputed on the merged pre-gap
-    graph exactly as a full pass computes them, a previous gap the edit turns into a collected
-    seed is re-walked so its CFG record takes the new provenance, and every surviving gap is
-    re-walked as a final seed (its previous slice is not carried). Previous jump tables whose
+    by a data range, covered by a new start, turned into a user start, target made a start,
+    surviving an unrelated edit carried, an instruction change inside it re-walked, turned
+    into a collected start re-walked, dropped by the removed-starts list, and a carried slice
+    surviving an undo — and previous jump tables — unrelated edit, target made data, recovered
+    by undoing data, case made a start, indirect-call table recovered by undo, a gap dispatch
+    carrying a table, and the in-text fallback below). Previous gap starts are supported: old
+    gap seeds are changed seeds for the pre-gap re-walk, the gaps are recomputed on the merged
+    pre-gap graph exactly as a full pass computes them, a previous gap the edit turns into a
+    collected seed is re-walked so its CFG record takes the new provenance, and a surviving
+    gap whose previous slice no changed instruction, changed seed boundary, stored jump-table
+    or indirect-call target, or newly propagated no-return callee touches is carried as a
+    final slice instead of being re-walked (0 functions re-walked for a no edit and for an
+    unrelated seed or padding edit on the fixtures); every other surviving gap is re-walked
+    as a final seed. Previous jump tables whose
     proven bytes lie outside decoded code (in `.rdata`, or already excluded by user data) are
     supported: each table rides with its owning function's slice, carried when the slice is
     carried and recaptured when it is re-walked (recovery is deterministic from the walk, the
@@ -2200,10 +2207,12 @@ platform; do not write new, weaker ones.
     display-only writes keep the cache. `AnalysisCache.*` pins the wiring (full first run,
     incremental after invalidation, baseline kept across repeated edits, reset forcing a
     full run, a doubtful baseline falling back) beside `Incremental.*`'s field-for-field
-    contract. Not done: in-text jump tables, carrying a surviving gap function's previous
-    slice instead of re-walking it, data edits that avoid re-decoding the touched section's
-    pieces, and trimming the fixed linear work (seed collection, xref/call-graph rebuilds)
-    that bounds the saving. Regression from this
+    contract. The second program above was not re-measured for gap-slice carrying: its
+    generating source and harness were temporary and are not committed (`docs/BENCHMARKS.md`),
+    so the identical binary cannot be rebuilt on this host (WSL here is docker-desktop, with
+    no GCC), and the carrying evidence is the fixture-level stats above. Not done: in-text
+    jump tables, data edits that avoid re-decoding the touched section's pieces, and trimming
+    the fixed linear work (seed collection, xref/call-graph rebuilds) that bounds the saving. Regression from this
     slice, fixed separately: `collect_seeds` gathered the `.eh_frame`/`.pdata` ranges into
     a local that never reached `SeedCollection::unwind_ranges`, so both passes handed
     `gap_function_starts` an empty range set and it invented starts inside unwind ranges;
