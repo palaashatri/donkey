@@ -206,7 +206,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   (`LD_PRELOAD`) is assumed absent and recorded as such; AArch64 GOT calls are not bound.
 - Calls (G21): a direct call to a same-image integer callee is resolved to its inferred arguments
   and result (x86-64 System V, Win64 and AArch64; Win64 takes rcx, rdx, r8 and r9, the 32-byte
-  shadow space before the stack arguments, and the result in rax) when the callee lifts Complete,
+  shadow space before the stack arguments, and the result in rax; a Win64 callee that reads rdx but not rcx stays unresolved, as its parameter order is not the register prefix) when the callee lifts Complete,
   with its own calls resolved the same way up to 8 levels deep (G21-T2: call summaries computed bottom-up
   and cached per image; a recursive callee stays unresolved; corpus `c_call_nested`, a two-level chain,
   is verified at -O0, -O2 and -O3). A callee's integer stack arguments (G21-T3) are passed too when

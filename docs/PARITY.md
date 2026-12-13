@@ -69,7 +69,7 @@ after the first measured baseline. A threshold is never lowered to make a row pa
 
 ## 3. Scorecard
 
-State on 2026-11-21: the work integrated on 2026-11-13 (ledger rows G09, G10, G12, G14, G15,
+State on 2026-12-13: the work integrated on 2026-11-13 (ledger rows G09, G10, G12, G14, G15,
 G16 and G17), and the changes below. The measured baseline of the audit that began the Wave 1 work is in
 [`AUDIT.md`](AUDIT.md) (measured on `main` at `1a92abf`). On 2026-11-14 the goal 1 to 10 work on
 branch `claude/funny-meitner-cpc7oc`, merged into `main` with this change, changed the evidence in

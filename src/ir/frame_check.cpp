@@ -838,6 +838,7 @@ std::set<std::string> sysv_caller_saved_families() {
   std::set<std::string> out = {"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"};
   for (int n = 0; n < 16; ++n) {
     out.insert("xmm" + std::to_string(n));
+    out.insert("xmm" + std::to_string(n) + "_hi");  // the high lane is modelled as its own name
   }
   return out;
 }
@@ -848,6 +849,7 @@ std::set<std::string> win64_caller_saved_families() {
   std::set<std::string> out = {"rax", "rcx", "rdx", "r8", "r9", "r10", "r11"};
   for (int n = 0; n < 16; ++n) {
     out.insert("xmm" + std::to_string(n));
+    out.insert("xmm" + std::to_string(n) + "_hi");  // the high lane is modelled as its own name
   }
   return out;
 }
