@@ -36,8 +36,8 @@ struct LiftRequest {
 };
 
 /// One local of a lifted function (G12-T3): the key a user name is stored under
-/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot) and the
-/// name the pseudocode shows for it.
+/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot,
+/// "reg:<register>" for a register-resident local) and the name the pseudocode shows for it.
 struct LocalEntry {
   std::string variable;
   std::string name;

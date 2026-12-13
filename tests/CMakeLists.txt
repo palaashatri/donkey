@@ -165,6 +165,7 @@ endif()
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
+  unit/dyld_cache_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
@@ -228,6 +229,7 @@ add_executable(donkey_unit_tests
   unit/local_names_test.cpp
   unit/local_types_test.cpp
   unit/stack_delta_test.cpp
+  unit/stack_delta_measure_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
   unit/gdb_remote_test.cpp
@@ -748,6 +750,20 @@ add_test(NAME cli.cfg_elf_json
 set_tests_properties(cli.cfg_elf_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"address\": \"0x400100\".*\"kind\": \"call\"")
 
+# G21-T6-S2 review: two functions share the tail holding `call rax` at 0x1030 (hand-assembled
+# x86-64 bytes, loaded raw at 0x1000). Filtering by the second function (0x1018, which loads
+# a different constant before the shared tail) must still list the record, in JSON and text.
+add_test(NAME cli.cfg_shared_tail_indirect_json
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018 --json)
+set_tests_properties(cli.cfg_shared_tail_indirect_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"indirect_calls\": \\[[^]]*\"site\": \"0x1030\"")
+add_test(NAME cli.cfg_shared_tail_indirect_text
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018)
+set_tests_properties(cli.cfg_shared_tail_indirect_text PROPERTIES
+  PASS_REGULAR_EXPRESSION "indirect 0x1030 ")
+
 add_test(NAME cli.decompile_elf_json
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 # _start contains a direct call, whose effects are not modelled, so it is Partial.
@@ -777,6 +793,38 @@ add_test(NAME cli.decompile_prints_call_arguments
 set_tests_properties(cli.decompile_prints_call_arguments PROPERTIES
   PASS_REGULAR_EXPRESSION
     "// caller_add\n[^\n]*\n[^\n]*\n[^\n]*\n.*rax = sub_[0-9a-f]+\\(\\(u32\\)rdi, \\(u32\\)rsi\\); /\\* arguments inferred from callee \\*/")
+
+# G21-T6-S5: a proven indirect call keeps its indirect operand, prints the agreed arguments and the
+# bounded target comment, records its targets in JSON, and the functions listing shows the site as
+# resolved. The fixture is tests/fixtures/calls/indirect_dispatch-x86_64, laid out by
+# make_indirect_dispatch.py (see PROVENANCE.md): the caller dispatches through a bounded table of
+# target_a (0x1040) and target_b (0x1050), both function starts.
+add_test(NAME cli.decompile_prints_an_indirect_call_with_proven_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000)
+set_tests_properties(cli.decompile_prints_an_indirect_call_with_proven_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\\(\\(void \\(\\*\\)\\(void\\)\\)rax\\)\\(\\(u32\\)rdi\\); /\\* 2 proven targets: target_a \\| target_b; signature agreed \\*/")
+
+add_test(NAME cli.decompile_json_records_indirect_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000 --json)
+set_tests_properties(cli.decompile_json_records_indirect_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"signature_inferred\": true, \"indirect_calls\": \\[\\{\"address\": \"0x1011\", \"targets\": \\[\"0x1040\", \"0x1050\"\\], \"signature_inferred\": true\\}\\]")
+
+add_test(NAME cli.functions_json_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --json)
+set_tests_properties(cli.functions_json_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"indirect_calls\": \\[\\{\"site\": \"0x1011\", \"state\": \"agreed\", \"complete\": true, \"targets\": \\[\"0x1040\", \"0x1050\"\\]\\}\\]")
+
+add_test(NAME cli.functions_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64)
+set_tests_properties(cli.functions_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "caller[^\n]*\n[^\n]*indirect call 0x1011 resolved: 0x1040 0x1050")
 
 add_test(NAME cli.decompile_elf_i386
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-i386 --json)
@@ -1330,6 +1378,24 @@ set_tests_properties(cli.archive_list_gnu PROPERTIES
 add_test(NAME cli.archive_rejects_a_non_archive
          COMMAND donkey-cli archive list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h)
 set_tests_properties(cli.archive_rejects_a_non_archive PROPERTIES WILL_FAIL TRUE)
+
+# Dyld shared cache (G30-T2): the synthetic cache lists both images and its one
+# subcache; one image opens by selector, and the cache without one is refused.
+add_test(NAME cli.dyld_list
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_list PROPERTIES
+  PASS_REGULAR_EXPRESSION "2 images, 2 mappings.*#1 0x100011000 0x12000 /usr/lib/libBeta\\.dylib")
+add_test(NAME cli.dyld_list_json
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --json)
+set_tests_properties(cli.dyld_list_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"slide_info_present\": true.*\"path\": \"/usr/lib/libBeta\\.dylib\".*\"extension\": \"\\.test\\.data\"")
+add_test(NAME cli.dyld_image_info
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --dyld-image "#1")
+set_tests_properties(cli.dyld_image_info PROPERTIES
+  PASS_REGULAR_EXPRESSION "_beta_func")
+add_test(NAME cli.dyld_without_image_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_without_image_is_refused PROPERTIES WILL_FAIL TRUE)
 # Signature generation (G09-T2): the fixture archive gives five functions (four global, one static),
 # with no skips and no partial reading.
 add_test(NAME cli.sig_make_writes_a_set_from_an_archive

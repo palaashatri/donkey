@@ -110,10 +110,13 @@ void apply_no_return_prototype(const BinaryImage& image, IrStatement& statement,
 /// G21-T2 for the AArch64 lifter: when `instruction` is a direct call (or tail call) to a function
 /// of the image whose call summary resolves, gives `statement` the callee's arguments, its result
 /// in all of the result register, `signature_inferred` and the callee's write set, and returns
-/// true. Otherwise leaves `statement` as it is and returns false.
+/// true. An indirect call whose whole target set the analysis proved is resolved the same way
+/// when every target's summary agrees (G21-T6-S3), keeping its indirect operand. Otherwise leaves
+/// `statement` as it is and returns false; `lifted`, when given, gets the note saying which gate
+/// refused a proven target set.
 bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis,
                         const LiftOptions& options, const Instruction& instruction,
-                        IrStatement& statement);
+                        IrStatement& statement, IrFunction* lifted = nullptr);
 
 /// Keeps the blocks reachable from the function's entry, puts a trampoline in front of an entry
 /// that is not block 0, and notes the blocks left out. Returns false when nothing changed. See

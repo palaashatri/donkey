@@ -1093,6 +1093,56 @@ TEST(Session, LocalNamesSetUndoRedoAndRefuseBadEdits) {
   EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "arg:0")), "count");
 }
 
+// G12-T3 register locals: a reg:<register> name is one undo step like any local name, a
+// var_N key is refused, and a register local cannot be typed yet.
+TEST(Session, RegisterLocalNameSetUndoRedoAndRefuseBadEdits) {
+  Session session;
+  session.open(fixture_path("tiny-elf-x86_64"));
+  ASSERT_TRUE(wait_idle(session));
+
+  session.set_local_name(0x400100, "reg:rbx", "acc");
+  ASSERT_FALSE(session.take_error().has_value());
+  EXPECT_TRUE(session.dirty());
+  EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "reg:rbx")), "acc");
+
+  session.set_local_name(0x400100, "reg:var_0", "temp");
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_EQ(session.annotations()->local_name_at(0x400100, "reg:var_0"), nullptr);
+  EXPECT_FALSE(session.set_local_type(0x400100, "reg:rbx", "u64"));
+  EXPECT_TRUE(session.take_error().has_value());
+  EXPECT_EQ(session.annotations()->local_types.size(), 0U);
+
+  ASSERT_TRUE(session.undo());
+  EXPECT_EQ(session.annotations()->local_name_at(0x400100, "reg:rbx"), nullptr);
+  ASSERT_TRUE(session.redo());
+  EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "reg:rbx")), "acc");
+  EXPECT_FALSE(session.redo());
+}
+
+// G12-T3 register locals: the name is saved with the project and read back when it is opened.
+TEST(Session, RegisterLocalNameSaveAndReopenWithTheProject) {
+  TempPath path("register-local-names");
+  create_project_with_annotations(path.str());
+
+  {
+    Session session;
+    session.open_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value());
+    session.set_local_name(0x400100, "reg:rbx", "acc");
+    session.save_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value()) << "project save failed";
+    EXPECT_FALSE(session.dirty());
+  }
+
+  Session session;
+  session.open_project(path.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value());
+  EXPECT_EQ(text_of(session.annotations()->local_name_at(0x400100, "reg:rbx")), "acc");
+}
+
 // G12-T3: local names are saved with the project and read back when it is opened.
 TEST(Session, LocalNamesSaveAndReopenWithTheProject) {
   TempPath path("local-names");
