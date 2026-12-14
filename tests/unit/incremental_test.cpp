@@ -813,11 +813,14 @@ TEST(Incremental, PreviousGapTurnedCollectedStartIsRewalked) {
   // record — the only function re-walked.
   auto data = gap_layout();
   const auto image = text_image(data);
-  const donkey::AnalysisOptions previous_options;
+  // Tail-call starts are off: this test is about the gap record, and a tail-call seed would
+  // re-walk its own owner too (covered by the G24-T2 incremental tests).
+  donkey::AnalysisOptions previous_options;
+  previous_options.tail_call_function_starts = false;
   const auto previous = gap_previous(image, data, previous_options);
   ASSERT_TRUE(has_gap_at(previous, 0x1010));
 
-  donkey::AnalysisOptions options;
+  donkey::AnalysisOptions options = previous_options;
   options.user_function_starts.push_back(0x1010);
   const donkey::AnalysisResult full = analyze_or_die(image, data, options);
   ASSERT_TRUE(has_function_at(full, 0x1010));
@@ -1176,6 +1179,7 @@ TEST(Incremental, AssembledIndirectCallsAreSortedBySite) {
   options.user_function_starts = {0x1010};
   options.gap_function_starts = false;
   options.data_pointer_function_starts = false;
+  options.tail_call_function_starts = false;  // the entry's jmp would otherwise seed 0x1080
   const auto previous = clean_previous(image, data, options);
 
   donkey::IncrementalAnalysis incremental =
