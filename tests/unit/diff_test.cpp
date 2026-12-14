@@ -192,15 +192,15 @@ TEST(Diff, MaskedHashPairsARelocatedX86Function) {
 
   // A push of a mapped-range constant is not an address form: when the constant differs the
   // functions must not pair as identical (masking it would be the mutation this guards).
-  std::vector<std::byte> old_push(0x1100, std::byte{0});
-  std::vector<std::byte> new_push(0x1100, std::byte{0});
   const std::vector<std::byte> old_push_body = {std::byte{0x68}, std::byte{0x05}, std::byte{0x10},
                                                 std::byte{0x00}, std::byte{0x00}, std::byte{0x58},
                                                 std::byte{0xc3}};
   std::vector<std::byte> new_push_body = old_push_body;
   new_push_body[1] = std::byte{0x09};
-  std::copy(old_push_body.begin(), old_push_body.end(), old_push.begin());
-  std::copy(new_push_body.begin(), new_push_body.end(), new_push.begin());
+  std::vector<std::byte> old_push = old_push_body;
+  std::vector<std::byte> new_push = new_push_body;
+  old_push.resize(0x1100, std::byte{0});
+  new_push.resize(0x1100, std::byte{0});
   const AnalysisResult old_push_analysis =
       synthetic_analysis(old_image, old_push, {make_function("push_old", 0x1000, 0x1007)});
   const AnalysisResult new_push_analysis =
@@ -220,15 +220,15 @@ TEST(Diff, UnmaskableFormSkipsStageAButFingerprints) {
   // so the pair is made by the stage B fingerprint, with the displacement tokenised as addr.
   const BinaryImage old_image = make_image(Architecture::X86, 32, 0x1000, 0x1000, 0x2000, 0x100);
   const BinaryImage new_image = make_image(Architecture::X86, 32, 0x1000, 0x1000, 0x3000, 0x100);
-  std::vector<std::byte> old_file(0x1100, std::byte{0});
-  std::vector<std::byte> new_file(0x1100, std::byte{0});
   const std::vector<std::byte> old_body = {std::byte{0x8b}, std::byte{0x05}, std::byte{0x00},
                                            std::byte{0x20}, std::byte{0x00}, std::byte{0x00},
                                            std::byte{0xc3}};
   std::vector<std::byte> new_body = old_body;
   new_body[3] = std::byte{0x30};
-  std::copy(old_body.begin(), old_body.end(), old_file.begin());
-  std::copy(new_body.begin(), new_body.end(), new_file.begin());
+  std::vector<std::byte> old_file = old_body;
+  std::vector<std::byte> new_file = new_body;
+  old_file.resize(0x1100, std::byte{0});
+  new_file.resize(0x1100, std::byte{0});
   const AnalysisResult old_analysis =
       synthetic_analysis(old_image, old_file, {make_function("diff_abs", 0x1000, 0x1007, true)});
   const AnalysisResult new_analysis =
