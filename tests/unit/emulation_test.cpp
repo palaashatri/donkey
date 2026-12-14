@@ -294,7 +294,11 @@ TEST(Emulation, RefusesBadPresetsBeforeRunning) {
     if (arch == Architecture::AArch64) {
       options.eval.convention = donkey::IrCallingConvention::Aapcs64;
     }
-    options.initial_registers = presets;
+    // Element by element: GCC 13 at -O2 reports a false null dereference for the vector copy.
+    options.initial_registers.clear();
+    for (const donkey::IrRegisterValue& preset : presets) {
+      options.initial_registers.push_back(preset);
+    }
     options.caller_provided_stack = caller_stack;
     donkey::IrEvalMemory memory;
     auto outcome = donkey::emulate_ir(function, arguments, memory, options);
