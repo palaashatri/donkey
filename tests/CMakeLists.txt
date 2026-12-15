@@ -716,6 +716,12 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(types PROJECT ${DONKEY_UI_TYPES_DB})
   set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add FIXTURES_REQUIRED
                                                   ui_types_db)
+  # The emulation gesture (G27-T3) interprets the selected function's verified IR and
+  # keeps the result as a comment. The script presets rdi, so it runs only on x86-64
+  # hosts, whose debuggee it emulates there.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    donkey_ui_script(emulate)
+  endif()
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and
