@@ -171,8 +171,15 @@ jobs:
         run: cmake --preset package-macos
       - name: Build
         run: cmake --build --preset package-macos --parallel
-      - name: Test
-        run: ctest --preset package-macos --parallel 4 --output-on-failure
+      # The native debugger needs a Mach task port (task_for_pid), which needs
+      # the com.apple.security.cs.debugger entitlement or root (G14-T3): run
+      # everything else unprivileged, then the debugger tests and the
+      # screenshot script's debugger section under sudo. RefusedAttach skips
+      # as root there, as it does in ci.yml.
+      - name: Test (excluding the native debugger, which needs privileges on macOS)
+        run: ctest --preset package-macos --parallel 4 --output-on-failure -E '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots)'
+      - name: Native debugger tests (sudo, task_for_pid needs root or the cs.debugger entitlement)
+        run: sudo ctest --preset package-macos -R '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots)' --output-on-failure
       - name: Package
         working-directory: build/package-macos
         env:

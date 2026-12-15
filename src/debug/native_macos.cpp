@@ -187,6 +187,34 @@ struct LocalDebugAdapter::Impl {
   bool task_suspended = false;  ///< our task_suspend() is in effect while stopped
   std::uint64_t page_size = 4096;
 
+  /// Pages whose protection could not be put back after a write, with the
+  /// protection they had before it. The bytes are written and every
+  /// breakpoint sharing them is still armed; the entry is retried before the
+  /// next write and by detach/teardown, so a page left writable is not
+  /// silently forgotten.
+  std::map<std::uint64_t, int> unrestored_pages;
+
+  /// A run (entry, step over, step out) whose temporary breakpoint outlived
+  /// the call that placed it: its frame condition must still decide a late
+  /// hit through poll_events() or wait_for_event().
+  struct PendingRun {
+    bool active = false;
+    std::uint64_t address = 0;
+    std::uint64_t min_sp = 0;
+    bool frame_check = false;
+    std::string tag;
+  } pending_run;
+
+  /// PT_ATTACH was sent and its initial stop has not initialized the target
+  /// yet (thread selection, image and translator). A stop that arrives
+  /// through a later poll completes the initialization.
+  bool attach_pending = false;
+
+  /// A pid that waitpid() can no longer wait for but which may still exist:
+  /// wait() lost it while kill(pid, 0) could still succeed. terminate() keeps
+  /// checking it, so a second Terminate cannot report success unverified.
+  pid_t unreaped = -1;
+
   // Threads come from task_threads(). Mach reports a trapping thread by port
   // where ptrace reports only the process, so the trapping thread is the one
   // whose PC is on a breakpoint (or the stepping thread). That PC scan is
@@ -219,7 +247,18 @@ struct LocalDebugAdapter::Impl {
     }
   }
 
-  ~Impl() { teardown(); }
+  ~Impl() { shutdown(); }
+
+  /// Cleanup policy at destruction: retry the pages an earlier write could not
+  /// restore, then release the session once. A detach that still fails is not
+  /// reported (there is no caller) and not retried forever: the target stays
+  /// traced by this dying process, and the kernel detaches it on exit.
+  void shutdown() {
+    if (task != MACH_PORT_NULL) {
+      (void)retry_unrestored_pages();
+    }
+    (void)teardown();
+  }
 
   // ---- task and threads ----------------------------------------------------
 
@@ -537,7 +576,27 @@ struct LocalDebugAdapter::Impl {
     return kr == KERN_SUCCESS && got == size;
   }
 
-  WriteOutcome raw_write(std::uint64_t address, const void* data, std::size_t size) const {
+  /// Retry the page protections an earlier write could not put back. A page
+  /// is forgotten only once its original protection is restored.
+  bool retry_unrestored_pages() {
+    if (task == MACH_PORT_NULL || page_size == 0) {
+      // No target (or no page size) left to restore: the pages are gone with
+      // the process, so nothing stays writable behind our back.
+      unrestored_pages.clear();
+      return true;
+    }
+    for (auto it = unrestored_pages.begin(); it != unrestored_pages.end();) {
+      if (::mach_vm_protect(task, it->first, page_size, FALSE,
+                            static_cast<vm_prot_t>(it->second)) == KERN_SUCCESS) {
+        it = unrestored_pages.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    return unrestored_pages.empty();
+  }
+
+  WriteOutcome raw_write(std::uint64_t address, const void* data, std::size_t size) {
     if (size == 0) {
       return WriteOutcome::Written;
     }
@@ -545,8 +604,15 @@ struct LocalDebugAdapter::Impl {
     // size would be truncated, so refuse it rather than write part of it.
     if (task == MACH_PORT_NULL || page_size == 0 || address + size < address ||
         size > std::numeric_limits<mach_msg_type_number_t>::max()) {
+      if (task == MACH_PORT_NULL) {
+        unrestored_pages.clear();
+      }
       return WriteOutcome::Failed;
     }
+    // A page whose restore failed earlier is retried first, so a later write
+    // records (and eventually restores) its real original protection rather
+    // than the writable protection it was left with.
+    (void)retry_unrestored_pages();
     // Text pages are read/execute only: make each covering page that is not
     // already writable writable (a copy, so the file mapping is not written
     // through), write, then put each such page's own original protection
@@ -599,13 +665,17 @@ struct LocalDebugAdapter::Impl {
     for (auto it = changed.rbegin(); it != changed.rend(); ++it) {
       if (::mach_vm_protect(task, it->page, page_size, FALSE,
                             static_cast<vm_prot_t>(it->protection)) != KERN_SUCCESS) {
+        // Keep the original protection: the page is writable now, and a later
+        // uninsert must not mistake that for "was writable all along".
+        unrestored_pages[it->page] = it->protection;
         restored = false;
       }
     }
     if (!protect_ok || !write_ok) {
       return WriteOutcome::Failed;
     }
-    return restored ? WriteOutcome::Written : WriteOutcome::WrittenUnrestored;
+    return restored && unrestored_pages.empty() ? WriteOutcome::Written
+                                                : WriteOutcome::WrittenUnrestored;
   }
 
   bool insert(SoftwareBreakpoint& bp) {
@@ -645,12 +715,20 @@ struct LocalDebugAdapter::Impl {
   }
 
   /// Remove temporary breakpoints. A user breakpoint at the same address
-  /// shared the patched bytes, so it is re-armed afterwards.
-  void drop_internal_breakpoints() {
+  /// shared the patched bytes, so it is re-armed afterwards. A temporary
+  /// breakpoint whose original bytes could not be restored is kept: its
+  /// record is the only copy of that instruction, and detach retries it.
+  /// Returns false when one was kept or a re-arm failed.
+  bool drop_internal_breakpoints() {
     std::vector<std::uint64_t> freed;
+    bool ok = true;
     for (auto it = breakpoints.begin(); it != breakpoints.end();) {
       if (it->internal) {
-        uninsert(*it);
+        if (!uninsert(*it)) {
+          ok = false;
+          ++it;  // keep it: erasing would lose the only saved original bytes
+          continue;
+        }
         freed.push_back(it->info.address);
         it = breakpoints.erase(it);
       } else {
@@ -661,10 +739,11 @@ struct LocalDebugAdapter::Impl {
       if (std::find(freed.begin(), freed.end(), bp.info.address) != freed.end()) {
         bp.inserted = false;
       }
-      if (bp.info.enabled) {
-        insert(bp);
+      if (bp.info.enabled && !insert(bp)) {
+        ok = false;
       }
     }
+    return ok;
   }
 
   void reinsert_enabled() {
@@ -696,6 +775,8 @@ struct LocalDebugAdapter::Impl {
     stepping = false;
     pause_stops_outstanding = 0;
     pending_signal = 0;
+    pending_run = PendingRun{};
+    attach_pending = false;
     breakpoints.erase(std::remove_if(breakpoints.begin(), breakpoints.end(),
                                      [](const SoftwareBreakpoint& bp) { return bp.internal; }),
                       breakpoints.end());
@@ -704,7 +785,11 @@ struct LocalDebugAdapter::Impl {
     }
   }
 
-  void teardown() {
+  /// Release the current session. Returns false when an attached target could
+  /// not be detached (a breakpoint's original bytes could not be restored):
+  /// the session is kept, so its breakpoint records are not lost and a caller
+  /// can retry detach or terminate it. The destructor's policy is shutdown().
+  bool teardown() {
     if (pid > 0 && launched) {
       // Bounded reap (see kill_target): a kill that never takes effect must
       // not hang teardown forever. forget_process() below drops our ports
@@ -716,9 +801,44 @@ struct LocalDebugAdapter::Impl {
       }
       (void)ensure_dead(target, 2000);
     } else if (pid > 0) {
-      (void)detach_now();
+      auto detached = detach_now();
+      if (!detached) {
+        return false;  // keep the session: its traps are still in the target
+      }
     }
+    unreaped = -1;
     forget_process();
+    return true;
+  }
+
+  /// Bounded cleanup of a launched child that never became a session.
+  /// Returns true when its exit is confirmed (ownership is then cleared);
+  /// false keeps the pid for a later terminate() instead of pretending the
+  /// child is gone.
+  bool abandon_child(pid_t child) {
+    kill_target();
+    wait(kEntryTimeoutMs);
+    if (!ensure_dead(child, 2000)) {
+      unreaped = child;
+      return false;
+    }
+    unreaped = -1;
+    pid = -1;
+    launched = false;
+    return true;
+  }
+
+  /// Release the previous session before a new launch or attach. A failed
+  /// detach is returned, never swallowed: proceeding would start a second
+  /// session while the old target stays traced with our traps in it.
+  Result<bool> release_for_new_session() {
+    if (!teardown()) {
+      state = SessionState::Error;
+      return make_error<bool>(Status::InternalError, "debug.detach_failed",
+                              "the previous target could not be detached; retry detach or "
+                              "terminate it before starting a new session");
+    }
+    return true;
   }
 
   // ---- waiting -------------------------------------------------------------------
@@ -828,7 +948,35 @@ struct LocalDebugAdapter::Impl {
           description =
               internal_here->tag == "entry" ? "stopped at program entry" : "step completed";
         }
-        drop_internal_breakpoints();
+        // A temporary breakpoint of a run that outlived its call (a step over
+        // that timed out) keeps the run's frame condition: a hit from a deeper
+        // activation is not the intended frame and must not end the run.
+        bool keep_trap = false;
+        if (!user_hit && internal_here != nullptr && pending_run.active &&
+            pending_run.address == at) {
+          NativeRegs here{};
+          keep_trap =
+              pending_run.frame_check && get_regs(here) && reg_sp(here) < pending_run.min_sp;
+          if (!keep_trap) {
+            pending_run.active = false;  // the intended frame (or no check)
+          }
+        } else if (pending_run.active) {
+          pending_run.active = false;  // an unrelated stop ends the operation
+        }
+        if (keep_trap) {
+          // Step past the trap and resume; the trap stays armed for the outer
+          // frame, and wait() keeps waiting for the run's real stop.
+          if (!single_step(kStepTimeoutMs)) {
+            return true;  // report the step's own stop instead of guessing
+          }
+          if (auto resumed = continue_running(); !resumed) {
+            stop = StopInfo{StopReason::SingleStep, thread_public_id(current_thread), at,
+                            "step completed; the run could not be resumed", 0};
+            return true;
+          }
+          return false;
+        }
+        (void)drop_internal_breakpoints();
         stop = StopInfo{reason, thread_public_id(current_thread), at, description, 0};
         return true;
       }
@@ -862,7 +1010,41 @@ struct LocalDebugAdapter::Impl {
                           : std::string("process killed by signal ") + strsignal(WTERMSIG(status));
     stop = StopInfo{StopReason::Exited, thread_public_id(current_thread), 0, description, code};
     state = SessionState::Exited;
+    unreaped = -1;  // the exit is confirmed: nothing is left to check
     forget_process();
+  }
+
+  /// Complete the initialization PT_ATTACH's stop needs. The initial SIGSTOP
+  /// can arrive after attach() timed out (in a later poll), and it is recorded
+  /// before the main thread, the image and the translator are known; this
+  /// selects the thread and fills the stop's thread id and address from it.
+  void finish_attach() {
+    if (!attach_pending) {
+      return;
+    }
+    const std::vector<mach_port_t> threads = refresh_threads();
+    if (!threads.empty()) {
+      main_thread = threads.front();
+      if (current_thread == MACH_PORT_NULL) {
+        current_thread = threads.front();
+      }
+    }
+    if (stop.reason != StopReason::None) {
+      stop.thread_id = thread_public_id(current_thread);
+      NativeRegs regs{};
+      if (get_regs(regs)) {
+        stop.address = reg_pc(regs);
+      }
+    }
+    char path[PATH_MAX] = {};
+    if (pid > 0 && ::proc_pidpath(pid, path, sizeof(path)) > 0) {
+      executable = path;
+    }
+    if (!executable.empty()) {
+      image.load(executable, page_size, kHostArch);
+    }
+    update_translator();
+    attach_pending = false;
   }
 
   /// Wait up to `timeout_ms` (negative: forever) for the traced process to
@@ -881,11 +1063,21 @@ struct LocalDebugAdapter::Impl {
           return true;
         }
         if (WIFSTOPPED(status)) {
-          return handle_stop(status);
+          if (!handle_stop(status)) {
+            continue;  // a rejected frame was stepped over and the run resumed
+          }
+          if (attach_pending) {
+            finish_attach();
+          }
+          return true;
         }
         continue;
       }
       if (result < 0 && errno != EINTR) {
+        // The pid is no longer waitable, which does not mean it no longer
+        // exists. Remember it so terminate() keeps checking instead of
+        // reporting success for a process it never confirmed dead.
+        unreaped = pid;
         stop = StopInfo{StopReason::Exited, 0, 0,
                         std::string("lost the target: ") + std::strerror(errno), 0};
         state = SessionState::Exited;
@@ -921,8 +1113,9 @@ struct LocalDebugAdapter::Impl {
       return make_error<bool>(Status::InternalError, "debug.step_failed",
                               "could not read the program counter");
     }
-    if (SoftwareBreakpoint* bp = breakpoint_at(*here)) {
-      if (!uninsert(*bp)) {
+    SoftwareBreakpoint* lifted = breakpoint_at(*here);
+    if (lifted != nullptr) {
+      if (!uninsert(*lifted)) {
         return make_error<bool>(Status::InternalError, "debug.step_failed",
                                 "could not restore the original instruction under the breakpoint");
       }
@@ -935,6 +1128,14 @@ struct LocalDebugAdapter::Impl {
       stepping = false;
       stepping_thread = MACH_PORT_NULL;
       suspend_task();
+      // The step was refused, so the trap that was lifted for it must be
+      // armed again; otherwise the next continue runs past the breakpoint
+      // because breakpoint_at() only finds inserted traps.
+      if (lifted != nullptr && !insert(*lifted)) {
+        return make_error<bool>(Status::InternalError, "debug.step_failed",
+                                "could not single-step the target, and the breakpoint lifted for "
+                                "it could not be re-armed");
+      }
       return failed;
     }
     pending_signal = 0;
@@ -1002,9 +1203,13 @@ struct LocalDebugAdapter::Impl {
       }
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    // If the run outlives this call, the trap and its frame condition must
+    // outlive it too: a later poll applies the same check (see handle_stop).
+    pending_run = PendingRun{true, address, min_sp, frame_check, tag};
     auto resumed = continue_running();
     if (!resumed) {
-      drop_internal_breakpoints();
+      pending_run.active = false;
+      (void)drop_internal_breakpoints();
       return resumed;
     }
     while (true) {
@@ -1026,20 +1231,23 @@ struct LocalDebugAdapter::Impl {
       // A deeper activation reached the address: keep going to the outer one.
       resumed = continue_running();
       if (!resumed) {
-        drop_internal_breakpoints();
+        pending_run.active = false;
+        (void)drop_internal_breakpoints();
         return resumed;
       }
     }
     if (state != SessionState::Running) {
       // The stop may have come from something else (a signal, a user breakpoint,
       // exit): a temporary breakpoint must not outlive the run that placed it.
-      drop_internal_breakpoints();
+      pending_run.active = false;
+      (void)drop_internal_breakpoints();
     }
     return true;
   }
 
   Result<bool> detach_now() {
     if (pid <= 0) {
+      unreaped = -1;  // the user gives up the target: no later terminate check
       return true;
     }
     if (state == SessionState::Running) {
@@ -1068,6 +1276,7 @@ struct LocalDebugAdapter::Impl {
     if (::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0) != 0) {
       return errno_error("debug.detach_failed", "could not detach from the target");
     }
+    unreaped = -1;
     forget_process();
     return true;
   }
@@ -1219,7 +1428,9 @@ DebugCapabilities LocalDebugAdapter::capabilities() const noexcept {
 
 Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
   Impl& d = *impl_;
-  d.teardown();
+  if (auto released = d.release_for_new_session(); !released) {
+    return released;
+  }
   d.stop = StopInfo{};
   if (config.binary_path.empty()) {
     d.state = SessionState::Error;
@@ -1320,25 +1531,25 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
     // The child exited before the exec stop (for example execve failed), or
     // never reported one within the deadline.
     const int code = reported && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    d.kill_target();
-    d.wait(kEntryTimeoutMs);
-    d.pid = -1;
-    d.launched = false;
+    const bool gone = d.abandon_child(child);
     d.state = SessionState::Error;
     return make_error<bool>(
         Status::InternalError, "debug.launch_failed",
-        "the target did not reach exec (exit status " + std::to_string(code) + ")");
+        "the target did not reach exec (exit status " + std::to_string(code) + ")" +
+            (gone ? std::string() : "; the child is still alive, terminate it"));
   }
   // PT_TRACE_ME stops the child before the new image's first instruction
   // (in dyld), already mapped. The Mach task port is what lets us read,
   // patch and inspect it from here on.
   if (auto acquired = d.acquire_task(); !acquired) {
-    d.kill_target();
-    d.wait(kEntryTimeoutMs);
-    d.pid = -1;
-    d.launched = false;
+    const bool gone = d.abandon_child(child);
     d.state = SessionState::Error;
-    return Result<bool>(acquired.diagnostic());
+    if (gone) {
+      return Result<bool>(acquired.diagnostic());
+    }
+    return make_error<bool>(
+        Status::InternalError, "debug.launch_failed",
+        acquired.diagnostic().message + "; the child is still alive, terminate it");
   }
   d.state = SessionState::Stopped;
   d.suspend_task();
@@ -1406,7 +1617,9 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
 
 Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
   Impl& d = *impl_;
-  d.teardown();
+  if (auto released = d.release_for_new_session(); !released) {
+    return released;
+  }
   d.stop = StopInfo{};
   // The previous session's image and path must not describe this target: an
   // attach that cannot name its executable then has no image, not a stale one.
@@ -1440,7 +1653,9 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
     attach_result = ::ptrace(PT_ATTACH, d.pid, nullptr, 0);
 #pragma clang diagnostic pop
   }
-  if (attach_result != 0) {
+  if (attach_result == 0) {
+    d.attach_pending = true;
+  } else {
     const int saved = errno;
     (void)::mach_port_deallocate(mach_task_self(), d.task);
     d.task = MACH_PORT_NULL;
@@ -1466,33 +1681,15 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
                             "then detach or terminate");
   }
   if (d.pid <= 0) {
+    d.attach_pending = false;
     d.state = SessionState::Error;
     return make_error<bool>(Status::InternalError, "debug.attach_failed",
                             "the target exited during attach");
   }
-  // The main thread cannot be told from the others through Mach alone; the
-  // first port task_threads returns stands in for it (at launch by exec there
-  // is only the main thread, so this only affects attach).
-  const std::vector<mach_port_t> threads = d.refresh_threads();
-  if (!threads.empty()) {
-    d.main_thread = threads.front();
-    if (d.current_thread == MACH_PORT_NULL) {
-      d.current_thread = threads.front();
-    }
-  }
-  // The attach stop was recorded before the main thread was known, so its
-  // thread id was synthetic; name it now that the main thread is chosen.
-  if (d.stop.reason != StopReason::None) {
-    d.stop.thread_id = d.thread_public_id(d.current_thread);
-  }
-  char path[PATH_MAX] = {};
-  if (::proc_pidpath(d.pid, path, sizeof(path)) > 0) {
-    d.executable = path;
-  }
-  if (!d.executable.empty()) {
-    d.image.load(d.executable, d.page_size, kHostArch);
-  }
-  d.update_translator();
+  // The initial stop was recorded before the main thread was known, so its
+  // thread id was synthetic and its address possibly zero: finish it now,
+  // exactly as a stop that arrives through a later poll is finished.
+  d.finish_attach();
   return true;
 }
 
@@ -1525,13 +1722,18 @@ Result<bool> LocalDebugAdapter::terminate() {
       d.wait(kEntryTimeoutMs);
     }
     // wait() can also report success through its lost-target path while the
-    // process still exists; only claim Exited once it is actually gone. On
-    // failure the pid and ports are kept, so a later terminate can retry.
-    if (!d.ensure_dead(target, 2000)) {
+    // process still exists (it then keeps the pid in `unreaped`); only claim
+    // Exited once it is actually gone. On failure the pid and ports are kept,
+    // so a later terminate can retry.
+    const pid_t to_confirm = d.pid > 0 ? d.pid : d.unreaped;
+    if (to_confirm > 0 && !d.ensure_dead(to_confirm, 2000)) {
+      d.unreaped = to_confirm;
       d.state = SessionState::Error;
-      return make_error<bool>(Status::InternalError, "debug.kill_failed",
-                              "target " + std::to_string(target) + " did not die after SIGKILL");
+      return make_error<bool>(
+          Status::InternalError, "debug.kill_failed",
+          "target " + std::to_string(to_confirm) + " did not die after SIGKILL");
     }
+    d.unreaped = -1;
     d.forget_process();
   }
   d.state = SessionState::Exited;
