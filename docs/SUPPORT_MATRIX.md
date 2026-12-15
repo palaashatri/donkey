@@ -798,8 +798,12 @@ compare, because GCC's table code overwrites `x0`.
   Windows x86-64 GCC host, the -O3 integer corpus build contains no packed FP arithmetic,
   42 packed moves (29 of them `movdqa`), 36 packed integer arithmetic instructions and
   28 shuffle/unpack/compare instructions; G08-T2 lifts 35 of the moves and 32 of the
-  integer arithmetic instructions (`paddd`/`psubd`), so the vectorised loops there stay
-  Partial on `pmuludq`, shuffles, unpacks and horizontal operations
+  integer arithmetic instructions (`paddd`/`psubd`), and the G08-T2 remainder
+  slice lifts the 4 `pmuludq` and 2 `pcmpeqd` (re-counted on this host: the -O3
+  build has 3,340 instructions and no saturating, low-multiply,
+  `pcmpeqb`/`pcmpeqw` or `pand`/`por` instruction), so all 36 packed
+  integer arithmetic instructions there lift and the vectorised loops stay
+  Partial on `psrldq`/`psrlq` shifts and horizontal/reduction operations
   (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
   Stage 1 of G08-T3 also lets the verifier and the
   interpreter carry a true 16-byte move (`assign`/`load`/`store` at width 16,
@@ -874,8 +878,7 @@ compare, because GCC's table code overwrites `x0`.
   (`xmm0`-`xmm7`/`ymm0`-`ymm7`) or the four Win64 position registers.
   being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).  Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, the VEX forms
-  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,
-  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
+  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
   fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical

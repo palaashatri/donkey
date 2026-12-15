@@ -78,6 +78,15 @@ bool is_pure(IrOp op) {
     case IrOp::FloatTruncate:
     case IrOp::FMulAdd:
     case IrOp::FMulSub:
+    // Packed saturating arithmetic, the widening dword multiply and
+    // compare-to-mask (G08-T2 remainder): like the other packed integer
+    // arithmetic, a pure destination-only computation.
+    case IrOp::SaturatingAddSigned:
+    case IrOp::SaturatingAddUnsigned:
+    case IrOp::SaturatingSubSigned:
+    case IrOp::SaturatingSubUnsigned:
+    case IrOp::MultiplyUnsignedDwords:
+    case IrOp::CompareEqualMask:
       return true;
     default:
       return false;
