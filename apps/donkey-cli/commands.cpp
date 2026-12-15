@@ -850,35 +850,39 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
       for (std::size_t i = 0; i < analysis.functions.size(); ++i) {
         const auto& function = analysis.functions[i];
         out += i == 0 ? "\n" : ",\n";
-        out += "    {\"id\": " + std::to_string(function.id.value()) +
-               ", \"name\": " + quote(display_name(function.name)) +
-               ", \"address\": " + quote(hex(function.address)) + ", \"end_address\": " +
-               (function.has_extent ? quote(hex(function.end_address)) : std::string("null")) +
-               ", \"size\": " +
-               (function.has_extent ? std::to_string(function.end_address - function.address)
-                                    : std::string("null")) +
-               ", \"blocks\": " + std::to_string(function.block_count) +
-               ", \"estimated\": " + (function.estimated ? "true" : "false") +
-               ", \"exported\": " + (function.exported ? "true" : "false") +
-               ", \"from_symbol\": " + (function.from_symbol ? "true" : "false") +
-               ", \"from_unwind\": " + (function.from_unwind ? "true" : "false") +
-               ", \"from_exception_handler\": " +
-               (function.from_exception_handler ? "true" : "false") +
-               ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
-               ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
-               ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
-               ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
-               ", \"from_data_pointer\": " + (function.from_data_pointer ? "true" : "false") +
-               ", \"data_pointer_evidence\": " +
-               (function.data_pointer_evidence.empty() ? std::string("null")
-                                                       : quote(function.data_pointer_evidence)) +
-               ", \"import\": " +
-               (function.import_name.empty() ? std::string("null") : quote(function.import_name)) +
-               ", \"thunk\": " + (function.thunk ? "true" : "false") +
-               ", \"no_return\": " + (function.no_return ? "true" : "false") +
-               ", \"no_return_reason\": " +
-               (function.no_return ? quote(function.no_return_reason) : std::string("null")) +
-               ", \"indirect_calls\": " + indirect_json(function) + "}";
+        out +=
+            "    {\"id\": " + std::to_string(function.id.value()) +
+            ", \"name\": " + quote(display_name(function.name)) +
+            ", \"address\": " + quote(hex(function.address)) + ", \"end_address\": " +
+            (function.has_extent ? quote(hex(function.end_address)) : std::string("null")) +
+            ", \"size\": " +
+            (function.has_extent ? std::to_string(function.end_address - function.address)
+                                 : std::string("null")) +
+            ", \"blocks\": " + std::to_string(function.block_count) +
+            ", \"estimated\": " + (function.estimated ? "true" : "false") +
+            ", \"exported\": " + (function.exported ? "true" : "false") +
+            ", \"from_symbol\": " + (function.from_symbol ? "true" : "false") +
+            ", \"from_unwind\": " + (function.from_unwind ? "true" : "false") +
+            ", \"from_exception_handler\": " +
+            (function.from_exception_handler ? "true" : "false") +
+            ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
+            ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
+            ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
+            ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
+            ", \"from_data_pointer\": " + (function.from_data_pointer ? "true" : "false") +
+            ", \"data_pointer_evidence\": " +
+            (function.data_pointer_evidence.empty() ? std::string("null")
+                                                    : quote(function.data_pointer_evidence)) +
+            ", \"from_tail_call\": " + (function.from_tail_call ? "true" : "false") +
+            ", \"tail_call_site\": " +
+            (function.from_tail_call ? quote(hex(function.tail_call_site)) : std::string("null")) +
+            ", \"import\": " +
+            (function.import_name.empty() ? std::string("null") : quote(function.import_name)) +
+            ", \"thunk\": " + (function.thunk ? "true" : "false") +
+            ", \"no_return\": " + (function.no_return ? "true" : "false") +
+            ", \"no_return_reason\": " +
+            (function.no_return ? quote(function.no_return_reason) : std::string("null")) +
+            ", \"indirect_calls\": " + indirect_json(function) + "}";
       }
       out += analysis.functions.empty() ? "]\n" : "\n  ]\n";
       out += "}\n";

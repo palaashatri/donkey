@@ -120,10 +120,28 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
   low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
   the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
+- Tail-call targets (G24-T2, x86, x86-64 and AArch64): a direct unconditional jump, or a
+  conditional jump whose fall-through leaves its function too, whose target lies outside every
+  known function, seeds the target marked `from_tail_call`, with the jump site
+  (`Function::tail_call_site`). The target must be executable decoded code, entered only by
+  direct jumps, laid out like a start (after a return, trap, padding or a 16-aligned jump), and
+  outside the rest of the jumping function's span; on x86 and x86-64 its own code must keep the
+  stack balanced: followed from its entry, it never pops above its entry, writes `rsp` only by a
+  constant `add` or `sub`, returns at height zero, and an indirect jump is taken only at zero (a
+  shared epilogue that pops the jumper's frame is no function). A jump into a known function, an
+  unwind range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
+  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*`,
+  `Analysis.ASharedEpilogueOfTheJumperIsNotAFunction`, `Analysis.ATailTargetEndingInAnIndirectJumpIsAFunction`
+  and `Incremental.*TailCall*`. R1 (x86-64, GCC 13.3 on Ubuntu 24.04): the stripped musl-static
+  `lua` goes from 113 to 120 Complete and from 65 to 24 missed starts; the unstripped one stays at
+  125 Complete; the ratchet passes. The 24 includes `__fstatat`, which the walk refuses because it
+  follows the code after a call to `__stack_chk_fail` (a no-return call it cannot yet see on a
+  stripped binary).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
-  code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
+  code no function starts at stays a `Jump` unless the target is seeded as a tail-call target,
+  below). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
