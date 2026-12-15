@@ -40,10 +40,15 @@ struct StaticImage {
   std::uint64_t lowest = 0;   ///< page-aligned lowest mapped static VA
   std::uint64_t highest = 0;  ///< highest mapped static VA (exclusive)
 
-  void load(const std::string& path, std::uint64_t page_size) {
+  /// `preferred` selects the slice of a fat Mach-O (the host architecture for
+  /// a debugger); Unknown keeps the loader's default choice.
+  void load(const std::string& path, std::uint64_t page_size,
+            Architecture preferred = Architecture::Unknown) {
     image.reset();
     lowest = highest = 0;
-    auto loaded = load_binary_file(path);
+    LoadOptions options;
+    options.preferred_architecture = preferred;
+    auto loaded = load_binary_file(path, options);
     if (!loaded) {
       return;
     }

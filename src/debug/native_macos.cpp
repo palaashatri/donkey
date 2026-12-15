@@ -157,6 +157,13 @@ struct Mapping {
   std::string path;
 };
 
+/// How a raw_write ended. Written means the bytes are in the target and every
+/// page it changed is back to its protection. WrittenUnrestored means the
+/// bytes are in the target but a page's protection could not be put back, so
+/// a caller must still treat the write as done (a trap written this way is
+/// armed) and report the protection failure.
+enum class WriteOutcome { Failed, Written, WrittenUnrestored };
+
 }  // namespace
 
 struct LocalDebugAdapter::Impl {
@@ -171,8 +178,12 @@ struct LocalDebugAdapter::Impl {
   std::uint64_t next_breakpoint_id = 1;
   StopInfo stop;
   int pending_signal = 0;  ///< signal to deliver to the target on resume
-  bool pause_requested = false;
   bool stepping = false;
+  /// SIGSTOPs this debugger sent (attach, pause, detach) that no stop has
+  /// consumed yet. A SIGSTOP stop is reported as a user pause only while one
+  /// is outstanding; a pause that loses a race to another stop stays counted
+  /// until its queued SIGSTOP arrives.
+  int pause_stops_outstanding = 0;
   bool task_suspended = false;  ///< our task_suspend() is in effect while stopped
   std::uint64_t page_size = 4096;
 
@@ -526,12 +537,15 @@ struct LocalDebugAdapter::Impl {
     return kr == KERN_SUCCESS && got == size;
   }
 
-  bool raw_write(std::uint64_t address, const void* data, std::size_t size) const {
-    if (task == MACH_PORT_NULL || size == 0) {
-      return size == 0;
+  WriteOutcome raw_write(std::uint64_t address, const void* data, std::size_t size) const {
+    if (size == 0) {
+      return WriteOutcome::Written;
     }
-    if (address + size < address || page_size == 0) {
-      return false;
+    // mach_vm_write takes its byte count as a mach_msg_type_number_t; a larger
+    // size would be truncated, so refuse it rather than write part of it.
+    if (task == MACH_PORT_NULL || page_size == 0 || address + size < address ||
+        size > std::numeric_limits<mach_msg_type_number_t>::max()) {
+      return WriteOutcome::Failed;
     }
     // Text pages are read/execute only: make each covering page that is not
     // already writable writable (a copy, so the file mapping is not written
@@ -551,7 +565,7 @@ struct LocalDebugAdapter::Impl {
     for (std::uint64_t page = first_page; page < end;) {
       const int protection = protection_at(page);
       if (protection < 0) {
-        return false;  // unmapped: refuse before touching any protection
+        return WriteOutcome::Failed;  // unmapped: refuse before touching any protection
       }
       pages.push_back(PageProtection{page, protection});
       if (end - page <= page_size) {
@@ -578,10 +592,9 @@ struct LocalDebugAdapter::Impl {
                                  static_cast<vm_offset_t>(reinterpret_cast<std::uintptr_t>(data)),
                                  size) == KERN_SUCCESS;
     }
-    // Restore every changed page even when the write failed, and report a
-    // restore failure as a failed write: silently leaving a text page
-    // writable (or a writable page read-only) would corrupt the target's
-    // protections just as surely as stamping one page's over another's.
+    // Restore every changed page even when the write failed. A restore
+    // failure after a committed write is reported as such, not as a failed
+    // write: the caller must know the bytes are in the target.
     bool restored = true;
     for (auto it = changed.rbegin(); it != changed.rend(); ++it) {
       if (::mach_vm_protect(task, it->page, page_size, FALSE,
@@ -589,7 +602,10 @@ struct LocalDebugAdapter::Impl {
         restored = false;
       }
     }
-    return protect_ok && write_ok && restored;
+    if (!protect_ok || !write_ok) {
+      return WriteOutcome::Failed;
+    }
+    return restored ? WriteOutcome::Written : WriteOutcome::WrittenUnrestored;
   }
 
   bool insert(SoftwareBreakpoint& bp) {
@@ -597,11 +613,13 @@ struct LocalDebugAdapter::Impl {
       return true;
     }
     bp.original.assign(kTrap.size(), std::byte{0});
-    if (!raw_read(bp.info.address, bp.original.data(), bp.original.size()) ||
-        !raw_write(bp.info.address, kTrap.data(), kTrap.size())) {
+    if (!raw_read(bp.info.address, bp.original.data(), bp.original.size())) {
       return false;
     }
-    bp.inserted = true;
+    if (raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
+      return false;
+    }
+    bp.inserted = true;  // the trap is in memory even if a protection stayed changed
     return true;
   }
 
@@ -609,7 +627,8 @@ struct LocalDebugAdapter::Impl {
     if (!bp.inserted) {
       return true;
     }
-    if (!raw_write(bp.info.address, bp.original.data(), bp.original.size())) {
+    if (raw_write(bp.info.address, bp.original.data(), bp.original.size()) ==
+        WriteOutcome::Failed) {
       return false;
     }
     bp.inserted = false;
@@ -675,7 +694,7 @@ struct LocalDebugAdapter::Impl {
     launched = false;
     task_suspended = false;
     stepping = false;
-    pause_requested = false;
+    pause_stops_outstanding = 0;
     pending_signal = 0;
     breakpoints.erase(std::remove_if(breakpoints.begin(), breakpoints.end(),
                                      [](const SoftwareBreakpoint& bp) { return bp.internal; }),
@@ -765,6 +784,11 @@ struct LocalDebugAdapter::Impl {
     const int sig = WSTOPSIG(status);
     const bool was_stepping = stepping;
     stepping = false;
+    if (was_stepping) {
+      // A step whose wait timed out is still in flight; if it ends here, the
+      // breakpoint that single_step lifted for it must be armed again.
+      reinsert_enabled();
+    }
     if (sig == SIGTRAP) {
       const mach_port_t trap_thread = identify_trap_thread(was_stepping);
       if (trap_thread != MACH_PORT_NULL) {
@@ -813,12 +837,14 @@ struct LocalDebugAdapter::Impl {
                         0};
         return true;
       }
+      // Not one of our traps: the target raised it, so it is delivered on resume.
+      pending_signal = sig;
       stop = StopInfo{StopReason::Signal, thread_public_id(current_thread), at, "SIGTRAP", 0};
       return true;
     }
     const auto at = pc().value_or(0);
-    if (sig == SIGSTOP && pause_requested) {
-      pause_requested = false;
+    if (sig == SIGSTOP && pause_stops_outstanding > 0) {
+      --pause_stops_outstanding;
       stop = StopInfo{StopReason::UserPause, thread_public_id(current_thread), at, "paused", 0};
       return true;
     }
@@ -877,22 +903,39 @@ struct LocalDebugAdapter::Impl {
 
   /// Execute exactly one instruction from the current PC, stepping over a
   /// breakpoint that sits there. Leaves `stop` describing the result.
-  bool single_step(int timeout_ms) {
+  /// Returns true when the step finished within `timeout_ms`, false when it is
+  /// still running (its stop is then reported through poll_events), and an
+  /// error when the step could not be started.
+  Result<bool> single_step(int timeout_ms) {
+    // PT_STEP steps the first thread of the task (XNU's get_firstthread), not
+    // the thread the debugger selected. Refuse rather than report a step of
+    // the wrong thread.
+    if (main_thread != MACH_PORT_NULL && current_thread != MACH_PORT_NULL &&
+        current_thread != main_thread) {
+      return unsupported(
+          "stepping a thread other than the first thread is not supported on macOS: "
+          "PT_STEP steps the first thread");
+    }
     auto here = pc();
     if (!here) {
-      return false;
+      return make_error<bool>(Status::InternalError, "debug.step_failed",
+                              "could not read the program counter");
     }
     if (SoftwareBreakpoint* bp = breakpoint_at(*here)) {
-      uninsert(*bp);
+      if (!uninsert(*bp)) {
+        return make_error<bool>(Status::InternalError, "debug.step_failed",
+                                "could not restore the original instruction under the breakpoint");
+      }
     }
     stepping = true;
     stepping_thread = current_thread;
     resume_task();
     if (::ptrace(PT_STEP, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
+      Result<bool> failed = errno_error("debug.step_failed", "could not single-step the target");
       stepping = false;
       stepping_thread = MACH_PORT_NULL;
       suspend_task();
-      return false;
+      return failed;
     }
     pending_signal = 0;
     state = SessionState::Running;
@@ -907,7 +950,10 @@ struct LocalDebugAdapter::Impl {
     auto here = pc();
     if (here && breakpoint_at(*here) != nullptr) {
       // Step off the breakpoint first so it stays armed for the next pass.
-      single_step(kStepTimeoutMs);
+      auto stepped = single_step(kStepTimeoutMs);
+      if (!stepped) {
+        return stepped;  // the breakpoint could not be stepped over: do not resume into it
+      }
       if (pid <= 0 || state != SessionState::Stopped) {
         return true;  // exited or still running the stepped instruction
       }
@@ -926,7 +972,18 @@ struct LocalDebugAdapter::Impl {
     return true;
   }
 
-  Result<bool> run_to(std::uint64_t address, const char* tag, int timeout_ms) {
+  /// Run until `address` is reached by the frame that started this call. With
+  /// `frame_check`, a stop at the address that comes from a deeper activation
+  /// (recursion reaching the same return address with the stack pointer still
+  /// below the starting one) is passed over and the run continues.
+  Result<bool> run_to(std::uint64_t address, const char* tag, int timeout_ms, bool frame_check) {
+    std::uint64_t min_sp = 0;
+    if (frame_check) {
+      NativeRegs start{};
+      if (get_regs(start)) {
+        min_sp = reg_sp(start);
+      }
+    }
     SoftwareBreakpoint temp;
     temp.info.address = address;
     temp.internal = true;
@@ -944,13 +1001,39 @@ struct LocalDebugAdapter::Impl {
                                 "could not place a temporary breakpoint");
       }
     }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     auto resumed = continue_running();
     if (!resumed) {
       drop_internal_breakpoints();
       return resumed;
     }
-    if (state == SessionState::Running) {
-      wait(timeout_ms);
+    while (true) {
+      if (state == SessionState::Running) {
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        if (!wait(static_cast<int>(std::max<std::int64_t>(left.count(), 0)))) {
+          break;  // still running at the deadline; the temporary breakpoint stays for poll_events
+        }
+      }
+      if (state != SessionState::Stopped || stop.reason != StopReason::SingleStep ||
+          stop.address != address) {
+        break;  // some other stop (or exit): report it
+      }
+      NativeRegs here{};
+      if (!frame_check || !get_regs(here) || reg_sp(here) >= min_sp) {
+        break;
+      }
+      // A deeper activation reached the address: keep going to the outer one.
+      resumed = continue_running();
+      if (!resumed) {
+        drop_internal_breakpoints();
+        return resumed;
+      }
+    }
+    if (state != SessionState::Running) {
+      // The stop may have come from something else (a signal, a user breakpoint,
+      // exit): a temporary breakpoint must not outlive the run that placed it.
+      drop_internal_breakpoints();
     }
     return true;
   }
@@ -960,16 +1043,26 @@ struct LocalDebugAdapter::Impl {
       return true;
     }
     if (state == SessionState::Running) {
-      pause_requested = true;
-      ::kill(pid, SIGSTOP);
+      if (::kill(pid, SIGSTOP) == 0) {
+        ++pause_stops_outstanding;
+      }
       if (!wait(kStepTimeoutMs) || pid <= 0) {
         return pid <= 0 ? Result<bool>(true)
                         : make_error<bool>(Status::InternalError, "debug.detach_failed",
                                            "target did not stop for detach");
       }
     }
+    bool restored = true;
     for (auto& bp : breakpoints) {
-      uninsert(bp);
+      if (!uninsert(bp)) {
+        restored = false;
+      }
+    }
+    if (!restored) {
+      // Detaching now would leave a trap in the target that nothing reports.
+      return make_error<bool>(Status::InternalError, "debug.detach_failed",
+                              "could not restore the original bytes of a breakpoint; the target "
+                              "was not detached");
     }
     resume_task();
     if (::ptrace(PT_DETACH, pid, reinterpret_cast<caddr_t>(1), 0) != 0) {
@@ -1006,7 +1099,10 @@ struct LocalDebugAdapter::Impl {
 #if defined(__x86_64__)
     std::uint64_t sp_delta = 0;  // bytes pushed since entry
 #else
-    bool saved_link = false;  // x30 stored at [sp + 8] by the pre-indexed stp
+    // Stack pointer minus the entry stack pointer, after the replayed
+    // instructions, and the entry-relative address of the stored x30.
+    std::int64_t sp_delta = 0;
+    std::optional<std::int64_t> link_slot;
 #endif
     std::size_t offset = 0;
     while (offset < code.size()) {
@@ -1030,7 +1126,20 @@ struct LocalDebugAdapter::Impl {
 #else
       if (i.mnemonic == "stp" && ops.size() >= 3 && ops[0].reg == "x29" && ops[1].reg == "x30" &&
           ops[2].kind == OperandKind::Memory && ops[2].memory.base == "sp") {
-        saved_link = true;
+        // x30 sits at (sp before the store) + displacement + 8. A pre-indexed
+        // form (`[sp, #-16]!`) moves sp first; the store address is then the
+        // new sp, which is the same entry-relative slot. Post-indexed stores
+        // are not replayed.
+        if (ops[2].memory.post_index) {
+          return std::nullopt;
+        }
+        link_slot = sp_delta + ops[2].memory.displacement + 8;
+        if (ops[2].memory.writeback) {
+          sp_delta += ops[2].memory.displacement;
+        }
+      } else if (i.mnemonic == "sub" && ops.size() == 3 && ops[0].reg == "sp" &&
+                 ops[1].reg == "sp" && ops[2].kind == OperandKind::Immediate) {
+        sp_delta -= ops[2].immediate;
       } else if (i.mnemonic == "mov" && i.operands.find("x29, sp") != std::string::npos) {
         return std::nullopt;
       }
@@ -1043,8 +1152,13 @@ struct LocalDebugAdapter::Impl {
       return std::nullopt;
     }
 #else
-    if (saved_link) {
-      if (!raw_read(reg_sp(regs) + 8, &value, sizeof(value))) {
+    if (link_slot) {
+      // The entry stack pointer is the current one minus what the replayed
+      // prologue moved it by; the saved x30 lives at its entry-relative slot.
+      const auto entry_sp =
+          static_cast<std::uint64_t>(static_cast<std::int64_t>(reg_sp(regs)) - sp_delta);
+      const std::uint64_t slot = entry_sp + static_cast<std::uint64_t>(*link_slot);
+      if (!raw_read(slot, &value, sizeof(value))) {
         return std::nullopt;
       }
     } else {
@@ -1117,7 +1231,9 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
     return make_error<bool>(Status::InvalidInput, "debug.file_not_executable",
                             "binary file not found or not executable: " + config.binary_path);
   }
-  d.image.load(config.binary_path, d.page_size);
+  // A universal (fat) binary is loaded as its host slice, so the architecture
+  // check below compares the slice that actually runs.
+  d.image.load(config.binary_path, d.page_size, kHostArch);
   if (d.image.image && d.image.image->architecture != kHostArch) {
     d.state = SessionState::Error;
     return make_error<bool>(Status::Unsupported, "debug.architecture_mismatch",
@@ -1138,13 +1254,27 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
   argv.push_back(nullptr);
   std::vector<char*> envp;
   for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-    envp.push_back(*e);
+    // A configured variable replaces an inherited one: getenv in the target
+    // returns the first match, so the inherited copy must not survive.
+    const std::string inherited(*e);
+    const std::string key = inherited.substr(0, inherited.find('='));
+    const bool replaced = std::any_of(config.environment.begin(), config.environment.end(),
+                                      [&](const auto& setting) { return setting.first == key; });
+    if (!replaced) {
+      envp.push_back(*e);
+    }
   }
   for (auto& entry : env_storage) {
     envp.push_back(entry.data());
   }
   envp.push_back(nullptr);
   const char* cwd = config.working_directory.empty() ? nullptr : config.working_directory.c_str();
+  // The child changes directory before exec, so the program is named by its
+  // absolute path (a relative one would no longer resolve after the chdir).
+  std::error_code path_ec;
+  const std::filesystem::path absolute_binary =
+      std::filesystem::absolute(config.binary_path, path_ec);
+  const std::string exec_path = path_ec ? config.binary_path : absolute_binary.string();
 
   d.state = SessionState::Launching;
   const pid_t child = ::fork();
@@ -1159,7 +1289,7 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
     if (cwd != nullptr && ::chdir(cwd) != 0) {
       ::_exit(126);
     }
-    ::execve(argv[0], argv.data(), envp.data());
+    ::execve(exec_path.c_str(), argv.data(), envp.data());
     ::_exit(127);
   }
 
@@ -1251,7 +1381,7 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
   if (!config.stop_at_entry) {
     return d.continue_running();
   }
-  auto ran = d.run_to(entry, "entry", kEntryTimeoutMs);
+  auto ran = d.run_to(entry, "entry", kEntryTimeoutMs, false);
   if (!ran) {
     return ran;
   }
@@ -1264,6 +1394,13 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
         Status::InternalError, "debug.exited_before_entry",
         "the target exited before reaching its entry point: " + d.stop.description);
   }
+  if (d.stop.reason != StopReason::Entrypoint) {
+    // Something else stopped the target first (a signal, a breakpoint). The
+    // session stays stopped so the caller can inspect it; this is not a
+    // successful stop at the entry point.
+    return make_error<bool>(Status::InternalError, "debug.entry_interrupted",
+                            "the target stopped before its entry point: " + d.stop.description);
+  }
   return true;
 }
 
@@ -1271,6 +1408,10 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
   Impl& d = *impl_;
   d.teardown();
   d.stop = StopInfo{};
+  // The previous session's image and path must not describe this target: an
+  // attach that cannot name its executable then has no image, not a stale one.
+  d.executable.clear();
+  d.image = native::StaticImage{};
   if (pid == 0) {
     d.state = SessionState::Error;
     return make_error<bool>(Status::InvalidInput, "debug.invalid_pid", "cannot attach to pid 0");
@@ -1288,7 +1429,7 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
     return Result<bool>(acquired.diagnostic());
   }
   d.launched = false;
-  d.pause_requested = true;  // PT_ATTACH stops the target with SIGSTOP
+  d.pause_stops_outstanding = 1;  // PT_ATTACH stops the target with SIGSTOP
   int attach_result = 0;
   {
     // PT_ATTACH is deprecated in favour of PT_ATTACHEXC, which delivers stops
@@ -1304,7 +1445,7 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
     (void)::mach_port_deallocate(mach_task_self(), d.task);
     d.task = MACH_PORT_NULL;
     d.pid = -1;
-    d.pause_requested = false;
+    d.pause_stops_outstanding = 0;
     d.state = SessionState::Error;
     if (saved == EPERM || saved == EACCES) {
       return make_error<bool>(
@@ -1315,10 +1456,19 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
     errno = saved;
     return errno_error("debug.attach_failed", "could not attach");
   }
-  if (!d.wait(kEntryTimeoutMs) || d.pid <= 0) {
+  if (!d.wait(kEntryTimeoutMs)) {
+    // The target is attached (and will stop with the SIGSTOP PT_ATTACH sent),
+    // so the session stays recoverable: poll for the stop, then detach or
+    // terminate. Forgetting the process here would leave it traced and unowned.
+    d.state = SessionState::Running;
+    return make_error<bool>(Status::InternalError, "debug.attach_pending",
+                            "attached, but the target has not stopped yet; poll for the stop, "
+                            "then detach or terminate");
+  }
+  if (d.pid <= 0) {
     d.state = SessionState::Error;
     return make_error<bool>(Status::InternalError, "debug.attach_failed",
-                            "the target did not stop after attach");
+                            "the target exited during attach");
   }
   // The main thread cannot be told from the others through Mach alone; the
   // first port task_threads returns stands in for it (at launch by exec there
@@ -1330,12 +1480,17 @@ Result<bool> LocalDebugAdapter::attach(std::uint32_t pid) {
       d.current_thread = threads.front();
     }
   }
+  // The attach stop was recorded before the main thread was known, so its
+  // thread id was synthetic; name it now that the main thread is chosen.
+  if (d.stop.reason != StopReason::None) {
+    d.stop.thread_id = d.thread_public_id(d.current_thread);
+  }
   char path[PATH_MAX] = {};
   if (::proc_pidpath(d.pid, path, sizeof(path)) > 0) {
     d.executable = path;
   }
   if (!d.executable.empty()) {
-    d.image.load(d.executable, d.page_size);
+    d.image.load(d.executable, d.page_size, kHostArch);
   }
   d.update_translator();
   return true;
@@ -1369,16 +1524,15 @@ Result<bool> LocalDebugAdapter::terminate() {
       d.kill_target();
       d.wait(kEntryTimeoutMs);
     }
-    if (d.pid > 0) {
-      d.forget_process();
-    }
     // wait() can also report success through its lost-target path while the
-    // process still exists; only claim Exited once it is actually gone.
+    // process still exists; only claim Exited once it is actually gone. On
+    // failure the pid and ports are kept, so a later terminate can retry.
     if (!d.ensure_dead(target, 2000)) {
       d.state = SessionState::Error;
       return make_error<bool>(Status::InternalError, "debug.kill_failed",
                               "target " + std::to_string(target) + " did not die after SIGKILL");
     }
+    d.forget_process();
   }
   d.state = SessionState::Exited;
   return true;
@@ -1397,12 +1551,17 @@ Result<bool> LocalDebugAdapter::pause() {
   if (d.pid <= 0 || d.state != SessionState::Running) {
     return native::invalid_state("cannot pause unless the target is running");
   }
-  d.pause_requested = true;
   if (::kill(d.pid, SIGSTOP) != 0) {
-    d.pause_requested = false;
     return errno_error("debug.pause_failed", "could not stop the target");
   }
+  ++d.pause_stops_outstanding;
   d.wait(kStepTimeoutMs);
+  if (d.state == SessionState::Running) {
+    // The SIGSTOP is queued and stays counted: its stop is reported as a user
+    // pause by a later poll_events or wait_for_event.
+    return make_error<bool>(Status::InternalError, "debug.pause_pending",
+                            "pause was sent; the target has not stopped yet");
+  }
   return true;
 }
 
@@ -1411,8 +1570,9 @@ Result<bool> LocalDebugAdapter::step_into() {
   if (auto ok = d.require_stopped("step"); !ok) {
     return ok;
   }
-  if (!d.single_step(kStepTimeoutMs) && d.pid > 0 && d.state != SessionState::Running) {
-    return errno_error("debug.step_failed", "could not single-step the target");
+  auto stepped = d.single_step(kStepTimeoutMs);
+  if (!stepped) {
+    return stepped;
   }
   return true;
 }
@@ -1440,7 +1600,7 @@ Result<bool> LocalDebugAdapter::step_over() {
   if (!instruction || instruction.value().classification != InstructionClass::Call) {
     return step_into();
   }
-  return d.run_to(*here + instruction.value().length, "step", kStepTimeoutMs);
+  return d.run_to(*here + instruction.value().length, "step", kStepTimeoutMs, true);
 }
 
 Result<bool> LocalDebugAdapter::step_out() {
@@ -1456,19 +1616,31 @@ Result<bool> LocalDebugAdapter::step_out() {
   if (!return_address) {
     return unsupported("step out needs a frame pointer chain; none was found at this location");
   }
-  return d.run_to(*return_address, "step", kStepTimeoutMs);
+  return d.run_to(*return_address, "step", kStepTimeoutMs, true);
 }
 
 Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
   Impl& d = *impl_;
-  for (const auto& bp : d.breakpoints) {
+  for (auto& bp : d.breakpoints) {
     if (!bp.internal && bp.info.address == address) {
+      // A breakpoint kept from an earlier session (or lifted by a failed step)
+      // is armed again here, not just reported.
+      if (!bp.inserted && bp.info.enabled && d.pid > 0 && !d.insert(bp)) {
+        return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
+                                      "could not write a breakpoint at that address (unmapped?)");
+      }
       return bp.info;
     }
   }
   if (d.pid <= 0) {
     return make_error<Breakpoint>(Status::InvalidInput, "debug.invalid_state",
                                   "no target is running; launch or attach first");
+  }
+  if (kTrap.size() == 4 && (address & 3U) != 0) {
+    // AArch64 instructions are word-aligned; a BRK planted mid-instruction
+    // would corrupt the code around it.
+    return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_unaligned",
+                                  "AArch64 breakpoints must be 4-byte aligned");
   }
   SoftwareBreakpoint bp;
   bp.info.id = d.next_breakpoint_id++;
@@ -1537,13 +1709,31 @@ Result<std::size_t> LocalDebugAdapter::write_memory(std::uint64_t address,
     return make_error<std::size_t>(Status::InvalidInput, "debug.invalid_state",
                                    "memory can only be written while stopped");
   }
-  if (!d.raw_write(address, data.data(), data.size())) {
+  const WriteOutcome outcome = d.raw_write(address, data.data(), data.size());
+  if (outcome == WriteOutcome::Failed) {
     return make_error<std::size_t>(Status::InvalidInput, "debug.memory_unwritable",
                                    "the address range is not writable in the target");
   }
   const std::vector<std::byte> written(data.begin(), data.end());
+  bool rearmed = true;
   for (std::size_t index : native::absorb_write(d.breakpoints, address, written)) {
-    d.raw_write(d.breakpoints[index].info.address, kTrap.data(), kTrap.size());
+    SoftwareBreakpoint& bp = d.breakpoints[index];
+    if (d.raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
+      // The breakpoint now holds the user's bytes as its originals and is no
+      // longer armed; say so rather than claiming it still stops the target.
+      bp.inserted = false;
+      rearmed = false;
+    }
+  }
+  if (!rearmed) {
+    return make_error<std::size_t>(Status::InternalError, "debug.breakpoint_rearm_failed",
+                                   "the memory was written, but a breakpoint overlapping it "
+                                   "could not be armed again");
+  }
+  if (outcome == WriteOutcome::WrittenUnrestored) {
+    return make_error<std::size_t>(Status::InternalError, "debug.protection_restore_failed",
+                                   "the memory was written, but the page protection could not "
+                                   "be restored");
   }
   return data.size();
 }
@@ -1612,7 +1802,10 @@ Result<bool> LocalDebugAdapter::write_register(const std::string& name, std::uin
   } else if (name == "x30") {
     regs.__lr = value;
     found = true;
-  } else if (name.size() >= 2 && name[0] == 'x') {
+  } else if (name.size() >= 2 && name.size() <= 3 && name[0] == 'x' &&
+             std::all_of(name.begin() + 1, name.end(),
+                         [](char c) { return c >= '0' && c <= '9'; })) {
+    // The length is bounded first, so the conversion cannot overflow.
     const int index = std::atoi(name.c_str() + 1);
     if (index >= 0 && index < 29 && name == "x" + std::to_string(index)) {
       regs.__x[index] = value;
@@ -1670,6 +1863,17 @@ Result<std::vector<StackFrame>> LocalDebugAdapter::call_stack() {
     return frame;
   };
 
+  // The walk checks return addresses against the same region snapshot the
+  // module names come from, rather than re-reading every region per frame.
+  auto code_in_snapshot = [&](std::uint64_t address) {
+    for (const Mapping& mapping : maps) {
+      if (address >= mapping.start && address < mapping.end) {
+        return mapping.executable;
+      }
+    }
+    return false;
+  };
+
   std::vector<StackFrame> frames;
   std::uint64_t fp = reg_fp(regs);
   frames.push_back(make_frame(0, reg_pc(regs), reg_sp(regs), fp));
@@ -1683,7 +1887,7 @@ Result<std::vector<StackFrame>> LocalDebugAdapter::call_stack() {
   // null or non-increasing fp, an unreadable frame or kMaxFrames.
   while (fp != 0 && frames.size() < kMaxFrames) {
     std::uint64_t pair[2] = {0, 0};
-    if (!d.raw_read(fp, pair, sizeof(pair)) || !d.is_code_address(pair[1])) {
+    if (!d.raw_read(fp, pair, sizeof(pair)) || !code_in_snapshot(pair[1])) {
       break;
     }
     frames.push_back(
