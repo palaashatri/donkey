@@ -1733,6 +1733,15 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
         unwind_starts.insert(start);
       }
     }
+    // A continuation entry (UNWIND_IS_NOT_FUNCTION_START) is code of the function before it, not a
+    // start: its range is an unwind range, so a tail-call target cannot be seeded inside it.
+    const std::vector<UnwindInfoEntry>& entries = compact.value().entries;
+    for (std::size_t i = 0; i + 1 < entries.size(); ++i) {
+      if ((entries[i].encoding & kUnwindIsNotFunctionStart) != 0 &&
+          entries[i].start < entries[i + 1].start) {
+        unwind_ranges.emplace_back(entries[i].start, entries[i + 1].start);
+      }
+    }
   } else {
     collection.partial = true;
     collection.diagnostics.push_back(compact.diagnostic());
