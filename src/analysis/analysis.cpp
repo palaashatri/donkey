@@ -1616,6 +1616,10 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
       graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
     }
     if (!graph) {
+      if (graph.diagnostic().status == Status::Cancelled) {
+        return make_error<AnalysisResult>(Status::Cancelled, "analysis.cancelled",
+                                          "analysis was cancelled");
+      }
       result.partial = true;
       result.diagnostics.push_back(graph.diagnostic());
     } else {
@@ -1802,11 +1806,12 @@ bool options_match_apart_from_annotations(const AnalysisOptions& left,
 
 /// One function's slice of a CFG: its blocks, the edges its walk and blocks produced in the
 /// order the full build appends them, the jump tables its walk recovered (in the order the
-/// build encounters them), and its CFG function entry.
+/// build encounters them), its indirect call records (G21-T6-S2), and its CFG function entry.
 struct FunctionSlice {
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
   std::vector<JumpTable> jump_tables;
+  std::vector<IndirectCallTargets> indirect_calls;
   Function cfg_function;
 };
 
@@ -1851,7 +1856,8 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   // exactly as a full pass computes them. A jump table whose proven bytes lie in decoded
   // code is supported for a function the pre-gap walk owns: its bytes are decoded again,
   // its walk recaptures it, and the rounds below exclude the bytes and decode again, as a
-  // full pass does.
+  // full pass does. A surviving gap's slice is carried only when nothing its walk read has
+  // changed (see the gap stage below); otherwise it is re-walked as a final seed.
   // Propagated no-return marks from the previous run: allowed only at the propagation
   // fixed point (a further round on the previous graph marks nothing new, so the 8-round
   // cap did not bind) and only outside the affected closure computed below, where their
@@ -2270,6 +2276,18 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     slices[owner->second].jump_tables.push_back(table);
   }
+  // Previous indirect call records ride with the slice of the function whose walk made the
+  // call (G21-T6-S2), as a jump table does. A call two walks share cannot be attributed.
+  for (const IndirectCallTargets& record : previous.cfg.indirect_calls) {
+    if (shared_instructions.contains(record.site)) {
+      return fallback();
+    }
+    const auto owner = owner_of.find(record.site);
+    if (owner == owner_of.end()) {
+      return fallback();
+    }
+    slices[owner->second].indirect_calls.push_back(record);
+  }
 
   // Import bindings, as a full pass computes them from the new seed functions. A changed
   // binding set changes walks everywhere a bound import is called, so it falls back.
@@ -2356,6 +2374,29 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     for (const Function& function : previous.functions) {
       if (function.from_gap && new_seed_addresses.contains(function.address)) {
         affected.insert(function.address);
+      }
+    }
+    // A changed seed set can change an indirect call's proof without changing any of the
+    // caller's instructions and without a previous edge naming the seed: a constant the
+    // caller loads (or a table entry it reads) that was not a function start was dropped
+    // from the record, leaving it incomplete and edgeless. Re-walk the owner of every
+    // incomplete carried record (and of a complete one naming a changed seed) whenever
+    // the seed set moved; a complete record over unchanged targets is unaffected.
+    if (!changed_seeds.empty()) {
+      for (const auto& [seed, slice] : slices) {
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          bool names_changed = false;
+          for (const std::uint64_t target : record.targets) {
+            if (changed_seeds.contains(target)) {
+              names_changed = true;
+              break;
+            }
+          }
+          if (!record.complete() || names_changed) {
+            affected.insert(seed);
+            break;
+          }
+        }
       }
     }
     // An indirect jump (or table call) the previous walk left unresolved may resolve now:
@@ -2594,6 +2635,39 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       }
       fresh[owner->second].jump_tables.push_back(table);
     }
+    for (const IndirectCallTargets& record : restricted.indirect_calls) {
+      if (restricted_shared.contains(record.site)) {
+        return 1;
+      }
+      const auto owner = restricted_owner.find(record.site);
+      if (owner == restricted_owner.end()) {
+        return 1;
+      }
+      fresh[owner->second].indirect_calls.push_back(record);
+    }
+    // A site a fresh walk now reaches may still be owned by a retained slice that this
+    // rebuild does not replace: keeping both records (and their Call edges) would publish
+    // two complete sets where a full build joins them into one incomplete record. Fall
+    // back, unless the retained copy belongs to a slice being replaced right here.
+    {
+      std::unordered_set<std::uint64_t> retained_sites;
+      for (const auto& [seed, slice] : slices) {
+        if (fresh.contains(seed)) {
+          continue;
+        }
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          retained_sites.insert(record.site);
+        }
+      }
+      for (const auto& [seed, slice] : fresh) {
+        (void)seed;
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          if (retained_sites.contains(record.site)) {
+            return 1;
+          }
+        }
+      }
+    }
     for (auto& [seed, slice] : fresh) {
       slices[seed] = std::move(slice);
       reanalysed.insert(seed);
@@ -2625,7 +2699,14 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       // whether a slice was carried or re-walked.
       graph.jump_tables.insert(graph.jump_tables.end(), found->second.jump_tables.begin(),
                                found->second.jump_tables.end());
+      graph.indirect_calls.insert(graph.indirect_calls.end(), found->second.indirect_calls.begin(),
+                                  found->second.indirect_calls.end());
     }
+    // Slices are appended in seed order, which need not be site order (a low function can
+    // jump to a high call): restore the full builder's site order (cfg.h promises it).
+    std::sort(
+        graph.indirect_calls.begin(), graph.indirect_calls.end(),
+        [](const IndirectCallTargets& a, const IndirectCallTargets& b) { return a.site < b.site; });
     cfg = std::move(graph);
     return cfg;
   };
@@ -2819,9 +2900,13 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   // Gap starts, computed from the pre-gap graph exactly as a full pass computes them. The
   // pre-gap graph is the assembled merged slices: a previous gap seed is a changed seed, so
   // every owner whose previous blocks or edges touch one was re-walked above with no gap
-  // boundaries, which is the walk the full pass's first graph makes of it. Previous gaps
-  // that survive this scan are re-walked below as final seeds; those that do not are simply
-  // absent from the final records.
+  // boundaries, which is the walk the full pass's first graph makes of it. A surviving gap
+  // whose previous slice no changed instruction, changed seed boundary, stored table target
+  // or indirect-call target touches (and which no earlier stage re-walked) is carried as a
+  // final slice instead of being re-walked: its walk sees the same instructions, function
+  // starts and initial no-return targets as the previous final graph, so it reproduces it.
+  // Every other gap (new, or with a touched slice) is re-walked below as a final seed;
+  // gaps that do not survive this scan are simply absent from the final records.
   std::vector<std::uint64_t> gaps;
   if (new_options.gap_function_starts && image.format != BinaryFormat::MachO &&
       (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
@@ -2839,15 +2924,140 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
                        address) != new_options.removed_function_starts.end();
     });
   }
+  std::set<std::uint64_t> carried_gaps;
   if (!gaps.empty()) {
     const std::set<std::uint64_t> gap_set(gaps.begin(), gaps.end());
+    // Seed boundaries a full final graph would see that the previous final graph did not,
+    // or no longer sees: collected and data-pointer seeds plus this scan's gaps, against
+    // every previous function start (previous gaps included).
+    std::set<std::uint64_t> final_seed_addresses = new_seed_addresses;
+    final_seed_addresses.insert(data_pointer_seeds.begin(), data_pointer_seeds.end());
+    final_seed_addresses.insert(gap_set.begin(), gap_set.end());
+    std::set<std::uint64_t> boundary_changed;
+    std::set_symmetric_difference(old_seed_addresses.begin(), old_seed_addresses.end(),
+                                  final_seed_addresses.begin(), final_seed_addresses.end(),
+                                  std::inserter(boundary_changed, boundary_changed.end()));
+    const auto changed_in_range = [&](std::uint64_t low, std::uint64_t high_inclusive) {
+      const auto touches = [&](const std::set<std::uint64_t>& addresses) {
+        const auto at = addresses.lower_bound(low);
+        return at != addresses.end() && *at <= high_inclusive;
+      };
+      return touches(changed_instructions) || touches(boundary_changed);
+    };
+    const auto changed_nowhere = [&](std::uint64_t address) {
+      return !changed_instructions.contains(address) && !boundary_changed.contains(address);
+    };
+    std::set<std::uint64_t> previous_gap_addresses;
+    for (const Function& function : previous.functions) {
+      if (function.from_gap) {
+        previous_gap_addresses.insert(function.address);
+      }
+    }
     for (const std::uint64_t gap : gaps) {
       Function seed;
       seed.address = gap;
       seed.from_gap = true;
       seed.name = synthetic_function_name(gap);
       final_records.push_back(std::move(seed));
-      final_traverse.insert(gap);
+      bool carry =
+          previous_gap_addresses.contains(gap) && slices.contains(gap) && !reanalysed.contains(gap);
+      if (carry) {
+        const FunctionSlice& slice = slices.at(gap);
+        carry = changed_nowhere(gap);
+        std::size_t reached = 0;
+        for (const BasicBlock& block : slice.blocks) {
+          reached += block.instruction_count;
+          if (changed_in_range(block.address, block.end_address)) {
+            carry = false;
+          }
+        }
+        for (const CfgEdge& edge : slice.edges) {
+          if (!changed_nowhere(edge.to)) {
+            carry = false;
+          }
+        }
+        for (const JumpTable& table : slice.jump_tables) {
+          if (!changed_nowhere(table.jump_address) || !changed_nowhere(table.default_target)) {
+            carry = false;
+          }
+          for (const std::uint64_t target : table.targets) {
+            if (!changed_nowhere(target)) {
+              carry = false;
+            }
+          }
+        }
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          if (!changed_nowhere(record.site)) {
+            carry = false;
+          }
+          for (const std::uint64_t target : record.targets) {
+            if (!changed_nowhere(target)) {
+              carry = false;
+            }
+          }
+        }
+        // An indirect call record's target set is joined over paths and validated against
+        // the instruction stream and function starts, so an instruction added at an entry
+        // address outside this slice can change it without touching a block, edge or
+        // listed target above: any instruction change re-walks a slice carrying one.
+        // A function start added or removed (the boundary set) changes which targets that join
+        // keeps, with no instruction changed: the stored record cannot say what it discarded.
+        if (carry && (!changed_instructions.empty() || !boundary_changed.empty()) &&
+            !slice.indirect_calls.empty()) {
+          carry = false;
+        }
+        // As for a collected owner above, an added instruction at a table entry address
+        // (named by no previous block or edge) can resolve an indirect jump or table call
+        // this walk left unresolved, so any instruction change re-walks such a slice.
+        if (carry && !changed_instructions.empty() && reached >= 3) {
+          for (const BasicBlock& block : slice.blocks) {
+            const auto at = old_index_by_address.find(block.address);
+            if (at == old_index_by_address.end()) {
+              carry = false;
+              break;
+            }
+            std::uint64_t expected = block.address;
+            for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+              const std::size_t index = at->second + i;
+              if (index >= previous.instructions.size()) {
+                carry = false;
+                break;
+              }
+              const Instruction& instruction = previous.instructions[index];
+              if (instruction.address != expected) {
+                carry = false;
+                break;
+              }
+              expected = instruction.address + instruction.length;
+              const bool indirect_jump = instruction.classification == InstructionClass::Jump &&
+                                         !instruction.direct_target.has_value();
+              bool table_call = false;
+              if (instruction.classification == InstructionClass::Call &&
+                  !instruction.direct_target.has_value() &&
+                  instruction.structured_operands.size() == 1 &&
+                  instruction.structured_operands[0].kind == OperandKind::Memory) {
+                const MemoryOperand& memory = instruction.structured_operands[0].memory;
+                table_call = memory.segment.empty() && !memory.base.empty() &&
+                             !memory.index.empty() &&
+                             (memory.scale == 1 || memory.scale == 2 || memory.scale == 4 ||
+                              memory.scale == 8);
+              }
+              if (indirect_jump || table_call) {
+                carry = false;
+                break;
+              }
+            }
+            if (!carry) {
+              break;
+            }
+          }
+        }
+      }
+      if (carry) {
+        carried_gaps.insert(gap);
+      } else {
+        final_traverse.insert(gap);
+      }
     }
     // Owners whose walks run into a gap start stop there in the full build's second graph.
     for (const auto& [seed, slice] : slices) {
@@ -2922,6 +3132,62 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
           propagate_no_return(current, *assembled, instructions, walk_targets);
       if (marked.empty()) {
         break;
+      }
+      // A mark this run derives beyond the previous run's fixed point changes the walk of
+      // every caller that calls it (the code after the call leaves the caller), so a
+      // carried gap that is newly marked, or that calls a newly marked function, joins
+      // the re-walked set for the rebuild below instead of being carried stale. A mark
+      // re-derived from the previous fixed point was already a target when the carried
+      // slice was built, so it changes nothing.
+      {
+        std::set<std::uint64_t> newly_marked;
+        for (const std::uint64_t address : marked) {
+          if (!propagated_previous.contains(address) && !initial_targets.contains(address)) {
+            newly_marked.insert(address);
+          }
+        }
+        if (!newly_marked.empty()) {
+          for (const std::uint64_t gap : carried_gaps) {
+            if (newly_marked.contains(gap)) {
+              final_traverse.insert(gap);
+              continue;
+            }
+            const auto found = slices.find(gap);
+            if (found == slices.end()) {
+              return fallback();
+            }
+            for (const CfgEdge& edge : found->second.edges) {
+              if (edge.kind == CfgEdgeKind::Call && newly_marked.contains(edge.to)) {
+                final_traverse.insert(gap);
+                break;
+              }
+            }
+            if (final_traverse.contains(gap)) {
+              continue;
+            }
+            // The walk also ends after an indirect call whose one data reference (its slot)
+            // is a no-return target, and such a call has no Call edge.
+            bool slot_marked = false;
+            for (const BasicBlock& block : found->second.blocks) {
+              for (std::uint32_t i = 0; i < block.instruction_count && !slot_marked; ++i) {
+                const std::size_t index = static_cast<std::size_t>(block.first_instruction) + i;
+                if (index >= instructions.size()) {
+                  return fallback();
+                }
+                const Instruction& call = instructions[index];
+                slot_marked = call.classification == InstructionClass::Call &&
+                              !call.direct_target.has_value() && call.data_references.size() == 1 &&
+                              newly_marked.contains(call.data_references.front());
+              }
+              if (slot_marked) {
+                break;
+              }
+            }
+            if (slot_marked) {
+              final_traverse.insert(gap);
+            }
+          }
+        }
       }
       for (const std::uint64_t address : marked) {
         // Outside the re-walked set only a previously propagated mark may re-derive: its

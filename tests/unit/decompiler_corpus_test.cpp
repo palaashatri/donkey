@@ -796,6 +796,25 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     }
     EXPECT_TRUE(seen) << "c_call_nested is missing from the corpus";
   }
+  // Win64 calls (G21-T2): on PE x86-64 the integer arguments are rcx, rdx, r8 and r9, the 32-byte
+  // shadow space comes before the stack arguments, and the result is rax. Every call-heavy
+  // function resolves and agrees with the compiled code. Measured on Windows x86-64 with
+  // MinGW-w64 GCC 16.2 at -O0, -O2, -O3 and -O3 -march=x86-64-v2 (8 functions, 4 levels); before
+  // Win64 call summaries all were Partial there.
+  if (host_convention() == donkey::IrCallingConvention::Win64 &&
+      std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr) {
+    std::size_t seen = 0;
+    for (const Outcome& o : outcomes) {
+      if (std::string_view(o.function).rfind("c_call_", 0) != 0) {
+        continue;
+      }
+      ++seen;
+      EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
+    }
+    EXPECT_GT(seen, 0U) << "the call-heavy functions are missing from the corpus";
+  }
   // Calls of C library functions with executable models (G21-T7): the import binds to the C
   // library in this program's scope, the call carries the function's prototype, and the
   // interpreter runs the model. Measured Complete and verified under GCC 13.3 on Linux x86-64 at
@@ -1129,7 +1148,8 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                               loaded.value().image.format);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1257,7 +1277,8 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                               loaded.value().image.format);
 
       std::vector<std::string> passes;
       for (const PassSnapshot& version : versions) {
@@ -2175,19 +2196,14 @@ TEST(DecompilerCorpus, AppliedPrototypeReachesAnO0SpilledParameter) {
   auto text = donkey::format_pseudocode(applied_function);
   ASSERT_TRUE(text.has_value());
   EXPECT_NE(text.value().find("(struct corpus_point *p)"), std::string::npos) << text.value();
-  if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
-    // x86-64 at -O0 spills rdi and reloads it into another register, so rdi still holds the
-    // parameter and the reload is forwarded to it.
-    EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
-    EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
-    EXPECT_EQ(text.value().find("f_8"), std::string::npos) << text.value();
-    EXPECT_EQ(text.value().find("a0_fields"), std::string::npos) << text.value();
-  }
-  // AArch64 at -O0 reloads the parameter into x0, the register it arrived in, and then
-  // overwrites x0 with the member it read. The stack slot is then the only home of the pointer,
-  // and forward_slot_copies has no register to forward a later reload to, so the accesses stay
-  // untyped there (G05-T3, not done). The prototype still applies and the value is unchanged,
-  // which the checks around this block cover on both architectures.
+  // At -O0 the parameter is spilled to a frame slot. On x86-64 the reloads go to another
+  // register while rdi still holds the parameter; on AArch64 they go back into x0 and each
+  // member access then overwrites x0, so the slot is the only home of the pointer. The type
+  // flow follows the slot in both cases (G05-T3).
+  EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("f_8"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("a0_fields"), std::string::npos) << text.value();
 
   // A prototype changes no statement, so the function computes the same value.
   auto after = evaluate(applied_function);
