@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hand-written tiny CMSIS-SVD subset fixture (G30-T3). Invented peripheral
+     names only; no vendor SVD was copied. Element names follow the public
+     CMS

@@ -229,6 +229,8 @@ std::vector<std::byte> serialize_result(const Result<LoadedBinary>& result) {
     writer.write_u8(sec.writable ? 1 : 0);
     writer.write_u8(sec.executable ? 1 : 0);
     writer.write_u8(sec.has_file_data ? 1 : 0);
+    writer.write_u8(sec.read_only_after_relocation ? 1 : 0);
+    writer.write_u8(sec.compressed ? 1 : 0);
   }
 
   // Symbols
@@ -354,6 +356,8 @@ Result<LoadedBinary> deserialize_result(std::span<const std::byte> bytes) {
     sec.writable = (reader.read_u8() == 1);
     sec.executable = (reader.read_u8() == 1);
     sec.has_file_data = (reader.read_u8() == 1);
+    sec.read_only_after_relocation = (reader.read_u8() == 1);
+    sec.compressed = (reader.read_u8() == 1);
     img.sections.push_back(std::move(sec));
   }
 
