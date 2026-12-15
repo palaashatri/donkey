@@ -564,6 +564,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "select_type") {
+    // select_type NAME|-: select a type of the Types panel by exact name ("-" clears it), as a
+    // click on its row does (G05-T4).
+    if (!workspace.select_type(arg(0))) {
+      fail(c, "the type store has no type named '" + arg(0) + "'");
+    }
+    return true;
+  }
   if (c.name == "select_in_view") {
     // select_in_view VIEW ADDRESS-OR-NAME: select as a click in that view does (G17-T5). The
     // shared selection reaches the other views on the next frames.
@@ -689,12 +697,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     return true;
   }
   if (c.name == "assert_local_kind") {
-    // assert_local_kind ROW arg|frame: the local at that row is a parameter or a stack slot.
+    // assert_local_kind ROW arg|frame|reg: the local at that row is a parameter, a stack slot
+    // or a register-resident local.
     const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
     const std::string got = workspace.local_key_at(row);
     const std::string want = arg(1);
     const bool matches = want == "arg"     ? got.rfind("arg:", 0) == 0
                          : want == "frame" ? got.rfind("frame:", 0) == 0
+                         : want == "reg"   ? got.rfind("reg:", 0) == 0
                                            : false;
     if (!matches) {
       fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted a " + want);
@@ -752,6 +762,99 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
       fail(c, "the selected local (" + key + ") is '" +
                   (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_type" || c.name == "assert_local_type_selected") {
+    // assert_local_type FUNCTION ROW TEXT...|- and assert_local_type_selected FUNCTION
+    // TEXT...|-: the stored type template the session holds for that local (G12-T3); "-"
+    // means absent. The text is the rest of the line, so a template with spaces is one text.
+    const std::uint64_t address = workspace.resolve_location(arg(0));
+    std::string key;
+    std::string want;
+    if (c.name == "assert_local_type") {
+      key = workspace.local_key_at(static_cast<std::size_t>(number(1, -1.0)));
+      // The text follows the row token.
+      std::size_t pos = 0;
+      for (int token = 0; token < 2; ++token) {
+        pos = c.rest.find(' ', pos);
+        if (pos == std::string::npos) {
+          break;
+        }
+        ++pos;
+      }
+      want = pos == std::string::npos || pos > c.rest.size() ? std::string() : c.rest.substr(pos);
+    } else {
+      key = workspace.state().selected_local;
+      const std::string& rest = c.rest;
+      const std::size_t space = rest.find(' ');
+      want = space == std::string::npos ? std::string() : rest.substr(space + 1);
+    }
+    const auto annotations = session.annotations();
+    const std::string* got = annotations != nullptr && !key.empty() && address != 0
+                                 ? annotations->local_type_at(address, key)
+                                 : nullptr;
+    if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
+      fail(c, "the local (" + key + ") is typed '" +
+                  (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_type_shown") {
+    // assert_local_type_shown ROW TEXT...|-: the Locals list shows TEXT, the declaration the
+    // pseudocode prints for that row (G12-T3); "-" means untyped.
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    const std::size_t space = c.rest.find(' ');
+    const std::string want = space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    std::string got;
+    const auto& locals = workspace.state().pseudocode_locals;
+    if (row < locals.size()) {
+      got = locals[row].type;
+    }
+    const std::string expected = want == "-" ? std::string() : want;
+    if (row >= locals.size() || got != expected) {
+      fail(c, "row " + arg(0) + " is typed '" + got + "', wanted '" + expected + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_rows") {
+    // assert_type_rows N: the Types panel lists N types under its filter (G05-T4).
+    const std::size_t want = static_cast<std::size_t>(number(0, static_cast<double>(-1)));
+    const std::size_t got = workspace.type_row_count();
+    if (got != want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_type_rows_min") {
+    // assert_type_rows_min N: the Types panel lists at least N types under its filter. A project
+    // saved from a debuggee also holds the DWARF types attached on save (G05-T1), so a script
+    // that checks what a header added names the type it expects instead of an exact count.
+    const auto want = static_cast<std::size_t>(number(0, 1.0));
+    const std::size_t got = workspace.type_row_count();
+    if (got < want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted at least " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_type_selected") {
+    // assert_type_selected NAME|-: the selected type of the Types panel (G05-T4).
+    const std::string got = workspace.selected_type_name();
+    const std::string want = arg(0);
+    if (want == "-" ? !got.empty() : got != want) {
+      fail(c, "the selected type is '" + (got.empty() ? std::string("<none>") : got) +
+                  "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_detail") {
+    // assert_type_detail TEXT...: the summary the Types panel shows for the selected type
+    // (kind, provenance, declaration, ABI size and alignment) contains TEXT.
+    const std::string summary = workspace.selected_type_summary();
+    if (summary.find(c.rest) == std::string::npos) {
+      fail(c, "the type summary '" + summary + "' does not contain '" + c.rest + "'");
     }
     return true;
   }

@@ -17,7 +17,7 @@ namespace donkey {
 
 /// Storage schema version written to `PRAGMA user_version`. It is independent
 /// of the analysis engine version.
-constexpr int kProjectSchemaVersion = 9;
+constexpr int kProjectSchemaVersion = 10;
 
 /// User annotations keyed by image address. They are stored separately from
 /// derived analysis rows so re-importing a binary keeps them.
@@ -74,8 +74,9 @@ struct Annotation {
 };
 
 /// A user name for one local of one function (G12-T3). `variable` is the local's key in the
-/// function's IR: "arg:<index>" for a parameter, or "frame:<base register>:<offset>" for a frame
-/// slot, where the offset is signed decimal. The key is checked for shape here. Whether it still
+/// function's IR: "arg:<index>" for a parameter, "frame:<base register>:<offset>" for a frame
+/// slot (the offset signed decimal), or "reg:<register>" for a register-resident local, whose
+/// whole register family takes the name. The key is checked for shape here. Whether it still
 /// names a local after re-analysis is decided when the name is applied, so a name whose key no
 /// longer exists is kept but has no effect.
 struct LocalName {
@@ -86,6 +87,18 @@ struct LocalName {
 
 /// True when `variable` has the shape of a local key (see LocalName).
 [[nodiscard]] bool local_variable_key_valid(const std::string& variable) noexcept;
+
+/// A user type for one local of one function (G12-T3): the same key as LocalName, and `type` the
+/// stored declaration template (see donkey/ir/local_names.h: the whole declaration with
+/// kLocalTypeDeclarator where the local's name belongs). Storing the rendered template, rather
+/// than a type id, keeps the annotation readable after the type store changes and lets every
+/// surface (CLI, RPC, desktop) persist it the same way; it is produced and checked at set time
+/// through the type store and the C declaration parser (donkey/project/local_types.h).
+struct LocalType {
+  std::uint64_t function_address = 0;
+  std::string variable;
+  std::string type;
+};
 
 /// Where a type is applied (G05-T3 uses these): a function prototype at its entry, or a
 /// data slot (a stack slot or a global) at its address.
@@ -120,6 +133,18 @@ struct TypeLibraryLoad {
   TypeTable table;  ///< the whole type store after the merge
   std::uint64_t added_types = 0;
   std::uint64_t collisions = 0;
+};
+
+/// What Project::import does beyond the image rows (G05-T1). When the caller has read the
+/// image's debug information, its DWARF types are attached to the project's type store in the
+/// same transaction as the image.
+struct ImportOptions {
+  /// The image's debug information, or null when it was not read.
+  const DebugInfo* debug_info = nullptr;
+  /// Filled with what the attachment did: added, reused and skipped types.
+  DebugTypeAttach* types = nullptr;
+  /// One diagnostic per skipped DWARF type (see attach_debug_types).
+  std::vector<Diagnostic>* type_diagnostics = nullptr;
 };
 
 struct ProjectImage {
@@ -170,9 +195,13 @@ class Project {
 
   /// Insert or update one image and its derived sections, functions and
   /// analysis summary in a single transaction. Re-importing the same SHA-256
-  /// replaces the previous derived rows instead of duplicating them.
+  /// replaces the previous derived rows instead of duplicating them. With
+  /// `options.debug_info`, the image's DWARF types are attached to the type store in
+  /// the same transaction (G05-T1); a type that cannot be represented is skipped and
+  /// reported, never stored guessed, and does not fail the import.
   [[nodiscard]] Result<std::int64_t> import(const LoadedBinary& loaded,
-                                            const AnalysisResult& analysis);
+                                            const AnalysisResult& analysis,
+                                            const ImportOptions& options = {});
 
   [[nodiscard]] Result<std::vector<ProjectImage>> images() const;
 
@@ -207,6 +236,21 @@ class Project {
   /// refused and the previous names stay in place. A name is checked as set_local_name checks it.
   [[nodiscard]] Result<void> replace_local_names(std::int64_t image_id,
                                                  const std::vector<LocalName>& names);
+
+  /// Set or replace the user type of one local (G12-T3). Empty text clears the type. The key
+  /// must have the shape of a LocalName variable, and the type must be a stored declaration
+  /// template (see LocalType).
+  [[nodiscard]] Result<void> set_local_type(std::int64_t image_id, std::uint64_t function_address,
+                                            const std::string& variable, const std::string& type);
+
+  /// Every user local type for one image, ordered by function address then key.
+  [[nodiscard]] Result<std::vector<LocalType>> local_types(std::int64_t image_id) const;
+
+  /// Replace every user local type of one image in a single transaction, as replace_local_names
+  /// does for names. A repeated (function address, key) pair is refused and the previous types
+  /// stay in place; each type is checked as set_local_type checks it.
+  [[nodiscard]] Result<void> replace_local_types(std::int64_t image_id,
+                                                 const std::vector<LocalType>& types);
 
   /// Every type in the project's type store (G05-T1), validated as a whole.
   [[nodiscard]] Result<TypeTable> types() const;

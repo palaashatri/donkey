@@ -84,6 +84,14 @@ if(NOT MSVC)
   add_library(donkey_ranges_fixture SHARED fixtures/dwarf/ranges.c)
   target_compile_options(donkey_ranges_fixture PRIVATE -O2 -g)
 endif()
+# DWARF types for the G05-T1 attach test: two compilation units describe the same types, and one
+# struct has a _Atomic member that GCC describes with a DIE the reader does not record.
+if(NOT MSVC)
+  add_library(donkey_dwarf_types_fixture SHARED fixtures/dwarf/types_a.c fixtures/dwarf/types_b.c)
+  target_include_directories(donkey_dwarf_types_fixture
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dwarf)
+  target_compile_options(donkey_dwarf_types_fixture PRIVATE -O0 -g)
+endif()
 
 # Decompiler differential corpus (M8): the same source at three
 # optimisation levels, built with the host C compiler.
@@ -134,6 +142,19 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 endif()
 list(APPEND DONKEY_CORPUS_LIBRARIES donkey_jump_table_O2)
 
+# Binary-diffing ground truth (G28-T1): two small libraries differing by named function
+# (one changed, one added first so the rest move, one removed, plus identical twins).
+# Built like the corpus libraries but kept out of DONKEY_CORPUS_LIBRARIES so the
+# decompiler corpus counts do not change.
+foreach(diff_version v1 v2)
+  add_library(donkey_diff_${diff_version} SHARED corpus/diff_${diff_version}.c)
+  if(NOT MSVC)
+    target_compile_options(donkey_diff_${diff_version} PRIVATE -O0 -fno-stack-protector)
+  else()
+    target_compile_options(donkey_diff_${diff_version} PRIVATE /Od)
+  endif()
+endforeach()
+
 # Scalar floating-point code (G01-T2 and G01-T3) on x86-64 and AArch64: each host
 # builds its own machine code from the same source. Math errno is off so that sqrt
 # is one instruction and no libm call remains.
@@ -152,15 +173,30 @@ if(NOT MSVC)
   set_target_properties(donkey_r1_pure_fixture PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 endif()
 
+# Packed floating-point code (G08-T1) on x86-64: SSE intrinsics over lane
+# buffers, so the compiled code is straight-line packed arithmetic and moves.
+# Kept separate from corpus_fp.c so the scalar counts there do not change.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  add_library(donkey_corpus_simd_O2 SHARED corpus/corpus_simd.c)
+  target_compile_options(donkey_corpus_simd_O2 PRIVATE -O2 -msse2 -fno-stack-protector
+                         -fno-math-errno -ffp-contract=off)
+  list(APPEND DONKEY_CORPUS_LIBRARIES donkey_corpus_simd_O2)
+endif()
+
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
+  unit/dyld_cache_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
+  unit/demangle_rust_test.cpp
+  unit/demangle_swift_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
+  unit/diff_test.cpp
+  unit/diff_carry_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
   unit/rtti_msvc_test.cpp
@@ -189,17 +225,23 @@ add_executable(donkey_unit_tests
   unit/binary_test.cpp
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
+  unit/lsda_test.cpp
+  unit/gopclntab_test.cpp
+  unit/gobuildinfo_test.cpp
   unit/pdata_test.cpp
   unit/xdata_test.cpp
   unit/function_starts_test.cpp
   unit/unwind_info_test.cpp
   unit/init_fini_test.cpp
+  unit/data_pointers_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
   unit/debug_test.cpp
   unit/decode_test.cpp
   unit/decode_isa_test.cpp
   unit/user_ranges_test.cpp
+  unit/incremental_test.cpp
+  unit/analysis_cache_test.cpp
   unit/foundation_test.cpp
   unit/json_test.cpp
   unit/typelib_test.cpp
@@ -211,7 +253,9 @@ add_executable(donkey_unit_tests
   unit/ir_test.cpp
   unit/emulation_test.cpp
   unit/local_names_test.cpp
+  unit/local_types_test.cpp
   unit/stack_delta_test.cpp
+  unit/stack_delta_measure_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
   unit/gdb_remote_test.cpp
@@ -223,6 +267,13 @@ add_executable(donkey_unit_tests
   unit/session_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
+# G21-T1: the native callee probe (tests/corpus/call_probe.S) calls a compiled callee and captures
+# its registers, so the summary the lifter inferred is checked against the real callee.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+  enable_language(ASM)
+  target_sources(donkey_unit_tests PRIVATE corpus/call_probe.S)
+  target_compile_definitions(donkey_unit_tests PRIVATE DONKEY_NATIVE_CALL_PROBE=1)
+endif()
 # G20-T2: the R1 measurement library, and a shared library with an IFUNC symbol (ELF hosts with GCC
 # or Clang) whose symbols the R1 ground truth is compared with readelf on.
 if(TARGET donkey_r1)
@@ -253,6 +304,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_HIERARCHY_NOPIE_PATH="$<TARGET_FILE:donkey_test_hierarchy_nopie>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_LOCALS_PATH="$<TARGET_FILE:donkey_test_locals>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_RANGES_FIXTURE_PATH="$<TARGET_FILE:donkey_ranges_fixture>">
+  $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_DWARF_TYPES_PATH="$<TARGET_FILE:donkey_dwarf_types_fixture>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_R1_PURE_FIXTURE_PATH="$<TARGET_FILE:donkey_r1_pure_fixture>">
   DONKEY_CORPUS_O0_PATH="$<TARGET_FILE:donkey_corpus_O0>"
   DONKEY_CORPUS_O2_PATH="$<TARGET_FILE:donkey_corpus_O2>"
@@ -262,19 +314,22 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<TARGET_EXISTS:donkey_corpus_canary_O3>:DONKEY_CORPUS_CANARY_O3_PATH="$<TARGET_FILE:donkey_corpus_canary_O3>">
   $<$<TARGET_EXISTS:donkey_corpus_O3_v2>:DONKEY_CORPUS_O3_V2_PATH="$<TARGET_FILE:donkey_corpus_O3_v2>">
   DONKEY_JUMP_TABLE_O2_PATH="$<TARGET_FILE:donkey_jump_table_O2>"
+  DONKEY_DIFF_V1_PATH="$<TARGET_FILE:donkey_diff_v1>"
+  DONKEY_DIFF_V2_PATH="$<TARGET_FILE:donkey_diff_v2>"
   $<$<TARGET_EXISTS:donkey_corpus_fp_O0>:DONKEY_CORPUS_FP_O0_PATH="$<TARGET_FILE:donkey_corpus_fp_O0>">
+  $<$<TARGET_EXISTS:donkey_corpus_simd_O2>:DONKEY_CORPUS_SIMD_O2_PATH="$<TARGET_FILE:donkey_corpus_simd_O2>">
   DONKEY_CORPUS_REPORT="${CMAKE_CURRENT_BINARY_DIR}/decompiler-corpus-report.json"
   DONKEY_CORPUS_COMPILER="${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION} ${CMAKE_SYSTEM_PROCESSOR}"
   DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"
 )
 if(NOT MSVC)
-  add_dependencies(donkey_unit_tests donkey_ranges_fixture)
+  add_dependencies(donkey_unit_tests donkey_ranges_fixture donkey_dwarf_types_fixture)
 endif()
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)
   add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
-add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
+add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} donkey_diff_v1 donkey_diff_v2 test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
 donkey_apply_warnings(donkey_unit_tests)
 
 gtest_discover_tests(donkey_unit_tests DISCOVERY_TIMEOUT 30)
@@ -331,6 +386,15 @@ add_test(NAME cli.local_names
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -P ${PROJECT_SOURCE_DIR}/cmake/checks/check_local_names.cmake)
 set_tests_properties(cli.local_names PROPERTIES TIMEOUT 300)
+# G12-T3: local types saved in a project (a snippet and a type-store name) are shown by the
+# decompiler, an unknown type is refused, and a key that names nothing leaves a note.
+add_test(NAME cli.local_types
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/names/add_three
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${PROJECT_SOURCE_DIR}/cmake/checks/check_local_types.cmake)
+set_tests_properties(cli.local_types PROPERTIES TIMEOUT 300)
 
 # The optional Python client (G11-T2) is tested with pytest when Python and pytest are installed.
 # The core build never depends on it, so the test is not registered without them.
@@ -439,6 +503,24 @@ add_test(NAME cli.info_demangles_itanium_exports_json
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/cpp-exports-x86_64.so --json)
 set_tests_properties(cli.info_demangles_itanium_exports_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6shapes4areaERKNS_3BoxEi\", \"demangled\": \"shapes::area\\(shapes::Box const&, int\\)\"")
+
+# Rust exports keep their raw name and gain the Rust demangling, not an Itanium one (G25-T2).
+add_test(NAME cli.info_demangles_rust_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-exports-x86_64.o)
+set_tests_properties(cli.info_demangles_rust_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "export +_RNvCs6OfmMC9Gti3_6sample5plain +0x[0-9a-f]+ +\\[sample::plain\\]")
+add_test(NAME cli.info_demangles_rust_legacy_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-legacy-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
+
+# Swift exports keep their raw name and gain the Swift demangling (G25-T4). The fixture is
+# the Rust exports object with one Swift-mangled global added (no Swift toolchain on the
+# generating host; see tests/fixtures/swift/PROVENANCE.md).
+add_test(NAME cli.info_demangles_swift_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/swift/swift-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_swift_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"\\$s4main3fooyySiF\", \"demangled\": \"main\\.foo\\(Swift\\.Int\\) -> \\(\\)\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
@@ -577,14 +659,17 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   endif()
   function(donkey_ui_script name)
     # FILE opens a file other than the debuggee (a fixture under tests/fixtures).
-    cmake_parse_arguments(ARG "" "CONFIG;RENDERER;FILE" "" ${ARGN})
+    # PROJECT opens a project database instead (the script then drives its type store, G05-T4).
+    cmake_parse_arguments(ARG "" "CONFIG;RENDERER;FILE;PROJECT" "" ${ARGN})
     if(NOT ARG_CONFIG)
       set(ARG_CONFIG ${name})
     endif()
     if(NOT ARG_RENDERER)
       set(ARG_RENDERER software)
     endif()
-    if(ARG_FILE)
+    if(ARG_PROJECT)
+      set(ARG_OPEN --project ${ARG_PROJECT})
+    elseif(ARG_FILE)
       set(ARG_OPEN ${ARG_FILE})
     else()
       set(ARG_OPEN $<TARGET_FILE:donkey_test_debuggee>)
@@ -610,6 +695,27 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
+  # The type gesture (G12-T3) types main's parameter and a frame slot from the palette.
+  donkey_ui_script(localtype)
+  # The Types panel (G05-T4) lists a project's type store and sets a type on a local. The
+  # project is the debuggee with a header's types added by the CLI, as `project type add` does;
+  # the panel reads exactly what a user's project holds.
+  set(DONKEY_UI_TYPES_DB "${CMAKE_CURRENT_BINARY_DIR}/ui-project-types.db")
+  add_test(NAME ui.types_reset
+           COMMAND ${CMAKE_COMMAND} -E rm -f ${DONKEY_UI_TYPES_DB} ${DONKEY_UI_TYPES_DB}-shm
+                   ${DONKEY_UI_TYPES_DB}-wal)
+  add_test(NAME ui.types_save
+           COMMAND donkey-cli project save ${DONKEY_UI_TYPES_DB}
+                   $<TARGET_FILE:donkey_test_debuggee> --clear --json)
+  set_tests_properties(ui.types_reset PROPERTIES FIXTURES_SETUP ui_types_db)
+  set_tests_properties(ui.types_save PROPERTIES DEPENDS ui.types_reset FIXTURES_SETUP ui_types_db)
+  add_test(NAME ui.types_add
+           COMMAND donkey-cli project type add ${DONKEY_UI_TYPES_DB}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/ui-types.h)
+  set_tests_properties(ui.types_add PROPERTIES DEPENDS ui.types_save FIXTURES_SETUP ui_types_db)
+  donkey_ui_script(types PROJECT ${DONKEY_UI_TYPES_DB})
+  set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add FIXTURES_REQUIRED
+                                                  ui_types_db)
   # The emulation gesture (G27-T3) interprets the selected function's verified IR and
   # keeps the result as a comment. The script presets rdi, so it runs only on x86-64
   # hosts, whose debuggee it emulates there.
@@ -706,6 +812,20 @@ add_test(NAME cli.cfg_elf_json
 set_tests_properties(cli.cfg_elf_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"address\": \"0x400100\".*\"kind\": \"call\"")
 
+# G21-T6-S2 review: two functions share the tail holding `call rax` at 0x1030 (hand-assembled
+# x86-64 bytes, loaded raw at 0x1000). Filtering by the second function (0x1018, which loads
+# a different constant before the shared tail) must still list the record, in JSON and text.
+add_test(NAME cli.cfg_shared_tail_indirect_json
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018 --json)
+set_tests_properties(cli.cfg_shared_tail_indirect_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"indirect_calls\": \\[[^]]*\"site\": \"0x1030\"")
+add_test(NAME cli.cfg_shared_tail_indirect_text
+         COMMAND donkey-cli cfg ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/cfg/shared-tail.bin
+                 --raw --arch x86_64 --base 0x1000 --function 0x1018)
+set_tests_properties(cli.cfg_shared_tail_indirect_text PROPERTIES
+  PASS_REGULAR_EXPRESSION "indirect 0x1030 ")
+
 add_test(NAME cli.decompile_elf_json
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 # _start contains a direct call, whose effects are not modelled, so it is Partial.
@@ -736,6 +856,38 @@ set_tests_properties(cli.decompile_prints_call_arguments PROPERTIES
   PASS_REGULAR_EXPRESSION
     "// caller_add\n[^\n]*\n[^\n]*\n[^\n]*\n.*rax = sub_[0-9a-f]+\\(\\(u32\\)rdi, \\(u32\\)rsi\\); /\\* arguments inferred from callee \\*/")
 
+# G21-T6-S5: a proven indirect call keeps its indirect operand, prints the agreed arguments and the
+# bounded target comment, records its targets in JSON, and the functions listing shows the site as
+# resolved. The fixture is tests/fixtures/calls/indirect_dispatch-x86_64, laid out by
+# make_indirect_dispatch.py (see PROVENANCE.md): the caller dispatches through a bounded table of
+# target_a (0x1040) and target_b (0x1050), both function starts.
+add_test(NAME cli.decompile_prints_an_indirect_call_with_proven_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000)
+set_tests_properties(cli.decompile_prints_an_indirect_call_with_proven_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\\(\\(void \\(\\*\\)\\(void\\)\\)rax\\)\\(\\(u32\\)rdi\\); /\\* 2 proven targets: target_a \\| target_b; signature agreed \\*/")
+
+add_test(NAME cli.decompile_json_records_indirect_targets
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --function 0x1000 --json)
+set_tests_properties(cli.decompile_json_records_indirect_targets PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"signature_inferred\": true, \"indirect_calls\": \\[\\{\"address\": \"0x1011\", \"targets\": \\[\"0x1040\", \"0x1050\"\\], \"signature_inferred\": true\\}\\]")
+
+add_test(NAME cli.functions_json_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64
+                 --json)
+set_tests_properties(cli.functions_json_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "\"indirect_calls\": \\[\\{\"site\": \"0x1011\", \"state\": \"agreed\", \"complete\": true, \"targets\": \\[\"0x1040\", \"0x1050\"\\]\\}\\]")
+
+add_test(NAME cli.functions_shows_a_resolved_indirect_call
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/indirect_dispatch-x86_64)
+set_tests_properties(cli.functions_shows_a_resolved_indirect_call PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "caller[^\n]*\n[^\n]*indirect call 0x1011 resolved: 0x1040 0x1050")
+
 add_test(NAME cli.decompile_elf_i386
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-i386 --json)
 set_tests_properties(cli.decompile_elf_i386 PROPERTIES
@@ -749,6 +901,14 @@ add_test(NAME cli.decompile_names_vtable_call
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/virtual_call.exe)
 set_tests_properties(cli.decompile_names_vtable_call PROPERTIES
   PASS_REGULAR_EXPRESSION "vtable slot: Derived::vtable\\[1\\]")
+
+# G21-T6-S1: the census entry of a call the RTTI pass named says it is a vtable slot (the call
+# stays indirect, with no target).
+add_test(NAME cli.decompile_json_lists_a_vtable_slot
+         COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/msvc/virtual_call.exe
+                 --json --no-pseudocode)
+set_tests_properties(cli.decompile_json_lists_a_vtable_slot PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x140001082\", \"kind\": \"indirect\", \"class\": \"vtable_slot\"\\}\\]")
 
 # The naming pass is modelled for x86-64 and AArch64 only: x86-32 RTTI is read, but no call is named.
 add_test(NAME cli.decompile_no_vtable_names_on_x86
@@ -874,12 +1034,12 @@ add_test(NAME cli.project_save_elf_json
          COMMAND donkey-cli project save ${DONKEY_CLI_PROJECT_DB}
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 set_tests_properties(cli.project_save_elf_json PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"schema\": 9.*\"integrity\": true.*\"sha256\"")
+  PASS_REGULAR_EXPRESSION "\"schema\": 10.*\"integrity\": true.*\"sha256\"")
 
 add_test(NAME cli.project_info_elf_json
          COMMAND donkey-cli project info ${DONKEY_CLI_PROJECT_DB} --json)
 set_tests_properties(cli.project_info_elf_json PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"project_schema\": 9.*\"integrity\": true.*\"format\": \"ELF\""
+  PASS_REGULAR_EXPRESSION "\"project_schema\": 10.*\"integrity\": true.*\"format\": \"ELF\""
   DEPENDS cli.project_save_elf_json)
 
 if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
@@ -993,6 +1153,17 @@ add_test(NAME cli.decompile_lea_stack_argument_caller_is_partial
 set_tests_properties(cli.decompile_lea_stack_argument_caller_is_partial PROPERTIES
   PASS_REGULAR_EXPRESSION "// caller  \\[partial\\]\n// note: x86-64 subset[^\n]*\n// note: outgoing call arguments")
 
+# G23-T4: a function with an Itanium LSDA protected range is Partial, its note marks the range,
+# and each call in it prints the landing pad it may unwind to. The fixture is a C++ AArch64 ELF
+# build (GCC 13.3, -O0) with a destructor cleanup region in use_hierarchy.
+add_test(NAME cli.decompile_marks_the_landing_pad
+         COMMAND donkey-cli decompile
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rtti/hierarchy-aarch64-nopie
+                 --function 0x400a84)
+set_tests_properties(cli.decompile_marks_the_landing_pad PROPERTIES
+  PASS_REGULAR_EXPRESSION
+    "// _Z13use_hierarchyi  \\[partial\\].*exception handling is not modelled: protected range 0x400b30\\.\\.0x400b50 may unwind to landing pad 0x400b90.*may throw: landing pad 0x400b90")
+
 add_test(NAME cli.project_info_rejects_non_database
          COMMAND donkey-cli project info
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
@@ -1023,7 +1194,7 @@ add_test(NAME cli.project_type_save
          COMMAND donkey-cli project save ${DONKEY_CLI_TYPES_DB}
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --clear --json)
 set_tests_properties(cli.project_type_save PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"schema\": 9.*\"integrity\": true"
+  PASS_REGULAR_EXPRESSION "\"schema\": 10.*\"integrity\": true"
   DEPENDS cli.project_type_reset)
 
 add_test(NAME cli.project_type_add
@@ -1086,7 +1257,7 @@ add_test(NAME cli.project_annotation_save
          COMMAND donkey-cli project save ${DONKEY_CLI_ANN_DB}
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 set_tests_properties(cli.project_annotation_save PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"schema\": 9.*\"image_id\": 1")
+  PASS_REGULAR_EXPRESSION "\"schema\": 10.*\"image_id\": 1")
 
 add_test(NAME cli.project_rename
          COMMAND donkey-cli project rename ${DONKEY_CLI_ANN_DB} 1 0x400100 entry_point)
@@ -1137,14 +1308,14 @@ add_test(NAME cli.project_backup_save
          COMMAND donkey-cli project save ${DONKEY_CLI_ANN_DB}
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 --json)
 set_tests_properties(cli.project_backup_save PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"schema\": 9"
+  PASS_REGULAR_EXPRESSION "\"schema\": 10"
   DEPENDS cli.project_annotations_after_clear)
 
 add_test(NAME cli.project_backup_json
          COMMAND donkey-cli project backup ${DONKEY_CLI_ANN_DB} ${DONKEY_CLI_BACKUP_DB} --force
                  --json)
 set_tests_properties(cli.project_backup_json PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"backup\":.*\"project_schema\": 9.*\"integrity\": true"
+  PASS_REGULAR_EXPRESSION "\"backup\":.*\"project_schema\": 10.*\"integrity\": true"
   DEPENDS cli.project_backup_save)
 
 add_test(NAME cli.project_backup_refuses_overwrite
@@ -1161,7 +1332,7 @@ set_tests_properties(cli.project_backup_force PROPERTIES
 add_test(NAME cli.project_restore_json
          COMMAND donkey-cli project restore ${DONKEY_CLI_BACKUP_DB} ${DONKEY_CLI_BACKUP_DB} --json)
 set_tests_properties(cli.project_restore_json PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"project_schema\": 9.*\"integrity\": true.*\"images\": 1"
+  PASS_REGULAR_EXPRESSION "\"project_schema\": 10.*\"integrity\": true.*\"images\": 1"
   DEPENDS cli.project_backup_force)
 
 add_test(NAME cli.project_restore_rejects_non_database
@@ -1351,6 +1522,24 @@ set_tests_properties(cli.archive_list_gnu PROPERTIES
 add_test(NAME cli.archive_rejects_a_non_archive
          COMMAND donkey-cli archive list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h)
 set_tests_properties(cli.archive_rejects_a_non_archive PROPERTIES WILL_FAIL TRUE)
+
+# Dyld shared cache (G30-T2): the synthetic cache lists both images and its one
+# subcache; one image opens by selector, and the cache without one is refused.
+add_test(NAME cli.dyld_list
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_list PROPERTIES
+  PASS_REGULAR_EXPRESSION "2 images, 2 mappings.*#1 0x100011000 0x12000 /usr/lib/libBeta\\.dylib")
+add_test(NAME cli.dyld_list_json
+         COMMAND donkey-cli dyld list ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --json)
+set_tests_properties(cli.dyld_list_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"slide_info_present\": true.*\"path\": \"/usr/lib/libBeta\\.dylib\".*\"extension\": \"\\.test\\.data\"")
+add_test(NAME cli.dyld_image_info
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache --dyld-image "#1")
+set_tests_properties(cli.dyld_image_info PROPERTIES
+  PASS_REGULAR_EXPRESSION "_beta_func")
+add_test(NAME cli.dyld_without_image_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
+set_tests_properties(cli.dyld_without_image_is_refused PROPERTIES WILL_FAIL TRUE)
 # Signature generation (G09-T2): the fixture archive gives five functions (four global, one static),
 # with no skips and no partial reading.
 add_test(NAME cli.sig_make_writes_a_set_from_an_archive
@@ -1437,6 +1626,56 @@ add_test(NAME cli.link_reports_calls_through_import_thunks
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
 set_tests_properties(cli.link_reports_calls_through_import_thunks PROPERTIES
   PASS_REGULAR_EXPRESSION "\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_thunk_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
+
+# Binary diffing (G28-T1): the corpus pair's changed function is paired as changed, the
+# designed added/removed names are listed, and the identical twins are never paired.
+add_test(NAME cli.diff_corpus_pair_json
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"status\": \"changed\", \"evidence\": \"call_graph_cfg\", \"old_name\": \"_?diff_changed\", \"new_name\": \"_?diff_changed\"")
+add_test(NAME cli.diff_corpus_pair_added_removed
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added_removed PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_removed\", \"size\": [0-9]+")
+add_test(NAME cli.diff_corpus_pair_added
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_added\", \"size\": [0-9]+")
+add_test(NAME cli.diff_refuses_an_architecture_mismatch
+         COMMAND donkey-cli diff ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/gen/sig_static)
+set_tests_properties(cli.diff_refuses_an_architecture_mismatch PROPERTIES
+  WILL_FAIL TRUE)
+
+# Carrying annotations to a new build (G28-T2): dry run writes nothing, apply carries in one
+# transaction and never overwrites existing work, and a changed file is refused.
+add_test(NAME cli.project_carry_dry_run_json
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=dry
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+add_test(NAME cli.project_carry_applies_and_reports
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=apply
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+add_test(NAME cli.project_carry_refuses_a_changed_file
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DDIFF_V1=$<TARGET_FILE:donkey_diff_v1>
+                 -DDIFF_V2=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -DMODE=changed
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed
@@ -1675,6 +1914,22 @@ add_test(NAME cli.functions_marks_function_starts
          COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/function_starts/starts_x86_64 --json)
 set_tests_properties(cli.functions_marks_function_starts PROPERTIES
   PASS_REGULAR_EXPRESSION "\"address\": \"0x1000003b0\"[^}]*\"from_function_starts\": true")
+# G25-T1: a stripped Go binary's functions come from its pclntab, marked and named
+# (tests/fixtures/go, PROVENANCE.md there; addresses from `go tool nm` on the unstripped build).
+add_test(NAME cli.functions_go_json
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-linux-amd64-stripped --json)
+set_tests_properties(cli.functions_go_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"main\\.helper\"[^}]*\"from_gopclntab\": true")
+# G25-T1 step 5: `donkey-cli info` reports the Go build information of the stripped Go fixtures
+# (Go version, module path/version and build settings; tests/fixtures/go, PROVENANCE.md there).
+add_test(NAME cli.info_go_buildinfo
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-linux-amd64-stripped --json)
+set_tests_properties(cli.info_go_buildinfo PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"go_buildinfo\": \\{\"go_version\": \"go1\\.23\\.0\"[^}]*\"main_module_version\": \"\\(devel\\)\"")
+add_test(NAME cli.info_go_buildinfo_darwin
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/go/go-darwin-arm64-stripped --json)
+set_tests_properties(cli.info_go_buildinfo_darwin PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"key\": \"GOOS\", \"value\": \"darwin\"")
 
 # A floor under every test's timeout (DONKEY_TEST_TIMEOUT_FLOOR, 0 by default). It raises a limit,
 # never lowers one, and leaves every test and assertion in place. The tests gtest discovers at test
@@ -1731,7 +1986,8 @@ set_tests_properties(cli.decompile_json_reports_an_analysis_limit PROPERTIES
   PASS_REGULAR_EXPRESSION "\"analysis_partial\": true,[ \n]*\"analysis_diagnostics\": \\[[^]]*\"analysis\\.instruction_limit\"")
 # G21 call census: each call left without arguments and a result is listed with the kind of its
 # target. In the musl program, main's call of puts (no project, so no prototype) is an import call;
-# in the AArch64 Mach-O fixture every call is an AArch64 call, which nothing resolves yet.
+# in the AArch64 Mach-O fixture the call is to a function of the image, and the AArch64 tail call of
+# the stub fixture to an import (G21-T6-S1 classifies AArch64 calls by target kind like x86).
 add_test(NAME cli.decompile_json_lists_unresolved_calls
          COMMAND donkey-cli decompile ${DONKEY_MUSL_PROGRAM} --json --no-pseudocode --function 0x117e)
 set_tests_properties(cli.decompile_json_lists_unresolved_calls PROPERTIES
@@ -1740,13 +1996,13 @@ add_test(NAME cli.decompile_json_lists_aarch64_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/unwind_info/unwind_arm64
                  --json --no-pseudocode --function 0x1000003b4)
 set_tests_properties(cli.decompile_json_lists_aarch64_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"aarch64\", \"target\": \"0x100000454\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x1000003e8\", \"kind\": \"same_image\", \"target\": \"0x100000454\"\\}\\]")
 # An unresolved tail call (b to an import stub) is a call site of the census too.
 add_test(NAME cli.decompile_json_lists_aarch64_tail_calls
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stubs/stubs_aarch64
                  --json --no-pseudocode --function 0x674)
 set_tests_properties(cli.decompile_json_lists_aarch64_tail_calls PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"aarch64\", \"target\": \"0x610\", \"name\": \"__gmon_start__\"\\}\\]")
+  PASS_REGULAR_EXPRESSION "\"unresolved_calls\": \\[\\{\"address\": \"0x680\", \"kind\": \"import\", \"target\": \"0x610\", \"name\": \"__gmon_start__\"\\}\\]")
 add_test(NAME cli.decompile_no_pseudocode_needs_json
          COMMAND ${CMAKE_COMMAND}
                  "-DREFUSED_COMMAND=$<TARGET_FILE:donkey-cli>;decompile;${DONKEY_MUSL_PROGRAM};--no-pseudocode"
