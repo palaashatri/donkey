@@ -150,11 +150,120 @@ std::string census_table(const std::map<std::string, std::size_t>& calls, std::s
                          const std::map<std::string, std::size_t>& kinds,
                          const std::map<std::string, std::size_t>& imports);
 
+/// The per-class census of one architecture's unstripped binaries (G21-T6-S1): the counts summed
+/// and the per-class upper bounds summed (each is computed per binary, where its call graph is;
+/// the sum is an upper bound of the whole).
+struct ClassTotals {
+  std::size_t functions = 0;
+  std::size_t complete = 0;
+  std::map<std::string, std::size_t> sites;
+  std::map<std::string, std::size_t> sites_with_targets;
+  std::map<std::string, std::size_t> targets;
+  std::map<std::string, std::size_t> dropped_targets;
+  std::map<std::string, std::size_t> upper_bounds;
+};
+
+/// Why an unresolved call of a class has no target: what the class says. For a bounded table the
+/// targets are proven; nothing consumes them yet.
+std::string class_reason(const std::string& cls) {
+  if (cls == "import_slot") {
+    return "an import's GOT or IAT slot; the import paths own it";
+  }
+  if (cls == "bounded_table") {
+    return "the CFG proved the targets; nothing consumes them yet (G21-T6-S2)";
+  }
+  if (cls == "vtable_slot") {
+    return "the RTTI proof names the slot; display only (G10-T3)";
+  }
+  if (cls == "data_slot") {
+    return "a fixed data address; the value stored there is not tracked";
+  }
+  if (cls == "register") {
+    return "a register; no value set";
+  }
+  if (cls == "other") {
+    return "memory through registers, with no proof";
+  }
+  if (cls == "import") {
+    return "an import stub with no model or prototype";
+  }
+  if (cls == "same_image") {
+    return "a callee whose call summary did not resolve";
+  }
+  if (cls == "unknown_target") {
+    return "a direct target that is no function";
+  }
+  if (cls == "aarch64_import") {
+    return "an AArch64 import call (an output before G21-T6-S1)";
+  }
+  if (cls == "aarch64_other") {
+    return "an AArch64 call (an output before G21-T6-S1)";
+  }
+  return "";
+}
+
+std::string class_totals_json(const ClassTotals& totals) {
+  return "{\"functions\": " + std::to_string(totals.functions) +
+         ", \"complete\": " + std::to_string(totals.complete) +
+         ", \"sites\": " + counts_json(totals.sites) +
+         ", \"sites_with_targets\": " + counts_json(totals.sites_with_targets) +
+         ", \"targets\": " + counts_json(totals.targets) +
+         ", \"dropped_targets\": " + counts_json(totals.dropped_targets) +
+         ", \"upper_bounds\": " + counts_json(totals.upper_bounds) + "}";
+}
+
+/// The class census of one binary, or null for output from a CLI without one.
+std::string class_census_json(const Measure& measured,
+                              const std::map<std::string, std::size_t>& upper_bounds) {
+  if (!measured.has_call_census) {
+    return "null";
+  }
+  ClassTotals totals;
+  totals.functions = measured.functions;
+  totals.complete = measured.complete;
+  totals.sites = measured.calls_by_class;
+  totals.sites_with_targets = measured.class_sites_with_targets;
+  totals.targets = measured.class_targets;
+  totals.dropped_targets = measured.class_dropped_targets;
+  totals.upper_bounds = upper_bounds;
+  return class_totals_json(totals);
+}
+
 std::string table_cell(const std::string& text) {
   std::string out;
   for (const char c : text) {
     out += c == '|' ? std::string("\\|") : std::string(1, c);
   }
+  return out;
+}
+
+/// The per-class census of one architecture (G21-T6-S1), as Markdown: every class of an
+/// unresolved call, most frequent first, with the targets the analysis proved and the upper bound
+/// of functions that could become Complete if the class resolved.
+std::string class_table(const std::string& architecture, const ClassTotals& totals) {
+  std::string out = "\nUnresolved calls by class (unstripped " + architecture +
+                    " binaries: " + std::to_string(totals.functions) + " functions, " +
+                    std::to_string(totals.complete) + " Complete):\n\n" +
+                    "| Class | Sites | With proven targets | Proven targets | Dropped targets | "
+                    "Functions that could become Complete | Why unresolved |\n"
+                    "|---|---|---|---|---|---|---|\n";
+  for (const auto& [count, cls] : ranked(totals.sites)) {
+    const auto entry = [&](const std::map<std::string, std::size_t>& counts) {
+      const auto found = counts.find(cls);
+      return found == counts.end() ? std::size_t{0} : found->second;
+    };
+    out += "| `" + table_cell(cls) + "` | " + std::to_string(count) + " | " +
+           std::to_string(entry(totals.sites_with_targets)) + " | " +
+           std::to_string(entry(totals.targets)) + " | " +
+           std::to_string(entry(totals.dropped_targets)) + " | +" +
+           std::to_string(entry(totals.upper_bounds)) + " | " + table_cell(class_reason(cls)) +
+           " |\n";
+  }
+  out +=
+      "\nThe upper bound is the +666 method: a function with at least one unresolved call counts "
+      "when every specific note it carries is one a resolved call would remove, and every call "
+      "it makes is of the class or goes to a function that is Complete or would become so (a "
+      "fixpoint). It is an upper bound: nothing is lifted or executed for it.\n";
   return out;
 }
 
@@ -210,6 +319,8 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
   std::map<std::string, std::size_t> call_only_by_kinds;
   std::map<std::string, std::size_t> call_only_imports;
   std::size_t call_only_partial = 0;
+  // The per-class census of each architecture's unstripped binaries (G21-T6-S1).
+  std::map<std::string, ClassTotals> class_totals;
   // False when some measured unstripped binary came from a CLI without the census: the totals are
   // then not counts of every binary, so none are published.
   bool census_complete = true;
@@ -265,6 +376,7 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
     if (measured.error) {
       ++errors;
     }
+    const std::map<std::string, std::size_t> upper_bounds = measured.upper_bounds();
     if (binary.variant == "unstripped" && !measured.error) {
       for (const auto& [note, count] : measured.first_notes) {
         first_notes[note] += count;
@@ -283,6 +395,22 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
       total_functions += measured.functions;
       total_complete += measured.complete;
       total_unexplained += measured.unexplained.size();
+      ClassTotals& classes = class_totals[binary.architecture];
+      classes.functions += measured.functions;
+      classes.complete += measured.complete;
+      const auto add = [](std::map<std::string, std::size_t>& to,
+                          const std::map<std::string, std::size_t>& from) {
+        for (const auto& [key, count] : from) {
+          to[key] += count;
+        }
+      };
+      add(classes.sites, measured.calls_by_class);
+      add(classes.sites_with_targets, measured.class_sites_with_targets);
+      add(classes.targets, measured.class_targets);
+      add(classes.dropped_targets, measured.class_dropped_targets);
+      // Each bound is a fixpoint of its own binary's call graph: the bounds add, and the sum is an
+      // upper bound of the whole.
+      add(classes.upper_bounds, upper_bounds);
     }
     std::string unexplained = "[";
     for (std::size_t i = 0; i < measured.unexplained.size(); ++i) {
@@ -311,6 +439,7 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
         ", \"call_census\": " +
         census_json(measured.has_call_census, measured.calls_by_kind, measured.call_only_partial,
                     measured.call_only_by_kinds, measured.call_only_imports) +
+        ", \"class_census\": " + class_census_json(measured, upper_bounds) +
         ", \"starts\": " + starts_json + ", \"unexplained_partial\": " + unexplained +
         ", \"first_notes\": " + notes_json(measured.first_notes) +
         ", \"all_notes\": " + notes_json(measured.all_notes) + "}";
@@ -342,6 +471,14 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
     }
     top += "| " + std::to_string(count) + " | " + table_cell(note) + " |\n";
   }
+  std::string class_table_text;
+  std::string class_totals_json_by_arch = "{";
+  for (const auto& [architecture, totals] : class_totals) {
+    class_table_text += class_table(architecture, totals);
+    class_totals_json_by_arch += (class_totals_json_by_arch.size() == 1 ? "" : ", ") +
+                                 quote(architecture) + ": " + class_totals_json(totals);
+  }
+  class_totals_json_by_arch += "}";
   const std::string result =
       "{\n  \"schema\": 1,\n  \"binaries\": [\n" + entries +
       "\n  ],\n  \"unstripped\": {\"functions\": " + std::to_string(total_functions) +
@@ -350,6 +487,7 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
       ", \"first_notes\": " + notes_json(first_notes) + ", \"call_census\": " +
       census_json(census_complete, calls_by_kind, call_only_partial, call_only_by_kinds,
                   call_only_imports) +
+      ", \"class_census\": " + class_totals_json_by_arch +
       "},\n  \"errors\": " + std::to_string(errors) + "\n}\n";
   const std::string table =
       "| Binary | Functions | Complete | Partial | Unsupported or InvalidIR | Partial, no reason | "
@@ -359,7 +497,8 @@ int measure(const fs::path& work, const fs::path& decompiled, const fs::path& re
       "| Partial functions | First specific note |\n|---|---|\n" +
       top +
       (census_complete
-           ? census_table(calls_by_kind, call_only_partial, call_only_by_kinds, call_only_imports)
+           ? census_table(calls_by_kind, call_only_partial, call_only_by_kinds, call_only_imports) +
+                 class_table_text
            : std::string("\nNo call census: some unstripped binary was decompiled by a CLI without "
                          "one.\n"));
   if (!write_file(result_path, result) || !write_file(table_path, table)) {

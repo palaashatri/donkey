@@ -25,10 +25,20 @@
 namespace donkey {
 namespace {
 
-/// The x86-64 register families a call may change (System V's caller-saved set, which holds every
-/// Win64 caller-saved register too).
+/// The x86-64 register families a call may change under System V. Win64's caller-saved set is a
+/// subset of it except for the XMM registers it keeps (xmm6-xmm15), which are their own set
+/// (win64_caller_saved_families) because the frame check does not follow their saves.
 const std::set<std::string>& caller_saved_families() {
   static const std::set<std::string> families = internal::sysv_caller_saved_families();
+  return families;
+}
+
+/// The Win64 caller-saved families: rax, rcx, rdx, r8-r11 and xmm0-xmm5. xmm6-xmm15 are
+/// nonvolatile under Win64, but the frame check follows only their low 64 bits, so they are
+/// treated as clobbered too: a caller that reads one after a call stays Partial rather than
+/// trusting a save the check cannot prove.
+const std::set<std::string>& win64_caller_saved() {
+  static const std::set<std::string> families = internal::win64_caller_saved_families();
   return families;
 }
 
@@ -903,15 +913,22 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // The integer arguments must be the ABI's first argument registers, in order: rdi, rsi, rdx, rcx,
-  // r8 and r9 under System V; x0 to x7 (read as x<n> or w<n>) under AAPCS64.
+  // r8 and r9 under System V; rcx, rdx, r8 and r9 under Win64 (the image format selects it, not a
+  // guess); x0 to x7 (read as x<n> or w<n>) under AAPCS64. A floating-point parameter fails this
+  // check on every convention: it is placed by its own register (G01), which the call does not
+  // pass.
   const bool aarch64 = image.architecture == Architecture::AArch64;
+  const bool win64 = image.architecture == Architecture::X86_64 && image.format == BinaryFormat::Pe;
   static const std::array<std::string, 6> kSysV = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  static const std::array<std::string, 4> kWin64 = {"rcx", "rdx", "r8", "r9"};
   for (std::size_t i = 0; i < lifted.value().parameters.size(); ++i) {
     const IrParameter& parameter = lifted.value().parameters[i];
     const bool in_order =
         aarch64 ? i < 8 && !parameter.floating_point &&
                       internal::register_family(parameter.abi_register) == "x" + std::to_string(i)
-                : i < kSysV.size() && parameter.abi_register == kSysV[i];
+        : win64
+            ? i < kWin64.size() && !parameter.floating_point && parameter.abi_register == kWin64[i]
+            : i < kSysV.size() && parameter.abi_register == kSysV[i];
     if (!in_order) {
       return negative;
     }
@@ -931,15 +948,20 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // A callee that reads a stack-passed argument has more parameters than the registers show, and
-  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read.
+  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read. The first
+  // stack argument is at entry rsp + 8 on System V (the return address) and at entry rsp + 40 on
+  // Win64 (the return address and the 32-byte shadow space); AArch64 puts no return address on
+  // the stack.
   auto stack_parameters = aarch64 ? incoming_stack_parameters(raw.value(), "sp", 0)
+                          : win64 ? incoming_stack_parameters(raw.value(), "rsp", 40)
                                   : incoming_stack_parameters(raw.value(), "rsp", 8);
   if (!stack_parameters.has_value()) {
     return negative;
   }
   // A caller keeps its callee-saved registers and its stack pointer across the call, and the call
   // returns to it: the callee's own code must show that (the frame check), not the ABI's promise.
-  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee)
+  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee,
+                            image.format)
           .has_value()) {
     return negative;
   }
@@ -970,6 +992,18 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
       // counts. A resolved callee is Positive in the table, with a height within its budget.
       summary.writes.insert(summary.writes.end(), statement.call_writes.begin(),
                             statement.call_writes.end());
+      if (!statement.indirect_targets.empty()) {
+        // A resolved indirect call (G21-T6-S3): every proven target was answered Positive when
+        // the call resolved, and the tallest of them is this call's depth.
+        for (const std::uint64_t target : statement.indirect_targets) {
+          const auto below = cache.entries.find(target);
+          if (below == cache.entries.end() || below->second.kind != Verdict::Positive) {
+            return negative;
+          }
+          tallest = std::max(tallest, below->second.summary.height);
+        }
+        continue;
+      }
       if (statement.a.kind != IrOperandKind::Constant) {
         return negative;
       }
@@ -1050,24 +1084,18 @@ Answer answer_for(const BinaryImage& image, const AnalysisResult& analysis, std:
   return answer_from(stored, budget);
 }
 
-/// The summary of the callee of a direct call to a function of this image (G21-T2), when the
-/// call resolves: the callee is Positive at the budget the calling function's lift is asked with
-/// one less. The call's answer is recorded on the calling function's frame. x86-64 and AArch64.
-std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const AnalysisResult& analysis,
-                                           const LiftOptions& options,
-                                           const Instruction& instruction) {
-  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
-      !options.resolve_calls || !options.call_summaries || !instruction.direct_target.has_value()) {
-    return std::nullopt;
-  }
+/// The summary of the function at `target` when a call to it resolves (G21-T2): Positive at the
+/// budget the calling function's lift is asked with one less. The call's answer is recorded on
+/// the calling function's frame, so a caller's summary is never more optimistic than its calls.
+std::optional<KnownCallee> known_callee_at(const BinaryImage& image, const AnalysisResult& analysis,
+                                           const LiftOptions& options, std::uint64_t target) {
   CallSummaryCache::Impl& cache = CallSummaryAccess::impl(*options.call_summaries);
   if (cache.path.empty()) {
     return std::nullopt;
   }
   const std::size_t caller = cache.path.size() - 1;
   const std::uint64_t budget = cache.path[caller].budget - 1;
-  const Answer answer =
-      answer_for(image, analysis, instruction.direct_target.value(), budget, options);
+  const Answer answer = answer_for(image, analysis, target, budget, options);
   // The query may have reallocated the path, so the caller's frame is found by index again.
   if (answer.verdict == Verdict::Negative) {
     cache.path[caller].saw_negative = true;
@@ -1080,13 +1108,124 @@ std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const Analy
   return *answer.summary;
 }
 
+/// The summary of the callee of a direct call to a function of this image (G21-T2), when the
+/// call resolves. x86-64 and AArch64.
+std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const AnalysisResult& analysis,
+                                           const LiftOptions& options,
+                                           const Instruction& instruction) {
+  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
+      !options.resolve_calls || !options.call_summaries || !instruction.direct_target.has_value()) {
+    return std::nullopt;
+  }
+  return known_callee_at(image, analysis, options, instruction.direct_target.value());
+}
+
+/// The agreed signature of an indirect call's proven targets (G21-T6-S3): the targets'
+/// summaries when they agree on the ABI, with the union of their write sets.
+struct IndirectCallee {
+  KnownCallee summary;
+  std::vector<std::uint64_t> targets;
+};
+
+/// What known_indirect_callee found: the agreed callee, or why a complete target record gave
+/// none (a note the lifters add).
+struct IndirectCallResolution {
+  std::optional<IndirectCallee> callee;
+  std::string failure;
+};
+
+/// Whether two summaries describe the same call ABI (G21-T6-S3): the same parameters (ABI
+/// register, width and integer/float class, in order), the same stack parameters and the same
+/// result width. Write sets and heights may differ: the agreement takes their union and maximum.
+bool signatures_agree(const KnownCallee& left, const KnownCallee& right) {
+  if (left.return_width != right.return_width ||
+      left.parameters.size() != right.parameters.size() ||
+      left.stack_parameters.size() != right.stack_parameters.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.parameters.size(); ++i) {
+    const IrParameter& a = left.parameters[i];
+    const IrParameter& b = right.parameters[i];
+    if (a.abi_register != b.abi_register || a.width != b.width ||
+        a.floating_point != b.floating_point) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < left.stack_parameters.size(); ++i) {
+    if (left.stack_parameters[i].offset != right.stack_parameters[i].offset ||
+        left.stack_parameters[i].width != right.stack_parameters[i].width) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The agreed summary of an indirect call whose target set the analysis proved (G21-T6-S3).
+/// Only a complete record is read; every target must answer Positive at the remaining budget and
+/// the summaries must agree on parameters, stack parameters and return width. The call keeps its
+/// indirect operand either way: nothing here replaces it with a constant.
+IndirectCallResolution known_indirect_callee(const BinaryImage& image,
+                                             const AnalysisResult& analysis,
+                                             const LiftOptions& options,
+                                             const Instruction& instruction) {
+  IndirectCallResolution out;
+  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
+      !options.resolve_calls || !options.call_summaries || instruction.direct_target.has_value()) {
+    return out;
+  }
+  const IndirectCallTargets* record = analysis.cfg.indirect_call_at(instruction.address);
+  if (record == nullptr || !record->complete()) {
+    return out;  // no record, or a lower bound: never read for a signature
+  }
+  std::vector<KnownCallee> summaries;
+  summaries.reserve(record->targets.size());
+  for (const std::uint64_t target : record->targets) {
+    const std::optional<KnownCallee> summary = known_callee_at(image, analysis, options, target);
+    if (!summary.has_value()) {
+      out.failure =
+          "an indirect call's target has no summary at this depth; the call keeps its operand";
+      return out;
+    }
+    summaries.push_back(*summary);
+  }
+  if (summaries.empty()) {
+    return out;  // complete() implies a non-empty set; nothing is ever guessed
+  }
+  for (std::size_t i = 1; i < summaries.size(); ++i) {
+    if (!signatures_agree(summaries.front(), summaries[i])) {
+      out.failure =
+          "an indirect call's targets disagree on their signature; the call keeps its operand";
+      return out;
+    }
+  }
+  IndirectCallee agreed;
+  agreed.summary = summaries.front();
+  agreed.summary.writes.clear();
+  agreed.summary.height = 0;
+  for (const KnownCallee& summary : summaries) {
+    agreed.summary.writes.insert(agreed.summary.writes.end(), summary.writes.begin(),
+                                 summary.writes.end());
+    agreed.summary.height = std::max(agreed.summary.height, summary.height);
+  }
+  std::sort(agreed.summary.writes.begin(), agreed.summary.writes.end());
+  agreed.summary.writes.erase(
+      std::unique(agreed.summary.writes.begin(), agreed.summary.writes.end()),
+      agreed.summary.writes.end());
+  agreed.targets = record->targets;
+  out.callee = std::move(agreed);
+  return out;
+}
+
 /// Gives a call statement the callee's signature: the arguments are the caller's registers at the
 /// call, in the callee's ABI order, then its stack arguments as the caller's stack slots (G21-T3),
 /// and the result is the whole of `result_register` (rax, or x0). Reads after the call are checked
-/// by check_call_clobbers, not assumed here.
+/// by check_call_clobbers, not assumed here. `indirect_targets`, when given, is the proven target
+/// set of an indirect call (G21-T6-S3): the statement keeps its indirect operand and records the
+/// set next to the agreed signature it carries.
 void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
                         const char* result_register, const char* stack_pointer,
-                        std::uint8_t return_address_size) {
+                        std::uint8_t return_address_size,
+                        const std::vector<std::uint64_t>* indirect_targets = nullptr) {
   for (const IrParameter& parameter : callee.parameters) {
     statement.call_arguments.push_back(IrOperand::register_ref(
         parameter.abi_register, parameter.width == 0 ? 8 : parameter.width));
@@ -1108,6 +1247,9 @@ void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
   }
   statement.signature_inferred = true;
   statement.call_writes = callee.writes;
+  if (indirect_targets != nullptr) {
+    statement.indirect_targets = *indirect_targets;
+  }
 }
 
 /// The C library functions whose variadic arguments are a printf-family format
@@ -1120,6 +1262,17 @@ bool is_printf_family(std::string_view name) {
       "asprintf",      "syslog",         "err",           "errx",          "warn",
       "warnx",         "__printf_chk",   "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
       "__dprintf_chk", "__asprintf_chk", "__syslog_chk"};
+  return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
+}
+
+/// The C library functions whose variadic arguments are a scanf-family format string, by import
+/// name (G21-T4). The format is their last fixed parameter, as for the printf family. The wide
+/// variants (`wscanf`) are not here: their format is a wide string, which a byte reader would
+/// misread.
+bool is_scanf_family(std::string_view name) {
+  static constexpr std::array<std::string_view, 7> kNames = {
+      "scanf",          "fscanf",          "sscanf",         "__scanf_chk",
+      "__isoc99_scanf", "__isoc99_fscanf", "__isoc99_sscanf"};
   return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
 }
 
@@ -3139,6 +3292,23 @@ struct Lifter {
     apply_known_callee(statement, callee, return_register, stack_pointer, return_address_size);
   }
 
+  /// The agreed summary of an indirect call whose targets the analysis proved (G21-T6-S3), if
+  /// any. Records why a complete target set gave no signature, as a note.
+  std::optional<IndirectCallee> known_indirect(const Instruction& instruction) {
+    IndirectCallResolution resolution =
+        known_indirect_callee(image, analysis, options, instruction);
+    if (!resolution.failure.empty()) {
+      note(resolution.failure);
+    }
+    return std::move(resolution.callee);
+  }
+
+  void resolve_indirect_statement(IrStatement& statement, const IndirectCallee& callee,
+                                  std::uint8_t return_address_size) const {
+    apply_known_callee(statement, callee.summary, return_register, stack_pointer,
+                       return_address_size, &callee.targets);
+  }
+
   /// The model of the C function a call target runs (G21-T7); see internal::modelled_libc_call.
   [[nodiscard]] const LibcModel* modelled_call(const IrOperand& target) const {
     return internal::modelled_libc_call(image, analysis, target);
@@ -3243,7 +3413,9 @@ struct Lifter {
                               const CallPrototype& prototype) {
     constexpr std::size_t kMaxFormatBytes = 256;
     const std::string import = import_name_at(analysis, statement.a.constant);
-    if (!is_printf_family(import)) {
+    const bool printf_family = is_printf_family(import);
+    const bool scanf_family = is_scanf_family(import);
+    if (!printf_family && !scanf_family) {
       mark_partial_once("a variadic call shows its fixed arguments only");
       return;
     }
@@ -3271,7 +3443,8 @@ struct Lifter {
           "arguments only");
       return;
     }
-    const internal::FormatAnalysis parsed = internal::analyze_printf_format(*format);
+    const internal::FormatAnalysis parsed = scanf_family ? internal::analyze_scanf_format(*format)
+                                                         : internal::analyze_printf_format(*format);
     std::size_t next = prototype.parameter_widths.size();
     for (const internal::FormatArgument& argument : parsed.arguments) {
       if (argument.cls != internal::FormatArgumentClass::Integer) {
@@ -3326,6 +3499,13 @@ struct Lifter {
       push(block, std::move(statement));
       return;
     }
+    // An indirect call whose whole target set the analysis proved (G21-T6-S3): when every target
+    // has an agreeing summary, the call carries it and still keeps its indirect operand.
+    if (const auto callee = known_indirect(instruction)) {
+      resolve_indirect_statement(statement, *callee, pointer_width);
+      push(block, std::move(statement));
+      return;
+    }
     if (const CallPrototype* prototype = library_prototype(instruction)) {
       apply_library_prototype(block, statement, *prototype);
       push(block, std::move(statement));
@@ -3344,42 +3524,47 @@ struct Lifter {
 
   /// What kind of target a call has that stays without arguments and a result (G21 call census).
   [[nodiscard]] IrUnresolvedCall classify_unresolved_call(const Instruction& instruction,
-                                                          const IrOperand& target) const {
-    IrUnresolvedCall call;
-    call.address = instruction.address;
-    if (instruction.direct_target.has_value()) {
-      call.target = instruction.direct_target.value();
-      call.kind = IrUnresolvedCall::Kind::UnknownTarget;
-      for (const Function& candidate : analysis.functions) {
-        if (candidate.address != call.target) {
-          continue;
-        }
-        // Only an import name is evidence of an import: a PLT stub of a function the image
-        // defines itself (libc's `free@plt`) names that function in `stub_target`, and a call
-        // through it runs the image's own code.
-        if (!candidate.import_name.empty()) {
-          call.kind = IrUnresolvedCall::Kind::Import;
-          call.name = candidate.import_name;
-        } else {
-          call.kind = IrUnresolvedCall::Kind::SameImage;
-        }
-        break;
-      }
-      return call;
-    }
-    if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
-        target.constant != 0) {
-      if (const auto slot = analysis.import_slots.find(target.constant);
-          slot != analysis.import_slots.end()) {
-        call.kind = IrUnresolvedCall::Kind::ImportSlot;
-        call.target = target.constant;
-        call.name = slot->second;
-        return call;
-      }
-    }
-    call.kind = IrUnresolvedCall::Kind::Indirect;
-    return call;
+                                                          const IrOperand& target) {
+    return internal::classify_unresolved_call(analysis, instruction, target,
+                                              proven_indirect_targets(instruction.address));
   }
+
+  /// The targets the CFG proved for an indirect call at `site` (G24-T7), from its Call edges.
+  /// Built once per function, and only when it makes an indirect call.
+  const std::vector<std::uint64_t>& proven_indirect_targets(std::uint64_t site) {
+    if (!proven_targets_built_) {
+      proven_targets_built_ = true;
+      std::set<std::uint64_t> sites;
+      for (const BasicBlock* block : blocks) {
+        for (std::uint32_t i = 0; i < block->instruction_count; ++i) {
+          const std::size_t index = static_cast<std::size_t>(block->first_instruction) + i;
+          if (index >= analysis.instructions.size()) {
+            break;
+          }
+          const Instruction& instruction = analysis.instructions[index];
+          if (instruction.classification == InstructionClass::Call &&
+              !instruction.direct_target.has_value()) {
+            sites.insert(instruction.address);
+          }
+        }
+      }
+      for (const CfgEdge& edge : analysis.cfg.edges) {
+        if (edge.kind == CfgEdgeKind::Call && sites.count(edge.from) != 0) {
+          proven_targets_[edge.from].push_back(edge.to);
+        }
+      }
+      for (auto& [address, targets] : proven_targets_) {
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+      }
+    }
+    static const std::vector<std::uint64_t> kNone;
+    const auto found = proven_targets_.find(site);
+    return found == proven_targets_.end() ? kNone : found->second;
+  }
+
+  bool proven_targets_built_ = false;
+  std::map<std::uint64_t, std::vector<std::uint64_t>> proven_targets_;
 };
 
 /// What a returned value is, as the last definition before a return says.
@@ -3638,6 +3823,33 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
   }
 }
 
+/// The RTTI pass names a vtable slot after the lift (G10-T3), as a display name on the call
+/// statement. The census entry of that site says so (G21-T6-S1): the slot is named, and the call
+/// stays indirect with no target. A site the CFG proved through a bounded table keeps that
+/// stronger evidence.
+void mark_named_vtable_calls(IrFunction& function) {
+  if (function.unresolved_calls.empty()) {
+    return;
+  }
+  std::map<std::uint64_t, IrUnresolvedCall*> by_site;
+  for (IrUnresolvedCall& call : function.unresolved_calls) {
+    by_site.emplace(call.address, &call);
+  }
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op != IrOp::Call || statement.virtual_call_name.empty()) {
+        continue;
+      }
+      const auto found = by_site.find(statement.source_address);
+      if (found == by_site.end() ||
+          found->second->operand_class == IrUnresolvedCall::OperandClass::BoundedTable) {
+        continue;
+      }
+      found->second->operand_class = IrUnresolvedCall::OperandClass::VtableSlot;
+    }
+  }
+}
+
 }  // namespace
 
 namespace internal {
@@ -3660,10 +3872,10 @@ void mark_mixed_parameters(IrFunction& function) {
   }
 }
 
-void finish_lifted_function(IrFunction& function, Architecture architecture) {
+void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
   mark_mixed_parameters(function);
   if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
-    check_call_clobbers(function, architecture);
+    check_call_clobbers(function, architecture, format);
   }
   if (architecture == Architecture::X86_64) {
     check_sign_only_results(function);
@@ -3872,12 +4084,14 @@ void collect_reads(const IrStatement& statement, std::vector<std::string>& out) 
 }
 
 /// Checks that no caller-saved register is read after a call without a definition since that call
-/// (G21-T1), with the caller-saved set of the architecture (System V, or AAPCS64, where a `bl`
-/// also writes x30). A call clobbers them; the one register a call defines is its result. The check
-/// is a forward dataflow over the blocks (a register is clobbered on a path if some path reaches
-/// the read clobbered). A read of a clobbered register makes the function partial, with a note
-/// naming the register. A function without calls is unchanged.
-void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
+/// (G21-T1), with the caller-saved set of the architecture and calling convention (System V, Win64
+/// for PE x86-64, or AAPCS64, where a `bl` also writes x30). A call clobbers them; the one register
+/// a call defines is its result. The check is a forward dataflow over the blocks (a register is
+/// clobbered on a path if some path reaches the read clobbered). A read of a clobbered register
+/// makes the function partial, with a note naming the register. A function without calls is
+/// unchanged.
+void check_call_clobbers_impl(IrFunction& function, Architecture architecture,
+                              BinaryFormat format) {
   const std::size_t count = function.blocks.size();
   bool has_call = false;
   for (const IrBlock& block : function.blocks) {
@@ -3934,8 +4148,10 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
         // complete) clobbers only the caller-saved families that callee writes; an unknown call
         // clobbers all of them. Then the call defines its result.
         const bool aarch64 = architecture == Architecture::AArch64;
-        const std::set<std::string>& kCallerSaved =
-            aarch64 ? aapcs64_caller_saved() : caller_saved_families();
+        const bool win64 = architecture == Architecture::X86_64 && format == BinaryFormat::Pe;
+        const std::set<std::string>& kCallerSaved = aarch64 ? aapcs64_caller_saved()
+                                                    : win64 ? win64_caller_saved()
+                                                            : caller_saved_families();
         if (statement.signature_inferred) {
           for (const std::string& family : statement.call_writes) {
             if (kCallerSaved.count(family) != 0) {
@@ -4333,8 +4549,8 @@ bool end_block_at_no_return_call(const AnalysisResult& analysis, IrBlock& block,
   return true;
 }
 
-void check_call_clobbers(IrFunction& function, Architecture architecture) {
-  check_call_clobbers_impl(function, architecture);
+void check_call_clobbers(IrFunction& function, Architecture architecture, BinaryFormat format) {
+  check_call_clobbers_impl(function, architecture, format);
 }
 void check_sign_only_results(IrFunction& function) {
   check_sign_only_results_impl(function);
@@ -4460,17 +4676,91 @@ void apply_no_return_prototype(const BinaryImage& image, IrStatement& statement,
   statement.signature_source = std::string(kNoReturnPrototypeSource);
 }
 
+IrUnresolvedCall classify_unresolved_call(const AnalysisResult& analysis,
+                                          const Instruction& instruction, const IrOperand& target,
+                                          const std::vector<std::uint64_t>& proven_targets) {
+  IrUnresolvedCall call;
+  call.address = instruction.address;
+  if (instruction.direct_target.has_value()) {
+    call.target = instruction.direct_target.value();
+    call.kind = IrUnresolvedCall::Kind::UnknownTarget;
+    for (const Function& candidate : analysis.functions) {
+      if (candidate.address != call.target) {
+        continue;
+      }
+      // Only an import name is evidence of an import: a PLT stub of a function the image defines
+      // itself (libc's `free@plt`) names that function in `stub_target`, and a call through it
+      // runs the image's own code.
+      if (!candidate.import_name.empty()) {
+        call.kind = IrUnresolvedCall::Kind::Import;
+        call.name = candidate.import_name;
+      } else {
+        call.kind = IrUnresolvedCall::Kind::SameImage;
+      }
+      break;
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
+      target.constant != 0) {
+    if (const auto slot = analysis.import_slots.find(target.constant);
+        slot != analysis.import_slots.end()) {
+      call.kind = IrUnresolvedCall::Kind::ImportSlot;
+      call.operand_class = IrUnresolvedCall::OperandClass::ImportSlot;
+      call.target = target.constant;
+      call.name = slot->second;
+      return call;
+    }
+  }
+  call.kind = IrUnresolvedCall::Kind::Indirect;
+  if (!proven_targets.empty()) {
+    // The CFG proved a bounded table's targets (G24-T7). A target that is not a function start
+    // would make the record T6-S2 defines incomplete: it is counted, not listed.
+    call.operand_class = IrUnresolvedCall::OperandClass::BoundedTable;
+    for (const std::uint64_t candidate : proven_targets) {
+      const auto found = std::find_if(
+          analysis.functions.begin(), analysis.functions.end(),
+          [candidate](const Function& function) { return function.address == candidate; });
+      if (found == analysis.functions.end()) {
+        ++call.dropped_targets;
+      } else {
+        call.targets.push_back(candidate);
+      }
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Register) {
+    call.operand_class = IrUnresolvedCall::OperandClass::Register;
+  } else if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty()) {
+    call.operand_class = IrUnresolvedCall::OperandClass::DataSlot;
+  } else {
+    call.operand_class = IrUnresolvedCall::OperandClass::Other;
+  }
+  return call;
+}
+
 bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis,
                         const LiftOptions& options, const Instruction& instruction,
-                        IrStatement& statement) {
-  const auto callee = known_callee_of(image, analysis, options, instruction);
-  if (!callee) {
-    return false;
+                        IrStatement& statement, IrFunction* lifted) {
+  const char* result_register = image.architecture == Architecture::AArch64 ? "x0" : "rax";
+  const char* stack_pointer = image.architecture == Architecture::AArch64 ? "sp" : "rsp";
+  const std::uint8_t return_address_size = image.architecture == Architecture::AArch64 ? 0 : 8;
+  if (const auto callee = known_callee_of(image, analysis, options, instruction)) {
+    apply_known_callee(statement, *callee, result_register, stack_pointer, return_address_size);
+    return true;
   }
-  apply_known_callee(statement, *callee, image.architecture == Architecture::AArch64 ? "x0" : "rax",
-                     image.architecture == Architecture::AArch64 ? "sp" : "rsp",
-                     image.architecture == Architecture::AArch64 ? 0 : 8);
-  return true;
+  // An indirect call or tail call whose whole target set the analysis proved (G21-T6-S3): the
+  // signature is the targets' agreement and the operand stays indirect.
+  IndirectCallResolution indirect = known_indirect_callee(image, analysis, options, instruction);
+  if (indirect.callee.has_value()) {
+    apply_known_callee(statement, indirect.callee->summary, result_register, stack_pointer,
+                       return_address_size, &indirect.callee->targets);
+    return true;
+  }
+  if (lifted != nullptr && !indirect.failure.empty()) {
+    lifted->notes.push_back(indirect.failure);
+  }
+  return false;
 }
 
 Result<bool> keep_reachable_blocks(IrFunction& function, const AnalysisResult& analysis,
@@ -4505,7 +4795,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         run_ir_passes(lifted.value(), PassOptions{image.architecture, image.format, {}});
         // After the passes, as on x86-64: copy propagation changes which registers are read.
         // The corpus test's replayed pipeline calls the same helper.
-        internal::finish_lifted_function(lifted.value(), image.architecture);
+        internal::finish_lifted_function(lifted.value(), image.architecture, image.format);
       }
     }
     return lifted;
@@ -4780,6 +5070,14 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
             // jump pushes no return address, so the callee's entry stack pointer is this
             // function's (0), and its stack arguments are at [rsp + offset] (G21-T3).
             lifter.resolve_call_statement(call, *callee, 0);
+            lifter.push(out_block, std::move(call));
+            lifter.out.notes.push_back(
+                "a jump to a known function is lifted as a call with its inferred arguments and "
+                "result, followed by a return");
+          } else if (const auto indirect = lifter.known_indirect(instruction)) {
+            // An indirect tail call whose whole target set the analysis proved and whose
+            // summaries agree (G21-T6-S3): the operand stays indirect.
+            lifter.resolve_indirect_statement(call, *indirect, 0);
             lifter.push(out_block, std::move(call));
             lifter.out.notes.push_back(
                 "a jump to a known function is lifted as a call with its inferred arguments and "
@@ -5071,7 +5369,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
     // After the passes: copy propagation changes which registers a statement
     // reads, so the checks are only sound on the final IR. The corpus test's
     // replayed pipeline calls the same helper, so it sees exactly this IR.
-    internal::finish_lifted_function(lifter.out, image.architecture);
+    internal::finish_lifted_function(lifter.out, image.architecture, image.format);
   } else if (image.architecture == Architecture::X86_64) {
     // With the passes or without them: the model's result must not be read as
     // a value in either form.
@@ -5094,6 +5392,9 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
       if (statement.op != IrOp::Call) {
         continue;
       }
+      // A proven indirect target (G21-T6-S3) is named like a direct one: the printer's bounded
+      // target comment shows it.
+      direct_targets.insert(statement.indirect_targets.begin(), statement.indirect_targets.end());
       const IrOperand& target = statement.a;
       if (target.kind == IrOperandKind::Constant && target.constant != 0) {
         direct_targets.insert(target.constant);
@@ -5200,6 +5501,7 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
     if (options.rtti && (image.architecture == Architecture::X86_64 ||
                          image.architecture == Architecture::AArch64)) {
       name_vtable_calls(lifted.value(), *options.rtti, image.architecture, image.format);
+      mark_named_vtable_calls(lifted.value());
     }
     // An import stub prints under its import's own name (`abort`, not `abort@plt`), so the
     // pseudocode stays C; the note says what the function is.

@@ -578,7 +578,8 @@ TEST(Ir, StructuresCountedLoopAsFor) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("for (rax = 0x0; rax < 0xa; rax = rax + 0x1) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {"), std::string::npos)
+      << code;
   EXPECT_NE(code.find("rbx = rbx + 0x2;"), std::string::npos) << code;
   const std::size_t header_init = code.find("rax = 0x0;");
   EXPECT_EQ(code.find("rax = 0x0;", header_init + 1), std::string::npos)
@@ -616,7 +617,7 @@ TEST(Ir, LoopWithoutAnInitStaysWhile) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("while (rax < 0xa) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("while ((i64)rax < 0xa) {"), std::string::npos) << code;
   EXPECT_EQ(code.find("for ("), std::string::npos) << code;
   EXPECT_NE(code.find("rdx = 0x0;"), std::string::npos) << code;
 }
@@ -1141,7 +1142,7 @@ TEST(Ir, NegatedIntegerComparisonIsWrittenAsItsComplement) {
 
   const auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("if (rdi >= 0x7) {"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("if ((i64)rdi >= 0x7) {"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("!("), std::string::npos) << text.value();
 }
 
@@ -1337,6 +1338,11 @@ TEST(Ir, LiftsExtensionsLeaAndIndirectCall) {
   EXPECT_NE(code.find("rcx = (u64)(0x"), std::string::npos) << code;
   EXPECT_EQ(code.find("(u64)&*"), std::string::npos) << code;
   EXPECT_NE(code.find("((void (*)(void))rax)();"), std::string::npos) << code;
+  // The census records the call through the register as such (G21-T6-S1).
+  ASSERT_EQ(lifted.value().unresolved_calls.size(), 1U);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].kind, donkey::IrUnresolvedCall::Kind::Indirect);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].operand_class,
+            donkey::IrUnresolvedCall::OperandClass::Register);
 }
 
 TEST(Ir, LiftsHighByteRegistersWithoutInvalidWidths) {
@@ -3140,6 +3146,103 @@ TEST(Ir, AFollowedPointerAtAJoinNeedsBothPaths) {
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   EXPECT_NE(text.value().find("p->next"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("p->next->"), std::string::npos) << text.value();
+}
+
+/// A load of `width` bytes at `offset` from `base` into a register.
+donkey::IrStatement load_statement(const char* dest, std::uint8_t dest_width, const char* base,
+                                   std::int64_t offset, std::uint8_t width) {
+  donkey::IrStatement statement;
+  statement.op = donkey::IrOp::Load;
+  statement.dest = donkey::IrOperand::register_ref(dest, dest_width);
+  statement.a = donkey::IrOperand::memory_reference(base, "", 1, offset, width);
+  statement.width = width;
+  return statement;
+}
+
+/// A one-parameter function (a0 in x0) whose first statement spills x0 to [sp + 8]; `statements`
+/// follow it, and the block returns x0.
+donkey::IrFunction spilled_parameter_function(std::vector<donkey::IrStatement> statements) {
+  donkey::IrFunction function;
+  donkey::IrParameter parameter;
+  parameter.name = "a0";
+  parameter.width = 8;
+  parameter.abi_register = "x0";
+  function.parameters.push_back(parameter);
+  function.return_width = 8;
+  function.signature_inferred = true;
+  donkey::IrBlock block;
+  donkey::IrStatement store;
+  store.op = donkey::IrOp::Store;
+  store.a = donkey::IrOperand::memory_reference("sp", "", 1, 8, 8);
+  store.b = donkey::IrOperand::register_ref("x0", 8);
+  store.width = 8;
+  block.statements.push_back(store);
+  for (donkey::IrStatement& statement : statements) {
+    block.statements.push_back(std::move(statement));
+  }
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  ret.a = donkey::IrOperand::register_ref("x0", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  return function;
+}
+
+/// The prototype `long long f(struct pair *p)` of a one-parameter function.
+donkey::IrPrototype pair_prototype(const donkey::IrFunction& function,
+                                   donkey::IrTypeLayout layout) {
+  donkey::IrPrototype prototype;
+  prototype.name = "read_pair";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, std::move(layout)});
+  return prototype;
+}
+
+TEST(Ir, ASpilledParameterIsOnlyCarriedByAFullWidthReload) {
+  // str x0, [sp, 8]; ldr w0, [sp, 8]; ldr w1, [x0, 8]; ldr x0, [sp, 8]; ldr w2, [x0, 8]; ret x0.
+  // The 4-byte reload keeps only the low half of the pointer, so the access after it is not
+  // through the parameter; the 8-byte (full-width) reload restores it, and that access is.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("w0", 4, "sp", 8, 4),
+      load_statement("w1", 4, "x0", 8, 4),
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w2", 4, "x0", 8, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  std::size_t count = 0;
+  for (std::size_t at = text.value().find("p->value"); at != std::string::npos;
+       at = text.value().find("p->value", at + 1)) {
+    ++count;
+  }
+  EXPECT_EQ(count, 1U) << text.value();
+}
+
+TEST(Ir, ASpilledParameterAccessAtAnUnknownOffsetStaysUntyped) {
+  // str x0, [sp, 8]; ldr x0, [sp, 8]; ldr w1, [x0, 12]; ret x0: the reload carries the
+  // parameter, but offset 12 is no member of the layout, so the access keeps its plain form.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w1", 4, "x0", 12, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("p->"), std::string::npos) << text.value();
 }
 
 TEST(Ir, X86ReturnIsDeterminedWhenOnePathWritesFourBytes) {
@@ -6016,6 +6119,89 @@ donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   return lifted.has_value() ? lifted.value() : none;
 }
 
+TEST(Ir, AArch64SpilledStructParameterIsAccessedThroughTheParameter) {
+  // The shape an unoptimised AArch64 build makes of `long long c_point_sum(const struct
+  // corpus_point *p)`: the parameter is stored to a frame slot and reloaded into x0 before
+  // every access, and the access overwrites x0 with the member it read:
+  //   sub sp, sp, #16
+  //   str x0, [sp, #8]
+  //   ldr x0, [sp, #8]
+  //   ldr w1, [x0]          ; p->x
+  //   ldr x0, [sp, #8]
+  //   ldr x0, [x0, #8]      ; p->z, overwrites x0
+  //   add x1, x1, x0
+  //   ldr x0, [sp, #8]
+  //   ldrb w0, [x0, #16]    ; p->tag, overwrites x0
+  //   add x0, x1, x0
+  //   add sp, sp, #16
+  //   ret
+  // After each access the slot is the only home of the pointer, so the reloads must carry the
+  // parameter's type from the slot (G05-T3).
+  donkey::IrFunction function = lift_aarch64_code(aarch64_bytes({
+      0xd10043ff,  // sub sp, sp, #16
+      0xf90007e0,  // str x0, [sp, #8]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xb9400001,  // ldr w1, [x0]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xf9400400,  // ldr x0, [x0, #8]
+      0x8b000021,  // add x1, x1, x0
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0x39404000,  // ldrb w0, [x0, #16]
+      0x8b000020,  // add x0, x1, x0
+      0x910043ff,  // add sp, sp, #16
+      0xd65f03c0,  // ret
+  }));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  // struct corpus_point { int x; int y; long long z; unsigned char tag; } at 0, 4, 8, 16:
+  // x = 3, y = 5, z = 100, tag = 7. The code reads x, z and tag.
+  std::vector<std::uint8_t> point(24, 0);
+  point[0] = 3;
+  point[4] = 5;
+  point[8] = 100;
+  point[16] = 7;
+  constexpr std::uint64_t kPoint = 0x10000;
+  const std::array<std::uint64_t, 1> arguments{kPoint};
+  const auto evaluate = [&](const donkey::IrFunction& candidate) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(kPoint, point, false));
+    donkey::IrEvalOptions options;
+    options.architecture = Architecture::AArch64;
+    options.convention = donkey::IrCallingConvention::Aapcs64;
+    return donkey::evaluate_ir(candidate, arguments, memory, options);
+  };
+  auto before = evaluate(function);
+  ASSERT_TRUE(before.has_value()) << before.diagnostic().message;
+  EXPECT_EQ(before.value().return_value, 110U);  // 3 + 100 + 7
+
+  donkey::IrTypeLayout layout;
+  layout.name = "corpus_point";
+  layout.fields = {
+      donkey::IrTypeField{"x", 0, 4, nullptr},
+      donkey::IrTypeField{"y", 4, 4, nullptr},
+      donkey::IrTypeField{"z", 8, 8, nullptr},
+      donkey::IrTypeField{"tag", 16, 1, nullptr},
+  };
+  donkey::IrPrototype prototype;
+  prototype.name = "c_point_sum";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, layout});
+  auto applied = donkey::apply_prototype(function, prototype);
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("(struct corpus_point *p)"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->x"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
+
+  // Only names changed: the value is the same.
+  auto after = evaluate(function);
+  ASSERT_TRUE(after.has_value()) << after.diagnostic().message;
+  EXPECT_EQ(after.value().return_value, before.value().return_value);
+}
+
 TEST(Ir, AArch64FloatingPointParametersAndReturnAreRenderedAsDouble) {
   // fadd d0, d0, d1; ret: two double arguments and a double result.
   const auto function = lift_aarch64_code(aarch64_bytes({0x1e612800U, 0xd65f03c0U}));
@@ -6382,7 +6568,7 @@ std::string skip_layout_text(bool floating) {
 // G04-T3 step 3: an integer `!(a < b)` prints as `a >= b`, and no `!( )` wrapper is left.
 TEST(Ir, NegatedIntegerCompareIsPrintedAsItsComplement) {
   const std::string text = skip_layout_text(/*floating=*/false);
-  EXPECT_NE(text.find("if (rdi >= rsi) {"), std::string::npos) << text;
+  EXPECT_NE(text.find("if ((i64)rdi >= (i64)rsi) {"), std::string::npos) << text;
   EXPECT_EQ(text.find("!("), std::string::npos) << text;
 }
 
@@ -6592,12 +6778,13 @@ bool lift_raw_x86_64_at_entry(const std::vector<std::uint8_t>& raw, std::uint64_
 }  // namespace
 
 // Goal 4, cause 1: the entry is not the lowest block, and a block below it is reached from it
-// (here `ret` at offset 0, reached by `jmp 0` from the entry at offset 2). The verifier starts at
+// (here `ret` at offset 1, reached by a backward jump from the entry at offset 3; the push before
+// it keeps it from being seeded as a tail-call target). The verifier starts at
 // block 0, so the entry used to be unreachable. The lifter now puts a trampoline at block 0 that
 // branches to the entry, and the function verifies.
 TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   donkey::IrFunction f;
-  ASSERT_TRUE(lift_raw_x86_64_at_entry({0xc3, 0x90, 0xeb, 0xfc}, 2, f));
+  ASSERT_TRUE(lift_raw_x86_64_at_entry({0x50, 0xc3, 0x90, 0xeb, 0xfc}, 3, f));
   ASSERT_GE(f.blocks.size(), 2U);
   // Block 0 is the trampoline: it only branches to the block at the entry address.
   const donkey::IrBlock& trampoline = f.blocks[0];
@@ -6605,7 +6792,7 @@ TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   ASSERT_EQ(trampoline.statements[0].op, IrOp::Branch);
   const std::uint32_t target = trampoline.statements[0].a.block;
   ASSERT_LT(target, f.blocks.size());
-  EXPECT_EQ(f.blocks[target].address, 0x1002U);
+  EXPECT_EQ(f.blocks[target].address, 0x1003U);
   auto verified = donkey::verify_ir(f);
   ASSERT_TRUE(verified.has_value()) << verified.diagnostic().message;
   auto text = donkey::format_pseudocode(f);
@@ -6831,6 +7018,279 @@ TEST(Ir, VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument) {
   const auto indexed = verify_argument(donkey::IrOperand::memory_reference("rsp", "rax", 8, 0, 8));
   ASSERT_FALSE(indexed.has_value());
   EXPECT_EQ(indexed.diagnostic().code, "ir.call_signature");
+}
+
+namespace {
+
+/// Lifts the function that starts at `entry_offset` of a raw x86-64 blob as a PE image, so the
+/// Microsoft x64 calling convention is selected by the image format, not by a guess. `extra_starts`
+/// are further function starts (a tail jump's target is not seeded as one by the analysis alone).
+bool lift_raw_x86_64_pe_at(const std::vector<std::uint8_t>& raw, std::uint64_t entry_offset,
+                           donkey::IrFunction& out,
+                           const std::vector<std::uint64_t>& extra_starts = {}) {
+  std::vector<std::byte> data;
+  for (const std::uint8_t b : raw) {
+    data.push_back(static_cast<std::byte>(b));
+  }
+  auto image = synthetic_image(data.size());
+  image.architecture = Architecture::X86_64;
+  image.format = donkey::BinaryFormat::Pe;
+  image.entry_point = 0x1000 + entry_offset;
+  std::vector<std::uint64_t> starts = {image.entry_point};
+  starts.insert(starts.end(), extra_starts.begin(), extra_starts.end());
+  for (const std::uint64_t start : starts) {
+    donkey::Symbol symbol;
+    symbol.name = "f_" + std::to_string(start - 0x1000);
+    symbol.address = start;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  auto analyzed = donkey::analyze(image, data);
+  if (!analyzed.has_value()) {
+    return false;
+  }
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address != image.entry_point) {
+      continue;
+    }
+    auto lifted = donkey::lift_function(image, analyzed.value(), function);
+    if (!lifted.has_value()) {
+      return false;
+    }
+    out = std::move(lifted.value());
+    return true;
+  }
+  return false;
+}
+
+/// The first call statement of `function`, or null.
+const donkey::IrStatement* win64_first_call(const donkey::IrFunction& function) {
+  for (const donkey::IrBlock& block : function.blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        return &statement;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/// The notes of `function`, for a failure message.
+std::string notes_of(const donkey::IrFunction& function) {
+  std::string text;
+  for (const std::string& note : function.notes) {
+    text += note + "; ";
+  }
+  return text;
+}
+
+}  // namespace
+
+// Win64 (PE x86-64) arguments (G21-T2): the first four integer arguments are rcx, rdx, r8 and r9,
+// in that order, and the result is rax. Layout: the caller at 0x1000 loads 1..4 into them and
+// calls the callee at 0x1020, which adds them up.
+TEST(Ir, Win64CallCarriesFourRegisterArguments) {
+  const std::vector<std::uint8_t> bytes = {
+      0xb9, 0x01, 0x00, 0x00, 0x00,        // 0x1000: mov ecx, 1
+      0xba, 0x02, 0x00, 0x00, 0x00,        // 0x1005: mov edx, 2
+      0x41, 0xb8, 0x03, 0x00, 0x00, 0x00,  // 0x100a: mov r8d, 3
+      0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,  // 0x1010: mov r9d, 4
+      0xe8, 0x05, 0x00, 0x00, 0x00,        // 0x1016: call 0x1020
+      0xc3,                                // 0x101b: ret
+      0xcc, 0xcc, 0xcc, 0xcc,              // padding
+      0x48, 0x89, 0xc8,                    // 0x1020: mov rax, rcx
+      0x48, 0x01, 0xd0,                    // 0x1023: add rax, rdx
+      0x4c, 0x01, 0xc0,                    // 0x1026: add rax, r8
+      0x4c, 0x01, 0xc8,                    // 0x1029: add rax, r9
+      0xc3,                                // 0x102c: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 4U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rcx");
+  EXPECT_EQ(call->call_arguments[1].reg, "rdx");
+  EXPECT_EQ(call->call_arguments[2].reg, "r8");
+  EXPECT_EQ(call->call_arguments[3].reg, "r9");
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_EQ(call->dest.width, 8U);
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 stack arguments (G21-T2/T3): the fifth argument is at entry rsp + 40, after the return
+// address and the 32-byte shadow space the caller allocates. The caller reserves 0x28, writes the
+// fifth argument at [rsp+0x20] and calls; the callee reads [rsp+0x28]. The call passes the
+// caller's slot, [rsp+0x20], and the caller is Complete.
+TEST(Ir, Win64CallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0x83, 0xec, 0x28,                                // 0x1000: sub rsp, 0x28
+      0x48, 0xc7, 0x44, 0x24, 0x20, 0x09, 0x00, 0x00, 0x00,  // 0x1004: mov qword ptr [rsp+0x20], 9
+      0xe8, 0x0e, 0x00, 0x00, 0x00,                          // 0x100d: call 0x1020
+      0x48, 0x83, 0xc4, 0x28,                                // 0x1012: add rsp, 0x28
+      0xc3,                                                  // 0x1016: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1020: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1025: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x20U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->dest.reg, "rax");
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 tail calls (G21-T2/T3): at a tail jump no return address is pushed, so the callee's
+// [rsp+0x28] is the caller's own [rsp+0x28], not [rsp+0x20] as at a call. The shadow space of the
+// callee's future caller is already where it will be.
+TEST(Ir, Win64TailCallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe9, 0x0b, 0x00, 0x00, 0x00,                          // 0x1000: jmp 0x1010
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc,                                            //
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1010: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1015: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f, {0x1010}));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x28U);
+}
+
+// Win64 floating-point arguments take xmm0 to xmm3 by position (G21-T2): the signature reads a
+// movsd of each into xmm4 as four floating-point parameters in that order. Their values are not
+// passed to a call until G01 models floating point, so a callee that reads them stays unresolved.
+TEST(Ir, Win64SignatureNamesFloatingPointArgumentsInXmmOrder) {
+  const std::vector<std::uint8_t> bytes = {
+      0xf2, 0x0f, 0x10, 0xe0,  // movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,  // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,  // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,  // movsd xmm4, xmm3
+      0xc3,                    // ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  ASSERT_EQ(f.parameters.size(), 4U) << notes_of(f);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(f.parameters[i].abi_register, "xmm" + std::to_string(i));
+    EXPECT_TRUE(f.parameters[i].floating_point);
+  }
+}
+
+// A Win64 callee that reads a floating-point argument register stays unresolved (G21-T2): the
+// call passes integer registers only, so the caller is Partial and no signature is claimed. The
+// callee itself is Complete: its refusal is the floating-point parameter, not another reason.
+TEST(Ir, Win64CalleeWithFloatingPointArgumentsStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf2, 0x0f, 0x10, 0xe0,  // 0x1020: movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,                                      // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,                                      // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,                                      // movsd xmm4, xmm3
+      0x31, 0xc0,                                                  // xor eax, eax
+      0xc3,                                                        // ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->call_arguments.empty());
+}
+
+// A Win64 callee whose result is in xmm0 stays unresolved (G21-T2): the call's result register is
+// the integer rax, so a floating-point result is not claimed. The callee itself is Complete.
+TEST(Ir, Win64CalleeReturningInXmm0StaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x0f, 0x57, 0xc0,  // 0x1020: xorps xmm0, xmm0
+      0xc3,                                                  // 0x1022: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// The negative case (G21-T2): the second Win64 argument register is read, but the first one is
+// clobbered before it is ever read, so the argument positions cannot be proven: the call stays
+// unresolved and the caller is Partial. Never guess rcx as an argument. The callee itself is
+// Complete.
+TEST(Ir, Win64CalleeThatClobbersAnArgumentRegisterBeforeReadingItStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0x48, 0xc7, 0xc1, 0x05, 0x00, 0x00, 0x00,  // 0x1020: mov rcx, 5
+      0x48, 0x89, 0xd0,                                                  // 0x1027: mov rax, rdx
+      0xc3,                                                              // 0x102a: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// Win64 callee-saved registers (G21-T1/T2): rdi is callee-saved, so a callee that saves and
+// restores it may resolve, and the caller's rdi survives the call. The frame check proves the
+// restore (rdi holds its entry value at the return), so the caller is Complete.
+TEST(Ir, Win64KeepsRdiAcrossAResolvedCall) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x07, 0x00, 0x00, 0x00,  // 0x1000: call 0x100c
+      0x48, 0x89, 0xf8,              // 0x1005: mov rax, rdi
+      0xc3,                          // 0x1008: ret
+      0xcc, 0xcc, 0xcc,              // padding
+      0x57,                          // 0x100c: push rdi
+      0x48, 0x89, 0xc8,              // 0x100d: mov rax, rcx
+      0x5f,                          // 0x1010: pop rdi
+      0xc3,                          // 0x1011: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
 }
 
 // Structuring (G8): a conditional branch to the enclosing loop's exit is `if (cond) break;`, not an
@@ -9248,6 +9708,13 @@ class CodeLayout {
                static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24)});
   }
 
+  void put_qword(std::uint64_t address, std::uint64_t value) {
+    put(address, {static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8),
+                  static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24),
+                  static_cast<std::uint8_t>(value >> 32), static_cast<std::uint8_t>(value >> 40),
+                  static_cast<std::uint8_t>(value >> 48), static_cast<std::uint8_t>(value >> 56)});
+  }
+
   [[nodiscard]] const std::vector<std::uint8_t>& bytes() const { return code_; }
 
  private:
@@ -9584,6 +10051,338 @@ TEST(Ir, ACutCalleeIsResolvedWhenALaterCallReachesItNearTheTop) {
   auto result = run_program(*second, callees);
   ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
   EXPECT_EQ(result.value().return_value, 7u);
+}
+
+// G21-T6-S3: an indirect call carries a signature only when its whole target set is proven and
+// every target's summary agrees.
+namespace {
+
+/// The layout of the agreement tests: the caller at 0x1000 dispatches through the four-entry
+/// table at 0x1080, reached from two paths (the two sides of the first bounds check) that both
+/// read it, so the resolver proves the same set on every path. `unbounded_second_path` makes the
+/// second path carry no proven value (mov rax, rdi instead of the table's lea), which keeps the
+/// record incomplete. Each test puts its targets at 0x1040 and 0x1050 or 0x1060.
+CodeLayout indirect_dispatch_layout(std::initializer_list<std::uint64_t> table,
+                                    bool unbounded_second_path = false) {
+  CodeLayout code(0x1000);
+  code.put(0x1000, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  code.put(0x1003, {0x77, 0x1b});                                // ja 0x1020
+  code.put(0x1005, {0x48, 0x8d, 0x05, 0x74, 0x00, 0x00, 0x00});  // lea rax, [rip+0x74]
+  code.put(0x100c, {0x83, 0xff, 0x03});                          // cmp edi, 3
+  code.put(0x100f, {0x77, 0x1f});                                // ja 0x1030
+  code.put(0x1011, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  code.put(0x1014, {0xc3});                                      // ret
+  if (unbounded_second_path) {
+    code.put(0x1020, {0x48, 0x89, 0xf8, 0xeb, 0xe7});  // mov rax, rdi; jmp 0x100c
+  } else {
+    code.put(0x1020, {0x48, 0x8d, 0x05, 0x59, 0x00, 0x00, 0x00});  // lea rax, [rip+0x59]
+    code.put(0x1027, {0xeb, 0xe3});                                // jmp 0x100c
+  }
+  code.put(0x1030, {0x31, 0xc0, 0xc3});  // xor eax, eax; ret
+  std::size_t index = 0;
+  for (const std::uint64_t entry : table) {
+    code.put_qword(0x1080 + 8 * index, entry);
+    ++index;
+  }
+  return code;
+}
+
+}  // namespace
+
+TEST(Ir, IndirectTargetsThatAgreeCarryTheirSignature) {
+  // Two targets read the same argument and return the same width, and differ only in the extra
+  // register each writes: the call gets the agreed signature and the union of the writes.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040,
+           {0x89, 0xf8, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xc3});  // mov eax, edi; mov ecx, 5; ret
+  code.put(0x1050,
+           {0x89, 0xf8, 0xba, 0x05, 0x00, 0x00, 0x00, 0xc3});  // mov eax, edi; mov edx, 5; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+  ASSERT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_FALSE(caller->partial) << (caller->notes.empty() ? "" : caller->notes.back());
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  EXPECT_EQ(call->indirect_targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  // The call is never rewritten to a direct one: its operand stays the indirect memory read.
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->a.reg, "rax");
+  EXPECT_EQ(call->a.index, "rdi");
+  ASSERT_EQ(call->call_arguments.size(), 1u);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+  EXPECT_EQ(call->call_arguments[0].width, 4u);
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_NE(std::find(call->call_writes.begin(), call->call_writes.end(), "rcx"),
+            call->call_writes.end());
+  EXPECT_NE(std::find(call->call_writes.begin(), call->call_writes.end(), "rdx"),
+            call->call_writes.end());
+  auto text = donkey::format_pseudocode(*caller);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  const std::string& printed = text.value();
+  EXPECT_NE(printed.find("2 proven targets"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("sub_1040 | sub_1050"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("signature agreed"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("((void (*)(void))"), std::string::npos) << printed;
+}
+
+TEST(Ir, IndirectTargetsThatDisagreeKeepTheCallUnresolved) {
+  // The targets disagree on arity (one parameter against two): no signature is claimed, and the
+  // call keeps its indirect operand.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});              // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0x01, 0xf0, 0xc3});  // mov eax, edi; add eax, esi; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  EXPECT_TRUE(has_note(*caller, "disagree"));
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->a.reg, "rax");
+}
+
+TEST(Ir, AnIncompleteTargetSetIsIgnored) {
+  // One path proves the table's targets and the other carries no value: the record is a lower
+  // bound, and a lower bound is never read for a signature.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050},
+                                             /*unbounded_second_path=*/true);
+  code.put(0x1040, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_FALSE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+  // Nothing was read: neither gate's note appears.
+  EXPECT_FALSE(has_note(*caller, "disagree"));
+  EXPECT_FALSE(has_note(*caller, "no summary"));
+}
+
+TEST(Ir, ATargetWithANegativeSummaryKeepsTheCallUnresolved) {
+  // The record is complete, but 0x1060 reads a stack slot through an unbounded index: its
+  // summary is not Positive, so no target set is claimed.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1060, 0x1040, 0x1060});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});        // mov eax, edi; ret
+  code.put(0x1060, {0x8b, 0x04, 0xfc, 0xc3});  // mov eax, [rsp + rdi*8]; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1060});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  EXPECT_TRUE(has_note(*caller, "no summary"));
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+}
+
+TEST(Ir, ACalleeWithAResolvedIndirectCallGetsASummary) {
+  // 0x1000 contains the resolved indirect call; 0x2000 calls 0x1000 directly. The outer call
+  // resolves only when compute_summary reads 0x1000's indirect targets as its own callees.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.call(0x2000, 0x1000);
+  code.put(0x2005, {0xc3});  // ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050, 0x2000});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto outer = lift_at(*analysed, 0x2000);
+  ASSERT_TRUE(outer.has_value());
+  EXPECT_FALSE(outer->partial) << (outer->notes.empty() ? "" : outer->notes.back());
+  const donkey::IrStatement* call = first_call(*outer);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Constant);
+  EXPECT_EQ(call->a.constant, 0x1000u);
+  ASSERT_EQ(call->call_arguments.size(), 1u);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+}
+
+TEST(Ir, IndirectTargetCommentIsBounded) {
+  // Six proven targets print four names and the count of the rest.
+  IrFunction f;
+  f.address = 0x1000;
+  f.name = "bounded";
+  IrBlock block = make_block(0x1000);
+  IrStatement load;
+  load.op = IrOp::Assign;
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::constant_value(0x1010, 8);
+  load.width = 8;
+  block.statements.push_back(load);
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::register_ref("rax", 8);
+  call.width = 8;
+  call.signature_inferred = true;
+  call.indirect_targets = {0x1010, 0x1020, 0x1030, 0x1040, 0x1050, 0x1060};
+  block.statements.push_back(call);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  f.blocks.push_back(block);
+  auto text = donkey::format_pseudocode(f);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("6 proven targets"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("sub_1010 | sub_1020 | sub_1030 | sub_1040 and 2 more"),
+            std::string::npos)
+      << text.value();
+}
+
+// G21-T6-S5: the verifier checks the proven target record of a resolved indirect call, and the
+// printer's verifier checks the targets against the analysis' function starts when given them.
+namespace {
+
+/// One block: a call (through rax when `through_register`, else to 0x2000), then `return;`.
+IrFunction call_function(bool through_register) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  function.blocks.push_back(make_block(0x1000));
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a =
+      through_register ? IrOperand::register_ref("rax", 8) : IrOperand::constant_value(0x2000, 8);
+  call.width = 8;
+  function.blocks[0].statements.push_back(call);
+  function.blocks[0].statements.push_back(return_statement());
+  return function;
+}
+
+/// The one-call function made resolved with `targets`.
+IrFunction resolved_call(std::vector<std::uint64_t> targets) {
+  IrFunction function = call_function(true);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(targets);
+  return function;
+}
+
+}  // namespace
+
+TEST(Ir, VerifierAcceptsAResolvedIndirectCall) {
+  IrFunction function = resolved_call({0x1040, 0x1050});
+  EXPECT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1000, 0x1040, 0x1050};
+  context.function_starts = &starts;
+  EXPECT_TRUE(donkey::verify_ir(function, context).has_value());
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithoutASignature) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_without_signature");
+}
+
+TEST(Ir, VerifierRejectsAnUnsortedOrDuplicatedTarget) {
+  for (const std::vector<std::uint64_t>& targets :
+       {std::vector<std::uint64_t>{0x1050, 0x1040}, std::vector<std::uint64_t>{0x1040, 0x1040},
+        std::vector<std::uint64_t>{0}}) {
+    const auto rejected = donkey::verify_ir(resolved_call(targets));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "ir.bad_indirect_target");
+  }
+}
+
+TEST(Ir, VerifierRejectsAnIndirectTargetThatIsNotAFunctionStart) {
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1040};  // 0x1050 is not a function start
+  context.function_starts = &starts;
+  const auto rejected = donkey::verify_ir(resolved_call({0x1040, 0x1050}), context);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, VerifierRejectsAnInferredSignatureWithoutTargets) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].signature_inferred = true;
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_signature_without_targets");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithANamedSignature) {
+  IrFunction function = resolved_call({0x1040});
+  function.blocks[0].statements[0].signature_source = "a library prototype";
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_with_a_named_signature");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOnADirectCall) {
+  IrFunction function = call_function(false);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_direct_call");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOutsideACall) {
+  IrFunction function = call_function(false);
+  IrStatement statement = assign_register_statement("rax", 1);
+  statement.indirect_targets = {0x1040};
+  function.blocks[0].statements.insert(function.blocks[0].statements.begin(), statement);
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_non_call");
+}
+
+TEST(Ir, PrinterChecksIndirectTargetsAgainstFunctionStartsWhenGiven) {
+  donkey::PseudocodeOptions options;
+  const std::vector<std::uint64_t> starts = {0x1040};
+  options.function_starts = &starts;
+  const auto text = donkey::format_pseudocode(resolved_call({0x1050}), options);
+  ASSERT_FALSE(text.has_value());
+  EXPECT_EQ(text.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, AnUnresolvedIndirectCallPrintsNoTargetComment) {
+  // No proven set, no signature: the call prints as it did before G21-T6, with the indirect
+  // operand and no target comment.
+  auto text = donkey::format_pseudocode(call_function(true));
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("((void (*)(void))rax)();"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("proven target"), std::string::npos) << text.value();
 }
 
 // ---- fs/gs-relative memory (thread-local storage) is not lifted as an absolute address ----
@@ -10307,6 +11106,98 @@ TEST(IrEval, AnAArch64NestedCallRunsOnTheCallersStack) {
   ASSERT_NE(call, nullptr);
   EXPECT_TRUE(call->signature_inferred);
   EXPECT_EQ(run_with_callees(program, caller, {50, 8}), std::optional<std::uint64_t>(42));
+}
+
+namespace {
+
+/// A caller whose block loads `runtime_target` into rax, calls it indirectly with
+/// `proven_targets` as the proven set, and returns the result.
+IrFunction indirect_call_caller(std::uint64_t runtime_target,
+                                std::vector<std::uint64_t> proven_targets) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  IrBlock block = make_block(0x1000);
+  IrStatement load;
+  load.op = IrOp::Assign;
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::constant_value(runtime_target, 8);
+  load.width = 8;
+  block.statements.push_back(load);
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::register_ref("rax", 8);
+  call.dest = IrOperand::register_ref("rax", 8);
+  call.width = 8;
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(proven_targets);
+  block.statements.push_back(call);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::register_ref("rax", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+/// A callee that returns `value`.
+IrFunction returns_constant(std::uint64_t address, std::uint64_t value) {
+  IrFunction function;
+  function.address = address;
+  function.name = "callee";
+  IrBlock block = make_block(address);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::constant_value(value, 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+}  // namespace
+
+TEST(IrEval, AResolvedIndirectCallRunsItsRuntimeTarget) {
+  // Two proven targets: the runtime value selects which one runs, and each returns its own value.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto first = run_program(indirect_call_caller(0x1010, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(first.has_value()) << first.diagnostic().message;
+  EXPECT_EQ(first.value().return_value, 11u);
+  auto second = run_program(indirect_call_caller(0x1020, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(second.has_value()) << second.diagnostic().message;
+  EXPECT_EQ(second.value().return_value, 22u);
+}
+
+TEST(IrEval, AResolvedIndirectCallToAnUnlistedTargetFails) {
+  // 0x1030 has callee IR, but it is not in the proven set: the call fails rather than running it.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)},
+                                                    {0x1030, returns_constant(0x1030, 33)}};
+  auto result = run_program(indirect_call_caller(0x1030, {0x1010, 0x1020}), callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_indirect_target");
+}
+
+TEST(IrEval, AnUnresolvedIndirectCallKeepsItsRuntimeLookup) {
+  // No proven set: today's behaviour, the runtime target is looked up in the callees and runs.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)}};
+  auto result = run_program(indirect_call_caller(0x1010, {}), callees);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 11u);
+}
+
+TEST(IrEval, AResolvedIndirectCallWithNoRuntimeValueFails) {
+  // The call's operand cannot be read (rbx is 0 and nothing is mapped there): the call fails
+  // with the read's error, and never falls back to a target from the proven list.
+  IrFunction function = indirect_call_caller(0, {0x1010, 0x1020});
+  function.blocks[0].statements[0].a = IrOperand::memory_reference("rbx", "", 1, 0, 8);
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto result = run_program(function, callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_memory");
 }
 
 TEST(Ir, AnOptimisedSysVCallPassesItsStackArguments) {

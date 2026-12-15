@@ -102,6 +102,15 @@ struct AnalysisOptions {
   /// Seed function starts found in gaps between the code the known functions reach (G24, x86
   /// only): see Function::from_gap.
   bool gap_function_starts = true;
+  /// Seed function starts from code addresses stored in data (G24-T2): relocations that name
+  /// them (ELF RELA/REL, PE base relocations) and pointer-sized words in data sections that land
+  /// on an instruction boundary outside every known function. Bounded by a fixed cap; a start
+  /// found this way is marked Function::from_data_pointer.
+  bool data_pointer_function_starts = true;
+  /// Seed function starts from tail-call targets (G24-T2): a direct jump whose target lies
+  /// outside every known function and reads as a start seeds that target, marked
+  /// Function::from_tail_call. Bounded by a fixed cap.
+  bool tail_call_function_starts = true;
   /// Where the libraries of an ELF image are found, to prove which library an import binds to
   /// (G24-T3). The default is a model of glibc's search rooted at this host's `/` (its
   /// /etc/ld.so.cache and default directories, read as files): it does not run the host's loader
@@ -126,6 +135,12 @@ struct AnalysisResult {
   /// GOT slots that a GLOB_DAT relocation for an import names (G24-T4), keyed by slot address:
   /// a `-fno-plt` call reads its target from one of them.
   std::map<std::uint64_t, std::string> import_slots;
+  /// Objective-C selector-reference slots that could be read (G25-T3), keyed by slot address:
+  /// a data reference to a slot (the load a message send makes) resolves through it to the
+  /// selector string. A direct call to a function named `objc_msgSend` whose selector
+  /// register provably holds a slot's contents in the same block also gets a data xref to
+  /// that slot, so the call site names its constant selector; any other call gets none.
+  std::map<std::uint64_t, std::string> selector_refs;
   /// Every address a call does not return from (G24-T3), with its evidence: the stub and slot
   /// addresses of bound no-return imports, and the starts of functions propagated from them.
   std::map<std::uint64_t, std::string> no_return;
@@ -203,16 +218,19 @@ struct IncrementalAnalysis {
 ///
 /// Any doubt returns `std::nullopt` and the caller runs the full `analyze`: a partial
 /// previous result (other than one whose only diagnostics are the exception-data ones,
-/// which are recomputed on the merged graph), a jump table whose proven bytes lie in
-/// decoded code (in the previous result, or recovered by a re-walk: a full pass excludes
-/// those bytes and decodes again without them, which this does not model), propagated
-/// no-return marks the edit touches (or a previous propagation that stopped at its round
-/// cap rather than a fixed point), instructions that do not tile the executable sections
-/// under `previous_options`, a change to any other option, an undecodable or truncated
-/// changed piece, a changed import binding, or a resource limit the new run would reach.
-/// Previous gap starts are not a doubt: they are changed seeds for the pre-gap re-walk,
-/// the gaps are recomputed on the merged pre-gap graph, and surviving gaps are re-walked
-/// as final seeds. An engaged error is a real failure (cancellation), never a guess.
+/// which are recomputed on the merged graph), a hole in the previous instruction stream
+/// that no previous jump table proved (an in-text literal pool), propagated no-return marks
+/// the edit touches (or a previous propagation that stopped at its round cap rather than a
+/// fixed point), instructions that do not tile the executable sections under
+/// `previous_options`, a change to any other option, an undecodable or truncated changed
+/// piece, a changed import binding, or a resource limit the new run would reach. In-text
+/// jump tables are supported: a walk that recovers one makes its bytes data, the stream is
+/// decoded again without them, and the affected walks run again, as a full pass does.
+/// Previous gap starts are not a doubt: they are changed seeds for the pre-gap re-walk, the
+/// gaps are recomputed on the merged pre-gap graph, and a surviving gap whose previous slice
+/// no changed instruction, seed boundary or stored target touches is carried as a final
+/// slice; every other gap is re-walked as a final seed. An engaged error is a real failure
+/// (cancellation), never a guess.
 [[nodiscard]] std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     const BinaryImage& image, std::span<const std::byte> file, const AnalysisResult& previous,
     const AnalysisOptions& previous_options, const AnalysisOptions& new_options);

@@ -8,6 +8,7 @@
 #include <iterator>
 #include <tuple>
 
+#include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/records.h"
 #include "donkey/binary/relocate.h"
 #include "donkey/core/checked.h"
@@ -309,6 +310,32 @@ const Section* BinaryImage::section_for_va(std::uint64_t va) const noexcept {
   return nullptr;
 }
 
+bool BinaryImage::is_executable_address(std::uint64_t address) const noexcept {
+  const Section* section = section_for_va(address);
+  if (section != nullptr) {
+    return section->executable;
+  }
+  // `section_for_va` passes over sections at address 0, which in ELF are the
+  // non-allocated ones (.symtab, .strtab, debug data), never code. In a Mach-O
+  // relocatable object (MH_OBJECT) the sections keep the addresses they were
+  // written with, so `__text` starts at 0 and is code.
+  for (const Section& candidate : sections) {
+    if (candidate.address == 0 && candidate.executable && address < candidate.virtual_size) {
+      return true;
+    }
+  }
+  // An image with sections names its code: an address in an executable segment
+  // but in no section is a header or padding (the Mach-O header at the start of
+  // __TEXT, which the exported `__mh_execute_header` names; the ELF header of an
+  // executable first segment), not code. Only an image without sections (an ELF
+  // with its section headers removed, a raw image) falls back to its segments.
+  if (!sections.empty()) {
+    return false;
+  }
+  const Segment* segment = segment_for_va(address);
+  return segment != nullptr && segment->executable;
+}
+
 const Segment* BinaryImage::segment_for_va(std::uint64_t va) const noexcept {
   for (const Segment& segment : segments) {
     if (va >= segment.virtual_address && va - segment.virtual_address < segment.virtual_size) {
@@ -341,6 +368,38 @@ bool BinaryImage::is_thumb_address(std::uint64_t address) const noexcept {
 
 Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string path,
                                  const LoadOptions& options) {
+  // A dyld shared cache is never raw bytes and never its first image: with a
+  // `--dyld-image` selector it opens exactly that one image over this span
+  // (in load_binary, the possibly memory-mapped whole cache), and without one
+  // it is refused by name.
+  if (options.dyld_image.has_value()) {
+    if (options.force_raw) {
+      return error(Status::InvalidInput, "dyld_cache.conflicting_options",
+                   "--dyld-image cannot be combined with --raw", 0);
+    }
+    if (options.memory_map.has_value()) {
+      return error(Status::InvalidInput, "fwmap.conflicting_options",
+                   "--dyld-image cannot be combined with --memory-map", 0);
+    }
+    if (options.svd.has_value()) {
+      return error(Status::InvalidInput, "svd.conflicting_options",
+                   "--svd cannot be combined with --dyld-image", 0);
+    }
+    if (!is_dyld_cache(data)) {
+      return error(Status::InvalidInput, "dyld_cache.bad_magic",
+                   "--dyld-image was given but the file is not a dyld shared cache", 0);
+    }
+    DyldCacheOptions cache_options;
+    cache_options.cancellation_token = options.cancellation_token;
+    return parse_dyld_cache_image(data, path, *options.dyld_image, cache_options);
+  }
+  if (!options.force_raw && is_dyld_cache(data)) {
+    return error(Status::InvalidInput, "dyld_cache.needs_image",
+                 "this is a dyld shared cache; open one image with --dyld-image "
+                 "<path|#index> (list them with `dyld list`)",
+                 0);
+  }
+
   BinaryImage image;
   image.path = std::move(path);
   image.file_size = static_cast<std::uint64_t>(data.size());
@@ -366,7 +425,7 @@ Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string pa
   }
 
   const ByteReader reader(data);
-  if (options.force_raw) {
+  if (options.force_raw || options.memory_map.has_value()) {
     image.format = BinaryFormat::Raw;
   } else {
     auto format = detect_format(data);
@@ -394,13 +453,43 @@ Result<BinaryImage> parse_binary(std::span<const std::byte> data, std::string pa
       }
       break;
     case BinaryFormat::Raw:
-      if (auto parsed = parse_raw(reader, image, options); !parsed) {
+      if (options.memory_map.has_value()) {
+        // Firmware: the user's map places the original bytes (no decoded
+        // copy, file offsets absolute), beside the records branch above.
+        // Map singletons win; the plain raw flags only fill what it omits.
+        MemoryMap effective_map = options.memory_map.value();
+        if (!effective_map.has_architecture &&
+            options.preferred_architecture != Architecture::Unknown) {
+          effective_map.architecture = options.preferred_architecture;
+          effective_map.has_architecture = true;
+        }
+        if (!effective_map.has_bits && options.raw_bits != 0) {
+          effective_map.bits = options.raw_bits;
+          effective_map.has_bits = true;
+        }
+        if (!effective_map.has_endian) {
+          effective_map.endian = options.raw_endian;
+          effective_map.has_endian = true;
+        }
+        const SvdIndex* svd = options.svd.has_value() ? &options.svd.value() : nullptr;
+        if (auto parsed = binary::detail::parse_firmware_image(reader, image, effective_map, svd);
+            !parsed) {
+          return parsed.diagnostic();
+        }
+      } else if (auto parsed = parse_raw(reader, image, options); !parsed) {
         return parsed.diagnostic();
       }
       break;
     case BinaryFormat::Unknown:
       return error(Status::InternalError, "image.unknown_format",
                    "format detection returned an unknown format", 0);
+  }
+
+  // SVD names are labels only (G30-T3): the firmware path applied them
+  // itself; every other format gets them here. This never marks the image
+  // partial.
+  if (options.svd.has_value() && !options.memory_map.has_value()) {
+    apply_svd_names(image, options.svd.value());
   }
 
   // Assign stable IDs in deterministic order.
@@ -488,7 +577,7 @@ Result<LoadedBinary> load_binary(const std::string& path, const LoadOptions& opt
 
   // Intel HEX and S-record files are decoded into one flat image at their lowest address,
   // which is analysed as raw bytes. A malformed record is an error, not raw bytes.
-  if (!options.force_raw) {
+  if (!options.force_raw && !options.dyld_image.has_value() && !options.memory_map.has_value()) {
     const RecordFormat records = detect_record_format(data.span());
     if (records != RecordFormat::None) {
       auto decoded = decode_records(data.span(), records, options.max_file_bytes);

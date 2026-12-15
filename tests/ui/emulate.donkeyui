@@ -1,0 +1,28 @@
+# G27-T3: the Decompiler's Emulate panel interprets the selected function's
+# verified IR off the render thread. donkey_debuggee_tick adds the step global
+# to the counter global: with a writable image copy and rdi preset it returns,
+# and the result is kept as a
+# comment at the function; with the read-only default the same store stops
+# with ir.eval_memory, and that stopped result is kept instead. Runs on
+# x86-64 hosts only, because the preset register name is x86-64's.
+wait_idle
+frames 5
+assert_no_error
+
+select_function donkey_debuggee_tick
+assert_selected donkey_debuggee_tick
+frames 10
+
+emulate_run --writable rdi=7
+wait_emulate
+assert_emulate_returned
+assert_emulate_register rdi 0x7
+emulate_store_comment
+assert_annotation_contains comment donkey_debuggee_tick emulation: returned return=0x
+
+emulate_run rdi=7
+wait_emulate
+assert_emulate_stopped ir.eval_memory
+emulate_store_comment
+assert_annotation_contains comment donkey_debuggee_tick emulation: stopped code=ir.eval_memory steps=
+assert_no_error
