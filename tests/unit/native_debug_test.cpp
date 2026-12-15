@@ -475,7 +475,16 @@ TEST(NativeDebug, PauseAndTerminateARunningProcess) {
   ASSERT_TRUE(adapter->terminate().has_value());
   EXPECT_EQ(adapter->state(), SessionState::Exited);
 #if !defined(_WIN32)
-  EXPECT_NE(::kill(static_cast<pid_t>(pid), 0), 0) << "target process still exists";
+  // A failure here says whether the target is alive, a zombie, or no longer our child.
+  const pid_t target_pid = static_cast<pid_t>(pid);
+  if (::kill(target_pid, 0) == 0) {
+    int status = 0;
+    const pid_t probe = ::waitpid(target_pid, &status, WNOHANG);
+    const int probe_errno = errno;
+    ADD_FAILURE() << "target process still exists: pid=" << target_pid << " waitpid=" << probe
+                  << " errno=" << probe_errno
+                  << " adapter_state=" << static_cast<int>(adapter->state());
+  }
 #else
   (void)pid;
 #endif
