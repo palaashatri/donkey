@@ -31,7 +31,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     return 0;
   }
   const donkey::EhFrameReadResult& read = result.value();
-  if (read.records > kLimit || read.malformed_records > read.records) {
+  if (read.records > kLimit || read.malformed_records > read.records ||
+      read.unreadable_lsdas > read.records) {
     std::abort();
   }
   for (const donkey::EhFrameFunction& function : read.functions) {

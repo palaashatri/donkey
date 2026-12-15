@@ -564,6 +564,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "select_type") {
+    // select_type NAME|-: select a type of the Types panel by exact name ("-" clears it), as a
+    // click on its row does (G05-T4).
+    if (!workspace.select_type(arg(0))) {
+      fail(c, "the type store has no type named '" + arg(0) + "'");
+    }
+    return true;
+  }
   if (c.name == "select_in_view") {
     // select_in_view VIEW ADDRESS-OR-NAME: select as a click in that view does (G17-T5). The
     // shared selection reaches the other views on the next frames.
@@ -643,6 +651,32 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_annotation_contains") {
+    // assert_annotation_contains rename|comment|code|data <address-or-name> <text...>: the
+    // stored annotation contains TEXT (the rest of the line). For an emulation comment the
+    // step count is compiler-specific, so scripts assert the provenance prefix, not the
+    // whole text.
+    const std::string kind = arg(0);
+    const std::uint64_t address = workspace.resolve_location(arg(1));
+    const std::size_t text_at = c.rest.find(arg(1)) + arg(1).size() + 1;
+    const std::string want = text_at <= c.rest.size() ? c.rest.substr(text_at) : std::string();
+    const auto annotations = session.annotations();
+    const std::string* got = nullptr;
+    if (annotations && kind == "rename") {
+      got = annotations->rename_at(address);
+    } else if (annotations && kind == "comment") {
+      got = annotations->comment_at(address);
+    } else if (annotations && kind == "code") {
+      got = annotations->code_start_at(address);
+    } else if (annotations && kind == "data") {
+      got = annotations->data_range_at(address);
+    }
+    if (got == nullptr || want.empty() || got->find(want) == std::string::npos) {
+      fail(c, "annotation is '" + (got != nullptr ? *got : std::string("<none>")) +
+                  "', wanted it to contain '" + want + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_local_rows_min") {
     // assert_local_rows_min N: the Decompiler's Locals list has at least N rows (G12-T3).
     const auto want = static_cast<std::size_t>(number(0, 1.0));
@@ -663,12 +697,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     return true;
   }
   if (c.name == "assert_local_kind") {
-    // assert_local_kind ROW arg|frame: the local at that row is a parameter or a stack slot.
+    // assert_local_kind ROW arg|frame|reg: the local at that row is a parameter, a stack slot
+    // or a register-resident local.
     const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
     const std::string got = workspace.local_key_at(row);
     const std::string want = arg(1);
     const bool matches = want == "arg"     ? got.rfind("arg:", 0) == 0
                          : want == "frame" ? got.rfind("frame:", 0) == 0
+                         : want == "reg"   ? got.rfind("reg:", 0) == 0
                                            : false;
     if (!matches) {
       fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted a " + want);
@@ -726,6 +762,99 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
       fail(c, "the selected local (" + key + ") is '" +
                   (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_type" || c.name == "assert_local_type_selected") {
+    // assert_local_type FUNCTION ROW TEXT...|- and assert_local_type_selected FUNCTION
+    // TEXT...|-: the stored type template the session holds for that local (G12-T3); "-"
+    // means absent. The text is the rest of the line, so a template with spaces is one text.
+    const std::uint64_t address = workspace.resolve_location(arg(0));
+    std::string key;
+    std::string want;
+    if (c.name == "assert_local_type") {
+      key = workspace.local_key_at(static_cast<std::size_t>(number(1, -1.0)));
+      // The text follows the row token.
+      std::size_t pos = 0;
+      for (int token = 0; token < 2; ++token) {
+        pos = c.rest.find(' ', pos);
+        if (pos == std::string::npos) {
+          break;
+        }
+        ++pos;
+      }
+      want = pos == std::string::npos || pos > c.rest.size() ? std::string() : c.rest.substr(pos);
+    } else {
+      key = workspace.state().selected_local;
+      const std::string& rest = c.rest;
+      const std::size_t space = rest.find(' ');
+      want = space == std::string::npos ? std::string() : rest.substr(space + 1);
+    }
+    const auto annotations = session.annotations();
+    const std::string* got = annotations != nullptr && !key.empty() && address != 0
+                                 ? annotations->local_type_at(address, key)
+                                 : nullptr;
+    if (want == "-" ? got != nullptr : (got == nullptr || *got != want)) {
+      fail(c, "the local (" + key + ") is typed '" +
+                  (got != nullptr ? *got : std::string("<none>")) + "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_local_type_shown") {
+    // assert_local_type_shown ROW TEXT...|-: the Locals list shows TEXT, the declaration the
+    // pseudocode prints for that row (G12-T3); "-" means untyped.
+    const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
+    const std::size_t space = c.rest.find(' ');
+    const std::string want = space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    std::string got;
+    const auto& locals = workspace.state().pseudocode_locals;
+    if (row < locals.size()) {
+      got = locals[row].type;
+    }
+    const std::string expected = want == "-" ? std::string() : want;
+    if (row >= locals.size() || got != expected) {
+      fail(c, "row " + arg(0) + " is typed '" + got + "', wanted '" + expected + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_rows") {
+    // assert_type_rows N: the Types panel lists N types under its filter (G05-T4).
+    const std::size_t want = static_cast<std::size_t>(number(0, static_cast<double>(-1)));
+    const std::size_t got = workspace.type_row_count();
+    if (got != want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_type_rows_min") {
+    // assert_type_rows_min N: the Types panel lists at least N types under its filter. A project
+    // saved from a debuggee also holds the DWARF types attached on save (G05-T1), so a script
+    // that checks what a header added names the type it expects instead of an exact count.
+    const auto want = static_cast<std::size_t>(number(0, 1.0));
+    const std::size_t got = workspace.type_row_count();
+    if (got < want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted at least " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_type_selected") {
+    // assert_type_selected NAME|-: the selected type of the Types panel (G05-T4).
+    const std::string got = workspace.selected_type_name();
+    const std::string want = arg(0);
+    if (want == "-" ? !got.empty() : got != want) {
+      fail(c, "the selected type is '" + (got.empty() ? std::string("<none>") : got) +
+                  "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_detail") {
+    // assert_type_detail TEXT...: the summary the Types panel shows for the selected type
+    // (kind, provenance, declaration, ABI size and alignment) contains TEXT.
+    const std::string summary = workspace.selected_type_summary();
+    if (summary.find(c.rest) == std::string::npos) {
+      fail(c, "the type summary '" + summary + "' does not contain '" + c.rest + "'");
     }
     return true;
   }
@@ -921,6 +1050,139 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     const std::string error = workspace.search_error();
     if (error.rfind(arg(0) + ":", 0) != 0) {
       fail(c, "the search error is '" + error + "', wanted code " + arg(0));
+    }
+    return true;
+  }
+  if (c.name == "emulate_run") {
+    // emulate_run [--writable] [--heap BYTES] [--max-steps N] [name=value ...]: run an
+    // emulation of the selected function with the panel's inputs (G27-T3). Registers are
+    // preset lines; unlisted registers are zero and no arguments are placed.
+    bool writable = false;
+    std::string heap = "1048576";
+    std::string max_steps = "1000000";
+    std::string registers;
+    bool bad = false;
+    for (std::size_t i = 0; i < c.args.size(); ++i) {
+      const std::string& token = c.args[i];
+      if (token == "--writable") {
+        writable = true;
+      } else if (token == "--heap" && i + 1 < c.args.size()) {
+        heap = c.args[++i];
+      } else if (token == "--max-steps" && i + 1 < c.args.size()) {
+        max_steps = c.args[++i];
+      } else if (token.rfind("--", 0) == 0) {
+        fail(c, "emulate_run option '" + token + "' needs its value");
+        bad = true;
+        break;
+      } else {
+        if (!registers.empty()) {
+          registers += "\n";
+        }
+        registers += token;
+      }
+    }
+    if (!bad) {
+      workspace.set_emulate_inputs(registers, writable, heap, max_steps);
+      workspace.run_emulate_selected();
+    }
+    return true;
+  }
+  if (c.name == "wait_emulate") {
+    workspace.wait_emulate();
+    return true;
+  }
+  if (c.name == "emulate_store_comment") {
+    if (!workspace.store_emulate_comment()) {
+      fail(c, "no emulation result to store as a comment (" + workspace.emulate_status() + ")");
+    }
+    return true;
+  }
+  if (c.name == "emulate_store_data") {
+    if (!workspace.store_emulate_data()) {
+      fail(c, "the emulation writes form no single file-backed range to define");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_returned") {
+    // assert_emulate_returned [VALUE]: the run returned, with VALUE (decimal or 0x) if given.
+    std::uint64_t got = 0;
+    if (!workspace.emulate_return_value(got)) {
+      fail(c, "the emulation did not return (" + workspace.emulate_status() + "; " +
+                  workspace.emulate_error() + ")");
+      return true;
+    }
+    if (!arg(0).empty()) {
+      char* end = nullptr;
+      const unsigned long long want = std::strtoull(arg(0).c_str(), &end, 0);
+      if (end == arg(0).c_str() || *end != '\0' || got != want) {
+        char buffer[96];
+        std::snprintf(buffer, sizeof(buffer), "returned 0x%llx, wanted %s",
+                      static_cast<unsigned long long>(got), arg(0).c_str());
+        fail(c, buffer);
+      }
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_stopped") {
+    // assert_emulate_stopped CODE: the run stopped with that ir.eval_* code.
+    const std::string got = workspace.emulate_stop_code();
+    if (got != arg(0)) {
+      fail(c, "the emulation stopped with '" + got + "', wanted '" + arg(0) + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_register") {
+    // assert_emulate_register NAME VALUE: the outcome's register NAME is VALUE.
+    std::uint64_t got = 0;
+    char* end = nullptr;
+    const unsigned long long want = arg(1).empty() ? 0ULL : std::strtoull(arg(1).c_str(), &end, 0);
+    if (!workspace.emulate_register_value(arg(0), got) || end == arg(1).c_str() ||
+        (end != nullptr && *end != '\0') || got != want) {
+      fail(c, "register " + arg(0) + " is not " + arg(1));
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_error") {
+    // assert_emulate_error CODE: the run was refused with that diagnostic code.
+    const std::string error = workspace.emulate_error();
+    if (error.rfind(arg(0) + ":", 0) != 0) {
+      fail(c, "the emulation error is '" + error + "', wanted code " + arg(0));
+    }
+    return true;
+  }
+  if (c.name == "emulate_from_stop") {
+    // emulate_from_stop: run the Debugger panel gesture (G27-T4b) off the
+    // render thread. While no target is stopped the run is refused with
+    // emulation.target_not_stopped, which assert_emulate_error checks.
+    workspace.run_emulate_from_stop();
+    return true;
+  }
+  if (c.name == "assert_emulate_from_stop_ran") {
+    // The from-stop run reached a core outcome (an outcome, or T4a's
+    // emulation.address_space refusal at an ASLR stop).
+    if (!workspace.emulate_from_stop_ran()) {
+      fail(c, "the emulate-from-stop run reached no outcome (status " + workspace.emulate_status() +
+                  "; error " + workspace.emulate_error() + ")");
+    }
+    return true;
+  }
+  if (c.name == "assert_emulate_from_stop_pc") {
+    // assert_emulate_from_stop_pc ADDRESS|NAME: the stop the run captured
+    // from is that static address.
+    const std::uint64_t want = workspace.resolve_location(arg(0));
+    const std::uint64_t got = workspace.emulate_from_stop_static_pc();
+    if (want == 0 || got != want) {
+      char buffer[32];
+      std::snprintf(buffer, sizeof(buffer), "%llx", static_cast<unsigned long long>(got));
+      fail(c, std::string("the emulate-from-stop static PC is 0x") + buffer + ", wanted " + arg(0));
+    }
+    return true;
+  }
+  if (c.name == "assert_debug_stopped") {
+    // The target is (still) stopped: an emulation from its stop reads it
+    // without resuming or writing it (G27-T4b).
+    if (!workspace.debug_stopped_for_testing()) {
+      fail(c, "the debug target is not stopped");
     }
     return true;
   }
@@ -1174,6 +1436,65 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "script_line") {
+    // script_line JSON: submit one JSON-RPC request line to the in-app
+    // script runner (G31-T2). The rest of the line is the request verbatim.
+    const auto runner = workspace.script_runner();
+    if (!runner) {
+      fail(c, "there is no script runner");
+    } else if (c.rest.empty()) {
+      fail(c, "script_line needs a JSON-RPC request");
+    } else {
+      runner->submit_line(c.rest);
+    }
+    return true;
+  }
+  if (c.name == "script_file") {
+    const auto runner = workspace.script_runner();
+    if (!runner) {
+      fail(c, "there is no script runner");
+    } else {
+      runner->submit_file(c.rest);
+    }
+    return true;
+  }
+  if (c.name == "script_stop") {
+    if (const auto runner = workspace.script_runner()) {
+      runner->stop();
+    }
+    return true;
+  }
+  if (c.name == "wait_script") {
+    // Yield frames until the runner is idle (its worker runs freely while
+    // frames pass, which is also what applies any queued ui.* actions).
+    waiting_script_ = true;
+    waiting_script_command_ = &c;
+    script_wait_deadline_ = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(static_cast<int>(number(0, 30000)));
+    return false;
+  }
+  if (c.name == "assert_script_output") {
+    // assert_script_output TEXT: some console line contains TEXT.
+    const auto runner = workspace.script_runner();
+    std::string joined;
+    if (runner) {
+      for (const std::string& line : runner->output()) {
+        joined += line;
+        joined += '\n';
+      }
+    }
+    if (c.rest.empty() || joined.find(c.rest) == std::string::npos) {
+      fail(c, "the script console output does not contain '" + c.rest + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_script_idle") {
+    const auto runner = workspace.script_runner();
+    if (!runner || runner->running()) {
+      fail(c, "the script runner is still running");
+    }
+    return true;
+  }
   if (c.name == "assert_no_error") {
     if (auto error = session.take_error(); error.has_value()) {
       fail(c, "session error: " + *error);
@@ -1285,6 +1606,17 @@ void UiScriptRunner::before_frame(UiTestHost& host) {
     } else if (std::chrono::steady_clock::now() > pseudocode_deadline_) {
       fail(*pseudocode_command_, "the pseudocode did not finish at the deadline");
       waiting_pseudocode_ = false;
+    } else {
+      return;
+    }
+  }
+  if (waiting_script_) {
+    const auto runner = host.workspace->script_runner();
+    if (!runner || !runner->running()) {
+      waiting_script_ = false;
+    } else if (std::chrono::steady_clock::now() > script_wait_deadline_) {
+      fail(*waiting_script_command_, "the script runner is still running at the deadline");
+      waiting_script_ = false;
     } else {
       return;
     }

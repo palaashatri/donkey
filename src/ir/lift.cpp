@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "donkey/analysis/cfg.h"
@@ -24,10 +25,20 @@
 namespace donkey {
 namespace {
 
-/// The x86-64 register families a call may change (System V's caller-saved set, which holds every
-/// Win64 caller-saved register too).
+/// The x86-64 register families a call may change under System V. Win64's caller-saved set is a
+/// subset of it except for the XMM registers it keeps (xmm6-xmm15), which are their own set
+/// (win64_caller_saved_families) because the frame check does not follow their saves.
 const std::set<std::string>& caller_saved_families() {
   static const std::set<std::string> families = internal::sysv_caller_saved_families();
+  return families;
+}
+
+/// The Win64 caller-saved families: rax, rcx, rdx, r8-r11 and xmm0-xmm5. xmm6-xmm15 are
+/// nonvolatile under Win64, but the frame check follows only their low 64 bits, so they are
+/// treated as clobbered too: a caller that reads one after a call stays Partial rather than
+/// trusting a save the check cannot prove.
+const std::set<std::string>& win64_caller_saved() {
+  static const std::set<std::string> families = internal::win64_caller_saved_families();
   return families;
 }
 
@@ -411,7 +422,11 @@ std::uint8_t register_width(const std::string& name) {
   if (found != kWidths.end()) {
     return found->second;
   }
-  // An XMM register is modelled by its low 8 bytes (the scalar lane).
+  // An XMM register is modelled by its low 8 bytes (the scalar lane); a
+  // YMM register is a whole 256-bit value (G08-T3 stage 4).
+  if (name.rfind("ymm", 0) == 0) {
+    return 32;
+  }
   return name.rfind("xmm", 0) == 0 ? 8 : 0;
 }
 
@@ -716,15 +731,183 @@ std::string high_lane(const std::string& xmm) {
   return xmm + "_hi";
 }
 
-/// Scalar single and double SSE instructions that the lifter models, and the packed
-/// logical operations that combine both lanes of two registers.
+/// Scalar single and double SSE instructions that the lifter models, the packed
+/// logical operations that combine both lanes of two registers, and the packed
+/// single/double arithmetic and moves of G08-T1 and the packed integer moves and
+/// wrap-around add/subtract of G08-T2, which are lowered lane by lane.
 bool is_scalar_sse(const std::string& mnemonic) {
   static const char* const kNames[] = {
-      "addss",    "addsd",    "subss",     "subsd",     "mulss",    "mulsd",    "divss",
-      "divsd",    "sqrtss",   "sqrtsd",    "movss",     "movsd",    "movaps",   "movapd",
-      "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "ucomiss",
-      "ucomisd",  "comiss",   "comisd",    "xorps",     "xorpd",    "pxor",     "andps",
-      "andpd",    "andnps",   "andnpd",    "orps",      "orpd",     "cmpltsd",
+      "addss",
+      "addsd",
+      "subss",
+      "subsd",
+      "mulss",
+      "mulsd",
+      "divss",
+      "divsd",
+      "sqrtss",
+      "sqrtsd",
+      "movss",
+      "movsd",
+      "movaps",
+      "movapd",
+      "cvtsi2ss",
+      "cvtsi2sd",
+      "cvttss2si",
+      "cvttsd2si",
+      "cvtss2sd",
+      "cvtsd2ss",
+      "ucomiss",
+      "ucomisd",
+      "comiss",
+      "comisd",
+      "xorps",
+      "xorpd",
+      "pxor",
+      "andps",
+      "andpd",
+      "andnps",
+      "andnpd",
+      "orps",
+      "orpd",
+      "cmpltsd",
+      "addps",
+      "addpd",
+      "subps",
+      "subpd",
+      "mulps",
+      "mulpd",
+      "divps",
+      "divpd",
+      "movups",
+      "movupd",
+      "movdqa",
+      "movdqu",
+      "paddb",
+      "paddw",
+      "paddd",
+      "paddq",
+      "psubb",
+      "psubw",
+      "psubd",
+      "psubq",
+      "movq",
+      "movd",
+      "movlps",
+      "movhps",
+      "movlpd",
+      "movhpd",
+      "movlhps",
+      "movhlps",
+      "paddsb",
+      "paddsw",
+      "paddusb",
+      "paddusw",
+      "psubsb",
+      "psubsw",
+      "psubusb",
+      "psubusw",
+      "pmullw",
+      "pmulld",
+      "pmuludq",
+      "pcmpeqb",
+      "pcmpeqw",
+      "pcmpeqd",
+      "pcmpeqq",
+      "pand",
+      "por",
+      "pandn",
+      // The high multiplies, the paired multiply-add and the horizontal
+      // add/subtract (G08-T2 remainder, high-multiply slice).
+      "pmulhw",
+      "pmulhuw",
+      "pmaddwd",
+      "phaddw",
+      "phaddd",
+      "phsubw",
+      "phsubd",
+      // Packed shifts and the SSSE3 byte shuffle (G08-T2 shifts slice).
+      "psrlw",
+      "psraw",
+      "psllw",
+      "psrld",
+      "psrad",
+      "pslld",
+      "psrlq",
+      "psllq",
+      "psrldq",
+      "pslldq",
+      "pshufb",
+      // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
+      // 256-bit and 128-bit forms of the packed arithmetic and moves
+      // above, and vzeroupper. Every other VEX form stays Unsupported.
+      "vaddps",
+      "vaddpd",
+      "vsubps",
+      "vsubpd",
+      "vmulps",
+      "vmulpd",
+      "vdivps",
+      "vdivpd",
+      "vpaddb",
+      "vpaddw",
+      "vpaddd",
+      "vpaddq",
+      "vpsubb",
+      "vpsubw",
+      "vpsubd",
+      "vpsubq",
+      "vmovaps",
+      "vmovapd",
+      "vmovups",
+      "vmovupd",
+      "vmovdqa",
+      "vmovdqu",
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice).
+      "vpsrlw",
+      "vpsraw",
+      "vpsllw",
+      "vpsrld",
+      "vpsrad",
+      "vpslld",
+      "vpsrlq",
+      "vpsllq",
+      "vpsrldq",
+      "vpslldq",
+      "vpshufb",
+      // VEX forms of the remainder slice (G08-T2): saturating add/subtract,
+      // the low/widening multiplies, compare-to-mask and the integer
+      // logicals.
+      "vpaddsb",
+      "vpaddsw",
+      "vpaddusb",
+      "vpaddusw",
+      "vpsubsb",
+      "vpsubsw",
+      "vpsubusb",
+      "vpsubusw",
+      "vpmullw",
+      "vpmulld",
+      "vpmuludq",
+      "vpcmpeqb",
+      "vpcmpeqw",
+      "vpcmpeqd",
+      "vpand",
+      "vpor",
+      "vpxor",
+      "vpandn",
+      // The high multiplies, the paired multiply-add and the horizontal
+      // add/subtract in their VEX forms (G08-T2 remainder, high-multiply
+      // slice).
+      "vpmulhw",
+      "vpmulhuw",
+      "vpmaddwd",
+      "vpcmpeqq",
+      "vphaddw",
+      "vphaddd",
+      "vphsubw",
+      "vphsubd",
+      "vzeroupper",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
 }
@@ -866,15 +1049,22 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // The integer arguments must be the ABI's first argument registers, in order: rdi, rsi, rdx, rcx,
-  // r8 and r9 under System V; x0 to x7 (read as x<n> or w<n>) under AAPCS64.
+  // r8 and r9 under System V; rcx, rdx, r8 and r9 under Win64 (the image format selects it, not a
+  // guess); x0 to x7 (read as x<n> or w<n>) under AAPCS64. A floating-point parameter fails this
+  // check on every convention: it is placed by its own register (G01), which the call does not
+  // pass.
   const bool aarch64 = image.architecture == Architecture::AArch64;
+  const bool win64 = image.architecture == Architecture::X86_64 && image.format == BinaryFormat::Pe;
   static const std::array<std::string, 6> kSysV = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  static const std::array<std::string, 4> kWin64 = {"rcx", "rdx", "r8", "r9"};
   for (std::size_t i = 0; i < lifted.value().parameters.size(); ++i) {
     const IrParameter& parameter = lifted.value().parameters[i];
     const bool in_order =
         aarch64 ? i < 8 && !parameter.floating_point &&
                       internal::register_family(parameter.abi_register) == "x" + std::to_string(i)
-                : i < kSysV.size() && parameter.abi_register == kSysV[i];
+        : win64
+            ? i < kWin64.size() && !parameter.floating_point && parameter.abi_register == kWin64[i]
+            : i < kSysV.size() && parameter.abi_register == kSysV[i];
     if (!in_order) {
       return negative;
     }
@@ -894,15 +1084,20 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
     return negative;
   }
   // A callee that reads a stack-passed argument has more parameters than the registers show, and
-  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read.
+  // they are passed too (G21-T3) when they are provable: one per 8-byte slot read. The first
+  // stack argument is at entry rsp + 8 on System V (the return address) and at entry rsp + 40 on
+  // Win64 (the return address and the 32-byte shadow space); AArch64 puts no return address on
+  // the stack.
   auto stack_parameters = aarch64 ? incoming_stack_parameters(raw.value(), "sp", 0)
+                          : win64 ? incoming_stack_parameters(raw.value(), "rsp", 40)
                                   : incoming_stack_parameters(raw.value(), "rsp", 8);
   if (!stack_parameters.has_value()) {
     return negative;
   }
   // A caller keeps its callee-saved registers and its stack pointer across the call, and the call
   // returns to it: the callee's own code must show that (the frame check), not the ABI's promise.
-  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee)
+  if (internal::check_frame(raw.value(), image.architecture, internal::FrameContract::Callee,
+                            image.format)
           .has_value()) {
     return negative;
   }
@@ -933,6 +1128,18 @@ CallSummaryCache::Impl::Entry compute_summary(CallSummaryCache::Impl& cache,
       // counts. A resolved callee is Positive in the table, with a height within its budget.
       summary.writes.insert(summary.writes.end(), statement.call_writes.begin(),
                             statement.call_writes.end());
+      if (!statement.indirect_targets.empty()) {
+        // A resolved indirect call (G21-T6-S3): every proven target was answered Positive when
+        // the call resolved, and the tallest of them is this call's depth.
+        for (const std::uint64_t target : statement.indirect_targets) {
+          const auto below = cache.entries.find(target);
+          if (below == cache.entries.end() || below->second.kind != Verdict::Positive) {
+            return negative;
+          }
+          tallest = std::max(tallest, below->second.summary.height);
+        }
+        continue;
+      }
       if (statement.a.kind != IrOperandKind::Constant) {
         return negative;
       }
@@ -1013,24 +1220,18 @@ Answer answer_for(const BinaryImage& image, const AnalysisResult& analysis, std:
   return answer_from(stored, budget);
 }
 
-/// The summary of the callee of a direct call to a function of this image (G21-T2), when the
-/// call resolves: the callee is Positive at the budget the calling function's lift is asked with
-/// one less. The call's answer is recorded on the calling function's frame. x86-64 and AArch64.
-std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const AnalysisResult& analysis,
-                                           const LiftOptions& options,
-                                           const Instruction& instruction) {
-  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
-      !options.resolve_calls || !options.call_summaries || !instruction.direct_target.has_value()) {
-    return std::nullopt;
-  }
+/// The summary of the function at `target` when a call to it resolves (G21-T2): Positive at the
+/// budget the calling function's lift is asked with one less. The call's answer is recorded on
+/// the calling function's frame, so a caller's summary is never more optimistic than its calls.
+std::optional<KnownCallee> known_callee_at(const BinaryImage& image, const AnalysisResult& analysis,
+                                           const LiftOptions& options, std::uint64_t target) {
   CallSummaryCache::Impl& cache = CallSummaryAccess::impl(*options.call_summaries);
   if (cache.path.empty()) {
     return std::nullopt;
   }
   const std::size_t caller = cache.path.size() - 1;
   const std::uint64_t budget = cache.path[caller].budget - 1;
-  const Answer answer =
-      answer_for(image, analysis, instruction.direct_target.value(), budget, options);
+  const Answer answer = answer_for(image, analysis, target, budget, options);
   // The query may have reallocated the path, so the caller's frame is found by index again.
   if (answer.verdict == Verdict::Negative) {
     cache.path[caller].saw_negative = true;
@@ -1043,13 +1244,124 @@ std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const Analy
   return *answer.summary;
 }
 
+/// The summary of the callee of a direct call to a function of this image (G21-T2), when the
+/// call resolves. x86-64 and AArch64.
+std::optional<KnownCallee> known_callee_of(const BinaryImage& image, const AnalysisResult& analysis,
+                                           const LiftOptions& options,
+                                           const Instruction& instruction) {
+  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
+      !options.resolve_calls || !options.call_summaries || !instruction.direct_target.has_value()) {
+    return std::nullopt;
+  }
+  return known_callee_at(image, analysis, options, instruction.direct_target.value());
+}
+
+/// The agreed signature of an indirect call's proven targets (G21-T6-S3): the targets'
+/// summaries when they agree on the ABI, with the union of their write sets.
+struct IndirectCallee {
+  KnownCallee summary;
+  std::vector<std::uint64_t> targets;
+};
+
+/// What known_indirect_callee found: the agreed callee, or why a complete target record gave
+/// none (a note the lifters add).
+struct IndirectCallResolution {
+  std::optional<IndirectCallee> callee;
+  std::string failure;
+};
+
+/// Whether two summaries describe the same call ABI (G21-T6-S3): the same parameters (ABI
+/// register, width and integer/float class, in order), the same stack parameters and the same
+/// result width. Write sets and heights may differ: the agreement takes their union and maximum.
+bool signatures_agree(const KnownCallee& left, const KnownCallee& right) {
+  if (left.return_width != right.return_width ||
+      left.parameters.size() != right.parameters.size() ||
+      left.stack_parameters.size() != right.stack_parameters.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.parameters.size(); ++i) {
+    const IrParameter& a = left.parameters[i];
+    const IrParameter& b = right.parameters[i];
+    if (a.abi_register != b.abi_register || a.width != b.width ||
+        a.floating_point != b.floating_point) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < left.stack_parameters.size(); ++i) {
+    if (left.stack_parameters[i].offset != right.stack_parameters[i].offset ||
+        left.stack_parameters[i].width != right.stack_parameters[i].width) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The agreed summary of an indirect call whose target set the analysis proved (G21-T6-S3).
+/// Only a complete record is read; every target must answer Positive at the remaining budget and
+/// the summaries must agree on parameters, stack parameters and return width. The call keeps its
+/// indirect operand either way: nothing here replaces it with a constant.
+IndirectCallResolution known_indirect_callee(const BinaryImage& image,
+                                             const AnalysisResult& analysis,
+                                             const LiftOptions& options,
+                                             const Instruction& instruction) {
+  IndirectCallResolution out;
+  if ((image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64) ||
+      !options.resolve_calls || !options.call_summaries || instruction.direct_target.has_value()) {
+    return out;
+  }
+  const IndirectCallTargets* record = analysis.cfg.indirect_call_at(instruction.address);
+  if (record == nullptr || !record->complete()) {
+    return out;  // no record, or a lower bound: never read for a signature
+  }
+  std::vector<KnownCallee> summaries;
+  summaries.reserve(record->targets.size());
+  for (const std::uint64_t target : record->targets) {
+    const std::optional<KnownCallee> summary = known_callee_at(image, analysis, options, target);
+    if (!summary.has_value()) {
+      out.failure =
+          "an indirect call's target has no summary at this depth; the call keeps its operand";
+      return out;
+    }
+    summaries.push_back(*summary);
+  }
+  if (summaries.empty()) {
+    return out;  // complete() implies a non-empty set; nothing is ever guessed
+  }
+  for (std::size_t i = 1; i < summaries.size(); ++i) {
+    if (!signatures_agree(summaries.front(), summaries[i])) {
+      out.failure =
+          "an indirect call's targets disagree on their signature; the call keeps its operand";
+      return out;
+    }
+  }
+  IndirectCallee agreed;
+  agreed.summary = summaries.front();
+  agreed.summary.writes.clear();
+  agreed.summary.height = 0;
+  for (const KnownCallee& summary : summaries) {
+    agreed.summary.writes.insert(agreed.summary.writes.end(), summary.writes.begin(),
+                                 summary.writes.end());
+    agreed.summary.height = std::max(agreed.summary.height, summary.height);
+  }
+  std::sort(agreed.summary.writes.begin(), agreed.summary.writes.end());
+  agreed.summary.writes.erase(
+      std::unique(agreed.summary.writes.begin(), agreed.summary.writes.end()),
+      agreed.summary.writes.end());
+  agreed.targets = record->targets;
+  out.callee = std::move(agreed);
+  return out;
+}
+
 /// Gives a call statement the callee's signature: the arguments are the caller's registers at the
 /// call, in the callee's ABI order, then its stack arguments as the caller's stack slots (G21-T3),
 /// and the result is the whole of `result_register` (rax, or x0). Reads after the call are checked
-/// by check_call_clobbers, not assumed here.
+/// by check_call_clobbers, not assumed here. `indirect_targets`, when given, is the proven target
+/// set of an indirect call (G21-T6-S3): the statement keeps its indirect operand and records the
+/// set next to the agreed signature it carries.
 void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
                         const char* result_register, const char* stack_pointer,
-                        std::uint8_t return_address_size) {
+                        std::uint8_t return_address_size,
+                        const std::vector<std::uint64_t>* indirect_targets = nullptr) {
   for (const IrParameter& parameter : callee.parameters) {
     statement.call_arguments.push_back(IrOperand::register_ref(
         parameter.abi_register, parameter.width == 0 ? 8 : parameter.width));
@@ -1071,6 +1383,9 @@ void apply_known_callee(IrStatement& statement, const KnownCallee& callee,
   }
   statement.signature_inferred = true;
   statement.call_writes = callee.writes;
+  if (indirect_targets != nullptr) {
+    statement.indirect_targets = *indirect_targets;
+  }
 }
 
 /// The C library functions whose variadic arguments are a printf-family format
@@ -1083,6 +1398,17 @@ bool is_printf_family(std::string_view name) {
       "asprintf",      "syslog",         "err",           "errx",          "warn",
       "warnx",         "__printf_chk",   "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
       "__dprintf_chk", "__asprintf_chk", "__syslog_chk"};
+  return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
+}
+
+/// The C library functions whose variadic arguments are a scanf-family format string, by import
+/// name (G21-T4). The format is their last fixed parameter, as for the printf family. The wide
+/// variants (`wscanf`) are not here: their format is a wide string, which a byte reader would
+/// misread.
+bool is_scanf_family(std::string_view name) {
+  static constexpr std::array<std::string_view, 7> kNames = {
+      "scanf",          "fscanf",          "sscanf",         "__scanf_chk",
+      "__isoc99_scanf", "__isoc99_fscanf", "__isoc99_sscanf"};
   return std::find(kNames.begin(), kNames.end(), name) != kNames.end();
 }
 
@@ -1224,7 +1550,11 @@ struct Lifter {
       if (operand.kind == IrOperandKind::None || operand.kind == IrOperandKind::Block) {
         return false;
       }
-      return operand.width != 1 && operand.width != 2 && operand.width != 4 && operand.width != 8;
+      // Widths 16 and 32 are modelled widths (G08-T3 stages 1, 3 and 4);
+      // the verifier confines them to the moves and packed arithmetic that
+      // may use them.
+      return operand.width != 1 && operand.width != 2 && operand.width != 4 && operand.width != 8 &&
+             operand.width != 16 && operand.width != 32;
     };
     if (bad_width(statement.dest) || bad_width(statement.a) || bad_width(statement.b)) {
       const std::uint64_t address = statement.source_address;
@@ -2210,6 +2540,18 @@ struct Lifter {
     return operand.kind == OperandKind::Register && operand.reg.rfind("xmm", 0) == 0;
   }
 
+  static bool is_ymm(const Operand& operand) {
+    return operand.kind == OperandKind::Register && operand.reg.rfind("ymm", 0) == 0;
+  }
+
+  /// An XMM or YMM register (the VEX forms name their width that way).
+  static bool is_vector_register(const Operand& operand) {
+    return is_xmm(operand) || is_ymm(operand);
+  }
+
+  /// The whole width of a vector register operand: 32 for YMM, 16 for XMM.
+  static std::uint8_t vector_width(const Operand& operand) { return is_ymm(operand) ? 32 : 16; }
+
   IrStatement statement_of(IrOp op, IrOperand dest, IrOperand a, IrOperand b, std::uint8_t width,
                            const Instruction& instruction) const {
     IrStatement statement;
@@ -2222,11 +2564,11 @@ struct Lifter {
     return statement;
   }
 
-  /// A source operand of `width` bytes: an XMM register, or a memory operand loaded
+  /// A source operand of `width` bytes: a vector register, or a memory operand loaded
   /// into a temporary. Returns nullopt for anything else.
   std::optional<IrOperand> sse_source(IrBlock& block, const Instruction& instruction,
                                       const Operand& operand, std::uint8_t width) {
-    if (is_xmm(operand)) {
+    if (is_vector_register(operand)) {
       return IrOperand::register_ref(operand.reg, width);
     }
     if (operand.kind != OperandKind::Memory) {
@@ -2258,6 +2600,134 @@ struct Lifter {
     push(block, std::move(merge));
   }
 
+  /// The two 64-bit halves of a 128-bit packed source (G08-T1): an XMM register gives
+  /// its low and high lane registers, and a memory operand gives two 8-byte loads
+  /// (the second at the address plus 8), each into a temporary. The loads are
+  /// emitted before the destination is written, as the instruction reads its
+  /// source first. Returns nullopt for anything else. The shuffle and unpack
+  /// forms still lower lane-wise onto the two 8-byte halves (G08-T3 stage 3
+  /// left them decomposed); packed arithmetic and moves read the whole 16
+  /// bytes there. An alignment or page-crossing fault of a 16-byte access is
+  /// not modelled, as no load's fault is.
+  std::optional<std::pair<IrOperand, IrOperand>> packed_halves(IrBlock& block,
+                                                               const Instruction& instruction,
+                                                               const Operand& operand) {
+    if (is_xmm(operand)) {
+      return std::pair{IrOperand::register_ref(operand.reg, 8),
+                       IrOperand::register_ref(high_lane(operand.reg), 8)};
+    }
+    if (operand.kind != OperandKind::Memory) {
+      return std::nullopt;
+    }
+    const std::uint32_t low_id = temporary_id();
+    const std::uint32_t high_id = temporary_id();
+    IrOperand address = memory_operand(operand, instruction);
+    address.width = 8;
+    push(block, statement_of(IrOp::Load, temp_operand(low_id, 8), address, IrOperand::none(), 8,
+                             instruction));
+    IrOperand high_address = address;
+    high_address.constant += 8;
+    push(block, statement_of(IrOp::Load, temp_operand(high_id, 8), high_address, IrOperand::none(),
+                             8, instruction));
+    return std::pair{temp_operand(low_id, 8), temp_operand(high_id, 8)};
+  }
+
+  /// One integer lane of `lane_width` bytes (1, 2 or 4) from an 8-byte value, at
+  /// lane index `lane` within the half (G08-T2): the lane's bits in a temporary
+  /// read at the lane width. Lane 0 is masked, the others are shifted down.
+  IrOperand integer_lane(IrBlock& block, const Instruction& instruction, const IrOperand& source,
+                         std::uint8_t lane_width, unsigned lane) {
+    const std::uint32_t id = temporary_id();
+    const unsigned offset = lane * static_cast<unsigned>(lane_width) * 8U;
+    if (offset == 0) {
+      const std::uint64_t lane_mask = lane_width >= 8 ? ~0ULL : ((1ULL << (lane_width * 8U)) - 1U);
+      push(block, statement_of(IrOp::And, temp_operand(id, 8), source,
+                               IrOperand::constant_value(lane_mask, 8), 8, instruction));
+    } else {
+      push(block, statement_of(IrOp::Shr, temp_operand(id, 8), source,
+                               IrOperand::constant_value(offset, 8), 8, instruction));
+    }
+    return temp_operand(id, lane_width);
+  }
+
+  /// Writes the temporary `value` (of `lane_width` bytes) into lane `lane` of the
+  /// 8-byte register `destination`, keeping every other lane (G08-T2). The merge
+  /// into the top lane of a half is a full 8-byte value, so its merged width is 8.
+  void insert_integer_lane(IrBlock& block, const Instruction& instruction,
+                           const std::string& destination, std::uint32_t value,
+                           std::uint8_t lane_width, unsigned lane) {
+    const unsigned offset = lane * static_cast<unsigned>(lane_width) * 8U;
+    const std::uint64_t lane_mask = lane_width >= 8 ? ~0ULL : ((1ULL << (lane_width * 8U)) - 1U);
+    const std::uint32_t widened = temporary_id();
+    push(block, statement_of(IrOp::ZeroExtend, temp_operand(widened, 8),
+                             temp_operand(value, lane_width), IrOperand::none(), 8, instruction));
+    IrOperand shifted = temp_operand(widened, 8);
+    if (offset != 0) {
+      const std::uint32_t shifted_id = temporary_id();
+      push(block, statement_of(IrOp::Shl, temp_operand(shifted_id, 8), temp_operand(widened, 8),
+                               IrOperand::constant_value(offset, 8), 8, instruction));
+      shifted = temp_operand(shifted_id, 8);
+    }
+    const std::uint32_t kept = temporary_id();
+    push(block,
+         statement_of(IrOp::And, temp_operand(kept, 8), IrOperand::register_ref(destination, 8),
+                      IrOperand::constant_value(~(lane_mask << offset), 8), 8, instruction));
+    IrStatement merge = statement_of(IrOp::Or, IrOperand::register_ref(destination, 8),
+                                     temp_operand(kept, 8), shifted, 8, instruction);
+    merge.merged_width = offset + static_cast<unsigned>(lane_width) * 8U == 64U ? 8 : lane_width;
+    push(block, std::move(merge));
+  }
+
+  /// True when register `name` is written by a statement already lifted into an
+  /// earlier block or into `block` before the current instruction.
+  bool written_before(const IrBlock& block, const std::string& name) const {
+    // A width-16 write names the whole cell, so it writes each 8-byte view of
+    // it (G08-T3 stage 3): `xmm0` at width 16 writes `xmm0_hi` too.
+    const auto cell_of = [](const std::string& view) {
+      std::string base = view.size() > 3 && view.compare(view.size() - 3, 3, "_hi") == 0
+                             ? view.substr(0, view.size() - 3)
+                             : view;
+      if (base.size() > 3 && base.rfind("ymm", 0) == 0) {
+        base = "xmm" + base.substr(3);  // one cell: ymmN and xmmN (stage 4)
+      }
+      return base;
+    };
+    const auto written_in = [&name, &cell_of](const IrBlock& candidate) {
+      for (const IrStatement& statement : candidate.statements) {
+        if (statement.dest.kind != IrOperandKind::Register) {
+          continue;
+        }
+        if (statement.dest.reg == name ||
+            (statement.dest.width >= 16 && cell_of(statement.dest.reg) == cell_of(name))) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (written_in(block)) {
+      return true;
+    }
+    return std::any_of(out.blocks.begin(), out.blocks.end(),
+                       [&written_in](const IrBlock& candidate) { return written_in(candidate); });
+  }
+
+  /// A packed store writes both 64-bit halves of an XMM source to memory. The
+  /// evaluator seeds only the low lane of an XMM parameter (one 64-bit argument
+  /// value), so a high lane stored before any write in this function would be
+  /// stored as zero there: a vector argument by value is not modelled (G08-T3),
+  /// and the function is Partial with that reason instead of claiming the
+  /// stored bytes. (A high lane that only moves between registers or is
+  /// operated on is not noted: under the inferred scalar signature the low
+  /// result is unaffected, as the movaps tests pin.)
+  void note_high_lane_read(const IrBlock& block, const std::string& xmm) {
+    if (!written_before(block, high_lane(xmm))) {
+      mark_partial_once("the high 64-bit lane of " + xmm +
+                        " is read before it is written; a vector argument by value has no "
+                        "high lane in the evaluator, which seeds only the low lane of an "
+                        "XMM parameter");
+    }
+  }
+
   /// Writes a result of `width` bytes into the XMM register `destination`: a double
   /// replaces the low lane, and a single goes through the merge above.
   void write_xmm_scalar(IrBlock& block, const Instruction& instruction, IrStatement statement,
@@ -2279,8 +2749,278 @@ struct Lifter {
   bool lift_scalar_sse(IrBlock& block, const Instruction& instruction) {
     const std::string& m = instruction.mnemonic;
     const std::vector<Operand>& ops = instruction.structured_operands;
-    if (ops.size() != 2) {
+    // The VEX packed forms take a third operand (the first source), and
+    // vzeroupper takes none.
+    const bool vex = !m.empty() && m.front() == 'v';
+    if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3)) {
       return false;
+    }
+
+    // VEX-encoded forms (G08-T3 stage 4), three operands: dest, src1, src2.
+    // A YMM operand makes the whole statement width 32 (two 128-bit lanes,
+    // each lane the stage 3 operation); an XMM operand makes it width 16,
+    // and the interpreter's width-16 write zeroes bits 255:128, as VEX.128
+    // requires. A memory source is loaded whole before the write. Every
+    // other VEX form stays Unsupported.
+    if (vex) {
+      if (m == "vzeroupper") {
+        // Modelled as a no-op on values (the stage 4 definition): compiled
+        // code emits it after the last 256-bit use, where the upper bits
+        // it zeroes are dead, and the 128-bit values are untouched. A
+        // 256-bit read after a vzeroupper without a rewrite is not
+        // modelled.
+        IrStatement statement;
+        statement.op = IrOp::Nop;
+        statement.source_address = instruction.address;
+        push(block, std::move(statement));
+        return true;
+      }
+      static const char* const kVexPackedFp[] = {"vaddps", "vaddpd", "vsubps", "vsubpd",
+                                                 "vmulps", "vmulpd", "vdivps", "vdivpd"};
+      if (std::find(std::begin(kVexPackedFp), std::end(kVexPackedFp), m) !=
+          std::end(kVexPackedFp)) {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        IrOp op = IrOp::FAdd;
+        if (m.rfind("vsub", 0) == 0) op = IrOp::FSub;
+        if (m.rfind("vmul", 0) == 0) op = IrOp::FMul;
+        if (m.rfind("vdiv", 0) == 0) op = IrOp::FDiv;
+        mark_rounding_dependent();
+        IrStatement statement =
+            statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.lane_width = m.compare(m.size() - 2, 2, "ps") == 0 ? 4 : 8;
+        statement.float_model = IrFloatModel::X86;
+        push(block, std::move(statement));
+        return true;
+      }
+      static const char* const kVexPackedInt[] = {"vpaddb", "vpaddw", "vpaddd", "vpaddq",
+                                                  "vpsubb", "vpsubw", "vpsubd", "vpsubq"};
+      if (std::find(std::begin(kVexPackedInt), std::end(kVexPackedInt), m) !=
+          std::end(kVexPackedInt)) {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        const IrOp op = m[2] == 'a' ? IrOp::Add : IrOp::Sub;
+        const std::uint8_t lane_width = m.back() == 'b'   ? 1
+                                        : m.back() == 'w' ? 2
+                                        : m.back() == 'd' ? 4
+                                                          : 8;
+        IrStatement statement =
+            statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.lane_width = lane_width;
+        push(block, std::move(statement));
+        return true;
+      }
+      if (m == "vmovaps" || m == "vmovapd" || m == "vmovups" || m == "vmovupd" || m == "vmovdqa" ||
+          m == "vmovdqu") {
+        if (is_vector_register(ops[0]) && is_vector_register(ops[1]) &&
+            vector_width(ops[1]) == vector_width(ops[0])) {
+          const std::uint8_t width = vector_width(ops[0]);
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, width),
+                                   IrOperand::register_ref(ops[1].reg, width), IrOperand::none(),
+                                   width, instruction));
+          return true;
+        }
+        if (is_vector_register(ops[0]) && ops[1].kind == OperandKind::Memory) {
+          const std::uint8_t width = vector_width(ops[0]);
+          IrOperand address = memory_operand(ops[1], instruction);
+          address.width = width;
+          push(block, statement_of(IrOp::Load, IrOperand::register_ref(ops[0].reg, width), address,
+                                   IrOperand::none(), width, instruction));
+          return true;
+        }
+        if (ops[0].kind == OperandKind::Memory && is_vector_register(ops[1])) {
+          const std::uint8_t width = vector_width(ops[1]);
+          IrOperand address = memory_operand(ops[0], instruction);
+          address.width = width;
+          push(block, statement_of(IrOp::Store, IrOperand::none(), address,
+                                   IrOperand::register_ref(ops[1].reg, width), width, instruction));
+          return true;
+        }
+        return false;
+      }
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice): the
+      // three-operand forms of the legacy shifts above, at width 32 for
+      // YMM operands (the byte shifts and the shuffle stay inside each
+      // 128-bit lane) and width 16 for XMM operands (the write zeroes
+      // bits 255:128, as VEX.128 requires). A variable count operand is
+      // a 128-bit XMM register or memory operand at either width, loaded
+      // at 16 bytes (its low 64 bits are the count); the byte shifts
+      // take an immediate byte count only.
+      {
+        struct VexShiftForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+          bool byte_shift;
+        };
+        static const VexShiftForm kVexShifts[] = {
+            {"vpsrlw", IrOp::PackedShiftRightLogical, 2, false},
+            {"vpsraw", IrOp::PackedShiftRightArithmetic, 2, false},
+            {"vpsllw", IrOp::PackedShiftLeft, 2, false},
+            {"vpsrld", IrOp::PackedShiftRightLogical, 4, false},
+            {"vpsrad", IrOp::PackedShiftRightArithmetic, 4, false},
+            {"vpslld", IrOp::PackedShiftLeft, 4, false},
+            {"vpsrlq", IrOp::PackedShiftRightLogical, 8, false},
+            {"vpsllq", IrOp::PackedShiftLeft, 8, false},
+            {"vpsrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+            {"vpslldq", IrOp::PackedByteShiftLeft, 16, true},
+        };
+        const VexShiftForm* vex_shift = nullptr;
+        for (const VexShiftForm& form : kVexShifts) {
+          if (m == form.mnemonic) {
+            vex_shift = &form;
+            break;
+          }
+        }
+        if (vex_shift != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          IrOperand count;
+          if (ops[2].kind == OperandKind::Immediate) {
+            count =
+                IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+          } else {
+            if (vex_shift->byte_shift || (is_vector_register(ops[2]) && !is_xmm(ops[2]))) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[2], 16);
+            if (!source) {
+              return false;
+            }
+            count = *source;
+          }
+          IrStatement statement =
+              statement_of(vex_shift->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), count, width, instruction);
+          statement.lane_width = vex_shift->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+        if (m == "vpshufb") {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(IrOp::PackedShuffleBytes, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = 1;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
+      // The VEX forms of the G08-T2 remainder slice: the three-operand
+      // saturating add/subtract, the low multiplies (pmullw, pmulld), the
+      // widening unsigned dword multiply and the compare-to-mask forms,
+      // modelled by the same wide statement as their legacy forms, at
+      // width 16 (XMM) or 32 (YMM): a YMM destination covers both 128-bit
+      // lanes, an XMM one the low lane, whose write zeroes bits 255:128 as
+      // VEX.128 requires. The per-lane rules are the legacy ones, widened
+      // over the whole value by the interpreter (the packed_*_wide helpers
+      // take the total byte count).
+      {
+        struct VexRemainderForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+        };
+        static const VexRemainderForm kVexRemainder[] = {
+            {"vpaddsb", IrOp::SaturatingAddSigned, 1},
+            {"vpaddsw", IrOp::SaturatingAddSigned, 2},
+            {"vpaddusb", IrOp::SaturatingAddUnsigned, 1},
+            {"vpaddusw", IrOp::SaturatingAddUnsigned, 2},
+            {"vpsubsb", IrOp::SaturatingSubSigned, 1},
+            {"vpsubsw", IrOp::SaturatingSubSigned, 2},
+            {"vpsubusb", IrOp::SaturatingSubUnsigned, 1},
+            {"vpsubusw", IrOp::SaturatingSubUnsigned, 2},
+            {"vpmullw", IrOp::Mul, 2},
+            {"vpmulld", IrOp::Mul, 4},
+            {"vpmuludq", IrOp::MultiplyUnsignedDwords, 4},
+            {"vpcmpeqb", IrOp::CompareEqualMask, 1},
+            {"vpcmpeqw", IrOp::CompareEqualMask, 2},
+            {"vpcmpeqd", IrOp::CompareEqualMask, 4},
+            {"vpcmpeqq", IrOp::CompareEqualMask, 8},
+            {"vpmulhw", IrOp::MultiplyHighSigned, 2},
+            {"vpmulhuw", IrOp::MultiplyHighUnsigned, 2},
+            {"vpmaddwd", IrOp::MultiplyAddAdjacent, 2},
+            {"vphaddw", IrOp::PackedHorizontalAdd, 2},
+            {"vphaddd", IrOp::PackedHorizontalAdd, 4},
+            {"vphsubw", IrOp::PackedHorizontalSub, 2},
+            {"vphsubd", IrOp::PackedHorizontalSub, 4},
+        };
+        const VexRemainderForm* vex_remainder = nullptr;
+        for (const VexRemainderForm& form : kVexRemainder) {
+          if (m == form.mnemonic) {
+            vex_remainder = &form;
+            break;
+          }
+        }
+        if (vex_remainder != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(vex_remainder->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = vex_remainder->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
+      // The VEX integer logicals: dest = src1 OP src2 on the whole value, one
+      // wide statement at width 16 or 32. The bitwise rule is its own per-bit
+      // rule at every width; the wide And/Or/Xor cases of the interpreter
+      // apply it quarter by quarter.
+      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn") {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        const IrOp op = m == "vpand"   ? IrOp::And
+                        : m == "vpor"  ? IrOp::Or
+                        : m == "vpxor" ? IrOp::Xor
+                                       : IrOp::AndNot;
+        push(block,
+             statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                          IrOperand::register_ref(ops[1].reg, width), *source, width, instruction));
+        return true;
+      }
+      return false;  // every other VEX form stays Unsupported
     }
     const bool single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ss") == 0;
 
@@ -2314,6 +3054,231 @@ struct Lifter {
       return true;
     }
 
+    // Packed single and double arithmetic (G08-T1; whole 16-byte values since
+    // G08-T3 stage 3): addps/addpd and their sub, mul and div forms lift to one
+    // width-16 statement whose lane width is 4 for the single forms (four
+    // float lanes) and 8 for the double forms (two double lanes). The
+    // interpreter applies the scalar operation per lane with its exact
+    // per-lane NaN and rounding rules (fp_binary in eval.cpp, checked against
+    // native scalar SSE in G01), which is the G08-T1 lane decomposition
+    // evaluated inside one statement, and the MXCSR rounding assumption is
+    // the scalar forms' (mark_rounding_dependent). A memory source is loaded
+    // whole (one 16-byte load into a temporary) before the destination is
+    // written, and a register source that is the destination itself is read
+    // whole before it is overwritten.
+    static const char* const kPackedBinary[] = {"addps", "addpd", "subps", "subpd",
+                                                "mulps", "mulpd", "divps", "divpd"};
+    if (std::find(std::begin(kPackedBinary), std::end(kPackedBinary), m) !=
+        std::end(kPackedBinary)) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      IrOp op = IrOp::FAdd;
+      if (m.rfind("sub", 0) == 0) op = IrOp::FSub;
+      if (m.rfind("mul", 0) == 0) op = IrOp::FMul;
+      if (m.rfind("div", 0) == 0) op = IrOp::FDiv;
+      mark_rounding_dependent();
+      const bool packed_single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ps") == 0;
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement = statement_of(op, destination, destination, *source, 16, instruction);
+      statement.lane_width = packed_single ? 4 : 8;
+      statement.float_model = IrFloatModel::X86;
+      push(block, std::move(statement));
+      return true;
+    }
+
+    // Packed integer wrap-around add and subtract (G08-T2; whole 16-byte
+    // values since G08-T3 stage 3): paddb/paddw/paddd/paddq and the psub forms
+    // lift to one width-16 statement at the lane width. Each lane is the
+    // scalar integer operation of the lane width, whose wrap-around modulo
+    // 2^(8*width) is exactly the packed lane's wrap (no carry crosses a lane
+    // in either), so the lowering is exact with no rounding assumption and,
+    // unlike the FP forms above, the function can be Complete. A memory
+    // source is loaded whole (one 16-byte load into a temporary) before the
+    // destination is written, and a register source that is the destination
+    // itself is read whole before it is overwritten. The saturating,
+    // multiply and compare-to-mask forms are not this lowering: they lift
+    // to their own wide operations in the next block. The shuffles lower
+    // below, lane by lane as before.
+    static const char* const kPackedIntBinary[] = {"paddb", "paddw", "paddd", "paddq",
+                                                   "psubb", "psubw", "psubd", "psubq"};
+    if (std::find(std::begin(kPackedIntBinary), std::end(kPackedIntBinary), m) !=
+        std::end(kPackedIntBinary)) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOp op = m[1] == 'a' ? IrOp::Add : IrOp::Sub;
+      const std::uint8_t lane_width = m.back() == 'b'   ? 1
+                                      : m.back() == 'w' ? 2
+                                      : m.back() == 'd' ? 4
+                                                        : 8;
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement = statement_of(op, destination, destination, *source, 16, instruction);
+      statement.lane_width = lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+
+    // Packed saturating arithmetic, multiplies and compare-to-mask
+    // (G08-T2 remainder slice): legacy SSE2 forms (pmulld and pcmpeqq are
+    // SSE4.1, the horizontal forms SSSE3) lift
+    // to one width-16 statement at the lane width their own semantics
+    // state, like the wrap-around forms above but with their own IR
+    // operations where the lane operation is not the scalar one:
+    // paddsb/paddsw and psubsb/psubsw clamp each signed lane, the
+    // paddusb/paddusw and psubusb/psubusw forms clamp unsigned; pmullw
+    // and pmulld keep the low bits of each lane product (the scalar `Mul`
+    // of the lane width, masked per lane, is exactly that, signedness
+    // aside); pmuludq widens the even 32-bit lanes' unsigned products to
+    // 64 bits; pcmpeqb/pcmpeqw/pcmpeqd/pcmpeqq write an all-ones mask lane
+    // per equal lane; pmulhw/pmulhuw keep the signed or unsigned high half
+    // of each 16-bit product; pmaddwd sums adjacent signed 16-bit products
+    // into 32-bit lanes (wrapping); phaddw/phaddd and phsubw/phsubd pair
+    // adjacent lanes within each 128-bit lane of each operand; pandn is
+    // ~destination & source. None of these is the wrap-around lowering,
+    // and none needs a rounding assumption, so the functions can be
+    // Complete. A
+    // memory source is loaded whole (one 16-byte load into a temporary)
+    // before the destination is written, and a register source that is
+    // the destination itself is read whole before it is overwritten.
+    struct PackedRemainderForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+    };
+    static const PackedRemainderForm kPackedRemainder[] = {
+        {"paddsb", IrOp::SaturatingAddSigned, 1},
+        {"paddsw", IrOp::SaturatingAddSigned, 2},
+        {"paddusb", IrOp::SaturatingAddUnsigned, 1},
+        {"paddusw", IrOp::SaturatingAddUnsigned, 2},
+        {"psubsb", IrOp::SaturatingSubSigned, 1},
+        {"psubsw", IrOp::SaturatingSubSigned, 2},
+        {"psubusb", IrOp::SaturatingSubUnsigned, 1},
+        {"psubusw", IrOp::SaturatingSubUnsigned, 2},
+        {"pmullw", IrOp::Mul, 2},
+        {"pmulld", IrOp::Mul, 4},
+        {"pmuludq", IrOp::MultiplyUnsignedDwords, 4},
+        {"pcmpeqb", IrOp::CompareEqualMask, 1},
+        {"pcmpeqw", IrOp::CompareEqualMask, 2},
+        {"pcmpeqd", IrOp::CompareEqualMask, 4},
+        {"pcmpeqq", IrOp::CompareEqualMask, 8},
+        {"pmulhw", IrOp::MultiplyHighSigned, 2},
+        {"pmulhuw", IrOp::MultiplyHighUnsigned, 2},
+        {"pmaddwd", IrOp::MultiplyAddAdjacent, 2},
+        {"phaddw", IrOp::PackedHorizontalAdd, 2},
+        {"phaddd", IrOp::PackedHorizontalAdd, 4},
+        {"phsubw", IrOp::PackedHorizontalSub, 2},
+        {"phsubd", IrOp::PackedHorizontalSub, 4},
+        {"pandn", IrOp::AndNot, 0},
+    };
+    const PackedRemainderForm* remainder_form = nullptr;
+    for (const PackedRemainderForm& form : kPackedRemainder) {
+      if (m == form.mnemonic) {
+        remainder_form = &form;
+        break;
+      }
+    }
+    if (remainder_form != nullptr) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(remainder_form->op, destination, destination, *source, 16, instruction);
+      statement.lane_width = remainder_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    // Packed shifts and the pshufb byte shuffle (G08-T2 shifts slice):
+    // legacy SSE2/SSSE3 forms lift to one width-16 statement. The per-lane
+    // shifts take their count from an immediate operand or from the low
+    // 64 bits of a 128-bit XMM register or memory source operand (there
+    // is no GP-register count encoding for these forms); the interpreter
+    // applies the unmasked count per lane (zero or sign fill past the
+    // lane width). The byte shifts psrldq/pslldq take an immediate byte
+    // count only, at lane width 16. pshufb takes a register or memory
+    // index operand. There is no psraq encoding, so none is modelled;
+    // the MMX register forms (no 66 prefix) stay Unsupported, as every
+    // other MMX form does, because the destination is not an XMM register.
+    struct PackedShiftForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+      bool byte_shift;
+    };
+    static const PackedShiftForm kPackedShifts[] = {
+        {"psrlw", IrOp::PackedShiftRightLogical, 2, false},
+        {"psraw", IrOp::PackedShiftRightArithmetic, 2, false},
+        {"psllw", IrOp::PackedShiftLeft, 2, false},
+        {"psrld", IrOp::PackedShiftRightLogical, 4, false},
+        {"psrad", IrOp::PackedShiftRightArithmetic, 4, false},
+        {"pslld", IrOp::PackedShiftLeft, 4, false},
+        {"psrlq", IrOp::PackedShiftRightLogical, 8, false},
+        {"psllq", IrOp::PackedShiftLeft, 8, false},
+        {"psrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+        {"pslldq", IrOp::PackedByteShiftLeft, 16, true},
+    };
+    const PackedShiftForm* shift_form = nullptr;
+    for (const PackedShiftForm& form : kPackedShifts) {
+      if (m == form.mnemonic) {
+        shift_form = &form;
+        break;
+      }
+    }
+    if (shift_form != nullptr) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      IrOperand count;
+      if (ops[1].kind == OperandKind::Immediate) {
+        count = IrOperand::constant_value(static_cast<std::uint64_t>(ops[1].immediate) & 0xffU, 1);
+      } else {
+        if (shift_form->byte_shift) {
+          return false;
+        }
+        if (is_vector_register(ops[1]) && !is_xmm(ops[1])) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], 16);
+        if (!source) {
+          return false;
+        }
+        count = *source;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(shift_form->op, destination, destination, count, 16, instruction);
+      statement.lane_width = shift_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    if (m == "pshufb") {
+      if (!is_xmm(ops[0]) || (is_vector_register(ops[1]) && !is_xmm(ops[1]))) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement = statement_of(IrOp::PackedShuffleBytes, destination, destination,
+                                           *source, 16, instruction);
+      statement.lane_width = 1;
+      push(block, std::move(statement));
+      return true;
+    }
     // Scalar moves. The register form keeps the bits the instruction does not write.
     if (m == "movss" || m == "movsd") {
       const std::uint8_t width = single ? 4 : 8;
@@ -2353,15 +3318,130 @@ struct Lifter {
       }
       return false;
     }
-    if ((m == "movaps" || m == "movapd") && is_xmm(ops[0]) && is_xmm(ops[1])) {
-      // Copies all 128 bits: the low lane and the high lane.
-      push(block,
-           statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8),
-                        IrOperand::register_ref(ops[1].reg, 8), IrOperand::none(), 8, instruction));
-      push(block, statement_of(IrOp::Assign, IrOperand::register_ref(high_lane(ops[0].reg), 8),
-                               IrOperand::register_ref(high_lane(ops[1].reg), 8), IrOperand::none(),
-                               8, instruction));
-      return true;
+    // Packed moves (G08-T1, integer forms G08-T2; whole 16-byte values since
+    // G08-T3 stage 3): movaps/movapd/movups/movupd and movdqa/movdqu copy all
+    // 128 bits as one width-16 assign, load or store (one 16-byte memory
+    // access, as modelled since stage 1). Only the forms the instruction
+    // encodes (XMM register and 128-bit memory) are modelled. The
+    // A whole-width store of an unwritten vector argument is sound since
+    // G08-T3 stage 4: the evaluator seeds vector arguments whole.
+    if (m == "movaps" || m == "movapd" || m == "movups" || m == "movupd" || m == "movdqa" ||
+        m == "movdqu") {
+      if (is_xmm(ops[0]) && is_xmm(ops[1])) {
+        push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 16),
+                                 IrOperand::register_ref(ops[1].reg, 16), IrOperand::none(), 16,
+                                 instruction));
+        return true;
+      }
+      if (is_xmm(ops[0]) && ops[1].kind == OperandKind::Memory) {
+        IrOperand address = memory_operand(ops[1], instruction);
+        address.width = 16;
+        push(block, statement_of(IrOp::Load, IrOperand::register_ref(ops[0].reg, 16), address,
+                                 IrOperand::none(), 16, instruction));
+        return true;
+      }
+      if (ops[0].kind == OperandKind::Memory && is_xmm(ops[1])) {
+        IrOperand address = memory_operand(ops[0], instruction);
+        address.width = 16;
+        push(block, statement_of(IrOp::Store, IrOperand::none(), address,
+                                 IrOperand::register_ref(ops[1].reg, 16), 16, instruction));
+        return true;
+      }
+      return false;
+    }
+
+    // Lane moves (the MSVC CI fix): movq and movd between an XMM register and a
+    // 64/32-bit memory operand or GP register, the movlps/movhps and
+    // movlpd/movhpd memory forms, and the movlhps/movhlps register forms.
+    // MSVC lowers a 128-bit intrinsics copy at /Od to movq loads and
+    // stores of each half, which GCC/Clang instead emit as movups/movdqu.
+    // Semantics per lane: a movq load (xmm <- m64/r64) sets the low lane and
+    // zeroes the high lane; a movd load (xmm <- m32/r32) sets the low 32 bits
+    // and zeroes bits 127:32; movlps/movlpd load the low 64 bits keeping the
+    // high lane, movhps/movhpd load into the high lane keeping the low.
+    // Stores write the named lane only (movq/movd the low 64/32 bits,
+    // movlps/movlpd the low lane, movhps/movhpd the high lane). A
+    // movhps/movhpd store reads the high lane, so the packed-store guard
+    // (note_high_lane_read) applies to it, as for the packed moves above;
+    // the low-lane stores read no high lane.
+    if (m == "movq" || m == "movd" || m == "movlps" || m == "movhps" || m == "movlpd" ||
+        m == "movhpd" || m == "movlhps" || m == "movhlps") {
+      const bool low_half = m == "movlps" || m == "movlpd";
+      const bool high_half = m == "movhps" || m == "movhpd";
+      if (m == "movlhps" || m == "movhlps") {
+        // Register-only half exchanges: movlhps moves the source's low lane
+        // into the destination's high lane, movhlps its high lane into the
+        // destination's low lane, the other lane kept.
+        if (!is_xmm(ops[0]) || !is_xmm(ops[1])) {
+          return false;
+        }
+        push(block,
+             statement_of(
+                 IrOp::Assign,
+                 IrOperand::register_ref(m == "movlhps" ? high_lane(ops[0].reg) : ops[0].reg, 8),
+                 IrOperand::register_ref(m == "movlhps" ? ops[1].reg : high_lane(ops[1].reg), 8),
+                 IrOperand::none(), 8, instruction));
+        return true;
+      }
+      const bool quad = m == "movq";
+      const std::uint8_t width = m == "movd" ? 4 : 8;
+      if (is_xmm(ops[0])) {
+        std::optional<IrOperand> source;
+        if (ops[1].kind == OperandKind::Memory) {
+          source = sse_source(block, instruction, ops[1], width);
+        } else if (ops[1].kind == OperandKind::Register && !is_xmm(ops[1]) &&
+                   (quad || m == "movd") && register_width(ops[1].reg) == width) {
+          source = IrOperand::register_ref(ops[1].reg, width);
+        }
+        if (!source) {
+          return false;
+        }
+        if (low_half) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+          return true;
+        }
+        if (high_half) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(high_lane(ops[0].reg), 8),
+                                   *source, IrOperand::none(), 8, instruction));
+          return true;
+        }
+        if (width == 8) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+        } else {
+          const std::uint32_t widened = temporary_id();
+          push(block, statement_of(IrOp::ZeroExtend, temp_operand(widened, 8), *source,
+                                   IrOperand::none(), 8, instruction));
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 8),
+                                   temp_operand(widened, 8), IrOperand::none(), 8, instruction));
+        }
+        push(block,
+             statement_of(IrOp::Assign, IrOperand::register_ref(high_lane(ops[0].reg), 8),
+                          IrOperand::constant_value(0, 8), IrOperand::none(), 8, instruction));
+        return true;
+      }
+      if (is_xmm(ops[1])) {
+        IrOperand value = IrOperand::register_ref(ops[1].reg, width);
+        if (high_half) {
+          note_high_lane_read(block, ops[1].reg);
+          value = IrOperand::register_ref(high_lane(ops[1].reg), 8);
+        }
+        if (ops[0].kind == OperandKind::Memory) {
+          IrOperand address = memory_operand(ops[0], instruction);
+          address.width = width;
+          push(block,
+               statement_of(IrOp::Store, IrOperand::none(), address, value, width, instruction));
+          return true;
+        }
+        if (ops[0].kind == OperandKind::Register && !is_xmm(ops[0]) && (quad || m == "movd") &&
+            register_width(ops[0].reg) == width) {
+          push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, width), value,
+                                   IrOperand::none(), width, instruction));
+          return true;
+        }
+      }
+      return false;
     }
 
     // Conversions between integers and floats.
@@ -2483,16 +3563,32 @@ struct Lifter {
       return true;
     }
 
-    // Packed logical operations on two registers. Each lane is combined with the same lane of
-    // the source, so both lanes are modelled. andn is ~dest & source.
+    // Packed logical operations. Each 64-bit half is combined with the
+    // same half of the source, so both halves are modelled (the bitwise
+    // operation is its own per-lane rule at any width). andn is
+    // ~dest & source. The FP forms keep their register-only modelling;
+    // the integer forms pand/por/pxor also take a 128-bit memory source
+    // (G08-T2 remainder), read by packed_halves into temporaries before
+    // either destination half is written, exactly as the packed
+    // arithmetic above reads a memory source whole.
     const bool logical = m == "andps" || m == "andpd" || m == "andnps" || m == "andnpd" ||
-                         m == "orps" || m == "orpd" || m == "xorps" || m == "xorpd" || m == "pxor";
-    if (logical && is_xmm(ops[0]) && is_xmm(ops[1])) {
+                         m == "orps" || m == "orpd" || m == "xorps" || m == "xorpd" ||
+                         m == "pxor" || m == "pand" || m == "por";
+    const bool integer_logical = m == "pand" || m == "por" || m == "pxor";
+    if (logical && is_xmm(ops[0]) &&
+        (is_xmm(ops[1]) || (integer_logical && ops[1].kind == OperandKind::Memory))) {
+      const auto halves = packed_halves(block, instruction, ops[1]);
+      if (!halves) {
+        return false;
+      }
       const bool negate = m == "andnps" || m == "andnpd";
-      const IrOp op = m[0] == 'a' ? IrOp::And : (m[0] == 'o' ? IrOp::Or : IrOp::Xor);
+      // pand/por start with 'p', so the first letter alone does not name
+      // the operation (pxor is the fallthrough xor).
+      const IrOp op = (m.rfind("and", 0) == 0 || m == "pand")
+                          ? IrOp::And
+                          : ((m.rfind("or", 0) == 0 || m == "por") ? IrOp::Or : IrOp::Xor);
       for (const bool high : {false, true}) {
         const std::string destination = high ? high_lane(ops[0].reg) : ops[0].reg;
-        const std::string source = high ? high_lane(ops[1].reg) : ops[1].reg;
         IrOperand left = IrOperand::register_ref(destination, 8);
         if (negate) {
           const std::uint32_t id = temporary_id();
@@ -2501,7 +3597,7 @@ struct Lifter {
           left = temp_operand(id, 8);
         }
         push(block, statement_of(op, IrOperand::register_ref(destination, 8), left,
-                                 IrOperand::register_ref(source, 8), 8, instruction));
+                                 high ? halves->second : halves->first, 8, instruction));
       }
       return true;
     }
@@ -2667,6 +3763,23 @@ struct Lifter {
     apply_known_callee(statement, callee, return_register, stack_pointer, return_address_size);
   }
 
+  /// The agreed summary of an indirect call whose targets the analysis proved (G21-T6-S3), if
+  /// any. Records why a complete target set gave no signature, as a note.
+  std::optional<IndirectCallee> known_indirect(const Instruction& instruction) {
+    IndirectCallResolution resolution =
+        known_indirect_callee(image, analysis, options, instruction);
+    if (!resolution.failure.empty()) {
+      note(resolution.failure);
+    }
+    return std::move(resolution.callee);
+  }
+
+  void resolve_indirect_statement(IrStatement& statement, const IndirectCallee& callee,
+                                  std::uint8_t return_address_size) const {
+    apply_known_callee(statement, callee.summary, return_register, stack_pointer,
+                       return_address_size, &callee.targets);
+  }
+
   /// The model of the C function a call target runs (G21-T7); see internal::modelled_libc_call.
   [[nodiscard]] const LibcModel* modelled_call(const IrOperand& target) const {
     return internal::modelled_libc_call(image, analysis, target);
@@ -2771,7 +3884,9 @@ struct Lifter {
                               const CallPrototype& prototype) {
     constexpr std::size_t kMaxFormatBytes = 256;
     const std::string import = import_name_at(analysis, statement.a.constant);
-    if (!is_printf_family(import)) {
+    const bool printf_family = is_printf_family(import);
+    const bool scanf_family = is_scanf_family(import);
+    if (!printf_family && !scanf_family) {
       mark_partial_once("a variadic call shows its fixed arguments only");
       return;
     }
@@ -2799,7 +3914,8 @@ struct Lifter {
           "arguments only");
       return;
     }
-    const internal::FormatAnalysis parsed = internal::analyze_printf_format(*format);
+    const internal::FormatAnalysis parsed = scanf_family ? internal::analyze_scanf_format(*format)
+                                                         : internal::analyze_printf_format(*format);
     std::size_t next = prototype.parameter_widths.size();
     for (const internal::FormatArgument& argument : parsed.arguments) {
       if (argument.cls != internal::FormatArgumentClass::Integer) {
@@ -2854,6 +3970,13 @@ struct Lifter {
       push(block, std::move(statement));
       return;
     }
+    // An indirect call whose whole target set the analysis proved (G21-T6-S3): when every target
+    // has an agreeing summary, the call carries it and still keeps its indirect operand.
+    if (const auto callee = known_indirect(instruction)) {
+      resolve_indirect_statement(statement, *callee, pointer_width);
+      push(block, std::move(statement));
+      return;
+    }
     if (const CallPrototype* prototype = library_prototype(instruction)) {
       apply_library_prototype(block, statement, *prototype);
       push(block, std::move(statement));
@@ -2872,42 +3995,47 @@ struct Lifter {
 
   /// What kind of target a call has that stays without arguments and a result (G21 call census).
   [[nodiscard]] IrUnresolvedCall classify_unresolved_call(const Instruction& instruction,
-                                                          const IrOperand& target) const {
-    IrUnresolvedCall call;
-    call.address = instruction.address;
-    if (instruction.direct_target.has_value()) {
-      call.target = instruction.direct_target.value();
-      call.kind = IrUnresolvedCall::Kind::UnknownTarget;
-      for (const Function& candidate : analysis.functions) {
-        if (candidate.address != call.target) {
-          continue;
-        }
-        // Only an import name is evidence of an import: a PLT stub of a function the image
-        // defines itself (libc's `free@plt`) names that function in `stub_target`, and a call
-        // through it runs the image's own code.
-        if (!candidate.import_name.empty()) {
-          call.kind = IrUnresolvedCall::Kind::Import;
-          call.name = candidate.import_name;
-        } else {
-          call.kind = IrUnresolvedCall::Kind::SameImage;
-        }
-        break;
-      }
-      return call;
-    }
-    if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
-        target.constant != 0) {
-      if (const auto slot = analysis.import_slots.find(target.constant);
-          slot != analysis.import_slots.end()) {
-        call.kind = IrUnresolvedCall::Kind::ImportSlot;
-        call.target = target.constant;
-        call.name = slot->second;
-        return call;
-      }
-    }
-    call.kind = IrUnresolvedCall::Kind::Indirect;
-    return call;
+                                                          const IrOperand& target) {
+    return internal::classify_unresolved_call(analysis, instruction, target,
+                                              proven_indirect_targets(instruction.address));
   }
+
+  /// The targets the CFG proved for an indirect call at `site` (G24-T7), from its Call edges.
+  /// Built once per function, and only when it makes an indirect call.
+  const std::vector<std::uint64_t>& proven_indirect_targets(std::uint64_t site) {
+    if (!proven_targets_built_) {
+      proven_targets_built_ = true;
+      std::set<std::uint64_t> sites;
+      for (const BasicBlock* block : blocks) {
+        for (std::uint32_t i = 0; i < block->instruction_count; ++i) {
+          const std::size_t index = static_cast<std::size_t>(block->first_instruction) + i;
+          if (index >= analysis.instructions.size()) {
+            break;
+          }
+          const Instruction& instruction = analysis.instructions[index];
+          if (instruction.classification == InstructionClass::Call &&
+              !instruction.direct_target.has_value()) {
+            sites.insert(instruction.address);
+          }
+        }
+      }
+      for (const CfgEdge& edge : analysis.cfg.edges) {
+        if (edge.kind == CfgEdgeKind::Call && sites.count(edge.from) != 0) {
+          proven_targets_[edge.from].push_back(edge.to);
+        }
+      }
+      for (auto& [address, targets] : proven_targets_) {
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+      }
+    }
+    static const std::vector<std::uint64_t> kNone;
+    const auto found = proven_targets_.find(site);
+    return found == proven_targets_.end() ? kNone : found->second;
+  }
+
+  bool proven_targets_built_ = false;
+  std::map<std::uint64_t, std::vector<std::uint64_t>> proven_targets_;
 };
 
 /// What a returned value is, as the last definition before a return says.
@@ -2953,7 +4081,10 @@ struct ReturnRegisters {
 /// The name the IR uses for the floating-point return register at `width` bytes.
 std::string float_return_name(const ReturnRegisters& regs, std::uint8_t width) {
   if (!regs.aarch64) {
-    return "xmm0";
+    return width == 32 ? "ymm0" : "xmm0";  // a 256-bit result (G08-T3 stage 4)
+  }
+  if (width == 16) {
+    return "v0";
   }
   return width == 4 ? "s0" : "d0";
 }
@@ -3147,13 +4278,52 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
             "the returned register is not determined by the definitions that reach the return; " +
             regs.integer_family + " is assumed");
       } else if (found.float_value) {
-        statement.a = IrOperand::register_ref(float_return_name(regs, found.width), found.width);
+        // A definition at a vector register's whole width (a packed move
+        // or packed arithmetic, G08-T3 stages 3 and 4) makes a vector
+        // return operand of that width, read back whole; any other wide
+        // definition spells the low half at width 8, as the width-8 half
+        // writes did.
+        std::uint8_t width = found.width;
+        const bool vector_width = regs.aarch64 ? width == 16 : (width == 16 || width == 32);
+        if (width > 8 && !vector_width) {
+          width = 8;
+        }
+        statement.a = IrOperand::register_ref(float_return_name(regs, width), width);
       }
     }
   }
 }
 
+/// The RTTI pass names a vtable slot after the lift (G10-T3), as a display name on the call
+/// statement. The census entry of that site says so (G21-T6-S1): the slot is named, and the call
+/// stays indirect with no target. A site the CFG proved through a bounded table keeps that
+/// stronger evidence.
+void mark_named_vtable_calls(IrFunction& function) {
+  if (function.unresolved_calls.empty()) {
+    return;
+  }
+  std::map<std::uint64_t, IrUnresolvedCall*> by_site;
+  for (IrUnresolvedCall& call : function.unresolved_calls) {
+    by_site.emplace(call.address, &call);
+  }
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op != IrOp::Call || statement.virtual_call_name.empty()) {
+        continue;
+      }
+      const auto found = by_site.find(statement.source_address);
+      if (found == by_site.end() ||
+          found->second->operand_class == IrUnresolvedCall::OperandClass::BoundedTable) {
+        continue;
+      }
+      found->second->operand_class = IrUnresolvedCall::OperandClass::VtableSlot;
+    }
+  }
+}
+
 }  // namespace
+
+namespace internal {
 
 /// Integer and floating-point parameters are placed by their own registers, so the order
 /// the source gives them is not recoverable from the registers they arrive in. The
@@ -3172,6 +4342,18 @@ void mark_mixed_parameters(IrFunction& function) {
         "not recoverable from the registers, so the signature is Partial");
   }
 }
+
+void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
+  mark_mixed_parameters(function);
+  if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
+    check_call_clobbers(function, architecture, format);
+  }
+  if (architecture == Architecture::X86_64) {
+    check_sign_only_results(function);
+  }
+}
+
+}  // namespace internal
 
 namespace {
 
@@ -3373,12 +4555,14 @@ void collect_reads(const IrStatement& statement, std::vector<std::string>& out) 
 }
 
 /// Checks that no caller-saved register is read after a call without a definition since that call
-/// (G21-T1), with the caller-saved set of the architecture (System V, or AAPCS64, where a `bl`
-/// also writes x30). A call clobbers them; the one register a call defines is its result. The check
-/// is a forward dataflow over the blocks (a register is clobbered on a path if some path reaches
-/// the read clobbered). A read of a clobbered register makes the function partial, with a note
-/// naming the register. A function without calls is unchanged.
-void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
+/// (G21-T1), with the caller-saved set of the architecture and calling convention (System V, Win64
+/// for PE x86-64, or AAPCS64, where a `bl` also writes x30). A call clobbers them; the one register
+/// a call defines is its result. The check is a forward dataflow over the blocks (a register is
+/// clobbered on a path if some path reaches the read clobbered). A read of a clobbered register
+/// makes the function partial, with a note naming the register. A function without calls is
+/// unchanged.
+void check_call_clobbers_impl(IrFunction& function, Architecture architecture,
+                              BinaryFormat format) {
   const std::size_t count = function.blocks.size();
   bool has_call = false;
   for (const IrBlock& block : function.blocks) {
@@ -3435,8 +4619,10 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture) {
         // complete) clobbers only the caller-saved families that callee writes; an unknown call
         // clobbers all of them. Then the call defines its result.
         const bool aarch64 = architecture == Architecture::AArch64;
-        const std::set<std::string>& kCallerSaved =
-            aarch64 ? aapcs64_caller_saved() : caller_saved_families();
+        const bool win64 = architecture == Architecture::X86_64 && format == BinaryFormat::Pe;
+        const std::set<std::string>& kCallerSaved = aarch64 ? aapcs64_caller_saved()
+                                                    : win64 ? win64_caller_saved()
+                                                            : caller_saved_families();
         if (statement.signature_inferred) {
           for (const std::string& family : statement.call_writes) {
             if (kCallerSaved.count(family) != 0) {
@@ -3834,8 +5020,8 @@ bool end_block_at_no_return_call(const AnalysisResult& analysis, IrBlock& block,
   return true;
 }
 
-void check_call_clobbers(IrFunction& function, Architecture architecture) {
-  check_call_clobbers_impl(function, architecture);
+void check_call_clobbers(IrFunction& function, Architecture architecture, BinaryFormat format) {
+  check_call_clobbers_impl(function, architecture, format);
 }
 void check_sign_only_results(IrFunction& function) {
   check_sign_only_results_impl(function);
@@ -3961,17 +5147,91 @@ void apply_no_return_prototype(const BinaryImage& image, IrStatement& statement,
   statement.signature_source = std::string(kNoReturnPrototypeSource);
 }
 
+IrUnresolvedCall classify_unresolved_call(const AnalysisResult& analysis,
+                                          const Instruction& instruction, const IrOperand& target,
+                                          const std::vector<std::uint64_t>& proven_targets) {
+  IrUnresolvedCall call;
+  call.address = instruction.address;
+  if (instruction.direct_target.has_value()) {
+    call.target = instruction.direct_target.value();
+    call.kind = IrUnresolvedCall::Kind::UnknownTarget;
+    for (const Function& candidate : analysis.functions) {
+      if (candidate.address != call.target) {
+        continue;
+      }
+      // Only an import name is evidence of an import: a PLT stub of a function the image defines
+      // itself (libc's `free@plt`) names that function in `stub_target`, and a call through it
+      // runs the image's own code.
+      if (!candidate.import_name.empty()) {
+        call.kind = IrUnresolvedCall::Kind::Import;
+        call.name = candidate.import_name;
+      } else {
+        call.kind = IrUnresolvedCall::Kind::SameImage;
+      }
+      break;
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty() &&
+      target.constant != 0) {
+    if (const auto slot = analysis.import_slots.find(target.constant);
+        slot != analysis.import_slots.end()) {
+      call.kind = IrUnresolvedCall::Kind::ImportSlot;
+      call.operand_class = IrUnresolvedCall::OperandClass::ImportSlot;
+      call.target = target.constant;
+      call.name = slot->second;
+      return call;
+    }
+  }
+  call.kind = IrUnresolvedCall::Kind::Indirect;
+  if (!proven_targets.empty()) {
+    // The CFG proved a bounded table's targets (G24-T7). A target that is not a function start
+    // would make the record T6-S2 defines incomplete: it is counted, not listed.
+    call.operand_class = IrUnresolvedCall::OperandClass::BoundedTable;
+    for (const std::uint64_t candidate : proven_targets) {
+      const auto found = std::find_if(
+          analysis.functions.begin(), analysis.functions.end(),
+          [candidate](const Function& function) { return function.address == candidate; });
+      if (found == analysis.functions.end()) {
+        ++call.dropped_targets;
+      } else {
+        call.targets.push_back(candidate);
+      }
+    }
+    return call;
+  }
+  if (target.kind == IrOperandKind::Register) {
+    call.operand_class = IrUnresolvedCall::OperandClass::Register;
+  } else if (target.kind == IrOperandKind::Memory && target.reg.empty() && target.index.empty()) {
+    call.operand_class = IrUnresolvedCall::OperandClass::DataSlot;
+  } else {
+    call.operand_class = IrUnresolvedCall::OperandClass::Other;
+  }
+  return call;
+}
+
 bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis,
                         const LiftOptions& options, const Instruction& instruction,
-                        IrStatement& statement) {
-  const auto callee = known_callee_of(image, analysis, options, instruction);
-  if (!callee) {
-    return false;
+                        IrStatement& statement, IrFunction* lifted) {
+  const char* result_register = image.architecture == Architecture::AArch64 ? "x0" : "rax";
+  const char* stack_pointer = image.architecture == Architecture::AArch64 ? "sp" : "rsp";
+  const std::uint8_t return_address_size = image.architecture == Architecture::AArch64 ? 0 : 8;
+  if (const auto callee = known_callee_of(image, analysis, options, instruction)) {
+    apply_known_callee(statement, *callee, result_register, stack_pointer, return_address_size);
+    return true;
   }
-  apply_known_callee(statement, *callee, image.architecture == Architecture::AArch64 ? "x0" : "rax",
-                     image.architecture == Architecture::AArch64 ? "sp" : "rsp",
-                     image.architecture == Architecture::AArch64 ? 0 : 8);
-  return true;
+  // An indirect call or tail call whose whole target set the analysis proved (G21-T6-S3): the
+  // signature is the targets' agreement and the operand stays indirect.
+  IndirectCallResolution indirect = known_indirect_callee(image, analysis, options, instruction);
+  if (indirect.callee.has_value()) {
+    apply_known_callee(statement, indirect.callee->summary, result_register, stack_pointer,
+                       return_address_size, &indirect.callee->targets);
+    return true;
+  }
+  if (lifted != nullptr && !indirect.failure.empty()) {
+    lifted->notes.push_back(indirect.failure);
+  }
+  return false;
 }
 
 Result<bool> keep_reachable_blocks(IrFunction& function, const AnalysisResult& analysis,
@@ -4004,9 +5264,9 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       }
       if (options.run_passes) {
         run_ir_passes(lifted.value(), PassOptions{image.architecture, image.format, {}});
-        mark_mixed_parameters(lifted.value());
         // After the passes, as on x86-64: copy propagation changes which registers are read.
-        internal::check_call_clobbers(lifted.value(), image.architecture);
+        // The corpus test's replayed pipeline calls the same helper.
+        internal::finish_lifted_function(lifted.value(), image.architecture, image.format);
       }
     }
     return lifted;
@@ -4281,6 +5541,14 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
             // jump pushes no return address, so the callee's entry stack pointer is this
             // function's (0), and its stack arguments are at [rsp + offset] (G21-T3).
             lifter.resolve_call_statement(call, *callee, 0);
+            lifter.push(out_block, std::move(call));
+            lifter.out.notes.push_back(
+                "a jump to a known function is lifted as a call with its inferred arguments and "
+                "result, followed by a return");
+          } else if (const auto indirect = lifter.known_indirect(instruction)) {
+            // An indirect tail call whose whole target set the analysis proved and whose
+            // summaries agree (G21-T6-S3): the operand stays indirect.
+            lifter.resolve_indirect_statement(call, *indirect, 0);
             lifter.push(out_block, std::move(call));
             lifter.out.notes.push_back(
                 "a jump to a known function is lifted as a call with its inferred arguments and "
@@ -4569,15 +5837,13 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
   internal::canonicalise_registers(lifter.out, image.architecture);
   if (options.run_passes) {
     run_ir_passes(lifter.out, PassOptions{image.architecture, image.format, {}});
-    mark_mixed_parameters(lifter.out);
-    // After the passes: copy propagation changes which registers a statement reads, so the check
-    // is only sound on the final IR. Tests that lift without passes see the lifter's output as is.
-    if (image.architecture == Architecture::X86_64) {
-      internal::check_call_clobbers(lifter.out);
-    }
-  }
-  // With the passes or without them: the model's result must not be read as a value in either form.
-  if (image.architecture == Architecture::X86_64) {
+    // After the passes: copy propagation changes which registers a statement
+    // reads, so the checks are only sound on the final IR. The corpus test's
+    // replayed pipeline calls the same helper, so it sees exactly this IR.
+    internal::finish_lifted_function(lifter.out, image.architecture, image.format);
+  } else if (image.architecture == Architecture::X86_64) {
+    // With the passes or without them: the model's result must not be read as
+    // a value in either form.
     internal::check_sign_only_results(lifter.out);
   }
   return lifter.out;
@@ -4597,6 +5863,9 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
       if (statement.op != IrOp::Call) {
         continue;
       }
+      // A proven indirect target (G21-T6-S3) is named like a direct one: the printer's bounded
+      // target comment shows it.
+      direct_targets.insert(statement.indirect_targets.begin(), statement.indirect_targets.end());
       const IrOperand& target = statement.a;
       if (target.kind == IrOperandKind::Constant && target.constant != 0) {
         direct_targets.insert(target.constant);
@@ -4655,10 +5924,55 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
           "no path returns: every path ends in a call that does not return, so nothing is "
           "compared");
     }
+    // Itanium LSDA (G23-T4): a call inside a protected range is marked with the landing pad it
+    // may unwind to. Exception handling is not modelled (the handler is not reached from the
+    // call in the IR), so a function with a protected range is never Complete: the owner
+    // decision on whether one can ever be is open, and this is its conservative default.
+    if (!function.exception_ranges.empty()) {
+      lifted.value().partial = true;
+      std::size_t named = 0;
+      for (const ExceptionRange& range : function.exception_ranges) {
+        if (named == 4) {
+          break;
+        }
+        char text[192];
+        std::snprintf(text, sizeof(text),
+                      "exception handling is not modelled: protected range "
+                      "0x%llx..0x%llx may unwind to landing pad 0x%llx",
+                      static_cast<unsigned long long>(range.start),
+                      static_cast<unsigned long long>(range.end),
+                      static_cast<unsigned long long>(range.landing_pad));
+        lifted.value().notes.push_back(text);
+        ++named;
+      }
+      if (function.exception_ranges.size() > named) {
+        lifted.value().notes.push_back(std::to_string(function.exception_ranges.size() - named) +
+                                       " more protected range(s) not listed");
+      }
+      for (IrBlock& block : lifted.value().blocks) {
+        for (IrStatement& statement : block.statements) {
+          if (statement.op != IrOp::Call) {
+            continue;
+          }
+          for (const ExceptionRange& range : function.exception_ranges) {
+            if (statement.source_address >= range.start && statement.source_address < range.end) {
+              statement.exception_handler = range.landing_pad;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (function.from_exception_handler) {
+      lifted.value().partial = true;
+      lifted.value().notes.push_back(
+          "entered as an exception landing pad; exception handling is not modelled");
+    }
     name_call_targets(analysis, function, lifted.value());
     if (options.rtti && (image.architecture == Architecture::X86_64 ||
                          image.architecture == Architecture::AArch64)) {
       name_vtable_calls(lifted.value(), *options.rtti, image.architecture, image.format);
+      mark_named_vtable_calls(lifted.value());
     }
     // An import stub prints under its import's own name (`abort`, not `abort@plt`), so the
     // pseudocode stays C; the note says what the function is.

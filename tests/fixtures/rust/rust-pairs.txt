@@ -1,0 +1,222 @@
+# Rust demangling corpus (G25-T2): mangled name, tab, rustfilt output.
+# Generated from tests/fixtures/rust/sample.rs with rustc 1.100.1 (20ddd0171 2026-11-25)
+# and rustfilt 0.2.2 (rustc-demangle 0.1.28); see PROVENANCE.md.
+# Lines starting _R are v0 names, lines starting _ZN are legacy names.
+_RINvCs6OfmMC9Gti3_6sample11neg_genericKln3_EB2_	sample::neg_generic::<-3>
+_RINvCs6OfmMC9Gti3_6sample12bool_genericKb1_EB2_	sample::bool_generic::<true>
+_RINvCs6OfmMC9Gti3_6sample12char_genericKc27_EB2_	sample::char_generic::<'\''>
+_RINvCs6OfmMC9Gti3_6sample12char_genericKc61_EB2_	sample::char_generic::<'a'>
+_RINvCs6OfmMC9Gti3_6sample12char_genericKca_EB2_	sample::char_generic::<'\n'>
+_RINvCs6OfmMC9Gti3_6sample13const_genericKj7_EB2_	sample::const_generic::<7>
+_RINvCs6OfmMC9Gti3_6sample5applyNCNvB2_12with_closures_0EB2_	sample::apply::<sample::with_closure::{closure#1}>
+_RINvCs6OfmMC9Gti3_6sample7genericAlj3_EB2_	sample::generic::<[i32; 3]>
+_RINvCs6OfmMC9Gti3_6sample7genericFG_INtB2_3RefL0_lEERL0_lEB2_	sample::generic::<for<'a> fn(sample::Ref<'a, i32>) -> &'a i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFG_RL0_lERL0_lEB2_	sample::generic::<for<'a> fn(&'a i32) -> &'a i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFG0_RL1_lRL0_lERL1_lEB2_	sample::generic::<for<'a, 'b> fn(&'a i32, &'b i32) -> &'a i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFKClElEB2_	sample::generic::<extern "C" fn(i32) -> i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFKClvElEB2_	sample::generic::<extern "C" fn(i32, ...) -> i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFlElEB2_	sample::generic::<fn(i32) -> i32>
+_RINvCs6OfmMC9Gti3_6sample7genericFUlEuEB2_	sample::generic::<unsafe fn(i32)>
+_RINvCs6OfmMC9Gti3_6sample7genericINtNtCsgnJKlIo1UCU_5alloc3vec3VechEEB2_	sample::generic::<alloc::vec::Vec<u8>>
+_RINvCs6OfmMC9Gti3_6sample7genericINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDG_INtNtNtCs5tl1yFn7Ubu_4core3ops8function2FnTRL0_lEEp6OutputlEL_EEB2_	sample::generic::<alloc::boxed::Box<dyn for<'a> core::ops::function::Fn<(&'a i32,), Output = i32>>>
+_RINvCs6OfmMC9Gti3_6sample7genericINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtB2_5inner7GreeterEL_EEB2_	sample::generic::<alloc::boxed::Box<dyn sample::inner::Greeter>>
+_RINvCs6OfmMC9Gti3_6sample7genericINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtB2_5inner7GreeterNtNtCs5tl1yFn7Ubu_4core6marker4SendEL_EEB2_	sample::generic::<alloc::boxed::Box<dyn sample::inner::Greeter + core::marker::Send>>
+_RINvCs6OfmMC9Gti3_6sample7genericINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iteratorp4ItemlEL_EEB2_	sample::generic::<alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator<Item = i32>>>
+_RINvCs6OfmMC9Gti3_6sample7genericjEB2_	sample::generic::<usize>
+_RINvCs6OfmMC9Gti3_6sample7genericlEB2_	sample::generic::<i32>
+_RINvCs6OfmMC9Gti3_6sample7genericOlEB2_	sample::generic::<*mut i32>
+_RINvCs6OfmMC9Gti3_6sample7genericPlEB2_	sample::generic::<*const i32>
+_RINvCs6OfmMC9Gti3_6sample7genericQlEB2_	sample::generic::<&mut i32>
+_RINvCs6OfmMC9Gti3_6sample7genericReEB2_	sample::generic::<&str>
+_RINvCs6OfmMC9Gti3_6sample7genericRSlEB2_	sample::generic::<&[i32]>
+_RINvCs6OfmMC9Gti3_6sample7genericTlEEB2_	sample::generic::<(i32,)>
+_RINvCs6OfmMC9Gti3_6sample7genericTlhEEB2_	sample::generic::<(i32, u8)>
+_RINvCs6OfmMC9Gti3_6sample7genericuEB2_	sample::generic::<()>
+_RINvMNtCs5tl1yFn7Ubu_4core6optionINtB3_6OptionINtNtNtB5_3num7nonzero7NonZerojEE6map_orINtNtB5_6result6ResultuBI_ENcNtB1m_3Err0ECs6OfmMC9Gti3_6sample	<core::option::Option<core::num::nonzero::NonZero<usize>>>::map_or::<core::result::Result<(), core::num::nonzero::NonZero<usize>>, core::result::Result<(), core::num::nonzero::NonZero<usize>>::Err>
+_RINvNtCs5tl1yFn7Ubu_4core3mem14transmute_copyjFKClvElECs6OfmMC9Gti3_6sample	core::mem::transmute_copy::<usize, extern "C" fn(i32, ...) -> i32>
+_RINvNtCs5tl1yFn7Ubu_4core3mem14transmute_copylFUlEuECs6OfmMC9Gti3_6sample	core::mem::transmute_copy::<i32, unsafe fn(i32)>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueDG_INtNtNtB4_3ops8function2FnTRL0_lEEp6OutputlEL_ECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<dyn for<'a> core::ops::function::Fn<(&'a i32,), Output = i32>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterEL_EBG_	core::ptr::drop_glue::<dyn sample::inner::Greeter>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterNtNtB4_6marker4SendEL_EBG_	core::ptr::drop_glue::<dyn sample::inner::Greeter + core::marker::Send>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueDNtNtNtNtB4_4iter6traits8iterator8Iteratorp4ItemlEL_ECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<dyn core::iter::traits::iterator::Iterator<Item = i32>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc3vec3VechEECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::vec::Vec<u8>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDG_INtNtNtB4_3ops8function2FnTRL0_lEEp6OutputlEL_EECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::boxed::Box<dyn for<'a> core::ops::function::Fn<(&'a i32,), Output = i32>>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterEL_EEB1f_	core::ptr::drop_glue::<alloc::boxed::Box<dyn sample::inner::Greeter>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterNtNtB4_6marker4SendEL_EEB1f_	core::ptr::drop_glue::<alloc::boxed::Box<dyn sample::inner::Greeter + core::marker::Send>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc5boxed3BoxDNtNtNtNtB4_4iter6traits8iterator8Iteratorp4ItemlEL_EECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator<Item = i32>>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc7raw_vec6RawVechEECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::raw_vec::RawVec<u8>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtCsgnJKlIo1UCU_5alloc7raw_vec6RawVeclEECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::raw_vec::RawVec<i32>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNtNtCsgnJKlIo1UCU_5alloc3vec9into_iter8IntoIterlEECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<i32>>
+_RINvNtCs5tl1yFn7Ubu_4core3ptr9drop_glueINtNvXse_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtBK_8IntoIterppENtNtNtB4_3ops4drop4Drop4drop9DropGuardlNtNtBO_5alloc6GlobalEECs6OfmMC9Gti3_6sample	core::ptr::drop_glue::<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<i32, alloc::alloc::Global>>
+_RNCNCNvCs6OfmMC9Gti3_6sample11async_hello00B5_	sample::async_hello::{closure#0}::{closure#0}
+_RNcNtINtNtCs5tl1yFn7Ubu_4core6result6ResultuINtNtNtB8_3num7nonzero7NonZerojEE3Err0Cs6OfmMC9Gti3_6sample	core::result::Result::<(), core::num::nonzero::NonZero<usize>>::Err
+_RNCNvCs6OfmMC9Gti3_6sample11async_hello0B3_	sample::async_hello::{closure#0}
+_RNCNvCs6OfmMC9Gti3_6sample12with_closure0B3_	sample::with_closure::{closure#0}
+_RNCNvCs6OfmMC9Gti3_6sample12with_closures_0B3_	sample::with_closure::{closure#1}
+_RNCNvCs6OfmMC9Gti3_6sample4root0B3_	sample::root::{closure#0}
+_RNCNvCs6OfmMC9Gti3_6sample4roots_0B3_	sample::root::{closure#1}
+_RNCNvCs6OfmMC9Gti3_6sample4roots0_0B3_	sample::root::{closure#2}
+_RNCNvCs6OfmMC9Gti3_6sample4roots1_0B3_	sample::root::{closure#3}
+_RNCNvCs6OfmMC9Gti3_6sample4roots2_0B3_	sample::root::{closure#4}
+_RNSNvYNCNvCs6OfmMC9Gti3_6sample4roots2_0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTRlEE9call_once6vtableB8_	<sample::root::{closure#4} as core::ops::function::FnOnce<(&i32,)>>::call_once::{shim:vtable#0}
+_RNvCs6OfmMC9Gti3_6sample11async_hello	sample::async_hello
+_RNvCs6OfmMC9Gti3_6sample11with_static	sample::with_static
+_RNvCs6OfmMC9Gti3_6sample12with_closure	sample::with_closure
+_RNvCs6OfmMC9Gti3_6sample4root	sample::root
+_RNvCs6OfmMC9Gti3_6sample5extfn	sample::extfn
+_RNvCs6OfmMC9Gti3_6sample5plain	sample::plain
+_RNvCs6OfmMC9Gti3_6sampleu7caf_dma	sample::café
+_RNvMCs6OfmMC9Gti3_6sampleINtB2_10GenericBoxlE3getB2_	<sample::GenericBox<i32>>::get
+_RNvMNtCs6OfmMC9Gti3_6sample5innerNtB2_6Widget3new	<sample::inner::Widget>::new
+_RNvMNtCs6OfmMC9Gti3_6sample5innerNtB2_6Widget6method	<sample::inner::Widget>::method
+_RNvMs_Cs6OfmMC9Gti3_6sampleINtB4_3ReflE3getB4_	<sample::Ref<i32>>::get
+_RNvMs0_NtCsgnJKlIo1UCU_5alloc5allocNtB5_6Global18alloc_impl_runtimeCs6OfmMC9Gti3_6sample	<alloc::alloc::Global>::alloc_impl_runtime
+_RNvMs0_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB5_8IntoIterlE16as_raw_mut_sliceCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32>>::as_raw_mut_slice
+_RNvMs5_NtCsgnJKlIo1UCU_5alloc7raw_vecNtB5_11RawVecInner14current_memoryCs6OfmMC9Gti3_6sample	<alloc::raw_vec::RawVecInner>::current_memory
+_RNvMs6_NtCsgnJKlIo1UCU_5alloc7raw_vecNtB5_11RawVecInner10deallocateCs6OfmMC9Gti3_6sample	<alloc::raw_vec::RawVecInner>::deallocate
+_RNvNtCs6OfmMC9Gti3_6sample5inner6nested	sample::inner::nested
+_RNvNtCs6OfmMC9Gti3_6sampleu8gdel_5qa13nested_escher	sample::gödel::nested_escher
+_RNvNtCs6OfmMC9Gti3_6sampleu8gdel_5qau6f_5gaa	sample::gödel::føø
+_RNvNtCsgnJKlIo1UCU_5alloc5boxed14box_new_uninitCs6OfmMC9Gti3_6sample	alloc::boxed::box_new_uninit
+_RNvNvCs6OfmMC9Gti3_6sample11with_static7COUNTER	sample::with_static::COUNTER
+_RNvNvMNtNtCs5tl1yFn7Ubu_4core3mem9alignmentNtB4_9Alignment13new_unchecked18precondition_checkCs6OfmMC9Gti3_6sample	<core::mem::alignment::Alignment>::new_unchecked::precondition_check
+_RNvNvMNtNtCs5tl1yFn7Ubu_4core3ptr9const_ptrPp20offset_from_unsigned18precondition_checkCs6OfmMC9Gti3_6sample	<*const _>::offset_from_unsigned::precondition_check
+_RNvNvMNtNtCs5tl1yFn7Ubu_4core5alloc6layoutNtB4_6Layout25from_size_align_unchecked18precondition_checkCs6OfmMC9Gti3_6sample	<core::alloc::layout::Layout>::from_size_align_unchecked::precondition_check
+_RNvNvMNtNtCs5tl1yFn7Ubu_4core5alloc6layoutNtB4_6Layout29from_size_alignment_unchecked18precondition_checkCs6OfmMC9Gti3_6sample	<core::alloc::layout::Layout>::from_size_alignment_unchecked::precondition_check
+_RNvNvMs_NtCsgnJKlIo1UCU_5alloc3vecINtB6_3VecppE17from_raw_parts_in18precondition_checkCs6OfmMC9Gti3_6sample	<alloc::vec::Vec<_, _>>::from_raw_parts_in::precondition_check
+_RNvNvMs1_NtNtCs5tl1yFn7Ubu_4core3ptr8non_nullINtB7_7NonNullpE13new_unchecked18precondition_checkCs6OfmMC9Gti3_6sample	<core::ptr::non_null::NonNull<_>>::new_unchecked::precondition_check
+_RNvNvMs9_NtCs5tl1yFn7Ubu_4core3numj13unchecked_mul18precondition_checkCs6OfmMC9Gti3_6sample	<usize>::unchecked_mul::precondition_check
+_RNvNvNtCs5tl1yFn7Ubu_4core3mem14transmute_copy18precondition_checkCs6OfmMC9Gti3_6sample	core::mem::transmute_copy::precondition_check
+_RNvXNvXse_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB8_8IntoIterppENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropINtB2_9DropGuardlNtNtBc_5alloc6GlobalEB12_4dropCs6OfmMC9Gti3_6sample	<<alloc::vec::into_iter::IntoIter<_, _> as core::ops::drop::Drop>::drop::DropGuard<i32, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+_RNvXs_NtCs6OfmMC9Gti3_6sample5innerNtB4_6WidgetNtB4_7Greeter5greet	<sample::inner::Widget as sample::inner::Greeter>::greet
+_RNvXs0_Cs6OfmMC9Gti3_6samplelNtB5_5Adder3add	<i32 as sample::Adder>::add
+_RNvXs1_NtCsgnJKlIo1UCU_5alloc5allocNtB5_6GlobalNtNtCs5tl1yFn7Ubu_4core5alloc9Allocator10deallocateCs6OfmMC9Gti3_6sample	<alloc::alloc::Global as core::alloc::Allocator>::deallocate
+_RNvXs4_NtCsgnJKlIo1UCU_5alloc7raw_vecINtB5_6RawVechENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::raw_vec::RawVec<u8> as core::ops::drop::Drop>::drop
+_RNvXs4_NtCsgnJKlIo1UCU_5alloc7raw_vecINtB5_6RawVeclENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::raw_vec::RawVec<i32> as core::ops::drop::Drop>::drop
+_RNvXs4_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB5_8IntoIterlENtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iterator10advance_byCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32> as core::iter::traits::iterator::Iterator>::advance_by
+_RNvXs4_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB5_8IntoIterlENtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iterator4nextCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32> as core::iter::traits::iterator::Iterator>::next
+_RNvXs4_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB5_8IntoIterlENtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iterator9size_hintCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32> as core::iter::traits::iterator::Iterator>::size_hint
+_RNvXs8_NtCsgnJKlIo1UCU_5alloc5boxedINtB5_3BoxDG_INtNtNtCs5tl1yFn7Ubu_4core3ops8function2FnTRL0_lEEp6OutputlEL_ENtNtBP_4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::boxed::Box<dyn for<'a> core::ops::function::Fn<(&'a i32,), Output = i32>> as core::ops::drop::Drop>::drop
+_RNvXs8_NtCsgnJKlIo1UCU_5alloc5boxedINtB5_3BoxDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterEL_ENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropBM_	<alloc::boxed::Box<dyn sample::inner::Greeter> as core::ops::drop::Drop>::drop
+_RNvXs8_NtCsgnJKlIo1UCU_5alloc5boxedINtB5_3BoxDNtNtCs6OfmMC9Gti3_6sample5inner7GreeterNtNtCs5tl1yFn7Ubu_4core6marker4SendEL_ENtNtNtB1p_3ops4drop4Drop4dropBM_	<alloc::boxed::Box<dyn sample::inner::Greeter + core::marker::Send> as core::ops::drop::Drop>::drop
+_RNvXs8_NtCsgnJKlIo1UCU_5alloc5boxedINtB5_3BoxDNtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iteratorp4ItemlEL_ENtNtNtBQ_3ops4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator<Item = i32>> as core::ops::drop::Drop>::drop
+_RNvXse_NtNtCsgnJKlIo1UCU_5alloc3vec9into_iterINtB5_8IntoIterlENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32> as core::ops::drop::Drop>::drop
+_RNvXsg_NtCsgnJKlIo1UCU_5alloc3vecINtB5_3VeclENtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits7collect12IntoIterator9into_iterCs6OfmMC9Gti3_6sample	<alloc::vec::Vec<i32> as core::iter::traits::collect::IntoIterator>::into_iter
+_RNvXsp_NtCsgnJKlIo1UCU_5alloc3vecINtB5_3VechENtNtNtCs5tl1yFn7Ubu_4core3ops4drop4Drop4dropCs6OfmMC9Gti3_6sample	<alloc::vec::Vec<u8> as core::ops::drop::Drop>::drop
+_RNvYINtNtNtCsgnJKlIo1UCU_5alloc3vec9into_iter8IntoIterlENtNtNtNtCs5tl1yFn7Ubu_4core4iter6traits8iterator8Iterator3nthCs6OfmMC9Gti3_6sample	<alloc::vec::into_iter::IntoIter<i32> as core::iter::traits::iterator::Iterator>::nth
+_RNvYNcNtINtNtCs5tl1yFn7Ubu_4core6result6ResultuINtNtNtBb_3num7nonzero7NonZerojEE3Err0INtNtNtBb_3ops8function6FnOnceTBJ_EE9call_onceCs6OfmMC9Gti3_6sample	<core::result::Result<(), core::num::nonzero::NonZero<usize>>::Err as core::ops::function::FnOnce<(core::num::nonzero::NonZero<usize>,)>>::call_once
+_RNvYNCNvCs6OfmMC9Gti3_6sample4root0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTlEE9call_onceB6_	<sample::root::{closure#0} as core::ops::function::FnOnce<(i32,)>>::call_once
+_RNvYNCNvCs6OfmMC9Gti3_6sample4roots_0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTRlEE9call_onceB6_	<sample::root::{closure#1} as core::ops::function::FnOnce<(&i32,)>>::call_once
+_RNvYNCNvCs6OfmMC9Gti3_6sample4roots0_0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTRlB1l_EE9call_onceB6_	<sample::root::{closure#2} as core::ops::function::FnOnce<(&i32, &i32)>>::call_once
+_RNvYNCNvCs6OfmMC9Gti3_6sample4roots1_0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTINtB6_3ReflEEE9call_onceB6_	<sample::root::{closure#3} as core::ops::function::FnOnce<(sample::Ref<i32>,)>>::call_once
+_RNvYNCNvCs6OfmMC9Gti3_6sample4roots2_0INtNtNtCs5tl1yFn7Ubu_4core3ops8function6FnOnceTRlEE9call_onceB6_	<sample::root::{closure#4} as core::ops::function::FnOnce<(&i32,)>>::call_once
+_RNvYNtNtCs6OfmMC9Gti3_6sample5inner6WidgetNtB4_7Greeter11greet_twiceB6_	<sample::inner::Widget as sample::inner::Greeter>::greet_twice
+_ZN103_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$10advance_by17h3cd850da0be177b3E	<alloc::vec::into_iter::IntoIter<T,A> as core::iter::traits::iterator::Iterator>::advance_by
+_ZN103_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$4next17h69a783c79449ee03E	<alloc::vec::into_iter::IntoIter<T,A> as core::iter::traits::iterator::Iterator>::next
+_ZN103_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..iterator..Iterator$GT$9size_hint17h7b47e149e00c4f03E	<alloc::vec::into_iter::IntoIter<T,A> as core::iter::traits::iterator::Iterator>::size_hint
+_ZN157_$LT$$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$..drop..DropGuard$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h4c23a4625575a8d6E	<<alloc::vec::into_iter::IntoIter<T,A> as core::ops::drop::Drop>::drop::DropGuard<T,A> as core::ops::drop::Drop>::drop
+_ZN37_$LT$i32$u20$as$u20$sample..Adder$GT$3add17h9c9881c1263ef70aE	<i32 as sample::Adder>::add
+_ZN4core3mem14transmute_copy17h7cc842987e36ea51E	core::mem::transmute_copy
+_ZN4core3mem14transmute_copy17ha66e0405e2535a64E	core::mem::transmute_copy
+_ZN4core3mem14transmute_copy18precondition_check17h6bcc6cd7ad8c83b2E	core::mem::transmute_copy::precondition_check
+_ZN4core3mem9alignment9Alignment13new_unchecked18precondition_check17hd89c300bb1224c4dE	core::mem::alignment::Alignment::new_unchecked::precondition_check
+_ZN4core3num23_$LT$impl$u20$usize$GT$13unchecked_mul18precondition_check17hb1b3fc385260688dE	core::num::<impl usize>::unchecked_mul::precondition_check
+_ZN4core3ops8function6FnOnce40call_once$u7b$$u7b$vtable.shim$u7d$$u7d$17hbd5b7e8633b27138E	core::ops::function::FnOnce::call_once{{vtable.shim}}
+_ZN4core3ops8function6FnOnce9call_once17h114e1977aa62832bE	core::ops::function::FnOnce::call_once
+_ZN4core3ops8function6FnOnce9call_once17h52ef204fd544ff38E	core::ops::function::FnOnce::call_once
+_ZN4core3ops8function6FnOnce9call_once17hbd5b7e8633b27138E	core::ops::function::FnOnce::call_once
+_ZN4core3ops8function6FnOnce9call_once17hd1d09a7191273f2cE	core::ops::function::FnOnce::call_once
+_ZN4core3ops8function6FnOnce9call_once17hf1849f084233cf37E	core::ops::function::FnOnce::call_once
+_ZN4core3ops8function6FnOnce9call_once17hfacfc8ba6a0dced9E	core::ops::function::FnOnce::call_once
+_ZN4core3ptr103drop_glue$LT$dyn$u20$core..ops..function..Fn$LT$$LP$$RF$i32$C$$RP$$GT$$u2b$Output$u20$$u3d$$u20$i32$GT$17h6ce1aa9824620606E	core::ptr::drop_glue<dyn core::ops::function::Fn<(&i32,)>+Output = i32>
+_ZN4core3ptr115drop_glue$LT$alloc..boxed..Box$LT$dyn$u20$core..iter..traits..iterator..Iterator$u2b$Item$u20$$u3d$$u20$i32$GT$$GT$17ha655c94ce8e3bdbdE	core::ptr::drop_glue<alloc::boxed::Box<dyn core::iter::traits::iterator::Iterator+Item = i32>>
+_ZN4core3ptr128drop_glue$LT$alloc..boxed..Box$LT$dyn$u20$core..ops..function..Fn$LT$$LP$$RF$i32$C$$RP$$GT$$u2b$Output$u20$$u3d$$u20$i32$GT$$GT$17h5702cab76deaa485E	core::ptr::drop_glue<alloc::boxed::Box<dyn core::ops::function::Fn<(&i32,)>+Output = i32>>
+_ZN4core3ptr153drop_glue$LT$$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$..drop..DropGuard$LT$i32$C$alloc..alloc..Global$GT$$GT$17hcb3a92988c8ec49aE	core::ptr::drop_glue<<alloc::vec::into_iter::IntoIter<T,A> as core::ops::drop::Drop>::drop::DropGuard<i32,alloc::alloc::Global>>
+_ZN4core3ptr42drop_glue$LT$alloc..vec..Vec$LT$u8$GT$$GT$17ha090b436fb8f7e64E	core::ptr::drop_glue<alloc::vec::Vec<u8>>
+_ZN4core3ptr47drop_glue$LT$dyn$u20$sample..inner..Greeter$GT$17h05c5fbc35c8025e1E	core::ptr::drop_glue<dyn sample::inner::Greeter>
+_ZN4core3ptr49drop_glue$LT$alloc..raw_vec..RawVec$LT$u8$GT$$GT$17h1304fac1b6b35d40E	core::ptr::drop_glue<alloc::raw_vec::RawVec<u8>>
+_ZN4core3ptr50drop_glue$LT$alloc..raw_vec..RawVec$LT$i32$GT$$GT$17h483aeb26fd911c7aE	core::ptr::drop_glue<alloc::raw_vec::RawVec<i32>>
+_ZN4core3ptr59drop_glue$LT$alloc..vec..into_iter..IntoIter$LT$i32$GT$$GT$17hc10ac19ff6534c5fE	core::ptr::drop_glue<alloc::vec::into_iter::IntoIter<i32>>
+_ZN4core3ptr70drop_glue$LT$dyn$u20$sample..inner..Greeter$u2b$core..marker..Send$GT$17h53b4c167cd7fa868E	core::ptr::drop_glue<dyn sample::inner::Greeter+core::marker::Send>
+_ZN4core3ptr72drop_glue$LT$alloc..boxed..Box$LT$dyn$u20$sample..inner..Greeter$GT$$GT$17hd431d98363a6ee9bE	core::ptr::drop_glue<alloc::boxed::Box<dyn sample::inner::Greeter>>
+_ZN4core3ptr8non_null16NonNull$LT$T$GT$13new_unchecked18precondition_check17h62f6e8de5d1dc12eE	core::ptr::non_null::NonNull<T>::new_unchecked::precondition_check
+_ZN4core3ptr90drop_glue$LT$dyn$u20$core..iter..traits..iterator..Iterator$u2b$Item$u20$$u3d$$u20$i32$GT$17h9214bf0f5b4eeb6eE	core::ptr::drop_glue<dyn core::iter::traits::iterator::Iterator+Item = i32>
+_ZN4core3ptr95drop_glue$LT$alloc..boxed..Box$LT$dyn$u20$sample..inner..Greeter$u2b$core..marker..Send$GT$$GT$17h99dda21be5bb797eE	core::ptr::drop_glue<alloc::boxed::Box<dyn sample::inner::Greeter+core::marker::Send>>
+_ZN4core3ptr9const_ptr33_$LT$impl$u20$$BP$const$u20$T$GT$20offset_from_unsigned18precondition_check17h61916e6bc03a50b8E	core::ptr::const_ptr::<impl *const T>::offset_from_unsigned::precondition_check
+_ZN4core4iter6traits8iterator8Iterator3nth17h00b3b8600e2caf4bE	core::iter::traits::iterator::Iterator::nth
+_ZN4core5alloc6layout6Layout25from_size_align_unchecked18precondition_check17h94884a8c0bed768bE	core::alloc::layout::Layout::from_size_align_unchecked::precondition_check
+_ZN4core5alloc6layout6Layout29from_size_alignment_unchecked18precondition_check17h14e41463fc636ae8E	core::alloc::layout::Layout::from_size_alignment_unchecked::precondition_check
+_ZN4core6option15Option$LT$T$GT$6map_or17h46b0329191d060a9E	core::option::Option<T>::map_or
+_ZN4core6result6Result3Err17hb5ea34698ecf359cE	core::result::Result::Err
+_ZN5alloc3vec16Vec$LT$T$C$A$GT$17from_raw_parts_in18precondition_check17ha93b61102231b14fE	alloc::vec::Vec<T,A>::from_raw_parts_in::precondition_check
+_ZN5alloc3vec9into_iter21IntoIter$LT$T$C$A$GT$16as_raw_mut_slice17h45e7eb3b90e54aafE	alloc::vec::into_iter::IntoIter<T,A>::as_raw_mut_slice
+_ZN5alloc5alloc6Global18alloc_impl_runtime17hf53137bb4c517e65E	alloc::alloc::Global::alloc_impl_runtime
+_ZN5alloc5boxed14box_new_uninit17h8fd364f1faee2bd8E	alloc::boxed::box_new_uninit
+_ZN5alloc7raw_vec20RawVecInner$LT$A$GT$10deallocate17h02979335eadfb04eE	alloc::raw_vec::RawVecInner<A>::deallocate
+_ZN5alloc7raw_vec20RawVecInner$LT$A$GT$14current_memory17hae08297ea64bf198E	alloc::raw_vec::RawVecInner<A>::current_memory
+_ZN63_$LT$alloc..alloc..Global$u20$as$u20$core..alloc..Allocator$GT$10deallocate17h1e7b7cef13a2d1b4E	<alloc::alloc::Global as core::alloc::Allocator>::deallocate
+_ZN64_$LT$sample..inner..Widget$u20$as$u20$sample..inner..Greeter$GT$5greet17h2da81872a7271d14E	<sample::inner::Widget as sample::inner::Greeter>::greet
+_ZN6sample11async_hello17h96c3f3c4d96d94bfE	sample::async_hello
+_ZN6sample11async_hello28_$u7b$$u7b$closure$u7d$$u7d$17h65656beda48d0f56E	sample::async_hello::{{closure}}
+_ZN6sample11async_hello28_$u7b$$u7b$closure$u7d$$u7d$28_$u7b$$u7b$closure$u7d$$u7d$17hff29adf34bfd59c7E	sample::async_hello::{{closure}}::{{closure}}
+_ZN6sample11neg_generic17h794a125c6b49fcabE	sample::neg_generic
+_ZN6sample11with_static17h3ee94d89809e3aaeE	sample::with_static
+_ZN6sample11with_static7COUNTER17he93c9a05befa8362E	sample::with_static::COUNTER
+_ZN6sample12bool_generic17h7204707f8d227769E	sample::bool_generic
+_ZN6sample12char_generic17h58b7191da871e826E	sample::char_generic
+_ZN6sample12char_generic17ha2562681baa4decaE	sample::char_generic
+_ZN6sample12char_generic17he2e8c3157921a91aE	sample::char_generic
+_ZN6sample12Ref$LT$T$GT$3get17h687c23a85f49bd19E	sample::Ref<T>::get
+_ZN6sample12with_closure17h5f2e6a13acbf2bf2E	sample::with_closure
+_ZN6sample12with_closure28_$u7b$$u7b$closure$u7d$$u7d$17h25eb6ca797e353e3E	sample::with_closure::{{closure}}
+_ZN6sample12with_closure28_$u7b$$u7b$closure$u7d$$u7d$17hdbfea6d26dda694fE	sample::with_closure::{{closure}}
+_ZN6sample13const_generic17h582c7c4d5fc8adfeE	sample::const_generic
+_ZN6sample19GenericBox$LT$T$GT$3get17hbef2ce9ed7c348feE	sample::GenericBox<T>::get
+_ZN6sample4root17hc99a9c0f794462cdE	sample::root
+_ZN6sample4root28_$u7b$$u7b$closure$u7d$$u7d$17h0e43d75dd342060bE	sample::root::{{closure}}
+_ZN6sample4root28_$u7b$$u7b$closure$u7d$$u7d$17h39073d269923507fE	sample::root::{{closure}}
+_ZN6sample4root28_$u7b$$u7b$closure$u7d$$u7d$17h410e9353c979df6bE	sample::root::{{closure}}
+_ZN6sample4root28_$u7b$$u7b$closure$u7d$$u7d$17hcb0ed3a63a2e1ff2E	sample::root::{{closure}}
+_ZN6sample4root28_$u7b$$u7b$closure$u7d$$u7d$17hf20ee53b966b1cdaE	sample::root::{{closure}}
+_ZN6sample5apply17he12ce1a6bb7a08e4E	sample::apply
+_ZN6sample5extfn17h8f1116d34812a799E	sample::extfn
+_ZN6sample5inner6nested17h3c945ba2b40db4cfE	sample::inner::nested
+_ZN6sample5inner6Widget3new17hc044cf8c4e730daeE	sample::inner::Widget::new
+_ZN6sample5inner6Widget6method17h8458a3310233d7ebE	sample::inner::Widget::method
+_ZN6sample5inner7Greeter11greet_twice17h9e63176ddd98933fE	sample::inner::Greeter::greet_twice
+_ZN6sample5plain17hf028b35a1e68d3f7E	sample::plain
+_ZN6sample7generic17h101ffff4b641a0acE	sample::generic
+_ZN6sample7generic17h1409166483d5b658E	sample::generic
+_ZN6sample7generic17h170b8a354c72a2edE	sample::generic
+_ZN6sample7generic17h19e02e9643e05f7cE	sample::generic
+_ZN6sample7generic17h2e2c5ba47f40e449E	sample::generic
+_ZN6sample7generic17h343e8c48dbff9434E	sample::generic
+_ZN6sample7generic17h353a6267eeb5cb77E	sample::generic
+_ZN6sample7generic17h3fed920f29a72b1dE	sample::generic
+_ZN6sample7generic17h4c435739729c413fE	sample::generic
+_ZN6sample7generic17h4dfd620a52dca633E	sample::generic
+_ZN6sample7generic17h59fa020016db35efE	sample::generic
+_ZN6sample7generic17h637f2f84b5b5e1e2E	sample::generic
+_ZN6sample7generic17h719f66ba66bb9f28E	sample::generic
+_ZN6sample7generic17h789360bdb13f4c97E	sample::generic
+_ZN6sample7generic17h79d03d3244c5bf29E	sample::generic
+_ZN6sample7generic17ha2a0fc10171bd33cE	sample::generic
+_ZN6sample7generic17hb3aff1256dc7461cE	sample::generic
+_ZN6sample7generic17hb9bbac7fd188fdd1E	sample::generic
+_ZN6sample7generic17hcd1a5e6f03e95672E	sample::generic
+_ZN6sample7generic17hd2decab50063453bE	sample::generic
+_ZN6sample7generic17hec89a7435418b4f2E	sample::generic
+_ZN6sample7generic17hfdb3b92c6c0a77fcE	sample::generic
+_ZN6sample7generic17hfdf23222db2a12cfE	sample::generic
+_ZN6sample8caf$ue9$17h0e0830e3941440f9E	sample::café
+_ZN6sample9g$uf6$del11f$uf8$$uf8$17h7b1615c6c91cf507E	sample::gödel::føø
+_ZN6sample9g$uf6$del13nested_escher17h21c589974bc66b13E	sample::gödel::nested_escher
+_ZN70_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h8ece518f6d79d3d0E	<alloc::vec::Vec<T,A> as core::ops::drop::Drop>::drop
+_ZN72_$LT$alloc..boxed..Box$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h1ac58a65191b34b1E	<alloc::boxed::Box<T,A> as core::ops::drop::Drop>::drop
+_ZN72_$LT$alloc..boxed..Box$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h6c8e5a88fdde2fb8E	<alloc::boxed::Box<T,A> as core::ops::drop::Drop>::drop
+_ZN72_$LT$alloc..boxed..Box$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h9632346b75afc3f2E	<alloc::boxed::Box<T,A> as core::ops::drop::Drop>::drop
+_ZN72_$LT$alloc..boxed..Box$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17ha11b92b3b00e0bd7E	<alloc::boxed::Box<T,A> as core::ops::drop::Drop>::drop
+_ZN77_$LT$alloc..raw_vec..RawVec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h1122cb2e0ffa588fE	<alloc::raw_vec::RawVec<T,A> as core::ops::drop::Drop>::drop
+_ZN77_$LT$alloc..raw_vec..RawVec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h6628e87a908f048aE	<alloc::raw_vec::RawVec<T,A> as core::ops::drop::Drop>::drop
+_ZN86_$LT$alloc..vec..into_iter..IntoIter$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$4drop17h79425edd8eb87ab3E	<alloc::vec::into_iter::IntoIter<T,A> as core::ops::drop::Drop>::drop
+_ZN90_$LT$alloc..vec..Vec$LT$T$C$A$GT$$u20$as$u20$core..iter..traits..collect..IntoIterator$GT$9into_iter17h82207f76d2975853E	<alloc::vec::Vec<T,A> as core::iter::traits::collect::IntoIterator>::into_iter

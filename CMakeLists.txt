@@ -81,13 +81,21 @@ donkey_apply_warnings(donkey_foundation)
 
 add_library(donkey_binary STATIC
   src/binary/archive.cpp
+  src/binary/dyld_cache.cpp
+  src/binary/firmware.cpp
+  src/binary/svd.cpp
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
   src/binary/eh_frame.cpp
+  src/binary/gopclntab.cpp
+  src/binary/gobuildinfo.cpp
   src/binary/function_starts.cpp
   src/binary/unwind_info.cpp
+  src/binary/lsda.cpp
   src/binary/init_fini.cpp
+  src/binary/code_pointers.cpp
+  src/binary/objc.cpp
   src/binary/elf.cpp
   src/binary/image.cpp
   src/binary/isolation.cpp
@@ -97,6 +105,8 @@ add_library(donkey_binary STATIC
   src/binary/pe.cpp
   src/binary/demangle.cpp
   src/binary/demangle_msvc.cpp
+  src/binary/demangle_rust.cpp
+  src/binary/demangle_swift.cpp
   src/binary/rtti.cpp
   src/binary/rtti_msvc.cpp
   src/binary/link.cpp
@@ -136,7 +146,9 @@ donkey_apply_warnings(donkey_decode)
 
 add_library(donkey_analysis STATIC
   src/analysis/analysis.cpp
+  src/analysis/analysis_cache.cpp
   src/analysis/cfg.cpp
+  src/analysis/diff.cpp
   src/analysis/no_return.cpp
   src/analysis/signatures.cpp
   src/analysis/signature_gen.cpp
@@ -159,6 +171,7 @@ add_library(donkey_ir STATIC
   src/ir/format_string.cpp
   src/ir/libc_models.cpp
   src/ir/ir.cpp
+  src/ir/ir_json.cpp
   src/ir/lift.cpp
   src/ir/lift_aarch64.cpp
   src/ir/frame_check.cpp
@@ -183,7 +196,9 @@ target_compile_features(donkey_ir PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_ir)
 
 add_library(donkey_project STATIC
+  src/project/carry.cpp
   src/project/cdecl.cpp
+  src/project/local_types.cpp
   src/project/project.cpp
   src/project/string_literals.cpp
   src/project/typelib.cpp
@@ -206,6 +221,7 @@ add_library(donkey_debug STATIC
   src/debug/condition.cpp
   src/debug/controller.cpp
   src/debug/debug.cpp
+  src/debug/emulate_start.cpp
   src/debug/gdb_remote.cpp
   src/debug/gdb_remote_protocol.cpp
   src/debug/mock_adapter.cpp
@@ -225,6 +241,9 @@ target_include_directories(donkey_debug
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/debug>
 )
 target_link_libraries(donkey_debug PUBLIC donkey::foundation donkey::analysis)
+# G27-T4: the stop conversion presets and runs the IR evaluator; `ir` links
+# `analysis` only, so this private link adds no cycle.
+target_link_libraries(donkey_debug PRIVATE donkey::ir)
 if(WIN32)
   target_link_libraries(donkey_debug PRIVATE dbghelp psapi ws2_32)
 endif()
@@ -256,11 +275,34 @@ target_link_libraries(donkey_plugin PUBLIC donkey::foundation ${CMAKE_DL_LIBS})
 target_compile_features(donkey_plugin PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_plugin)
 
+# The shared JSON-RPC dispatch (G31-T2): one protocol over the CLI backend
+# (`donkey-cli serve`) and the live desktop session backend. Core types
+# only -- no SDL, ImGui or session types -- so both transports run the
+# identical method code.
+add_library(donkey_rpc STATIC
+  src/rpc/rpc.cpp
+)
+add_library(donkey::rpc ALIAS donkey_rpc)
+target_include_directories(donkey_rpc
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+)
+target_link_libraries(donkey_rpc
+  PUBLIC donkey::foundation donkey::analysis donkey::project donkey::patch donkey::debug
+  PRIVATE donkey::ir
+)
+target_compile_features(donkey_rpc PUBLIC cxx_std_20)
+donkey_apply_warnings(donkey_rpc)
+
 # The session owns loading, analysis and project persistence on a worker
 # thread. It has no SDL or ImGui dependency, so it is built headless and is
-# covered by the unit tests even when the desktop shell is disabled.
+# covered by the unit tests even when the desktop shell is disabled. It also
+# holds the live RPC backend and the script runner's scheduling core
+# (G31-T2), which are likewise ImGui-free.
 add_library(donkey_session STATIC
   src/ui/names.cpp
+  src/ui/rpc_live_session.cpp
+  src/ui/script_runner.cpp
   src/ui/session.cpp
 )
 add_library(donkey::session ALIAS donkey_session)
@@ -269,7 +311,7 @@ target_include_directories(donkey_session
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src/ui>
 )
-target_link_libraries(donkey_session PUBLIC donkey::analysis donkey::project)
+target_link_libraries(donkey_session PUBLIC donkey::analysis donkey::project donkey::rpc)
 target_compile_features(donkey_session PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_session)
 
@@ -308,6 +350,7 @@ if(DONKEY_BUILD_UI)
     src/ui/graph_view.cpp
     src/ui/hex_view.cpp
     src/ui/panels_view.cpp
+    src/ui/script_console_view.cpp
     src/ui/search_view.cpp
     src/ui/symbols_view.cpp
     src/ui/xref_graph_view.cpp
@@ -365,7 +408,7 @@ if(DONKEY_BUILD_FUZZERS)
   target_link_options(fuzz_inflate PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_rpc fuzz/fuzz_rpc.cpp apps/donkey-cli/serve.cpp apps/donkey-cli/commands.cpp)
   target_include_directories(fuzz_rpc PRIVATE ${PROJECT_SOURCE_DIR}/apps/donkey-cli)
-  target_link_libraries(fuzz_rpc PRIVATE donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)
+  target_link_libraries(fuzz_rpc PRIVATE donkey::rpc donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)
   target_compile_features(fuzz_rpc PRIVATE cxx_std_20)
   target_compile_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_rpc PRIVATE ${DONKEY_FUZZ_SANITIZE})
@@ -409,6 +452,16 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_eh_frame PRIVATE cxx_std_20)
   target_compile_options(fuzz_eh_frame PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_eh_frame PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_gopclntab fuzz/fuzz_gopclntab.cpp)
+  target_link_libraries(fuzz_gopclntab PRIVATE donkey::binary)
+  target_compile_features(fuzz_gopclntab PRIVATE cxx_std_20)
+  target_compile_options(fuzz_gopclntab PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_gopclntab PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_gobuildinfo fuzz/fuzz_gobuildinfo.cpp)
+  target_link_libraries(fuzz_gobuildinfo PRIVATE donkey::binary)
+  target_compile_features(fuzz_gobuildinfo PRIVATE cxx_std_20)
+  target_compile_options(fuzz_gobuildinfo PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_gobuildinfo PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_load_scope fuzz/fuzz_load_scope.cpp)
   target_link_libraries(fuzz_load_scope PRIVATE donkey::binary)
   target_compile_features(fuzz_load_scope PRIVATE cxx_std_20)
@@ -419,11 +472,21 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_function_starts PRIVATE cxx_std_20)
   target_compile_options(fuzz_function_starts PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_function_starts PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_code_pointers fuzz/fuzz_code_pointers.cpp)
+  target_link_libraries(fuzz_code_pointers PRIVATE donkey::binary)
+  target_compile_features(fuzz_code_pointers PRIVATE cxx_std_20)
+  target_compile_options(fuzz_code_pointers PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_code_pointers PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_unwind_info fuzz/fuzz_unwind_info.cpp)
   target_link_libraries(fuzz_unwind_info PRIVATE donkey::binary)
   target_compile_features(fuzz_unwind_info PRIVATE cxx_std_20)
   target_compile_options(fuzz_unwind_info PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_unwind_info PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_lsda fuzz/fuzz_lsda.cpp)
+  target_link_libraries(fuzz_lsda PRIVATE donkey::binary)
+  target_compile_features(fuzz_lsda PRIVATE cxx_std_20)
+  target_compile_options(fuzz_lsda PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_lsda PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_elf_versions fuzz/fuzz_elf_versions.cpp)
   target_link_libraries(fuzz_elf_versions PRIVATE donkey::binary)
   target_compile_features(fuzz_elf_versions PRIVATE cxx_std_20)
@@ -439,6 +502,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_demangle PRIVATE cxx_std_20)
   target_compile_options(fuzz_demangle PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_demangle PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_objc fuzz/fuzz_objc.cpp)
+  target_link_libraries(fuzz_objc PRIVATE donkey::binary)
+  target_compile_features(fuzz_objc PRIVATE cxx_std_20)
+  target_compile_options(fuzz_objc PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_objc PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_records fuzz/fuzz_records.cpp)
   target_link_libraries(fuzz_records PRIVATE donkey::binary)
   target_compile_features(fuzz_records PRIVATE cxx_std_20)
@@ -450,6 +518,24 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_archive PRIVATE cxx_std_20)
   target_compile_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_dyld_cache fuzz/fuzz_dyld_cache.cpp)
+  target_link_libraries(fuzz_dyld_cache PRIVATE donkey::binary)
+  target_compile_features(fuzz_dyld_cache PRIVATE cxx_std_20)
+  target_compile_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_memory_map fuzz/fuzz_memory_map.cpp)
+  target_link_libraries(fuzz_memory_map PRIVATE donkey::binary)
+  target_compile_features(fuzz_memory_map PRIVATE cxx_std_20)
+  target_compile_options(fuzz_memory_map PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_memory_map PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_svd fuzz/fuzz_svd.cpp)
+  target_link_libraries(fuzz_svd PRIVATE donkey::binary)
+  target_compile_features(fuzz_svd PRIVATE cxx_std_20)
+  target_compile_options(fuzz_svd PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_svd PRIVATE ${DONKEY_FUZZ_SANITIZE})
 
   add_executable(fuzz_cdecl fuzz/fuzz_cdecl.cpp)
   target_link_libraries(fuzz_cdecl PRIVATE donkey::project)

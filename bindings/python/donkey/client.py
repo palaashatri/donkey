@@ -159,6 +159,9 @@ class Client:
     def decompile(self, address: Address) -> dict[str, Any]:
         return self.call("decompile", address=_address(address))
 
+    def ir(self, address: Address) -> dict[str, Any]:
+        return self.call("ir", address=_address(address))
+
     def analyze(self) -> dict[str, Any]:
         return self.call("analyze")
 
