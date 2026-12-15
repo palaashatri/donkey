@@ -329,7 +329,11 @@ TEST(Emulation, RefusesBadPresetsBeforeRunning) {
     if (arch == Architecture::AArch64) {
       options.eval.convention = donkey::IrCallingConvention::Aapcs64;
     }
-    options.initial_registers = presets;
+    // Element by element: GCC 13 at -O2 reports a false null dereference for the vector copy.
+    options.initial_registers.clear();
+    for (const donkey::IrRegisterValue& preset : presets) {
+      options.initial_registers.push_back(preset);
+    }
     options.caller_provided_stack = caller_stack;
     donkey::IrEvalMemory memory;
     auto outcome = donkey::emulate_ir(function, arguments, memory, options);
@@ -454,6 +458,31 @@ TEST(Emulation, PresetWidthFourZeroExtendsAndSnapshotExcludesTemporaries) {
   auto r8 = donkey::emulate_ir(returns_rax, {}, r8_memory, r8_options);
   ASSERT_TRUE(r8.has_value()) << r8.diagnostic().code;
   EXPECT_EQ(register_value(r8.value(), "r8"), std::optional<std::uint64_t>(7));
+}
+
+TEST(Emulation, RefusesNonCanonicalSpellingsWrappingRangesAndOverCapStacks) {
+  IrFunction returns_rax = hand_function();
+  returns_rax.blocks[0].statements.push_back(return_rax(0x1000));
+
+  // r08 is a second spelling of r8: refused, so the preset cannot be written to a name
+  // that IR never reads.
+  donkey::IrEmulationOptions options = x86_options();
+  options.initial_registers = {{"r08", 7, 8}};
+  donkey::IrEvalMemory memory;
+  auto refused = donkey::emulate_ir(returns_rax, {}, memory, options);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "emulation.invalid_register");
+
+  // A range that runs past the top of the address space is refused, not wrapped.
+  donkey::IrEvalMemory wrap;
+  EXPECT_FALSE(wrap.add_region(~0ULL, std::vector<std::uint8_t>(1, 0)));
+  EXPECT_TRUE(wrap.add_region(~0ULL - 1, std::vector<std::uint8_t>(1, 0)));
+
+  // The stack alone over the 512 MiB cap is refused, with or without sections.
+  const BinaryImage empty = synthetic_image(0, Architecture::X86_64);
+  EXPECT_FALSE(
+      static_cast<bool>(donkey::emulation_memory_bounds(empty, 512ULL * 1024ULL * 1024ULL + 1, 0)));
+  EXPECT_TRUE(static_cast<bool>(donkey::emulation_memory_bounds(empty, 64 * 1024, 0)));
 }
 
 TEST(Emulation, MemoryWritesAreCappedAndFlagged) {
@@ -736,15 +765,17 @@ TEST(Emulation, HeapAllocatesInsideItsRegionAndStopsPastIt) {
   ASSERT_FALSE(outcome.has_value());
   EXPECT_EQ(outcome.diagnostic().code, "emulation.heap_too_large");
 
-  // No placement above the mapped regions: a region ending at the top of the
-  // address space leaves no room, refused by name before running.
+  // No placement above the mapped regions: a region reaching the top of the
+  // address space (its end is the last byte) leaves no aligned room, refused
+  // by name before running. A region whose end would overflow is refused by
+  // add_region itself, so this is the closest reachable layout.
   donkey::IrEvalMemory top;
-  ASSERT_TRUE(top.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4096, 0)));
+  ASSERT_TRUE(top.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4095, 0)));
   std::uint64_t placed = 0;
   EXPECT_FALSE(top.add_heap_region(16, placed));
   options.eval.heap_size = 64;
   donkey::IrEvalMemory placed_memory;
-  ASSERT_TRUE(placed_memory.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4096, 0)));
+  ASSERT_TRUE(placed_memory.add_region(0xfffffffffffff000ULL, std::vector<std::uint8_t>(4095, 0)));
   auto refused = donkey::emulate_ir(function, {}, placed_memory, options);
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.diagnostic().code, "emulation.no_heap_space");

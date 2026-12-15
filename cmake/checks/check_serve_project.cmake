@@ -88,6 +88,7 @@ file(WRITE "${read_only}"
 {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"rename\",\"params\":{\"address\":\"0x400109\",\"text\":\"other\"}}
 {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"make_code\",\"params\":{\"address\":\"0x400104\"}}
 {\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"patch.stage\",\"params\":{\"address\":\"0x400100\",\"replacement\":\"90\"}}
+{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"local_type\",\"params\":{\"address\":\"0x400100\",\"variable\":\"arg:0\",\"type\":\"int\"}}
 ")
 execute_process(COMMAND "${DONKEY_CLI}" serve --project "${database}"
                 INPUT_FILE "${read_only}"
@@ -99,6 +100,7 @@ expect_response("${output}" "\"id\": 2" "\"text\": \"helper\"")
 expect_response("${output}" "\"id\": 3" "rpc.write_disabled" "--allow-write was not given")
 expect_response("${output}" "\"id\": 4" "rpc.write_disabled" "--allow-write was not given")
 expect_response("${output}" "\"id\": 5" "rpc.write_disabled" "--allow-write was not given")
+expect_response("${output}" "\"id\": 6" "rpc.write_disabled" "--allow-write was not given")
 
 # Without a project: annotations.list says it needs one, and --allow-write without --project is a
 # usage error.
@@ -278,6 +280,10 @@ file(WRITE "${local_requests}"
 {\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"local_rename\",\"params\":{\"function\":\"0x401120\",\"variable\":\"local:1\",\"name\":\"value\"}}
 {\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"local_rename\",\"params\":{\"function\":\"0x401120\",\"variable\":\"arg:0\",\"name\":\"value\"}}
 {\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"decompile\",\"params\":{\"address\":\"0x401120\"}}
+{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"local_type\",\"params\":{\"address\":\"0x401120\",\"variable\":\"arg:0\",\"type\":\"char *\"}}
+{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"local_types.list\"}
+{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"local_type\",\"params\":{\"address\":\"0x401120\",\"variable\":\"arg:0\",\"type\":\"nosuchtype *\"}}
+{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"decompile\",\"params\":{\"address\":\"0x401120\"}}
 ")
 execute_process(COMMAND "${DONKEY_CLI}" serve --project "${local_db}" --allow-write
                 INPUT_FILE "${local_requests}"
@@ -291,6 +297,21 @@ expect_response("${output}" "\"id\": 2" "\"error\"" "rpc.invalid_params" "not a 
 expect_response("${output}" "\"id\": 3" "\"error\"" "rpc.invalid_params" "variable must be")
 expect_response("${output}" "\"id\": 4" "\"method\": \"local_rename\"" "\"name\": \"value\"")
 expect_response("${output}" "\"id\": 5" "add_three(u32 value)")
+expect_response("${output}" "\"id\": 6" "\"method\": \"local_type\"" "char *__donkey_local_type__")
+expect_response("${output}" "\"id\": 7" "\"variable\": \"arg:0\"" "char *__donkey_local_type__")
+expect_response("${output}" "\"id\": 8" "\"error\"" "cdecl.unknown_type")
+expect_response("${output}" "\"id\": 9" "add_three(char *value)")
+
+# The local type written over RPC is in the database (G12-T3).
+execute_process(COMMAND "${DONKEY_CLI}" project local-types "${local_db}" 1 --json
+                OUTPUT_VARIABLE stored_types RESULT_VARIABLE stored_types_status)
+if(NOT stored_types_status EQUAL 0)
+  message(FATAL_ERROR "project local-types exited with ${stored_types_status}")
+endif()
+string(FIND "${stored_types}" "char *__donkey_local_type__" stored_local_type)
+if(stored_local_type EQUAL -1)
+  message(FATAL_ERROR "the local type did not persist:\n${stored_types}")
+endif()
 
 # UTF-16 strings (G31-T1): define_string16 writes the range, and refuses where there is none.
 string(REPLACE "\\" "/" utf16_path "${UTF16_FIXTURE}")

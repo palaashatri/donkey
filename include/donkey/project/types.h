@@ -163,16 +163,39 @@ class TypeTable {
 /// and come out empty. The result is not validated; call `validate` on it.
 [[nodiscard]] TypeTable types_from_debug_info(const DebugInfo& info);
 
+/// What attaching a debuggee's DWARF types to a table did (G05-T1).
+struct DebugTypeAttach {
+  std::size_t added = 0;    ///< types written into the table
+  std::size_t reused = 0;   ///< types already there with the same name, size and kind
+  std::size_t skipped = 0;  ///< types left out because they cannot be represented
+};
+
+/// Merges the DWARF types of `info` into `existing`, which must be valid. A type is
+/// deduplicated by (name, size, kind) and structural equality: the same struct or enum described
+/// by two compilation units, or already in the table, keeps one entry, while two types that only
+/// share a name and a size stay apart, and an unnamed type is never merged with another. A type
+/// that refers to a DIE the reader did not record, or whose layout the ABI rules refuse, is
+/// skipped together with everything that depends on it, and each skip is reported in
+/// `diagnostics` with code `type.dwarf_skipped`: an unknown type is dropped, never guessed. The
+/// result is valid; a merge that would not be valid attaches nothing and says so in a
+/// diagnostic. `summary` (when given) receives the counts.
+[[nodiscard]] TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
+                                           DebugTypeAttach* summary = nullptr,
+                                           std::vector<Diagnostic>* diagnostics = nullptr);
+
 struct PdbInfo;
 
 /// Converts the PDB types (G06-T3) into a table with the provenance Pdb. A record's id is its type
 /// index. A CodeView primitive takes its index with bit 61 set, so it cannot collide with a record.
 /// Qualifiers do not get a type of their own, as with DWARF, and a forward reference is the
-/// complete type of the same name. Enumerators are not read, so an enum has none. A type that
-/// cannot be expressed is left out and described in `unmapped`: a struct whose fields are not all
-/// read (a base class, a virtual table or a method changes its layout), a pointer to a member, and
-/// any type built from one of these. A reference to a left-out type fails `validate`, so the table
-/// is never silently incomplete. The result is not validated; call `validate` on it.
+/// complete type of the same name. Enumerators are read with their values. A class's base
+/// subobjects and vfptrs become fields at their offsets (a vfptr that LF_VFUNCTAB does not place
+/// is at offset 0, the class's address point), and its methods become function types named
+/// "Class::method" whose first parameter is the implicit this pointer. A type that cannot be
+/// expressed is left out and described in `unmapped`: a struct whose fields are not all read, a
+/// class with a virtual base class (its offset is not fixed), a pointer to a member, and any type
+/// built from one of these. A reference to a left-out type fails `validate`, so the table is never
+/// silently incomplete. The result is not validated; call `validate` on it.
 [[nodiscard]] TypeTable types_from_pdb(const PdbInfo& info,
                                        std::vector<Diagnostic>* unmapped = nullptr);
 

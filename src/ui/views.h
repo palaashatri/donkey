@@ -65,5 +65,17 @@ void symbols(const Document& document, UiState& state);
 [[nodiscard]] std::string symbol_shown_name(UiState& state, const Symbol& symbol);
 /// The Search window (G17): byte, immediate and regular expression searches of the open document.
 void search(const Document& document, UiState& state);
+/// The Types window (G05-T4): the open document's type store, filtered by name, with the
+/// selected type's declaration and ABI size and alignment, and "Set type..." for the selected
+/// local of the Decompiler. Up and Down move the selection while the window has focus.
+void types(const Document& document, UiState& state);
+/// The summary line of the Types window for one type: kind, name and provenance, its C
+/// declaration, and its ABI size and alignment ("size 8, alignment 4"). The UI test asserts
+/// that what it reads is what the panel draws.
+[[nodiscard]] std::string type_summary(const TypeTable& table, const TypeDefinition& type);
+/// The types the Types window lists under `filter`, in store order; an empty filter lists all.
+/// An unnamed type is matched by its declaration.
+[[nodiscard]] std::vector<TypeDefinition> type_listing(const TypeTable& table,
+                                                       const std::string& filter);
 
 }  // namespace donkey::ui::views
