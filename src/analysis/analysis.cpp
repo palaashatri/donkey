@@ -468,6 +468,13 @@ bool in_user_data(const ByteRanges& user_data, std::uint64_t address) {
   return address < std::prev(after)->second;
 }
 
+/// True when the whole of [start, end) lies inside one of the merged ranges.
+bool range_inside(const ByteRanges& ranges, std::uint64_t start, std::uint64_t end) {
+  return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+    return range.first <= start && end <= range.second;
+  });
+}
+
 std::string hex_address(std::uint64_t address) {
   char text[19];
   std::snprintf(text, sizeof text, "0x%llx", static_cast<unsigned long long>(address));
@@ -1609,6 +1616,10 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
       graph = build_control_flow_graph(image, result.instructions, result.functions, walk, file);
     }
     if (!graph) {
+      if (graph.diagnostic().status == Status::Cancelled) {
+        return make_error<AnalysisResult>(Status::Cancelled, "analysis.cancelled",
+                                          "analysis was cancelled");
+      }
       result.partial = true;
       result.diagnostics.push_back(graph.diagnostic());
     } else {
@@ -1795,11 +1806,12 @@ bool options_match_apart_from_annotations(const AnalysisOptions& left,
 
 /// One function's slice of a CFG: its blocks, the edges its walk and blocks produced in the
 /// order the full build appends them, the jump tables its walk recovered (in the order the
-/// build encounters them), and its CFG function entry.
+/// build encounters them), its indirect call records (G21-T6-S2), and its CFG function entry.
 struct FunctionSlice {
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
   std::vector<JumpTable> jump_tables;
+  std::vector<IndirectCallTargets> indirect_calls;
   Function cfg_function;
 };
 
@@ -1838,13 +1850,14 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   if (!options_match_apart_from_annotations(previous_options, new_options)) {
     return fallback();
   }
-  // Previous gap starts and jump tables are supported, with two recorded remainders checked
-  // below: a jump table whose proven bytes lie in decoded code (the full pass excludes such
-  // a table's bytes and re-decodes, which this slice does not model) still falls back, as
-  // does a re-walk that recovers one. Gap seeds need no guard of their own: below they are
-  // changed seeds (collected seeds never include them), so their dependents are re-walked
-  // for the pre-gap graph, and the gaps are then recomputed on it exactly as a full pass
-  // computes them.
+  // Previous gap starts and jump tables are supported. Gap seeds need no guard of their
+  // own: below they are changed seeds (collected seeds never include them), so their
+  // dependents are re-walked for the pre-gap graph, and the gaps are then recomputed on it
+  // exactly as a full pass computes them. A jump table whose proven bytes lie in decoded
+  // code is supported for a function the pre-gap walk owns: its bytes are decoded again,
+  // its walk recaptures it, and the rounds below exclude the bytes and decode again, as a
+  // full pass does. A surviving gap's slice is carried only when nothing its walk read has
+  // changed (see the gap stage below); otherwise it is re-walked as a final seed.
   // Propagated no-return marks from the previous run: allowed only at the propagation
   // fixed point (a further round on the previous graph marks nothing new, so the 8-round
   // cap did not bind) and only outside the affected closure computed below, where their
@@ -1871,81 +1884,93 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   const ByteRanges old_user_data = merged_user_data(previous_options.user_data_ranges);
   const ByteRanges new_user_data = merged_user_data(new_options.user_data_ranges);
 
-  // The previous instructions must tile every executable section under the old data ranges:
-  // a hole is a jump-table or literal-pool pass's proven data, or any other input this slice
-  // does not model.
+  // The previous stream may leave holes: bytes an earlier pass proved to be data (an in-text
+  // jump table or literal pool) and did not decode. A full pass reaches them again by decoding
+  // them as code and excluding them only when a walk proves them again, so this slice does the
+  // same: a hole is decoded again, resynchronising on the next previous instruction, and a
+  // recovered table's bytes are excluded and decoded again in the rounds below. Sections whose
+  // pieces did not move are carried instruction for instruction.
   struct Strip {
     const Section* section = nullptr;
-    std::vector<CodePiece> old_pieces;
-    std::vector<CodePiece> new_pieces;
-    std::size_t old_begin = 0;
-    std::size_t old_count = 0;
+    std::vector<CodePiece> old_pieces;  // the previous stream's pieces, holes included
   };
   std::vector<Strip> strips;
-  std::size_t cursor = 0;
-  for (const Section& section : image.sections) {
-    if (!section.executable || !section.has_file_data || section.file_size == 0) {
-      continue;
-    }
-    if (!checked::in_range(section.file_offset, section.file_size, file.size())) {
-      return fallback();
-    }
-    Strip strip;
-    strip.section = &section;
-    strip.old_pieces = code_pieces(section, old_user_data, image);
-    strip.new_pieces = code_pieces(section, new_user_data, image);
-    strip.old_begin = cursor;
-    for (const CodePiece& piece : strip.old_pieces) {
-      std::uint64_t expected = piece.address;
-      const std::uint64_t end = piece.address + piece.size;
-      while (expected < end) {
-        if (cursor >= previous.instructions.size()) {
-          return fallback();
-        }
-        const Instruction& instruction = previous.instructions[cursor];
-        if (instruction.address != expected || instruction.length == 0) {
-          return fallback();
-        }
-        expected += instruction.length;
-        ++cursor;
+  ByteRanges previous_holes;
+  {
+    std::size_t cursor = 0;
+    for (const Section& section : image.sections) {
+      if (!section.executable || !section.has_file_data || section.file_size == 0) {
+        continue;
       }
-      if (expected != end) {
+      if (!checked::in_range(section.file_offset, section.file_size, file.size())) {
         return fallback();
       }
+      Strip strip;
+      strip.section = &section;
+      strip.old_pieces = code_pieces(section, old_user_data, image);
+      // The previous instructions lie inside the old pieces, in order and without overlap; a
+      // gap between them is a hole an earlier pass left.
+      for (const CodePiece& piece : strip.old_pieces) {
+        const std::uint64_t end = piece.address + piece.size;
+        std::uint64_t expected = piece.address;
+        while (cursor < previous.instructions.size()) {
+          const Instruction& instruction = previous.instructions[cursor];
+          if (instruction.address >= end) {
+            break;
+          }
+          if (instruction.address < expected || instruction.length == 0) {
+            return fallback();
+          }
+          if (instruction.address > expected) {
+            previous_holes.emplace_back(expected, instruction.address);
+          }
+          expected = instruction.address + instruction.length;
+          if (expected > end) {
+            return fallback();
+          }
+          ++cursor;
+        }
+        if (expected < end) {
+          previous_holes.emplace_back(expected, end);
+        }
+      }
+      strips.push_back(std::move(strip));
     }
-    strip.old_count = cursor - strip.old_begin;
-    strips.push_back(std::move(strip));
-  }
-  if (cursor != previous.instructions.size()) {
-    return fallback();
-  }
-  // A previous jump table whose proven bytes overlap a decoded piece cannot be carried: in a
-  // full pass those bytes are excluded as data and the piece is decoded again without them
-  // (an in-text table; the tiling check above already rejects the hole that exclusion
-  // leaves). A table in non-executable data, or one the old user data already excluded,
-  // overlaps no old piece and is carried per function below.
-  for (const JumpTable& table : previous.cfg.jump_tables) {
-    if (table.entry_size == 0 || table.targets.empty()) {
-      continue;
-    }
-    const std::uint64_t length =
-        static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
-    if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
+    if (cursor != previous.instructions.size()) {
       return fallback();
     }
-    const std::uint64_t end = table.table_address + length;
-    for (const Strip& strip : strips) {
-      for (const CodePiece& piece : strip.old_pieces) {
-        if (table.table_address < piece.address + piece.size && piece.address < end) {
-          return fallback();
-        }
+  }
+  // A hole is only modelled when a previous jump table proved it: its bytes are decoded
+  // again and excluded again when the table's walk recovers it. Any other hole (a literal
+  // pool, or data an earlier pass proved and the final graph no longer names) keeps the
+  // fallback.
+  previous_holes = merged_ranges(std::move(previous_holes), {});
+  {
+    ByteRanges table_ranges;
+    for (const JumpTable& table : previous.cfg.jump_tables) {
+      if (table.entry_size == 0 || table.targets.empty()) {
+        continue;
+      }
+      const std::uint64_t length =
+          static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
+      if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
+        return fallback();
+      }
+      table_ranges.emplace_back(table.table_address, table.table_address + length);
+    }
+    table_ranges = merged_ranges(std::move(table_ranges), {});
+    for (const auto& hole : previous_holes) {
+      if (!range_inside(table_ranges, hole.first, hole.second)) {
+        return fallback();
       }
     }
   }
 
-  // Decode again only the pieces an edit moved. A piece is decoded from its own address, so
-  // untouched pieces decode as before, provided the totals stay below the instruction cap
-  // (checked below), where the cap never binds a piece in the full run either.
+  // Decode again only the pieces an edit moved. On x86 the decoder resynchronises with the
+  // previous stream, so a hole or a removed data range is decoded from its start and the rest
+  // of its section is carried; other architectures decode a whole new piece when its bytes
+  // moved, because their decoding carries state across instructions (AArch64 data-reference
+  // folding). Called again with the proven data added when a walk proves an in-text table.
   auto created = Decoder::create(image.architecture, image.endian);
   if (!created) {
     return fallback();
@@ -1959,37 +1984,172 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     thumb_decoder.emplace(std::move(thumb.value()));
   }
+  const bool resync_decode =
+      image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86;
   std::vector<Instruction> instructions;
-  instructions.reserve(previous.instructions.size());
   std::size_t decoded_again = 0;
-  for (const Strip& strip : strips) {
-    if (pieces_equal(strip.old_pieces, strip.new_pieces)) {
-      const auto begin = static_cast<std::ptrdiff_t>(strip.old_begin);
-      const auto count = static_cast<std::ptrdiff_t>(strip.old_count);
-      instructions.insert(instructions.end(), previous.instructions.begin() + begin,
-                          previous.instructions.begin() + begin + count);
-      continue;
+  const auto decode_stream = [&](const ByteRanges& exclusions) {
+    std::vector<Instruction> out;
+    out.reserve(previous.instructions.size());
+    std::size_t cursor = 0;
+    for (const Strip& strip : strips) {
+      const Section& section = *strip.section;
+      const std::uint64_t section_end = section.address + section.file_size;
+      const std::vector<CodePiece> pieces = code_pieces(section, exclusions, image);
+      if (!resync_decode) {
+        if (pieces_equal(strip.old_pieces, pieces)) {
+          while (cursor < previous.instructions.size() &&
+                 previous.instructions[cursor].address < section_end) {
+            out.push_back(previous.instructions[cursor]);
+            ++cursor;
+          }
+          continue;
+        }
+        for (const CodePiece& piece : pieces) {
+          if (!checked::in_range(piece.file_offset, piece.size, file.size())) {
+            return false;
+          }
+          auto bytes = file.subspan(static_cast<std::size_t>(piece.file_offset),
+                                    static_cast<std::size_t>(piece.size));
+          Decoder* active = &decoder;
+          if (piece.arm_mode == ArmMode::Thumb && thumb_decoder.has_value()) {
+            active = &thumb_decoder.value();
+          }
+          auto stream = active->decode(bytes, piece.address, new_options.max_instructions);
+          if (!stream || stream.value().invalid_bytes != 0 || stream.value().truncated) {
+            return false;
+          }
+          if (image.architecture == Architecture::AArch64) {
+            fold_aarch64_data_references(stream.value().instructions);
+          }
+          decoded_again += stream.value().instructions.size();
+          out.insert(out.end(), stream.value().instructions.begin(),
+                     stream.value().instructions.end());
+        }
+      } else {
+        for (const CodePiece& piece : pieces) {
+          Decoder* active = &decoder;
+          if (piece.arm_mode == ArmMode::Thumb && thumb_decoder.has_value()) {
+            active = &thumb_decoder.value();
+          }
+          const std::uint64_t end = piece.address + piece.size;
+          std::uint64_t address = piece.address;
+          bool decoding = false;  // the stream diverged from the previous one here
+          while (address < end) {
+            // Settle the previous instructions behind this address: those an exclusion
+            // covers, and, once the stream diverged, the ones it decoded over.
+            while (cursor < previous.instructions.size() &&
+                   previous.instructions[cursor].address < address) {
+              const Instruction& behind = previous.instructions[cursor];
+              if (behind.address + behind.length <= address) {
+                if (!decoding &&
+                    !range_inside(exclusions, behind.address, behind.address + behind.length)) {
+                  return false;
+                }
+                ++cursor;
+                continue;
+              }
+              // It crosses this address: only an exclusion that ends here and starts
+              // before it can cut it, and only when the piece before the exclusion ended
+              // cleanly (an instruction starts exactly at the exclusion's start, or a
+              // hole follows it).
+              bool cut_out = false;
+              for (const auto& range : exclusions) {
+                if (range.first > behind.address || range.second != address) {
+                  continue;
+                }
+                const auto first_after = std::lower_bound(
+                    previous.instructions.begin(), previous.instructions.end(), range.first,
+                    [](const Instruction& instruction, std::uint64_t value) {
+                      return instruction.address < value;
+                    });
+                cut_out =
+                    first_after == previous.instructions.begin() ||
+                    std::prev(first_after)->address + std::prev(first_after)->length <= range.first;
+              }
+              if (!decoding && !cut_out) {
+                return false;
+              }
+              ++cursor;
+            }
+            if (cursor < previous.instructions.size() &&
+                previous.instructions[cursor].address == address) {
+              // An instruction the previous stream decoded here: carry it. The bytes did not
+              // move, so it decodes the same.
+              const Instruction& instruction = previous.instructions[cursor];
+              if (address + instruction.length > end) {
+                return false;
+              }
+              out.push_back(instruction);
+              address += instruction.length;
+              ++cursor;
+              decoding = false;
+              continue;
+            }
+            // A hole of the previous stream (or bytes no longer excluded): decode one
+            // instruction and follow the stream until it meets the previous one again.
+            const std::size_t offset =
+                static_cast<std::size_t>(section.file_offset + (address - section.address));
+            const std::size_t available = static_cast<std::size_t>(end - address);
+            if (!checked::in_range(offset, available, file.size())) {
+              return false;
+            }
+            auto stream = active->decode(file.subspan(offset, available), address, 1);
+            if (!stream || stream.value().instructions.empty() ||
+                stream.value().invalid_bytes != 0) {
+              return false;
+            }
+            const Instruction& instruction = stream.value().instructions.front();
+            if (instruction.length == 0 || address + instruction.length > end) {
+              return false;
+            }
+            out.push_back(instruction);
+            ++decoded_again;
+            address += instruction.length;
+            decoding = true;
+          }
+        }
+      }
+      while (cursor < previous.instructions.size() &&
+             previous.instructions[cursor].address < section_end) {
+        const Instruction& instruction = previous.instructions[cursor];
+        if (!range_inside(exclusions, instruction.address,
+                          instruction.address + instruction.length)) {
+          return false;
+        }
+        ++cursor;
+      }
     }
-    for (const CodePiece& piece : strip.new_pieces) {
-      if (!checked::in_range(piece.file_offset, piece.size, file.size())) {
+    if (cursor != previous.instructions.size()) {
+      return false;
+    }
+    instructions = std::move(out);
+    return true;
+  };
+  if (!decode_stream(new_user_data)) {
+    return fallback();
+  }
+  if (!resync_decode) {
+    // Other architectures keep the whole-piece decode above: a table whose proven bytes are a
+    // hole in the previous stream still falls back, because a hole inside a carried piece is
+    // not modelled there.
+    for (const JumpTable& table : previous.cfg.jump_tables) {
+      if (table.entry_size == 0 || table.targets.empty()) {
+        continue;
+      }
+      const std::uint64_t length =
+          static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
+      if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
         return fallback();
       }
-      auto bytes = file.subspan(static_cast<std::size_t>(piece.file_offset),
-                                static_cast<std::size_t>(piece.size));
-      Decoder* active = &decoder;
-      if (piece.arm_mode == ArmMode::Thumb && thumb_decoder.has_value()) {
-        active = &thumb_decoder.value();
+      const std::uint64_t end = table.table_address + length;
+      for (const Strip& strip : strips) {
+        for (const CodePiece& piece : strip.old_pieces) {
+          if (table.table_address < piece.address + piece.size && piece.address < end) {
+            return fallback();
+          }
+        }
       }
-      auto stream = active->decode(bytes, piece.address, new_options.max_instructions);
-      if (!stream || stream.value().invalid_bytes != 0 || stream.value().truncated) {
-        return fallback();
-      }
-      if (image.architecture == Architecture::AArch64) {
-        fold_aarch64_data_references(stream.value().instructions);
-      }
-      decoded_again += stream.value().instructions.size();
-      instructions.insert(instructions.end(), stream.value().instructions.begin(),
-                          stream.value().instructions.end());
     }
   }
   if (new_options.cancellation_token.is_cancelled()) {
@@ -2009,19 +2169,25 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   for (std::size_t i = 0; i < previous.instructions.size(); ++i) {
     old_index_by_address.emplace(previous.instructions[i].address, i);
   }
-  std::set<std::uint64_t> changed_instructions;
-  for (const Instruction& instruction : previous.instructions) {
-    const auto found = new_index_by_address.find(instruction.address);
-    if (found == new_index_by_address.end() ||
-        !instruction_equal(instruction, instructions[found->second])) {
-      changed_instructions.insert(instruction.address);
+  // The instructions whose decoding differs from the previous result (an edited
+  // piece, or a previous hole now decoded). `new_index_by_address` is current.
+  const auto changed_vs_previous = [&]() {
+    std::set<std::uint64_t> changed;
+    for (const Instruction& instruction : previous.instructions) {
+      const auto found = new_index_by_address.find(instruction.address);
+      if (found == new_index_by_address.end() ||
+          !instruction_equal(instruction, instructions[found->second])) {
+        changed.insert(instruction.address);
+      }
     }
-  }
-  for (const Instruction& instruction : instructions) {
-    if (!old_index_by_address.contains(instruction.address)) {
-      changed_instructions.insert(instruction.address);
+    for (const Instruction& instruction : instructions) {
+      if (!old_index_by_address.contains(instruction.address)) {
+        changed.insert(instruction.address);
+      }
     }
-  }
+    return changed;
+  };
+  std::set<std::uint64_t> changed_instructions = changed_vs_previous();
 
   // The new seeds, collected exactly as a full pass collects them.
   SeedCollection collected = collect_seeds(image, file, instructions, new_options, new_user_data);
@@ -2110,6 +2276,18 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     slices[owner->second].jump_tables.push_back(table);
   }
+  // Previous indirect call records ride with the slice of the function whose walk made the
+  // call (G21-T6-S2), as a jump table does. A call two walks share cannot be attributed.
+  for (const IndirectCallTargets& record : previous.cfg.indirect_calls) {
+    if (shared_instructions.contains(record.site)) {
+      return fallback();
+    }
+    const auto owner = owner_of.find(record.site);
+    if (owner == owner_of.end()) {
+      return fallback();
+    }
+    slices[owner->second].indirect_calls.push_back(record);
+  }
 
   // Import bindings, as a full pass computes them from the new seed functions. A changed
   // binding set changes walks everywhere a bound import is called, so it falls back.
@@ -2158,133 +2336,225 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   // ending at the address, and the owners of edges into it (a walk stops, splits or goes
   // on differently there). No-return propagation can also move through callers, so when it
   // can mark anything, every ancestor of an affected function is re-walked too.
-  std::set<std::uint64_t> changed_addresses = changed_seeds;
-  changed_addresses.insert(changed_instructions.begin(), changed_instructions.end());
-  std::set<std::uint64_t> affected;
-  for (const auto& [seed, slice] : slices) {
-    for (const BasicBlock& block : slice.blocks) {
-      for (const std::uint64_t address : changed_addresses) {
-        if (block.address <= address && address <= block.end_address) {
-          affected.insert(seed);
-          break;
-        }
-      }
-    }
-  }
-  for (const CfgEdge& edge : previous.cfg.edges) {
-    if (changed_addresses.contains(edge.to)) {
-      if (const auto owner = owner_of.find(edge.from); owner != owner_of.end()) {
-        affected.insert(owner->second);
-      }
-    }
-  }
-  for (const CallGraphEdge& edge : previous.call_graph.edges) {
-    if (changed_seeds.contains(edge.callee)) {
-      affected.insert(edge.caller);
-    }
-  }
-  for (const std::uint64_t seed : changed_seeds) {
-    if (new_seed_addresses.contains(seed)) {
-      affected.insert(seed);
-    }
-  }
-  // A previous gap start the edit turned into a collected seed is in neither set's
-  // difference, but its slice carries the gap record (from_gap and the synthetic name): a
-  // full pass's CFG function for it is built from the collected seed, so re-walk it.
-  for (const Function& function : previous.functions) {
-    if (function.from_gap && new_seed_addresses.contains(function.address)) {
-      affected.insert(function.address);
-    }
-  }
-  // An indirect jump (or table call) the previous walk left unresolved may resolve now:
-  // recovery validates every table entry against the instruction stream, so an instruction
-  // the edit adds at an entry address changes this walk even though no previous block or
-  // edge names that address (the unresolved jump's only edge goes to 0). Re-walk those
-  // owners whenever any instruction changed. A walk of fewer than three instructions
-  // cannot resolve either way (both resolvers need a compare, its branch and the transfer),
-  // which keeps one-instruction PLT stubs out of the set.
-  if (!changed_instructions.empty()) {
+  const auto compute_affected = [&](const std::set<std::uint64_t>& changed_instructions_now,
+                                    const std::set<std::uint64_t>& extra) {
+    std::set<std::uint64_t> changed_addresses = changed_seeds;
+    changed_addresses.insert(changed_instructions_now.begin(), changed_instructions_now.end());
+    std::set<std::uint64_t> affected = extra;
     for (const auto& [seed, slice] : slices) {
-      std::size_t reached = 0;
       for (const BasicBlock& block : slice.blocks) {
-        reached += block.instruction_count;
-      }
-      if (reached < 3) {
-        continue;
-      }
-      for (const BasicBlock& block : slice.blocks) {
-        for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
-          const Instruction& instruction =
-              previous.instructions[static_cast<std::size_t>(block.first_instruction) + i];
-          const bool indirect_jump = instruction.classification == InstructionClass::Jump &&
-                                     !instruction.direct_target.has_value();
-          bool table_call = false;
-          if (instruction.classification == InstructionClass::Call &&
-              !instruction.direct_target.has_value() &&
-              instruction.structured_operands.size() == 1 &&
-              instruction.structured_operands[0].kind == OperandKind::Memory) {
-            const MemoryOperand& memory = instruction.structured_operands[0].memory;
-            table_call =
-                memory.segment.empty() && !memory.base.empty() && !memory.index.empty() &&
-                (memory.scale == 1 || memory.scale == 2 || memory.scale == 4 || memory.scale == 8);
-          }
-          if (indirect_jump || table_call) {
+        for (const std::uint64_t address : changed_addresses) {
+          if (block.address <= address && address <= block.end_address) {
             affected.insert(seed);
             break;
           }
         }
-        if (affected.contains(seed)) {
-          break;
-        }
       }
     }
-  }
-  if (new_options.no_return_analysis && !initial_targets.empty()) {
-    std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> reverse_edges;
-    const auto link = [&](std::uint64_t from_seed, std::uint64_t to_address) {
-      if (old_seed_addresses.contains(to_address)) {
-        reverse_edges[to_address].push_back(from_seed);
-      }
-    };
-    for (const auto& [seed, slice] : slices) {
-      for (const CfgEdge& edge : slice.edges) {
-        link(seed, edge.to);
+    for (const CfgEdge& edge : previous.cfg.edges) {
+      if (changed_addresses.contains(edge.to)) {
+        if (const auto owner = owner_of.find(edge.from); owner != owner_of.end()) {
+          affected.insert(owner->second);
+        }
       }
     }
     for (const CallGraphEdge& edge : previous.call_graph.edges) {
-      link(edge.caller, edge.callee);
+      if (changed_seeds.contains(edge.callee)) {
+        affected.insert(edge.caller);
+      }
     }
-    std::set<std::uint64_t> seen = affected;
-    std::vector<std::uint64_t> worklist(affected.begin(), affected.end());
-    while (!worklist.empty()) {
-      const std::uint64_t at = worklist.back();
-      worklist.pop_back();
-      for (const std::uint64_t caller : reverse_edges[at]) {
-        if (seen.insert(caller).second) {
-          affected.insert(caller);
-          worklist.push_back(caller);
+    for (const std::uint64_t seed : changed_seeds) {
+      if (new_seed_addresses.contains(seed)) {
+        affected.insert(seed);
+      }
+    }
+    // A previous gap start the edit turned into a collected seed is in neither set's
+    // difference, but its slice carries the gap record (from_gap and the synthetic name): a
+    // full pass's CFG function for it is built from the collected seed, so re-walk it.
+    for (const Function& function : previous.functions) {
+      if (function.from_gap && new_seed_addresses.contains(function.address)) {
+        affected.insert(function.address);
+      }
+    }
+    // A changed seed set can change an indirect call's proof without changing any of the
+    // caller's instructions and without a previous edge naming the seed: a constant the
+    // caller loads (or a table entry it reads) that was not a function start was dropped
+    // from the record, leaving it incomplete and edgeless. Re-walk the owner of every
+    // incomplete carried record (and of a complete one naming a changed seed) whenever
+    // the seed set moved; a complete record over unchanged targets is unaffected.
+    if (!changed_seeds.empty()) {
+      for (const auto& [seed, slice] : slices) {
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          bool names_changed = false;
+          for (const std::uint64_t target : record.targets) {
+            if (changed_seeds.contains(target)) {
+              names_changed = true;
+              break;
+            }
+          }
+          if (!record.complete() || names_changed) {
+            affected.insert(seed);
+            break;
+          }
         }
       }
     }
-  }
-  for (const std::uint64_t address : propagated_previous) {
-    if (affected.contains(address)) {
+    // An indirect jump (or table call) the previous walk left unresolved may resolve now:
+    // recovery validates every table entry against the instruction stream, so an instruction
+    // the edit adds at an entry address changes this walk even though no previous block or
+    // edge names that address (the unresolved jump's only edge goes to 0). Re-walk those
+    // owners whenever any instruction changed. A walk of fewer than three instructions
+    // cannot resolve either way (both resolvers need a compare, its branch and the transfer),
+    // which keeps one-instruction PLT stubs out of the set.
+    if (!changed_instructions_now.empty()) {
+      for (const auto& [seed, slice] : slices) {
+        std::size_t reached = 0;
+        for (const BasicBlock& block : slice.blocks) {
+          reached += block.instruction_count;
+        }
+        if (reached < 3) {
+          continue;
+        }
+        for (const BasicBlock& block : slice.blocks) {
+          for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+            const std::size_t at = static_cast<std::size_t>(block.first_instruction) + i;
+            if (at >= instructions.size()) {
+              affected.insert(seed);
+              break;
+            }
+            const Instruction& instruction = instructions[at];
+            const bool indirect_jump = instruction.classification == InstructionClass::Jump &&
+                                       !instruction.direct_target.has_value();
+            bool table_call = false;
+            if (instruction.classification == InstructionClass::Call &&
+                !instruction.direct_target.has_value() &&
+                instruction.structured_operands.size() == 1 &&
+                instruction.structured_operands[0].kind == OperandKind::Memory) {
+              const MemoryOperand& memory = instruction.structured_operands[0].memory;
+              table_call = memory.segment.empty() && !memory.base.empty() &&
+                           !memory.index.empty() &&
+                           (memory.scale == 1 || memory.scale == 2 || memory.scale == 4 ||
+                            memory.scale == 8);
+            }
+            if (indirect_jump || table_call) {
+              affected.insert(seed);
+              break;
+            }
+          }
+          if (affected.contains(seed)) {
+            break;
+          }
+        }
+      }
+    }
+    if (new_options.no_return_analysis && !initial_targets.empty()) {
+      std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> reverse_edges;
+      const auto link = [&](std::uint64_t from_seed, std::uint64_t to_address) {
+        if (old_seed_addresses.contains(to_address)) {
+          reverse_edges[to_address].push_back(from_seed);
+        }
+      };
+      for (const auto& [seed, slice] : slices) {
+        for (const CfgEdge& edge : slice.edges) {
+          link(seed, edge.to);
+        }
+      }
+      for (const CallGraphEdge& edge : previous.call_graph.edges) {
+        link(edge.caller, edge.callee);
+      }
+      std::set<std::uint64_t> seen = affected;
+      std::vector<std::uint64_t> worklist(affected.begin(), affected.end());
+      while (!worklist.empty()) {
+        const std::uint64_t at = worklist.back();
+        worklist.pop_back();
+        for (const std::uint64_t caller : reverse_edges[at]) {
+          if (seen.insert(caller).second) {
+            affected.insert(caller);
+            worklist.push_back(caller);
+          }
+        }
+      }
+    }
+    return affected;
+  };
+  const auto propagated_touched = [&](const std::set<std::uint64_t>& affected_now) {
+    return std::any_of(propagated_previous.begin(), propagated_previous.end(),
+                       [&](std::uint64_t address) { return affected_now.contains(address); });
+  };
+  // A previous jump table whose proven bytes lie in decoded code: its function walks again
+  // so the walk recaptures it (on the stream where its bytes are code again), and its bytes
+  // are excluded again when the walk proves them. The table of a gap or data-pointer function
+  // is settled by those later walks, which this pre-gap round cannot replace.
+  std::set<std::uint64_t> forced_owners;
+  for (const JumpTable& table : previous.cfg.jump_tables) {
+    if (table.entry_size == 0 || table.targets.empty()) {
+      continue;
+    }
+    const std::uint64_t length =
+        static_cast<std::uint64_t>(table.entry_size) * table.targets.size();
+    if (table.table_address > std::numeric_limits<std::uint64_t>::max() - length) {
       return fallback();
     }
+    const std::uint64_t end = table.table_address + length;
+    bool in_text = false;
+    for (const Strip& strip : strips) {
+      for (const CodePiece& piece : strip.old_pieces) {
+        if (table.table_address < piece.address + piece.size && piece.address < end) {
+          in_text = true;
+          break;
+        }
+      }
+      if (in_text) {
+        break;
+      }
+    }
+    if (!in_text || range_inside(new_user_data, table.table_address, end)) {
+      continue;
+    }
+    const auto owner = owner_of.find(table.jump_address);
+    if (owner == owner_of.end() || !new_seed_addresses.contains(owner->second)) {
+      return fallback();
+    }
+    forced_owners.insert(owner->second);
+  }
+  std::set<std::uint64_t> affected = compute_affected(changed_instructions, forced_owners);
+  if (propagated_touched(affected)) {
+    return fallback();
   }
 
   std::unordered_set<std::uint64_t> reanalysed;
+  // What a restricted walk proved whose bytes are still decoded code: the ranges a full
+  // pass would exclude and decode again, and the seeds whose tables they are.
+  struct RecoveredData {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::set<std::uint64_t> owners;
+  };
+  const auto overlaps_instructions = [&](std::uint64_t start, std::uint64_t end) {
+    auto it = std::lower_bound(instructions.begin(), instructions.end(), start,
+                               [](const Instruction& instruction, std::uint64_t value) {
+                                 return instruction.address < value;
+                               });
+    if (it != instructions.begin()) {
+      const Instruction& before = *std::prev(it);
+      if (before.address + before.length > start) {
+        return true;
+      }
+    }
+    return it != instructions.end() && it->address < end;
+  };
   // Re-walking `traverse` seeds of `seed_records` and replacing their slices. Returns 0 on
   // success, 1 to fall back, 2 when cancelled. A restricted build that reaches a resource
-  // limit, recovers a jump table whose proven bytes lie in the new decoded pieces (a full
-  // pass would exclude those bytes and decode again without them), or puts an edge or a
-  // jump table on an instruction two walks share cannot be merged as the full build would
-  // produce it, so it falls back. Other recovered jump tables replace the owner's carried
-  // ones: recovery is deterministic from the walk, the new instructions and the file bytes
-  // (the same file the previous run read), all of which the restricted build sees.
-  const auto rebuild =
-      [&](const std::vector<Function>& seed_records, const std::set<std::uint64_t>& targets,
-          const std::unordered_set<std::uint64_t>& traverse, ControlFlowGraph& graph) -> int {
+  // limit, finds a literal pool, or puts an edge or a jump table on an instruction two walks
+  // share cannot be merged as the full build would produce it, so it falls back. A recovered
+  // jump table whose proven bytes are still decoded code is reported in `proven`: the caller
+  // excludes those bytes and decodes again, as a full pass does. Other recovered jump tables
+  // replace the owner's carried ones: recovery is deterministic from the walk, the new
+  // instructions and the file bytes (the same file the previous run read), all of which the
+  // restricted build sees.
+  const auto rebuild = [&](const std::vector<Function>& seed_records,
+                           const std::set<std::uint64_t>& targets,
+                           const std::unordered_set<std::uint64_t>& traverse,
+                           ControlFlowGraph& graph, RecoveredData& proven) -> int {
     AnalysisOptions walk = new_options;
     walk.no_return_targets = targets;
     auto built = build_control_flow_graph(image, instructions, seed_records, walk, file, &traverse);
@@ -2358,15 +2628,45 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
           return 1;
         }
         const std::uint64_t end = table.table_address + length;
-        for (const Strip& strip : strips) {
-          for (const CodePiece& piece : strip.new_pieces) {
-            if (table.table_address < piece.address + piece.size && piece.address < end) {
-              return 1;
-            }
-          }
+        if (overlaps_instructions(table.table_address, end)) {
+          proven.ranges.emplace_back(table.table_address, end);
+          proven.owners.insert(owner->second);
         }
       }
       fresh[owner->second].jump_tables.push_back(table);
+    }
+    for (const IndirectCallTargets& record : restricted.indirect_calls) {
+      if (restricted_shared.contains(record.site)) {
+        return 1;
+      }
+      const auto owner = restricted_owner.find(record.site);
+      if (owner == restricted_owner.end()) {
+        return 1;
+      }
+      fresh[owner->second].indirect_calls.push_back(record);
+    }
+    // A site a fresh walk now reaches may still be owned by a retained slice that this
+    // rebuild does not replace: keeping both records (and their Call edges) would publish
+    // two complete sets where a full build joins them into one incomplete record. Fall
+    // back, unless the retained copy belongs to a slice being replaced right here.
+    {
+      std::unordered_set<std::uint64_t> retained_sites;
+      for (const auto& [seed, slice] : slices) {
+        if (fresh.contains(seed)) {
+          continue;
+        }
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          retained_sites.insert(record.site);
+        }
+      }
+      for (const auto& [seed, slice] : fresh) {
+        (void)seed;
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          if (retained_sites.contains(record.site)) {
+            return 1;
+          }
+        }
+      }
     }
     for (auto& [seed, slice] : fresh) {
       slices[seed] = std::move(slice);
@@ -2399,30 +2699,126 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       // whether a slice was carried or re-walked.
       graph.jump_tables.insert(graph.jump_tables.end(), found->second.jump_tables.begin(),
                                found->second.jump_tables.end());
+      graph.indirect_calls.insert(graph.indirect_calls.end(), found->second.indirect_calls.begin(),
+                                  found->second.indirect_calls.end());
     }
+    // Slices are appended in seed order, which need not be site order (a low function can
+    // jump to a high call): restore the full builder's site order (cfg.h promises it).
+    std::sort(
+        graph.indirect_calls.begin(), graph.indirect_calls.end(),
+        [](const IndirectCallTargets& a, const IndirectCallTargets& b) { return a.site < b.site; });
     cfg = std::move(graph);
     return cfg;
   };
 
-  // The pre-gap build: re-walk the affected seeds with the new instructions and seeds.
+  // The pre-gap build, in rounds: a walk that recovers a jump table whose proven bytes are
+  // still decoded code makes those bytes data, exactly as a full pass does, and the affected
+  // walks run again on the decoded-again stream. The full pass gives up after three decoding
+  // passes (analysis.data_in_code_limit), so a fourth range falls back here.
   std::unordered_set<std::uint64_t> traverse;
-  for (const std::uint64_t seed : affected) {
-    if (new_seed_addresses.contains(seed)) {
-      traverse.insert(seed);
+  const auto fill_traverse = [&]() {
+    traverse.clear();
+    for (const std::uint64_t seed : affected) {
+      if (new_seed_addresses.contains(seed)) {
+        traverse.insert(seed);
+      }
     }
-  }
+  };
+  fill_traverse();
+  ByteRanges current_exclusions = new_user_data;
   ControlFlowGraph stage_graph;
-  const int stage_rc = rebuild(collected.functions, initial_targets, traverse, stage_graph);
-  if (stage_rc == 1) {
-    return fallback();
-  }
-  if (stage_rc == 2) {
-    return cancelled();
-  }
-  std::vector<Diagnostic> final_diagnostics = stage_graph.diagnostics;
-  bool final_partial = stage_graph.partial;
+  std::vector<Diagnostic> final_diagnostics;
+  bool final_partial = false;
   std::vector<Function> final_records = collected.functions;
   std::unordered_set<std::uint64_t> final_traverse = traverse;
+  for (int round = 0;; ++round) {
+    RecoveredData proven;
+    const int stage_rc =
+        rebuild(collected.functions, initial_targets, traverse, stage_graph, proven);
+    if (stage_rc == 1) {
+      return fallback();
+    }
+    if (stage_rc == 2) {
+      return cancelled();
+    }
+    if (proven.ranges.empty()) {
+      break;
+    }
+    if (round >= 3) {
+      return fallback();
+    }
+    for (const std::uint64_t owner : proven.owners) {
+      if (!new_seed_addresses.contains(owner)) {
+        return fallback();  // a gap or data-pointer table is settled by later walks
+      }
+      forced_owners.insert(owner);
+    }
+    current_exclusions = merged_ranges(current_exclusions, proven.ranges);
+    // The stream is decoded again without the proven bytes; block indices shift, so each
+    // block's first instruction is looked up by address afterwards.
+    std::vector<std::tuple<std::uint64_t, std::size_t, std::uint64_t>> block_starts;
+    for (auto& [seed, slice] : slices) {
+      for (std::size_t index = 0; index < slice.blocks.size(); ++index) {
+        const BasicBlock& block = slice.blocks[index];
+        if (block.instruction_count == 0) {
+          continue;
+        }
+        if (block.first_instruction >= instructions.size()) {
+          return fallback();
+        }
+        block_starts.emplace_back(seed, index, instructions[block.first_instruction].address);
+      }
+    }
+    if (!decode_stream(current_exclusions)) {
+      return fallback();
+    }
+    new_index_by_address.clear();
+    new_index_by_address.reserve(instructions.size() * 2);
+    for (std::size_t i = 0; i < instructions.size(); ++i) {
+      new_index_by_address.emplace(instructions[i].address, i);
+    }
+    std::set<std::uint64_t> dropped;
+    for (const auto& [seed, index, address] : block_starts) {
+      const auto found = new_index_by_address.find(address);
+      if (found == new_index_by_address.end()) {
+        // The block's first instruction is gone. A seed the full pass re-walks (a collected
+        // seed in this round) gets a fresh slice, and a gap or data-pointer seed is settled
+        // by the later scans; anything else would be assembled with a stale block.
+        if (new_seed_addresses.contains(seed) && !traverse.contains(seed)) {
+          return fallback();
+        }
+        dropped.insert(seed);
+        continue;
+      }
+      slices[seed].blocks[index].first_instruction = static_cast<std::uint32_t>(found->second);
+    }
+    for (const std::uint64_t seed : dropped) {
+      slices.erase(seed);
+    }
+    changed_instructions = changed_vs_previous();
+    // The full pass collects seeds again on the stream without the proven bytes; a seed
+    // set the merge does not have would need slices this slice does not build.
+    {
+      SeedCollection again =
+          collect_seeds(image, file, instructions, new_options, current_exclusions);
+      std::set<std::uint64_t> again_addresses;
+      for (const Function& function : again.functions) {
+        again_addresses.insert(function.address);
+      }
+      if (again.partial || !again.diagnostics.empty() ||
+          again.import_slots != collected.import_slots || again_addresses != new_seed_addresses) {
+        return fallback();
+      }
+    }
+    affected = compute_affected(changed_instructions, forced_owners);
+    if (propagated_touched(affected)) {
+      return fallback();
+    }
+    fill_traverse();
+    final_traverse = traverse;
+  }
+  final_diagnostics = stage_graph.diagnostics;
+  final_partial = stage_graph.partial;
 
   // Code addresses stored in data (G24-T2), computed from the pre-gap graph exactly as a full
   // pass computes them: a start found there is a new seed whose owners are re-walked, and the
@@ -2485,12 +2881,16 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       if (new_options.cancellation_token.is_cancelled()) {
         return cancelled();
       }
-      const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph);
+      RecoveredData proven;
+      const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph, proven);
       if (rc == 1) {
         return fallback();
       }
       if (rc == 2) {
         return cancelled();
+      }
+      if (!proven.ranges.empty()) {
+        return fallback();  // a decoding round this stage does not run
       }
       final_diagnostics = stage_graph.diagnostics;
       final_partial = stage_graph.partial;
@@ -2500,9 +2900,13 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   // Gap starts, computed from the pre-gap graph exactly as a full pass computes them. The
   // pre-gap graph is the assembled merged slices: a previous gap seed is a changed seed, so
   // every owner whose previous blocks or edges touch one was re-walked above with no gap
-  // boundaries, which is the walk the full pass's first graph makes of it. Previous gaps
-  // that survive this scan are re-walked below as final seeds; those that do not are simply
-  // absent from the final records.
+  // boundaries, which is the walk the full pass's first graph makes of it. A surviving gap
+  // whose previous slice no changed instruction, changed seed boundary, stored table target
+  // or indirect-call target touches (and which no earlier stage re-walked) is carried as a
+  // final slice instead of being re-walked: its walk sees the same instructions, function
+  // starts and initial no-return targets as the previous final graph, so it reproduces it.
+  // Every other gap (new, or with a touched slice) is re-walked below as a final seed;
+  // gaps that do not survive this scan are simply absent from the final records.
   std::vector<std::uint64_t> gaps;
   if (new_options.gap_function_starts && image.format != BinaryFormat::MachO &&
       (image.architecture == Architecture::X86_64 || image.architecture == Architecture::X86)) {
@@ -2520,15 +2924,140 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
                        address) != new_options.removed_function_starts.end();
     });
   }
+  std::set<std::uint64_t> carried_gaps;
   if (!gaps.empty()) {
     const std::set<std::uint64_t> gap_set(gaps.begin(), gaps.end());
+    // Seed boundaries a full final graph would see that the previous final graph did not,
+    // or no longer sees: collected and data-pointer seeds plus this scan's gaps, against
+    // every previous function start (previous gaps included).
+    std::set<std::uint64_t> final_seed_addresses = new_seed_addresses;
+    final_seed_addresses.insert(data_pointer_seeds.begin(), data_pointer_seeds.end());
+    final_seed_addresses.insert(gap_set.begin(), gap_set.end());
+    std::set<std::uint64_t> boundary_changed;
+    std::set_symmetric_difference(old_seed_addresses.begin(), old_seed_addresses.end(),
+                                  final_seed_addresses.begin(), final_seed_addresses.end(),
+                                  std::inserter(boundary_changed, boundary_changed.end()));
+    const auto changed_in_range = [&](std::uint64_t low, std::uint64_t high_inclusive) {
+      const auto touches = [&](const std::set<std::uint64_t>& addresses) {
+        const auto at = addresses.lower_bound(low);
+        return at != addresses.end() && *at <= high_inclusive;
+      };
+      return touches(changed_instructions) || touches(boundary_changed);
+    };
+    const auto changed_nowhere = [&](std::uint64_t address) {
+      return !changed_instructions.contains(address) && !boundary_changed.contains(address);
+    };
+    std::set<std::uint64_t> previous_gap_addresses;
+    for (const Function& function : previous.functions) {
+      if (function.from_gap) {
+        previous_gap_addresses.insert(function.address);
+      }
+    }
     for (const std::uint64_t gap : gaps) {
       Function seed;
       seed.address = gap;
       seed.from_gap = true;
       seed.name = synthetic_function_name(gap);
       final_records.push_back(std::move(seed));
-      final_traverse.insert(gap);
+      bool carry =
+          previous_gap_addresses.contains(gap) && slices.contains(gap) && !reanalysed.contains(gap);
+      if (carry) {
+        const FunctionSlice& slice = slices.at(gap);
+        carry = changed_nowhere(gap);
+        std::size_t reached = 0;
+        for (const BasicBlock& block : slice.blocks) {
+          reached += block.instruction_count;
+          if (changed_in_range(block.address, block.end_address)) {
+            carry = false;
+          }
+        }
+        for (const CfgEdge& edge : slice.edges) {
+          if (!changed_nowhere(edge.to)) {
+            carry = false;
+          }
+        }
+        for (const JumpTable& table : slice.jump_tables) {
+          if (!changed_nowhere(table.jump_address) || !changed_nowhere(table.default_target)) {
+            carry = false;
+          }
+          for (const std::uint64_t target : table.targets) {
+            if (!changed_nowhere(target)) {
+              carry = false;
+            }
+          }
+        }
+        for (const IndirectCallTargets& record : slice.indirect_calls) {
+          if (!changed_nowhere(record.site)) {
+            carry = false;
+          }
+          for (const std::uint64_t target : record.targets) {
+            if (!changed_nowhere(target)) {
+              carry = false;
+            }
+          }
+        }
+        // An indirect call record's target set is joined over paths and validated against
+        // the instruction stream and function starts, so an instruction added at an entry
+        // address outside this slice can change it without touching a block, edge or
+        // listed target above: any instruction change re-walks a slice carrying one.
+        // A function start added or removed (the boundary set) changes which targets that join
+        // keeps, with no instruction changed: the stored record cannot say what it discarded.
+        if (carry && (!changed_instructions.empty() || !boundary_changed.empty()) &&
+            !slice.indirect_calls.empty()) {
+          carry = false;
+        }
+        // As for a collected owner above, an added instruction at a table entry address
+        // (named by no previous block or edge) can resolve an indirect jump or table call
+        // this walk left unresolved, so any instruction change re-walks such a slice.
+        if (carry && !changed_instructions.empty() && reached >= 3) {
+          for (const BasicBlock& block : slice.blocks) {
+            const auto at = old_index_by_address.find(block.address);
+            if (at == old_index_by_address.end()) {
+              carry = false;
+              break;
+            }
+            std::uint64_t expected = block.address;
+            for (std::uint32_t i = 0; i < block.instruction_count; ++i) {
+              const std::size_t index = at->second + i;
+              if (index >= previous.instructions.size()) {
+                carry = false;
+                break;
+              }
+              const Instruction& instruction = previous.instructions[index];
+              if (instruction.address != expected) {
+                carry = false;
+                break;
+              }
+              expected = instruction.address + instruction.length;
+              const bool indirect_jump = instruction.classification == InstructionClass::Jump &&
+                                         !instruction.direct_target.has_value();
+              bool table_call = false;
+              if (instruction.classification == InstructionClass::Call &&
+                  !instruction.direct_target.has_value() &&
+                  instruction.structured_operands.size() == 1 &&
+                  instruction.structured_operands[0].kind == OperandKind::Memory) {
+                const MemoryOperand& memory = instruction.structured_operands[0].memory;
+                table_call = memory.segment.empty() && !memory.base.empty() &&
+                             !memory.index.empty() &&
+                             (memory.scale == 1 || memory.scale == 2 || memory.scale == 4 ||
+                              memory.scale == 8);
+              }
+              if (indirect_jump || table_call) {
+                carry = false;
+                break;
+              }
+            }
+            if (!carry) {
+              break;
+            }
+          }
+        }
+      }
+      if (carry) {
+        carried_gaps.insert(gap);
+      } else {
+        final_traverse.insert(gap);
+      }
     }
     // Owners whose walks run into a gap start stop there in the full build's second graph.
     for (const auto& [seed, slice] : slices) {
@@ -2553,12 +3082,16 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     if (new_options.cancellation_token.is_cancelled()) {
       return cancelled();
     }
-    const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph);
+    RecoveredData proven;
+    const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph, proven);
     if (rc == 1) {
       return fallback();
     }
     if (rc == 2) {
       return cancelled();
+    }
+    if (!proven.ranges.empty()) {
+      return fallback();  // a decoding round this stage does not run
     }
     final_diagnostics = stage_graph.diagnostics;
     final_partial = stage_graph.partial;
@@ -2600,6 +3133,62 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       if (marked.empty()) {
         break;
       }
+      // A mark this run derives beyond the previous run's fixed point changes the walk of
+      // every caller that calls it (the code after the call leaves the caller), so a
+      // carried gap that is newly marked, or that calls a newly marked function, joins
+      // the re-walked set for the rebuild below instead of being carried stale. A mark
+      // re-derived from the previous fixed point was already a target when the carried
+      // slice was built, so it changes nothing.
+      {
+        std::set<std::uint64_t> newly_marked;
+        for (const std::uint64_t address : marked) {
+          if (!propagated_previous.contains(address) && !initial_targets.contains(address)) {
+            newly_marked.insert(address);
+          }
+        }
+        if (!newly_marked.empty()) {
+          for (const std::uint64_t gap : carried_gaps) {
+            if (newly_marked.contains(gap)) {
+              final_traverse.insert(gap);
+              continue;
+            }
+            const auto found = slices.find(gap);
+            if (found == slices.end()) {
+              return fallback();
+            }
+            for (const CfgEdge& edge : found->second.edges) {
+              if (edge.kind == CfgEdgeKind::Call && newly_marked.contains(edge.to)) {
+                final_traverse.insert(gap);
+                break;
+              }
+            }
+            if (final_traverse.contains(gap)) {
+              continue;
+            }
+            // The walk also ends after an indirect call whose one data reference (its slot)
+            // is a no-return target, and such a call has no Call edge.
+            bool slot_marked = false;
+            for (const BasicBlock& block : found->second.blocks) {
+              for (std::uint32_t i = 0; i < block.instruction_count && !slot_marked; ++i) {
+                const std::size_t index = static_cast<std::size_t>(block.first_instruction) + i;
+                if (index >= instructions.size()) {
+                  return fallback();
+                }
+                const Instruction& call = instructions[index];
+                slot_marked = call.classification == InstructionClass::Call &&
+                              !call.direct_target.has_value() && call.data_references.size() == 1 &&
+                              newly_marked.contains(call.data_references.front());
+              }
+              if (slot_marked) {
+                break;
+              }
+            }
+            if (slot_marked) {
+              final_traverse.insert(gap);
+            }
+          }
+        }
+      }
       for (const std::uint64_t address : marked) {
         // Outside the re-walked set only a previously propagated mark may re-derive: its
         // callee subgraph is untouched by the edit, so the fixed point carries it.
@@ -2614,12 +3203,16 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         no_return_map.emplace(address, record.no_return_reason);
         walk_targets.insert(address);
       }
-      const int rc = rebuild(final_records, walk_targets, final_traverse, stage_graph);
+      RecoveredData proven;
+      const int rc = rebuild(final_records, walk_targets, final_traverse, stage_graph, proven);
       if (rc == 1) {
         return fallback();
       }
       if (rc == 2) {
         return cancelled();
+      }
+      if (!proven.ranges.empty()) {
+        return fallback();  // a decoding round this stage does not run
       }
       final_diagnostics = stage_graph.diagnostics;
       final_partial = stage_graph.partial;

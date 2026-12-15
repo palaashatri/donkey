@@ -74,8 +74,9 @@ struct Annotation {
 };
 
 /// A user name for one local of one function (G12-T3). `variable` is the local's key in the
-/// function's IR: "arg:<index>" for a parameter, or "frame:<base register>:<offset>" for a frame
-/// slot, where the offset is signed decimal. The key is checked for shape here. Whether it still
+/// function's IR: "arg:<index>" for a parameter, "frame:<base register>:<offset>" for a frame
+/// slot (the offset signed decimal), or "reg:<register>" for a register-resident local, whose
+/// whole register family takes the name. The key is checked for shape here. Whether it still
 /// names a local after re-analysis is decided when the name is applied, so a name whose key no
 /// longer exists is kept but has no effect.
 struct LocalName {
