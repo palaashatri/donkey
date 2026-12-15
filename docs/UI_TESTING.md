@@ -49,6 +49,7 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `sync` | G17-T5 | The disassembly, hex dump, decompiler and graph share one selection: a selection made in one view reaches the others, and turning Follow Selection off freezes them where they were until it is turned back on. Addresses are looked up by name, so it runs on every platform. |
 | `emulate` | G27-T3 | The Decompiler's Emulate panel gesture (`emulate_run`, as its Run button and the menu/palette entries drive it) interprets the selected function's verified IR on a scheduler thread: the debuggee's `donkey_debuggee_tick` with `rdi=7` and a writable image returns (the preset register is asserted in the outcome) and the result is stored as a comment at the function and asserted; read-only, the same run stops with `ir.eval_memory` and that comment is stored too. Runs on x86-64 hosts only, because the preset register name is x86-64's. |
 | `emulate_stop` | G27-T4b | The "Emulate from stop" gesture (`emulate_from_stop`, as the Debugger panel's stopped-only button and the menu/palette entries drive it) captures a debugger stop through T4a on a scheduler thread: with no target stopped it is refused `emulation.target_not_stopped` (asserted on every host); behind `require_native_debugger`, a real breakpoint stop at `donkey_debuggee_tick` is emulated from -- the captured static PC is that function (`assert_emulate_from_stop_pc`, `assert_emulate_from_stop_ran`: a completed outcome, or T4a's `emulation.address_space` refusal at the ASLR stop, which is the core outcome on Windows x64) and the target is still stopped there afterwards (`assert_debug_stopped`), never resumed or written. The from-stop comment store is not script-proven (no outcome exists at that ASLR stop; the store paths are `emulate`'s). |
+| `script_console` | G31-T2 | The in-app Script Console runner against the live session (on `tiny-elf-x86_64`, passed as FILE): `script_line` submits JSON-RPC requests (`hello`, `rename`, `decompile`, `ui.navigate`, `debug.launch`, `ir`) to the runner's worker, `wait_script` yields frames until it is idle, the rename lands in the session snapshot and shows in the decompiled text, the queued navigation moves the selection on the render-thread drain, the launch queues only the consent request, and the `ir` read returns the verified IR as `donkey.ir.v1` JSON under the renamed function (G31-T3). Backend equivalence and Stop-drops-result are covered headless by `RpcBackend.*`/`ScriptRunner.*`. |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
 | `responsiveness` | DESIGN §12.2 | With 8 background analysis threads, input-to-frame p95 ≤ 50 ms. |
@@ -122,6 +123,11 @@ gesture; refused `emulation.target_not_stopped` while no target is stopped),
 outcome, or the `emulation.address_space` refusal at an ASLR stop),
 `assert_emulate_from_stop_pc ADDRESS|NAME` (the captured stop's static PC).
 
+Script runner (G31-T2): `script_line JSON` (one JSON-RPC request line, the
+rest of the line verbatim), `script_file PATH` (one request per line),
+`script_stop`, and `wait_script [ms]` (yield frames until the runner is
+idle; queued `ui.*` actions are applied by those frames).
+
 Flow: `frames N`, `wait_idle [ms]`, `wait_pseudocode [ms]` (until the decompiler has finished the
 function containing the selection), `measure LABEL FRAMES`,
 `sweep LABEL FRAMES` (jumps the gallery table every frame),
@@ -161,4 +167,6 @@ N rows: a save also attaches the debuggee's DWARF types, G05-T1), `assert_type_s
 `assert_theme_accent R G B A`,
 `assert_gallery_scrolled_past ROW`, `assert_storage_growth_max N`,
 `assert_p95 LABEL MS`, `assert_p99 LABEL MS` (with `DONKEY_UI_NO_TIMING` set:
-printed as a NOTE, not enforced), `assert_no_error`.
+printed as a NOTE, not enforced), `assert_no_error`,
+`assert_script_output TEXT` (some Script Console output line contains TEXT),
+`assert_script_idle`.

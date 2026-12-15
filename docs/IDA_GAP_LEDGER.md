@@ -213,7 +213,7 @@ P0 is the most important, P3 the least.
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | `donkey-cli diff <old> <new> [--json]` matches two images' functions (masked byte hash, then instruction fingerprint, then call-graph/CFG structure; thunks follow paired targets), reporting identical/matched/changed/ambiguous/added/removed; import stubs are excluded and ambiguity is terminal at every stage. `donkey-cli project carry <db> <old-image-id> <new-image-id> [--apply] [--json]` carries renames, comments, bookmarks, local names and type applications from the old image to the new one in the same project (dry run by default, one transaction on apply, existing work on the new image never overwritten, function/code/data annotations never carried); no desktop view yet | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: measured on Windows x86-64 (MinGW GCC 16.2) over the designed corpus pair (`tests/corpus/diff_v1.c`/`diff_v2.c`, -O0): 62/62 functions in each image, 40 identical, 4 matched (thunks by target), 1 changed (the designed change, `call_graph_cfg`), 1 ambiguous group (the identical twins, never paired), 1 added, 1 removed, 28 excluded stubs counted across both images, and no pairing contradicting a symbol name (`Diff.CorpusPairMatchesTheKnownChanges`, `cli.diff_*`); Linux/macOS/AArch64 corpus runs are CI's and not measured here. T2 PARTIAL (2026-12-10): `carry_annotations` (`src/project/carry.cpp`) behind `project carry` — renames and start comments/bookmarks carry for identical/matched/changed pairs, interior comments/bookmarks, local names and DataSlot type applications only for identical pairs (by offset / verbatim key), FunctionPrototype applications at a paired start follow the pairing and are written with source User, function/code/data annotations never carry, ambiguous/removed/unpaired items are listed as skipped, an existing different user value (or non-library type application) at a target is a conflict and is kept, an identical value already present is skipped so a re-apply changes nothing, and a failed apply rolls back all writes (each behaviour a named `DiffCarry.*` test over the corpus pair, plus `cli.project_carry_*`); provenance is the JSON review report (carried/skipped/conflicts per kind, with match status and evidence, both images' ids/paths/SHA-256s and `applied`), with no schema change — a durable provenance column (schema v10) and cross-project carry remain future tasks. T3 TODO) |
 | G29 | Assembling for patches | Assemble an instruction | Byte patches only | P2 | TODO (T2 needs an owner decision) |
 | G30 | More containers and managed code | Many loaders; Dalvik, .NET | None of these | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 verified existing in the G09-T2 sense, see the plan; T2 PARTIAL: dyld cache index, `dyld list` and one-image open via `--dyld-image` implemented, subcache siblings listed but not opened and slide info reported not applied; T3 PARTIAL: firmware raw loader with a user memory map (`--memory-map`/`--fwmap`), validated Cortex-M vector table and peripheral names from a user-supplied CMSIS-SVD subset (`--svd`), tested on a hand-written synthetic fixture only, Thumb lifting remains G13; T4 and T5 need an owner decision) |
-| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 to T4 TODO) |
+| G31 | Scripting inside the app, full API coverage | IDAPython (Ghidra: Java and Python scripts) inside the tool | Out-of-process JSON-RPC and Python client; partial coverage of the UI's actions; an in-app Script Console over the live session (G31-T2); the verified IR as versioned JSON over RPC (G31-T3); directory batch with before/after scripts (G31-T4) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: the RPC coverage methods and table (see the T1 status note under the G31-T0 plan); T2 PARTIAL: the shared-dispatch extraction and the in-app runner (see the T2 status note); T3 PARTIAL: the `ir` method and `donkey.ir.v1` schema (see the T3 status note); T4 PARTIAL: the directory batch (see the T4 status note)) |
 | G32 | Collaboration | IDA Teams (Ghidra: Ghidra Server) | Single-user projects | P3 | BLOCKED [owner decision] |
 
 G20 to G32 were added on 2026-11-13 from `docs/PARITY.md`. Their plans are in
@@ -7772,6 +7772,103 @@ the client gained `project`/`allow_write` and a wrapper per method). Remaining f
 rows 13 and 16 are Missing in CLI `serve` by design (live-only, T2), row 1 has no runtime project
 attach (batch projects are T4), row 4's IR/line map is T3, row 15 has no RPC type-add, and row 17's
 cancel half is live-only. T2 (in-app runner, shared dispatch extraction) untouched, as planned.
+
+**G31-T2 status (2026-12-10): PARTIAL, the runner slice done.** The dispatch moved out of
+`apps/donkey-cli/serve.cpp` into a new core library, `donkey_rpc` (`include/donkey/rpc/rpc.h`,
+`src/rpc/rpc.cpp`), behind a backend interface that speaks in core types only: immutable
+snapshots for reads (with a generation the backend can declare superseded), store operations
+for writes, the project type store, and the patch state both transports share. `serve.cpp`
+is now the CLI backend (`CliBackend`: project-backed, analysis cached and rebuilt from the
+project's annotations after boundary writes, exactly as T1 left it) plus the stdin/stdout
+transport and batch; `serve_text` and every CLI message are unchanged (`cli.serve_*`,
+`cli.batch_script`, `cli.local_names` green). The live backend
+(`src/ui/rpc_live_session.cpp`, in the headless `donkey_session`) implements the same
+interface over `ui::Session`: reads take its immutable document/annotation snapshots, writes
+go through `Session::set_annotation`/`set_local_name` (undoable, dirty until Save Project,
+boundary edits re-analyse on the session worker; the backend runs the deferred-reanalysis
+retry itself, which in the app the workspace frame loop also does), and `open` returns once
+the worker publishes. The Script Console (`src/ui/script_runner.*` on a `JobScheduler`
+worker, `src/ui/script_console_view.cpp` in `donkey_ui`, a View-menu/palette window) runs
+one JSON-RPC request per line — typed or from a file — sequentially off the render thread and
+streams the responses; Stop cancels the run token and bumps the runner generation, and a
+superseded or cancelled slow result (the `decompile` lift, the searches, which take the
+token) is dropped (`rpc.superseded`, new `-32012`) instead of published. Live-only methods
+exist only in the app's `hello`: `ui.navigate`/`ui.back`/`ui.forward` queue pending actions
+that `Workspace::draw` applies at the top of the next frame, and `debug.*`
+(`debug.status`, `debug.launch`, continue/step/pause/terminate/detach, `debug.breakpoint`,
+`debug.memory`) are enqueue-only through the same pending queue — `debug.launch` only ever
+raises the existing consent modal (the `DebugController` itself is shared with the runner
+for snapshot reads under `UiState`'s own lock; launching stays a render-thread UI act). No
+interpreter is embedded: scripts are request lines, and Python remains the external client.
+Tests: `RpcBackend.ServeAndLiveBackendsAgreeOnReadMethods` (the same read requests over both
+backends give the same result keys and values), `RpcBackend.LiveWritesGoThroughSessionAndUndo`,
+`RpcBackend.LiveBoundaryWriteReanalysesInSameSession`,
+`RpcBackend.LiveOnlyMethodsQueueAndCliRefuses`, `ScriptRunner.RunsFileAgainstLiveSession`,
+`ScriptRunner.StopDropsSupersededResult`, and `ui.script_script_console` (hello, rename,
+decompile, navigate and launch-consent queue against the live session in the running app).
+Remaining for T2 to close: the type-store methods refuse `rpc.no_project` live (the session
+holds no in-memory type store); script-staged patches live in the script session's patch
+manager, not the Hex editor's; a `debug.launch` reply completes at queue time (consent
+required) rather than waiting for the modal outcome; and the runner core sits in
+`donkey_session` rather than `donkey_ui` so it is unit-testable headless (the console view
+is in `donkey_ui`, as planned). T3 (the IR JSON method) and T4 (directory batch) untouched.
+
+**G31-T3 status (2026-12-10): PARTIAL, the IR JSON method done.** A new `ir` RPC method returns
+the verified IR as versioned JSON (`donkey.ir.v1`, the `kIrJsonSchema` constant in
+`include/donkey/ir/ir_json.h`): `ir_to_json` (new `src/ir/ir_json.cpp` in `donkey_ir`) verifies
+the function first and emits nothing on a verifier failure, then serializes every `IrFunction`
+field — parameters, locals, pointer structs, call names, unresolved calls and blocks — with
+stable snake-case op/condition/kind names (`ir_op_name`/`ir_condition_name` plus the new
+`ir_operand_kind_name` and `ir_float_model_name` beside them in `ir.h`/`ir.cpp`, the one source
+of truth; never enum ordinals), addresses and 64-bit constants as hex strings, a memory
+displacement as signed decimal recovered from the stored bits, and conditional per-op fields
+(`text` only for `Unsupported`, `switch_cases` only for `Switch`, `float_model` only for the
+float ops, the call fields only for `Call`, `merged_width` only when non-zero, `writes_flags`/
+`unreachable` only when false/true; there is no lane field — the IR models a wide register's
+lanes as separate register operands, so only the modelled width is emitted). The method lives
+in the shared `donkey_rpc` dispatch (src/rpc/rpc.cpp), so both backends answer it: `decompile`
+and `ir` now share one lift helper (debug names, project rename and local names apply to both;
+string literals stay a pseudocode-formatter option, so `decompile` output is unchanged), an
+unknown function is `rpc.unknown_function`, a verifier failure is `rpc.analysis_failed`, and a
+Partial function still yields its IR with `partial`/`notes` verbatim. The UTF-8 JSON quoter the
+RPC already used moved to the core (`json_quote_utf8` in `donkey/core/json.h`) so the IR
+serializer shares it instead of copying it. The Python client gained an `ir` wrapper. Tests:
+`IrJson.GoldenForTinyFunction` (field-by-field golden at `0x400100`: a constant past 2^63 as an
+exact hex string, register operands, a named memory slot with displacement -8, a call with
+arguments), `IrJson.EveryOpHasAStableName` (every op/kind/condition name non-empty and unique),
+`IrJson.PartialKeepsNotes`, `IrJson.VerifierFailureEmitsNothing`, `IrJson.InvalidUtf8NameIsReplaced`,
+`IrJson.ConditionalFieldsFollowTheOp` (switch/unsupported), `IrJson.FloatAndCallConditionals`
+(float model, merged width, writes-flags, no-return/unreachable),
+`RpcBackend.ServeAndLiveBackendsAgreeOnReadMethods` (now including `ir`),
+`RpcBackend.IrMethodShapeAndUnknownFunction` (schema shape, the Partial `_start` with notes,
+`rpc.unknown_function`, missing address), and `ScriptRunner.RunsFileAgainstLiveSession` (an
+in-app script file fetching `ir`). Remaining for T3 to close: coverage row 4 stays Partial for
+want of a pseudocode line/source map (the plan assigns no CLI `ir` subcommand; the surface is
+the library function and the RPC method), and T4 (directory batch) is untouched.
+
+**G31-T4 status (2026-12-10): PARTIAL, the directory batch done.** As planned, the surface is
+`donkey-cli batch <directory> --before <requests.json> --after <requests.json>
+[--project <db>] [--allow-write]` in `apps/donkey-cli/serve.cpp` (no new RPC method, no desktop
+surface): files are walked recursively (directory symlinks not followed, the scripts themselves
+excluded wherever they sit), capped at 10,000, visited in sorted path order, and a file over the
+loader's 2 GiB limit or not a regular file is skipped with a per-file diagnostic. Per file a fresh
+`CliBackend` session `open`s the file, runs the before script through the shared `donkey_rpc`
+dispatch, forces the analysis, then runs the after script; stdout is one JSON array of
+`{path, sha256, before, after, error}` objects, `error` being the first failure (`batch.*` for a
+skipped file, `rpc.open_failed`, `rpc.analysis_failed`, or the first script error's
+`donkey_code`). A bad file or a script error is recorded and the batch continues; exit is 0 only
+if every file ran clean, 1 if any errored, 2 on usage. The single-file form is unchanged (plus
+the shared, optional `--project`/`--allow-write`) and still exits 0 when requests fail. Writes
+follow the `serve` gate per fresh session: refused `rpc.write_disabled` without the project and
+flag, persisted to the project with them. Tests: `cli.batch_script` gains the directory cases —
+three fixture copies in sorted order with `hello`/`info` before and `functions`/`decompile`
+after (and a silent notification), an empty bad file recorded-and-continued with exit 1, a
+refused rename recorded per file with the following request and file still running, the same
+rename persisted with `--project --allow-write` and read back through `project annotations`,
+and the usage/empty-directory exits. Remaining for T4 to close: no per-file timeout (the
+sequential dispatch runs to completion; the bounds are the file count, the loader size limit
+and the 16 MiB script cap), and no in-app directory surface (the plan assigns the CLI batch form;
+the desktop Script Console is T2's).
 
 ### G32 Collaboration (P3) [owner decision]
 

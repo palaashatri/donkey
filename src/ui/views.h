@@ -77,5 +77,8 @@ void types(const Document& document, UiState& state);
 /// An unnamed type is matched by its declaration.
 [[nodiscard]] std::vector<TypeDefinition> type_listing(const TypeTable& table,
                                                        const std::string& filter);
+/// The Script Console window (G31-T2): one JSON-RPC request per line against
+/// the live session, run on the runner's worker thread.
+void script_console(UiState& state);
 
 }  // namespace donkey::ui::views

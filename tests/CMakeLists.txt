@@ -254,6 +254,7 @@ add_executable(donkey_unit_tests
   unit/graph_layout_test.cpp
   unit/ir_test.cpp
   unit/emulation_test.cpp
+  unit/ir_json_test.cpp
   unit/local_names_test.cpp
   unit/local_types_test.cpp
   unit/stack_delta_test.cpp
@@ -267,6 +268,7 @@ add_executable(donkey_unit_tests
   unit/scheduler_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
+  unit/rpc_backend_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
 # G21-T1: the native callee probe (tests/corpus/call_probe.S) calls a compiled callee and captures
@@ -291,6 +293,10 @@ if(TARGET donkey_r1)
 endif()
 # Internal lifter declarations (src/ir/lift_internal.h) are unit-tested directly.
 target_include_directories(donkey_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/ir)
+# G31-T2: the dispatch-backend equivalence tests drive the CLI backend from
+# its own translation unit, as fuzz_rpc does, against the live backend.
+target_sources(donkey_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../apps/donkey-cli/serve.cpp)
+target_include_directories(donkey_unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../apps/donkey-cli)
 target_compile_definitions(donkey_unit_tests PRIVATE
   DONKEY_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
   DONKEY_SIGNATURE_DIR="${PROJECT_SOURCE_DIR}/signatures"
@@ -748,6 +754,10 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   # asserted, the target still stopped afterwards). Hosts without a native
   # debugger skip the stop half behind require_native_debugger.
   donkey_ui_script(emulate_stop)
+  # G31-T2: the Script Console runner over the live session RPC. The fixture
+  # is tiny-elf-x86_64, whose _start sits at the fixed 0x400100 the script
+  # renames, decompiles and navigates within.
+  donkey_ui_script(script_console FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and
