@@ -1002,7 +1002,8 @@ std::optional<PathTargetSet> resolve_aarch64_indirect_call_targets(
       return false;
     }
     const auto index = parse_aarch64_register(load.structured_operands[1].memory.index);
-    return index.has_value() && index->index == selector->index;
+    // The compare bounds the selector's low bits only: an index wider than it is not bounded.
+    return index.has_value() && index->index == selector->index && index->width <= selector->width;
   };
   const auto call_write = nearest_write(run.size() - 1, call_register->index);
   if (!call_write.has_value()) {

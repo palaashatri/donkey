@@ -127,7 +127,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
-  `IndirectCallTargets` record per indirect call site (x86 and x86-64), sorted by site, joined
+  `IndirectCallTargets` record per indirect call site (x86, x86-64 and AArch64), sorted by site, joined
   over the bounded paths from the owning function's entry: a register set by a full-width
   immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
   a constant and whose entries are read from a non-writable section. Only a complete record
@@ -138,8 +138,12 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `read_only_after_relocation` flag records the segment only). Not proved: a value carried
   across blocks or calls, stack slots, arithmetic results, partial-register definitions,
   vtable-slot shapes beyond a bounded table in a non-writable section, x86-32 beyond the
-  same straight-line shapes, and AArch64 indirect calls. `donkey-cli cfg --json` prints every
-  record.
+  same straight-line shapes, and AArch64 indirect calls outside the bounded form (G24-T7): a
+  `blr` of a register loaded by `ldr`/`ldrsw` from a table indexed by the register that a
+  `cmp`/`b.cond` pair bounds, with the base formed by `adrp`/`add`, `adr` or `mov` after that
+  compare. A base formed before the compare, an index wider than the compared register, or an
+  index rewritten before the call gives no edge (the call's record is incomplete, so the
+  function is estimated). `donkey-cli cfg --json` prints every record.
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
   dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
   `entry_size`), and that range is excluded from decoding like declared data: no instruction is

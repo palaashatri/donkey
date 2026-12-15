@@ -5213,7 +5213,7 @@ not estimated), `Cfg.AArch64IndirectCallThroughASignedOffsetTableGetsItsTargets`
 `Cfg.AArch64IndirectCallWithoutABoundGetsNoTargets` (no bounds check; index rewritten between
 the compare and the call) and `Cfg.AArch64IndirectJumpThroughANonTableStaysUnresolved` (a `br`
 that is not a recovered jump table keeps its `Indirect` edge with no target).
-Remaining: indirect jumps beyond the recognised jump tables, a general value set (a register
+Not done for the AArch64 call form: a table base formed before the bounds check (the resolver steps only the instructions after the compare, so the base is unknown and the function is estimated; the x86 form reads its base from anywhere in the run), and an index wider than the compared register (rejected, not guessed). Remaining: indirect jumps beyond the recognised jump tables, a general value set (a register
 holding several values, ABI clobbers at calls), and the measurement, the count of indirect call
 sites resolved on the 1,986-function sample (the sample has 1 call through a GOT slot in the
 form the audit script matches), which was not run on Windows.
