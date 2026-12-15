@@ -74,6 +74,9 @@ inline std::string register_family(const std::string& name) {
   if (scalar_fp_width(name) != 0) {
     return "v" + name.substr(1);  // s3 and d3 are views of v3
   }
+  if (name.size() > 3 && name.rfind("ymm", 0) == 0) {
+    return "xmm" + name.substr(3);  // ymm3 is the 256-bit view of xmm3 (G08-T3 stage 4)
+  }
   if (name == "wzr") {
     return "xzr";
   }
