@@ -1712,7 +1712,6 @@ Result<bool> LocalDebugAdapter::terminate() {
   Impl& d = *impl_;
   if (d.pid > 0) {
     d.state = SessionState::Terminating;
-    const pid_t target = d.pid;
     // Bounded rounds of kill + reap: an unbounded wait(-1) here hangs the
     // caller forever if the kill does not take effect on a stopped target
     // (see Impl::kill_target). Three rounds also cover a target that stops
