@@ -1,0 +1,66 @@
+# G24-T6: stack-delta measurement, 2026-12-12
+# Host: Windows x86-64, MinGW-w64 GCC 16.2.0, Release build
+# Command: DONKEY_R1_DIR=<dir> DONKEY_STACK_DELTA_MEASURE=1 \
+#          donkey_unit_tests --gtest_filter=StackDeltaMeasurement.*
+#
+# The fixed 1,986-function sample (tools/audit/results/list_final.json). Its seven binaries
+# were rebuilt from their Ubuntu 24.04 packages at the 2026-11-14 snapshot of
+# snapshot.ubuntu.com, and each file checked against the list's SHA-256:
+#   ls                coreutils 9.4-3ubuntu6.3
+#   openssl           openssl 3.0.13-0ubuntu3.16
+#   bash              bash 5.2.21-2ubuntu4
+#   libsqlite3        libsqlite3-0 3.45.1-1ubuntu2.8
+#   libc              libc6 2.39-0ubuntu8.9
+#   git               git 2.43.0-1ubuntu7.4
+#   python3.12        python3.12-minimal 3.12.3-1ubuntu0.17
+
+| Binary | Delta complete/lifted | Statements | Fully known | Before known | Join, different | Join, unknown | Propagated | Unmodelled | Call | Unreachable | Other |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `ls` | 183/186 | 25061 | 23780 (94.9%) | 23781 | 1 | 32 | 1237 | 11 | 0 | 0 | 0 |
+| `openssl` | 294/300 | 53441 | 53349 (99.8%) | 53350 | 10 | 6 | 59 | 17 | 0 | 0 | 0 |
+| `bash` | 299/300 | 31528 | 30997 (98.3%) | 30997 | 0 | 30 | 501 | 0 | 0 | 0 | 0 |
+| `libsqlite3` | 300/300 | 33187 | 33187 (100.0%) | 33187 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `libc` | 294/300 | 27052 | 26214 (96.9%) | 26214 | 1 | 56 | 781 | 0 | 0 | 0 | 0 |
+| `git` | 297/300 | 63617 | 63217 (99.4%) | 63217 | 1 | 19 | 380 | 0 | 0 | 0 | 0 |
+| `python3.12` | 282/300 | 29789 | 29613 (99.4%) | 29631 | 0 | 0 | 0 | 176 | 0 | 0 | 0 |
+
+totals: 1986 functions measured (1949 Delta complete), 263675 statements, 260357 fully known
+(98.7%), 260377 with a known before offset (98.7%), 3318 unknown
+the listed sample: 1986 functions, 0 not found by the analysis
+unknown by reason: join different 13, join unknown 143, propagated 2958, unmodelled 204, call 0,
+unreachable 0, other 0
+calls: 19290, with a known stack pointer 19092; stack-based memory operands: 15294, with a known
+offset 15168; frame-based: 27773, with a known frame pointer 27305
+distinct slots: stack-based 6884, of them while the frame pointer is unknown 1792; frame-based 7568
+functions by share of fully known statements: 100% 1949, >=90% 11, >=75% 5, >=50% 8, >0 13, none 0
+the statements that lost a register family, by op and register: lea rsp 169, assign rsp 24,
+and rsp 11
+
+# R1, the reference corpus of real programs (tools/r1), unstripped binaries only, 2026-12-12.
+| Binary | Delta complete/lifted | Statements | Fully known | Before known | Join, different | Join, unknown | Propagated | Unmodelled | Call | Unreachable | Other |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `libz-x86_64-glibc-O0.so` | 207/207 | 24796 | 24796 (100.0%) | 24796 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `libz-x86_64-glibc-O2.so` | 185/185 | 13632 | 13632 (100.0%) | 13632 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `libz-aarch64-glibc-O0.so` | 209/209 | 26077 | 26077 (100.0%) | 26077 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `libz-aarch64-glibc-O2.so` | 187/187 | 16250 | 16250 (100.0%) | 16250 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `lua-x86_64-glibc-O0` | 1174/1178 | 71330 | 71315 (100.0%) | 71316 | 4 | 0 | 0 | 11 | 0 | 0 | 0 |
+| `lua-x86_64-glibc-O2` | 792/793 | 46134 | 46123 (100.0%) | 46124 | 0 | 0 | 0 | 11 | 0 | 0 | 0 |
+| `lua-aarch64-glibc-O0` | 1181/1181 | 69482 | 69482 (100.0%) | 69482 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `lua-aarch64-glibc-O2` | 786/787 | 54303 | 54128 (99.7%) | 54128 | 0 | 7 | 168 | 0 | 0 | 0 | 0 |
+| `lua-static-musl-x86_64-musl-O2` | 985/988 | 68389 | 68382 (100.0%) | 68384 | 1 | 0 | 0 | 6 | 0 | 0 | 0 |
+| `sqlite3-x86_64-glibc-O0` | 3058/3067 | 331669 | 331647 (100.0%) | 331648 | 11 | 0 | 0 | 11 | 0 | 0 | 0 |
+| `sqlite3-x86_64-glibc-O2` | 2016/2018 | 275889 | 274181 (99.4%) | 274182 | 0 | 42 | 1655 | 11 | 0 | 0 | 0 |
+| `sqlite3-aarch64-glibc-O0` | 3098/3098 | 347583 | 347583 (100.0%) | 347583 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `sqlite3-aarch64-glibc-O2` | 1987/1987 | 296895 | 296895 (100.0%) | 296895 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+totals: 15885 functions measured (15865 Delta complete), 1642429 statements, 1640491 fully
+known (99.9%), 1640497 with a known before offset (99.9%), 1938 unknown
+unknown by reason: join different 16, join unknown 49, propagated 1823, unmodelled 50, call 0,
+unreachable 0, other 0
+calls: 87606, with a known stack pointer 87374; stack-based memory operands: 274874, with a known
+offset 274435; frame-based: 140605, with a known frame pointer 135153
+distinct slots: stack-based 72546, of them while the frame pointer is unknown 50697; frame-based 28532
+functions by share of fully known statements: 100% 15865, >=90% 12, >=75% 1, >=50% 1, >0 6, none 0
+the statements that lost a register family, by op and register: and rsp <- rsp 47,
+assign rsp <- [rdi] 3
+

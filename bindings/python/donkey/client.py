@@ -48,13 +48,30 @@ def _address(value: Address) -> str:
 
 
 class Client:
-    """One `donkey-cli serve` session. Use it as a context manager so the process is closed."""
+    """One `donkey-cli serve` session. Use it as a context manager so the process is closed.
 
-    def __init__(self, cli: Optional[str] = None) -> None:
+    With `project`, the server reads and (with `allow_write`) changes that project database,
+    exactly as `donkey-cli serve --project <database> --allow-write` does; the binary must have
+    been saved in the project (`donkey-cli project save`) before its annotations apply.
+    """
+
+    def __init__(
+        self,
+        cli: Optional[str] = None,
+        project: Optional[str] = None,
+        allow_write: bool = False,
+    ) -> None:
+        if allow_write and not project:
+            raise ValueError("allow_write needs a project database path")
         self._cli = find_cli(cli)
         self._next_id = 1
+        arguments = [self._cli, "serve"]
+        if project:
+            arguments += ["--project", project]
+        if allow_write:
+            arguments.append("--allow-write")
         self._process = subprocess.Popen(
-            [self._cli, "serve"],
+            arguments,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -139,6 +156,100 @@ class Client:
     def callgraph(self, limit: Optional[int] = None) -> dict[str, Any]:
         return self.call("callgraph", **_optional(limit=limit))
 
+    def decompile(self, address: Address) -> dict[str, Any]:
+        return self.call("decompile", address=_address(address))
 
-def _optional(**values: Optional[int]) -> dict[str, int]:
+    def analyze(self) -> dict[str, Any]:
+        return self.call("analyze")
+
+    def bytes(self, address: Address, count: Optional[int] = None) -> dict[str, Any]:
+        params: dict[str, Any] = _optional(count=count)
+        params["address"] = _address(address)
+        return self.call("bytes", **params)
+
+    def search_bytes(self, pattern: str, limit: Optional[int] = None) -> dict[str, Any]:
+        return self.call("search.bytes", pattern=pattern, **_optional(limit=limit))
+
+    def search_immediate(self, value: Address, limit: Optional[int] = None) -> dict[str, Any]:
+        return self.call("search.immediate", value=_address(value), **_optional(limit=limit))
+
+    def search_text(self, pattern: str, limit: Optional[int] = None) -> dict[str, Any]:
+        return self.call("search.text", pattern=pattern, **_optional(limit=limit))
+
+    def annotations_list(self) -> dict[str, Any]:
+        return self.call("annotations.list")
+
+    def rename(self, address: Address, text: str) -> dict[str, Any]:
+        return self.call("rename", address=_address(address), text=text)
+
+    def comment(self, address: Address, text: str) -> dict[str, Any]:
+        return self.call("comment", address=_address(address), text=text)
+
+    def bookmark(self, address: Address, text: str) -> dict[str, Any]:
+        return self.call("bookmark", address=_address(address), text=text)
+
+    def make_code(self, address: Address) -> dict[str, Any]:
+        return self.call("make_code", address=_address(address))
+
+    def make_data(self, address: Address, text: str) -> dict[str, Any]:
+        return self.call("make_data", address=_address(address), text=text)
+
+    def define_string(self, address: Address) -> dict[str, Any]:
+        return self.call("define_string", address=_address(address))
+
+    def define_string16(self, address: Address) -> dict[str, Any]:
+        return self.call("define_string16", address=_address(address))
+
+    def undefine(self, address: Address) -> dict[str, Any]:
+        return self.call("undefine", address=_address(address))
+
+    def function_edit(self, address: Address, action: str) -> dict[str, Any]:
+        return self.call("function_edit", address=_address(address), action=action)
+
+    def local_rename(self, function: Address, variable: str, name: str) -> dict[str, Any]:
+        return self.call(
+            "local_rename", function=_address(function), variable=variable, name=name
+        )
+
+    def type_apply(
+        self, address: Address, type_id: int, kind: Optional[str] = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = _optional(kind=kind)
+        params["address"] = _address(address)
+        params["type_id"] = type_id
+        return self.call("type.apply", **params)
+
+    def types_list(self, limit: Optional[int] = None) -> dict[str, Any]:
+        return self.call("types.list", **_optional(limit=limit))
+
+    def type_applications(
+        self, address: Optional[Address] = None, limit: Optional[int] = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = _optional(limit=limit)
+        if address is not None:
+            params["address"] = _address(address)
+        return self.call("type.applications", **params)
+
+    def patch_stage(
+        self,
+        address: Address,
+        replacement: str,
+        original: Optional[str] = None,
+        comment: Optional[str] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"address": _address(address), "replacement": replacement}
+        if original is not None:
+            params["original"] = original
+        if comment is not None:
+            params["comment"] = comment
+        return self.call("patch.stage", **params)
+
+    def patch_list(self) -> dict[str, Any]:
+        return self.call("patch.list")
+
+    def patch_export(self, path: str, force: bool = False) -> dict[str, Any]:
+        return self.call("patch.export", path=path, force=force)
+
+
+def _optional(**values: Any) -> dict[str, Any]:
     return {name: value for name, value in values.items() if value is not None}

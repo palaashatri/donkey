@@ -1,6 +1,7 @@
 #include "gdb_remote_protocol.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -29,6 +30,20 @@ char hex_char(unsigned value) noexcept {
 Result<std::string> bad_payload(const std::string& message) {
   return make_error<std::string>(Status::InvalidInput, "debug.rsp_malformed", message);
 }
+
+/// The one timeout diagnostic. Transport timeouts use the same code and
+/// message, so a total-deadline expiry is indistinguishable from a peer that
+/// simply never answered (and `poll_packet` treats both as "nothing yet").
+template <typename T>
+Result<T> rsp_timeout_error() {
+  return make_error<T>(Status::InternalError, "debug.rsp_timeout",
+                       "the GDB server did not answer in time");
+}
+
+/// Packets the server may send before acknowledging ours that are kept for
+/// the next read. Bounded so a flooding peer cannot grow this without limit
+/// while an acknowledgement is outstanding.
+constexpr std::size_t kMaxPendingPackets = 128;
 
 /// Parse a hexadecimal string into `out`; false on an empty string, a non-hex
 /// digit or overflow.
@@ -534,6 +549,12 @@ Result<bool> parse_thread_list(std::string_view reply, std::vector<std::uint64_t
     return make_error<bool>(Status::InvalidInput, "debug.rsp_malformed",
                             "a thread list must start with m or l");
   }
+  if (reply.size() == 1) {
+    // `m` promises at least one id; accepting an empty list would let a peer
+    // keep a caller polling for the continuation forever.
+    return make_error<bool>(Status::InvalidInput, "debug.rsp_malformed",
+                            "a thread list with m has no thread id");
+  }
   std::size_t start = 1;
   while (start < reply.size()) {
     std::size_t end = reply.find(',', start);
@@ -716,6 +737,36 @@ Result<std::vector<RemoteLibrary>> parse_libraries_xml(std::string_view xml) {
 
 // --- client -------------------------------------------------------------------
 
+ReadDeadline make_read_deadline(int timeout_ms) {
+  ReadDeadline deadline;
+  if (timeout_ms < 0) {
+    return deadline;  // unbounded: the caller asked to block
+  }
+  deadline.bounded = true;
+  deadline.at = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  return deadline;
+}
+
+bool read_deadline_expired(const ReadDeadline& deadline) noexcept {
+  return deadline.bounded && std::chrono::steady_clock::now() >= deadline.at;
+}
+
+int read_deadline_remaining_ms(const ReadDeadline& deadline) noexcept {
+  if (!deadline.bounded) {
+    return -1;
+  }
+  const auto remaining = deadline.at - std::chrono::steady_clock::now();
+  if (remaining <= std::chrono::steady_clock::duration::zero()) {
+    return 0;
+  }
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+  if (ms <= 0) {
+    return 1;  // a sub-millisecond remainder still waits briefly, not a busy poll
+  }
+  return ms > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max()
+                                              : static_cast<int>(ms);
+}
+
 Client::Client(std::unique_ptr<Transport> transport, RspOptions options)
     : transport_(std::move(transport)),
       options_(options),
@@ -745,8 +796,10 @@ Result<bool> Client::write_raw(std::string_view bytes) {
       std::span<const std::byte>(reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()));
 }
 
-Result<DecodeEvent> Client::next_event(int timeout_ms) {
+Result<DecodeEvent> Client::next_event(ReadDeadline& deadline) {
   while (true) {
+    // Bytes already read from the transport are always drained first: that
+    // work is bounded by one inbound buffer and needs no fresh wait.
     while (inbound_offset_ < inbound_size_) {
       const std::byte byte = inbound_[inbound_offset_++];
       DecodeEvent event = decoder_.feed(byte);
@@ -758,7 +811,23 @@ Result<DecodeEvent> Client::next_event(int timeout_ms) {
       return make_error<DecodeEvent>(Status::InvalidInput, "debug.rsp_disconnected",
                                      "no GDB server is connected");
     }
-    auto read = transport_->read(inbound_, timeout_ms);
+    // One total deadline for the whole wait: each transport read gets only
+    // the time still left, and once it has expired no further read is
+    // started, however much a flooding peer keeps sending. A zero timeout
+    // permits its single non-blocking read before expiring.
+    int read_timeout_ms = -1;
+    if (deadline.bounded) {
+      if (read_deadline_expired(deadline)) {
+        if (deadline.transport_read_started) {
+          return rsp_timeout_error<DecodeEvent>();
+        }
+        read_timeout_ms = 0;
+      } else {
+        read_timeout_ms = read_deadline_remaining_ms(deadline);
+      }
+    }
+    deadline.transport_read_started = true;
+    auto read = transport_->read(inbound_, read_timeout_ms);
     if (!read) {
       return Result<DecodeEvent>(read.diagnostic());
     }
@@ -782,6 +851,10 @@ Result<bool> Client::send_packet(std::string_view payload) {
                             "the packet is larger than the negotiated packet size");
   }
   const std::string encoded = encode_packet(payload);
+  // The acknowledgement wait is total: retransmissions and packets that
+  // arrive ahead of the ack share this one deadline instead of each event
+  // restarting the per-read timeout.
+  auto deadline = make_read_deadline(options_.timeout_ms);
   for (int attempt = 0; attempt <= options_.ack_retries; ++attempt) {
     auto written = write_raw(encoded);
     if (!written) {
@@ -791,7 +864,7 @@ Result<bool> Client::send_packet(std::string_view payload) {
       return true;
     }
     while (true) {
-      auto event = next_event(options_.timeout_ms);
+      auto event = next_event(deadline);
       if (!event) {
         return Result<bool>(event.diagnostic());
       }
@@ -803,6 +876,11 @@ Result<bool> Client::send_packet(std::string_view payload) {
         case EventKind::Packet:
           // The server spoke before acknowledging us; keep its packet for the
           // next read instead of losing it (but acknowledge it now).
+          if (pending_.size() >= kMaxPendingPackets) {
+            return make_error<bool>(Status::ResourceLimit, "debug.rsp_pending_limit",
+                                    "the GDB server sent too many packets before acknowledging "
+                                    "the request");
+          }
           if (!no_ack_) {
             auto acknowledged = write_raw("+");
             if (!acknowledged) {
@@ -824,6 +902,11 @@ Result<bool> Client::send_packet(std::string_view payload) {
 }
 
 Result<std::string> Client::read_packet(int timeout_ms) {
+  auto deadline = make_read_deadline(timeout_ms);
+  return read_packet(deadline);
+}
+
+Result<std::string> Client::read_packet(ReadDeadline& deadline) {
   if (!pending_.empty()) {
     std::string packet = std::move(pending_.front());
     pending_.erase(pending_.begin());
@@ -831,7 +914,7 @@ Result<std::string> Client::read_packet(int timeout_ms) {
   }
   int bad_frames = 0;
   while (true) {
-    auto event = next_event(timeout_ms);
+    auto event = next_event(deadline);
     if (!event) {
       return Result<std::string>(event.diagnostic());
     }
@@ -890,13 +973,25 @@ Result<std::optional<std::string>> Client::poll_packet(int timeout_ms) {
 }
 
 Result<std::string> Client::wait_stop(int timeout_ms) {
+  // Skipped output and notifications share this one deadline: they were
+  // legitimately skippable one at a time, but a peer flooding them must not
+  // be able to keep the wait alive indefinitely.
+  auto deadline = make_read_deadline(timeout_ms);
+  bool first = true;
   while (true) {
-    auto packet = read_packet(timeout_ms);
+    if (!first && read_deadline_expired(deadline)) {
+      return rsp_timeout_error<std::string>();
+    }
+    first = false;
+    auto packet = read_packet(deadline);
     if (!packet) {
       return packet;
     }
     const std::string& payload = packet.value();
     if (!payload.empty() && (payload[0] == 'O' || payload[0] == 'N')) {
+      if (read_deadline_expired(deadline)) {
+        return rsp_timeout_error<std::string>();
+      }
       continue;
     }
     return packet;

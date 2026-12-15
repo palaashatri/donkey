@@ -105,9 +105,13 @@ bool is_conditional_jump(Architecture architecture, const std::string& mnemonic)
   if (architecture == Architecture::Arm) {
     // A32: `b`, `bl` and `bx` are unconditional. A condition code after the `b` makes the branch
     // conditional (`beq`, `blt`, `bhi`), and so does one after the link bit (`bleq`). The suffix
-    // is tested whole first: `lt` is a condition, not a link bit followed by `t`.
+    // is tested whole first: `lt` is a condition, not a link bit followed by `t`. Thumb adds
+    // `cbz`/`cbnz`, and spells wide branches with a `.w` suffix.
     static const std::array<const char*, 14> kConditions = {
         "eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"};
+    if (mnemonic == "cbz" || mnemonic == "cbnz") {
+      return true;
+    }
     if (mnemonic.empty() || mnemonic.front() != 'b') {
       return false;
     }
@@ -116,7 +120,10 @@ bool is_conditional_jump(Architecture architecture, const std::string& mnemonic)
                return suffix == condition;
              }) != kConditions.end();
     };
-    const std::string rest = mnemonic.substr(1);
+    std::string rest = mnemonic.substr(1);
+    if (rest.size() > 2 && rest.compare(rest.size() - 2, 2, ".w") == 0) {
+      rest.resize(rest.size() - 2);
+    }
     if (is_condition(rest)) {
       return true;
     }
@@ -156,6 +163,7 @@ struct Decoder::Impl {
   csh handle = 0;
   Architecture architecture = Architecture::Unknown;
   Endian endian = Endian::Little;
+  ArmMode arm_mode = ArmMode::Arm;
 };
 
 Decoder::Decoder(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -178,7 +186,7 @@ Decoder& Decoder::operator=(Decoder&& other) noexcept {
   return *this;
 }
 
-Result<Decoder> Decoder::create(Architecture architecture, Endian endian) {
+Result<Decoder> Decoder::create(Architecture architecture, Endian endian, ArmMode arm_mode) {
   cs_arch capstone_arch = CS_ARCH_ALL;
   cs_mode mode = CS_MODE_LITTLE_ENDIAN;
   switch (architecture) {
@@ -195,13 +203,13 @@ Result<Decoder> Decoder::create(Architecture architecture, Endian endian) {
       mode = CS_MODE_ARM;
       break;
     case Architecture::Arm:
-      // A32 only: Thumb code would decode as garbage, so Thumb is not decoded (see the docs).
+      // A32 or Thumb, selected by the caller from the image's mode hints (G13).
       if (endian == Endian::Big) {
         return make_error<Decoder>(Status::Unsupported, "decode.big_endian_arm",
                                    "big-endian ARM images are not decoded");
       }
       capstone_arch = CS_ARCH_ARM;
-      mode = CS_MODE_ARM;
+      mode = arm_mode == ArmMode::Thumb ? CS_MODE_THUMB : CS_MODE_ARM;
       break;
     case Architecture::Mips32:
       // MIPS32 in either byte order. Branch delay slots are not modelled here (decoding only).
@@ -261,6 +269,7 @@ Result<Decoder> Decoder::create(Architecture architecture, Endian endian) {
   impl->handle = handle;
   impl->architecture = architecture;
   impl->endian = endian;
+  impl->arm_mode = architecture == Architecture::Arm ? arm_mode : ArmMode::Arm;
   return Decoder(std::move(impl));
 }
 
@@ -270,6 +279,10 @@ Architecture Decoder::architecture() const noexcept {
 
 Endian Decoder::endian() const noexcept {
   return impl_ != nullptr ? impl_->endian : Endian::Little;
+}
+
+ArmMode Decoder::arm_mode() const noexcept {
+  return impl_ != nullptr ? impl_->arm_mode : ArmMode::Arm;
 }
 
 Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
@@ -319,6 +332,17 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
       instruction->detail != nullptr) {
     result.classification = refine_mips_or_ppc_class(
         *instruction, impl_->architecture, impl_->endian, result.mnemonic, result.classification);
+  }
+
+  if (impl_->architecture == Architecture::Arm && impl_->arm_mode == ArmMode::Thumb) {
+    // Thumb interworking: `bx lr` and `pop {..., pc}` leave the function, but Capstone classes
+    // them as plain jumps. The A32 path is left as Capstone gives it.
+    if (result.mnemonic == "bx" && result.operands == "lr") {
+      result.classification = InstructionClass::Return;
+    } else if (result.mnemonic.rfind("pop", 0) == 0 &&
+               result.operands.find("pc") != std::string::npos) {
+      result.classification = InstructionClass::Return;
+    }
   }
 
   if (result.classification == InstructionClass::Call ||
@@ -538,18 +562,20 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
 Result<DecodeStream> Decoder::decode(std::span<const std::byte> bytes, std::uint64_t address,
                                      std::size_t max_instructions) const {
   DecodeStream stream;
-  // The smallest instruction slot: fixed 4-byte words on AArch64, 32-bit ARM, MIPS32 and PowerPC32,
-  // 2 for Thumb/compressed RISC-V, 1 byte for variable-length x86.
+  // The smallest instruction slot: fixed 4-byte words on AArch64, A32, MIPS32 and PowerPC32,
+  // 2 for Thumb and compressed RISC-V, 1 byte for variable-length x86.
   std::size_t slot = 1;
   if (impl_ != nullptr) {
     switch (impl_->architecture) {
       case Architecture::AArch64:
-      case Architecture::Arm:
       case Architecture::Mips32:
       case Architecture::Ppc32:
       case Architecture::Mips64:
       case Architecture::Ppc64:
         slot = 4;
+        break;
+      case Architecture::Arm:
+        slot = impl_->arm_mode == ArmMode::Thumb ? 2 : 4;
         break;
       case Architecture::RiscV64:
         slot = 2;

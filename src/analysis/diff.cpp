@@ -19,6 +19,12 @@ namespace {
 constexpr std::uint64_t kMaxFunctionBytes = 16U * 1024U * 1024U;  // the G09 signature cap
 constexpr std::size_t kMaxFunctions = 1000000;
 constexpr std::size_t kMaxStageCPairsPerGroup = 16384;
+/// Total Stage C candidate evaluations (the `is_candidate` calls) across every round. The
+/// worklist below only rescans groups a pairing can affect, so a call chain costs about one
+/// group scan per link; this budget is the backstop for pathological graphs (dense groups
+/// dirtied repeatedly). When it is exhausted Stage C stops, the remaining Stage C candidates
+/// stay unpaired (added/removed) and the result is marked partial: never a guess, never a hang.
+constexpr std::size_t kMaxStageCEvaluations = 8000000;
 
 bool is_x86(Architecture architecture) noexcept {
   return architecture == Architecture::X86 || architecture == Architecture::X86_64;
@@ -268,29 +274,43 @@ std::optional<std::vector<SignatureWildcard>> stage_a_wildcards(
   return merge_wildcards(std::move(wildcards));
 }
 
-bool address_immediate(const BinaryImage& image, Architecture architecture,
-                       const Instruction& instruction, const Operand& operand, std::size_t index,
-                       std::size_t operand_count) noexcept {
+/// The fingerprint token for an address-valued immediate, or nothing when the operand is not
+/// one. A target outside the function extent is the token `addr` (relocation moves it, and two
+/// builds of the same function differ there legitimately). A target inside the extent is
+/// `addr@<offset from the function start>`: that offset is relocation-invariant, and functions
+/// whose internal branch or call target differs (a different basic block, a different internal
+/// callee) must not fingerprint alike.
+std::optional<std::string> address_token(const BinaryImage& image, Architecture architecture,
+                                         const Instruction& instruction, const Operand& operand,
+                                         std::size_t index, std::size_t operand_count,
+                                         std::uint64_t begin, std::uint64_t end) noexcept {
   const auto value = static_cast<std::uint64_t>(operand.immediate);
+  const auto token_for = [begin, end](std::uint64_t target) {
+    if (target >= begin && target < end) {
+      return std::string("addr@") + std::to_string(target - begin);
+    }
+    return std::string("addr");
+  };
   if (is_branch(instruction.classification) && instruction.direct_target.has_value() &&
       value == *instruction.direct_target) {
-    return true;
+    return token_for(value);
   }
   const bool is_last = index + 1 == operand_count;
   if (is_last && mapped_address(image, value) &&
       (instruction.mnemonic == "mov" || instruction.mnemonic == "movabs")) {
-    return true;
+    return token_for(value);
   }
   if (architecture == Architecture::AArch64 && mapped_address(image, value) &&
       (instruction.mnemonic == "adr" || instruction.mnemonic == "adrp" ||
        (instruction.mnemonic == "ldr" && is_last))) {
-    return true;
+    return token_for(value);
   }
-  return false;
+  return std::nullopt;
 }
 
 /// The canonical instruction fingerprint of stage B, or nothing when any instruction in the
-/// extent lacks structured operands. Address-carrying positions become the token `addr`;
+/// extent lacks structured operands. Address-carrying positions become `addr` (external
+/// target) or `addr@<offset>` (target inside the extent, offset from the function start);
 /// every other immediate and displacement keeps its exact value.
 std::optional<std::string> instruction_fingerprint(
     const BinaryImage& image, Architecture architecture, std::uint64_t begin, std::uint64_t end,
@@ -338,17 +358,29 @@ std::optional<std::string> instruction_fingerprint(
         out.push_back(':');
         out += memory.post_index ? "1" : "0";
         out.push_back(':');
-        if (memory.base == "rip" ||
-            (memory.segment.empty() && memory.base.empty() &&
-             mapped_address(image, static_cast<std::uint64_t>(memory.displacement)))) {
+        if (memory.base == "rip" && memory.segment.empty()) {
+          // RIP-relative: the target is the next instruction plus the displacement. Inside
+          // the extent it normalizes to its offset; outside it is the plain `addr` token.
+          const std::int64_t target_offset =
+              static_cast<std::int64_t>(instruction->address - begin) + instruction->length +
+              memory.displacement;
+          if (target_offset >= 0 && static_cast<std::uint64_t>(target_offset) < end - begin) {
+            out += "addr@";
+            out += std::to_string(static_cast<std::uint64_t>(target_offset));
+          } else {
+            out += "addr";
+          }
+        } else if (memory.segment.empty() && memory.base.empty() &&
+                   mapped_address(image, static_cast<std::uint64_t>(memory.displacement))) {
           out += "addr";
         } else {
           out += std::to_string(memory.displacement);
         }
       } else if (operand.kind == OperandKind::Immediate) {
         out.push_back(':');
-        if (address_immediate(image, architecture, *instruction, operand, i, operands.size())) {
-          out += "addr";
+        if (const std::optional<std::string> token = address_token(
+                image, architecture, *instruction, operand, i, operands.size(), begin, end)) {
+          out += *token;
         } else {
           out += std::to_string(operand.immediate);
         }
@@ -374,6 +406,10 @@ struct Entry {
   std::optional<Signature> signature;
   std::optional<std::string> fingerprint;
   std::string cfg_key;  ///< stage C features: block/edge/class counts and the mnemonic multiset
+  /// Targets inside this function's own extent, as (instruction offset, target offset) pairs
+  /// from the function start, in instruction order. Stage A requires these to agree: the
+  /// masked bytes alone cannot tell a branch to one internal block from a branch to another.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> internal_targets;
   std::set<std::uint64_t> callers;
   std::set<std::uint64_t> callees;
   bool paired = false;
@@ -416,6 +452,114 @@ std::string cfg_feature_key(const Function& function,
     key.push_back(',');
   }
   return key;
+}
+
+/// The in-extent targets of a function: direct branch/call targets, RIP-relative targets and
+/// mapped `mov` immediates (plus the AArch64 address forms) that land inside
+/// `[begin, end)`, each normalized to its offset from `begin`. External targets are not
+/// recorded: relocation legitimately moves them between builds, so Stage A masks them and
+/// two functions differing only in an external callee still report identical by masked hash.
+std::vector<std::pair<std::uint64_t, std::uint64_t>> collect_internal_targets(
+    Architecture architecture, std::uint64_t begin, std::uint64_t end,
+    const std::vector<const Instruction*>& instructions) {
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> targets;
+  const std::uint64_t size = end - begin;
+  for (const Instruction* instruction : instructions) {
+    if (!inside_extent(*instruction, begin, end) || !has_structured_detail(*instruction)) {
+      continue;
+    }
+    const std::uint64_t offset = instruction->address - begin;
+    const std::vector<Operand>& operands = instruction->structured_operands;
+    const auto record = [&targets](std::uint64_t function_offset, std::uint64_t target) {
+      targets.emplace_back(function_offset, target);
+    };
+    if (is_branch(instruction->classification) && instruction->direct_target.has_value() &&
+        *instruction->direct_target >= begin && *instruction->direct_target < end) {
+      record(offset, *instruction->direct_target - begin);
+    }
+    for (std::size_t i = 0; i < operands.size(); ++i) {
+      const Operand& operand = operands[i];
+      if (operand.kind == OperandKind::Memory) {
+        const MemoryOperand& memory = operand.memory;
+        if (memory.base == "rip" && memory.segment.empty()) {
+          const std::int64_t target_offset =
+              static_cast<std::int64_t>(offset) + instruction->length + memory.displacement;
+          if (target_offset >= 0 && static_cast<std::uint64_t>(target_offset) < size) {
+            record(offset, static_cast<std::uint64_t>(target_offset));
+          }
+        }
+        continue;
+      }
+      if (operand.kind != OperandKind::Immediate) {
+        continue;
+      }
+      const auto value = static_cast<std::uint64_t>(operand.immediate);
+      if (value < begin || value >= end) {
+        continue;
+      }
+      const bool is_last = i + 1 == operands.size();
+      if (is_branch(instruction->classification) && instruction->direct_target.has_value() &&
+          value == *instruction->direct_target) {
+        continue;  // already recorded above
+      }
+      if (is_last && (instruction->mnemonic == "mov" || instruction->mnemonic == "movabs")) {
+        record(offset, value - begin);
+      } else if (architecture == Architecture::AArch64 &&
+                 (instruction->mnemonic == "adr" || instruction->mnemonic == "adrp" ||
+                  (instruction->mnemonic == "ldr" && is_last))) {
+        record(offset, value - begin);
+      }
+    }
+  }
+  return targets;
+}
+
+bool wildcards_equal(std::span<const SignatureWildcard> a,
+                     std::span<const SignatureWildcard> b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (a[i].offset != b[i].offset || a[i].length != b[i].length) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Full masked-byte equality of two entries: same length, same wildcard spans, and every
+/// non-wildcard byte equal. The Stage A index key (length, wildcards, first-32-bytes prefix,
+/// CRC-32 of the masked tail) is only a hash of this: a CRC-32 collision in the tail would
+/// otherwise pair different functions as identical. Both entries hold their bytes and masks,
+/// so the verification is a single linear pass over the non-wildcard segments.
+bool masked_bytes_equal(const Entry& old_entry, const Entry& new_entry) noexcept {
+  if (old_entry.bytes.size() != new_entry.bytes.size() || !old_entry.signature ||
+      !new_entry.signature ||
+      !wildcards_equal(old_entry.signature->wildcards, new_entry.signature->wildcards)) {
+    return false;
+  }
+  std::uint64_t segment_begin = 0;
+  const auto equal_segment = [&old_entry, &new_entry](std::uint64_t from, std::uint64_t to) {
+    if (from > to || to > old_entry.bytes.size()) {
+      return false;
+    }
+    for (std::uint64_t i = from; i < to; ++i) {
+      if (old_entry.bytes[static_cast<std::size_t>(i)] !=
+          new_entry.bytes[static_cast<std::size_t>(i)]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  for (const SignatureWildcard& span : old_entry.signature->wildcards) {
+    if (span.offset < segment_begin ||
+        static_cast<std::uint64_t>(span.offset) + span.length > old_entry.bytes.size() ||
+        !equal_segment(segment_begin, span.offset)) {
+      return false;
+    }
+    segment_begin = static_cast<std::uint64_t>(span.offset) + span.length;
+  }
+  return equal_segment(segment_begin, old_entry.bytes.size());
 }
 
 std::string signature_key(const Signature& signature) {
@@ -575,6 +719,8 @@ Result<DiffResult> diff_images(const BinaryImage& old_image, std::span<const std
         }
         entry.fingerprint = instruction_fingerprint(image, image.architecture, entry.address,
                                                     entry.end, entry.instructions);
+        entry.internal_targets = collect_internal_targets(image.architecture, entry.address,
+                                                          entry.end, entry.instructions);
       }
       entries.push_back(std::move(entry));
     }
@@ -646,7 +792,15 @@ Result<DiffResult> diff_images(const BinaryImage& old_image, std::span<const std
       const std::vector<std::size_t>& olds = group.first;
       const std::vector<std::size_t>& news = group.second;
       if (olds.size() == 1 && news.size() == 1) {
-        record_pair(olds[0], news[0], DiffStatus::Identical, "masked_hash", true);
+        // The key is a hash (prefix + CRC-32 of the masked tail): verify the full masked
+        // bytes and the in-extent targets before pairing. A key collision with different
+        // bytes is not identical; the pair falls through to Stages B and C unpaired here.
+        const Entry& old_entry = old_entries[olds[0]];
+        const Entry& new_entry = new_entries[news[0]];
+        if (masked_bytes_equal(old_entry, new_entry) &&
+            old_entry.internal_targets == new_entry.internal_targets) {
+          record_pair(olds[0], news[0], DiffStatus::Identical, "masked_hash", true);
+        }
       } else if (!olds.empty() && !news.empty()) {
         std::vector<std::uint64_t> old_addresses;
         std::vector<std::uint64_t> new_addresses;
@@ -768,76 +922,179 @@ Result<DiffResult> diff_images(const BinaryImage& old_image, std::span<const std
 
   // Stage C: call-graph and CFG structure, iterated to a fixpoint. Only mutual, unique
   // candidates pair; pairing is the `changed` outcome.
-  const auto stage_c_groups = [&]() {
-    std::map<std::string, std::pair<std::vector<std::size_t>, std::vector<std::size_t>>> groups;
-    for (std::size_t i = 0; i < old_entries.size(); ++i) {
-      const Entry& entry = old_entries[i];
-      if (entry.eligible && !entry.thunk && !entry.paired && !entry.ambiguous_terminal) {
-        groups[entry.cfg_key].first.push_back(i);
+  //
+  // The groups are built once. A pairing can only change candidate outcomes in its own group
+  // (its members leave the pool) and in the groups of entries that neighbour either member
+  // (their translated caller/callee sets gain the pairing); every other group's candidate
+  // graph is unchanged since its last scan. So each round scans only the dirty groups a
+  // pairing touched, instead of rebuilding and rescanning every group every round: a call
+  // chain that pairs one link per round costs one small group scan per link, not a full
+  // O(n log n) rebuild per link. Pairs found in a round are still recorded as a batch, as
+  // before. The total candidate evaluations are additionally capped
+  // (kMaxStageCEvaluations); exhausting the budget stops Stage C, leaves the rest unpaired
+  // and marks the result partial.
+  using StageCGroup = std::pair<std::vector<std::size_t>, std::vector<std::size_t>>;
+  std::map<std::string, StageCGroup> stage_c_group_map;
+  for (std::size_t i = 0; i < old_entries.size(); ++i) {
+    const Entry& entry = old_entries[i];
+    if (entry.eligible && !entry.thunk && !entry.paired && !entry.ambiguous_terminal) {
+      stage_c_group_map[entry.cfg_key].first.push_back(i);
+    }
+  }
+  for (std::size_t i = 0; i < new_entries.size(); ++i) {
+    const Entry& entry = new_entries[i];
+    if (entry.eligible && !entry.thunk && !entry.paired && !entry.ambiguous_terminal) {
+      stage_c_group_map[entry.cfg_key].second.push_back(i);
+    }
+  }
+  std::vector<StageCGroup> stage_c_groups;
+  stage_c_groups.reserve(stage_c_group_map.size());
+  std::vector<int> old_stage_c_group(old_entries.size(), -1);
+  std::vector<int> new_stage_c_group(new_entries.size(), -1);
+  for (auto& [key, group] : stage_c_group_map) {
+    (void)key;
+    const int index = static_cast<int>(stage_c_groups.size());
+    for (const std::size_t member : group.first) {
+      old_stage_c_group[member] = index;
+    }
+    for (const std::size_t member : group.second) {
+      new_stage_c_group[member] = index;
+    }
+    stage_c_groups.push_back(std::move(group));
+  }
+  // Entries neighbouring a given address (as caller or callee), per side.
+  const auto reverse_neighbours = [](const std::vector<Entry>& entries) {
+    std::map<std::uint64_t, std::vector<std::size_t>> neighbours;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+      for (const std::uint64_t caller : entries[i].callers) {
+        neighbours[caller].push_back(i);
+      }
+      for (const std::uint64_t callee : entries[i].callees) {
+        neighbours[callee].push_back(i);
       }
     }
-    for (std::size_t i = 0; i < new_entries.size(); ++i) {
-      const Entry& entry = new_entries[i];
-      if (entry.eligible && !entry.thunk && !entry.paired && !entry.ambiguous_terminal) {
-        groups[entry.cfg_key].second.push_back(i);
-      }
-    }
-    return groups;
+    return neighbours;
   };
+  const std::map<std::uint64_t, std::vector<std::size_t>> old_neighbours =
+      reverse_neighbours(old_entries);
+  const std::map<std::uint64_t, std::vector<std::size_t>> new_neighbours =
+      reverse_neighbours(new_entries);
 
-  const std::size_t max_rounds = old_entries.size() + new_entries.size() + 1;
-  for (std::size_t round = 0; round < max_rounds; ++round) {
-    std::vector<std::pair<std::size_t, std::size_t>> pairs;
-    auto groups = stage_c_groups();
-    for (auto& [key, group] : groups) {
-      (void)key;
-      const std::vector<std::size_t>& olds = group.first;
-      const std::vector<std::size_t>& news = group.second;
-      if (olds.empty() || news.empty() || olds.size() * news.size() > kMaxStageCPairsPerGroup) {
-        continue;
+  std::size_t stage_c_evaluations = 0;
+  bool stage_c_truncated = false;
+  {
+    std::set<int> dirty;
+    for (std::size_t i = 0; i < stage_c_groups.size(); ++i) {
+      if (!stage_c_groups[i].first.empty() && !stage_c_groups[i].second.empty()) {
+        dirty.insert(static_cast<int>(i));
       }
-      std::map<std::size_t, std::vector<std::size_t>> candidates_for_old;
-      std::map<std::size_t, std::vector<std::size_t>> candidates_for_new;
-      for (const std::size_t old_index : olds) {
-        for (const std::size_t new_index : news) {
-          if (is_candidate(old_index, new_index)) {
-            candidates_for_old[old_index].push_back(new_index);
-            candidates_for_new[new_index].push_back(old_index);
+    }
+    while (!dirty.empty() && !stage_c_truncated) {
+      const std::set<int> current = dirty;
+      dirty.clear();
+      std::vector<std::pair<std::size_t, std::size_t>> pairs;
+      for (const int group_index : current) {
+        const StageCGroup& group = stage_c_groups[static_cast<std::size_t>(group_index)];
+        std::vector<std::size_t> olds;
+        std::vector<std::size_t> news;
+        for (const std::size_t index : group.first) {
+          if (!old_entries[index].paired && !old_entries[index].ambiguous_terminal) {
+            olds.push_back(index);
+          }
+        }
+        for (const std::size_t index : group.second) {
+          if (!new_entries[index].paired && !new_entries[index].ambiguous_terminal) {
+            news.push_back(index);
+          }
+        }
+        if (olds.empty() || news.empty() || olds.size() * news.size() > kMaxStageCPairsPerGroup) {
+          continue;
+        }
+        std::map<std::size_t, std::vector<std::size_t>> candidates_for_old;
+        std::map<std::size_t, std::vector<std::size_t>> candidates_for_new;
+        for (const std::size_t old_index : olds) {
+          for (const std::size_t new_index : news) {
+            if (++stage_c_evaluations > kMaxStageCEvaluations) {
+              stage_c_truncated = true;
+              break;
+            }
+            if (is_candidate(old_index, new_index)) {
+              candidates_for_old[old_index].push_back(new_index);
+              candidates_for_new[new_index].push_back(old_index);
+            }
+          }
+          if (stage_c_truncated) {
+            break;
+          }
+        }
+        if (stage_c_truncated) {
+          break;
+        }
+        for (const auto& [old_index, candidates] : candidates_for_old) {
+          if (candidates.size() != 1) {
+            continue;
+          }
+          const std::size_t new_index = candidates[0];
+          const auto reverse = candidates_for_new.find(new_index);
+          if (reverse != candidates_for_new.end() && reverse->second.size() == 1 &&
+              reverse->second[0] == old_index) {
+            pairs.emplace_back(old_index, new_index);
           }
         }
       }
-      for (const auto& [old_index, candidates] : candidates_for_old) {
-        if (candidates.size() != 1) {
+      if (stage_c_truncated || pairs.empty()) {
+        break;
+      }
+      for (const auto& [old_index, new_index] : pairs) {
+        if (old_entries[old_index].paired || new_entries[new_index].paired) {
           continue;
         }
-        const std::size_t new_index = candidates[0];
-        const auto reverse = candidates_for_new.find(new_index);
-        if (reverse != candidates_for_new.end() && reverse->second.size() == 1 &&
-            reverse->second[0] == old_index) {
-          pairs.emplace_back(old_index, new_index);
+        record_pair(old_index, new_index, DiffStatus::Changed, "call_graph_cfg", false);
+        const auto dirty_group = [&dirty](int group) {
+          if (group >= 0) {
+            dirty.insert(group);
+          }
+        };
+        dirty_group(old_stage_c_group[old_index]);
+        dirty_group(new_stage_c_group[new_index]);
+        if (const auto found = old_neighbours.find(old_entries[old_index].address);
+            found != old_neighbours.end()) {
+          for (const std::size_t neighbour : found->second) {
+            dirty_group(old_stage_c_group[neighbour]);
+          }
+        }
+        if (const auto found = new_neighbours.find(new_entries[new_index].address);
+            found != new_neighbours.end()) {
+          for (const std::size_t neighbour : found->second) {
+            dirty_group(new_stage_c_group[neighbour]);
+          }
         }
       }
     }
-    if (pairs.empty()) {
-      break;
-    }
-    for (const auto& [old_index, new_index] : pairs) {
-      if (!old_entries[old_index].paired && !new_entries[new_index].paired) {
-        record_pair(old_index, new_index, DiffStatus::Changed, "call_graph_cfg", false);
-      }
-    }
+  }
+  if (stage_c_truncated) {
+    result.partial = true;
   }
 
   // Stage C leftovers: feature-matching candidates that never became mutual and unique are
   // ambiguous; a unique equal name with no structural match is recorded ambiguous too, never
-  // paired on the name alone.
-  {
+  // paired on the name alone. Skipped when the evaluation budget ran out: the result is
+  // already partial and the remaining candidates stay unpaired below.
+  if (!stage_c_truncated) {
     std::vector<std::pair<std::size_t, std::size_t>> edges;
-    auto groups = stage_c_groups();
-    for (auto& [key, group] : groups) {
-      (void)key;
-      const std::vector<std::size_t>& olds = group.first;
-      const std::vector<std::size_t>& news = group.second;
+    for (const StageCGroup& group : stage_c_groups) {
+      std::vector<std::size_t> olds;
+      std::vector<std::size_t> news;
+      for (const std::size_t index : group.first) {
+        if (!old_entries[index].paired && !old_entries[index].ambiguous_terminal) {
+          olds.push_back(index);
+        }
+      }
+      for (const std::size_t index : group.second) {
+        if (!new_entries[index].paired && !new_entries[index].ambiguous_terminal) {
+          news.push_back(index);
+        }
+      }
       if (olds.empty() || news.empty() || olds.size() * news.size() > kMaxStageCPairsPerGroup) {
         continue;
       }

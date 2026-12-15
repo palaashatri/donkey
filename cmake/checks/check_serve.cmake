@@ -41,6 +41,7 @@ not json
 {\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"rename\"}
 {\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"open\",\"params\":{\"path\":\"/does/not/exist\"}}
 {\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"info\",\"params\":{\"limit\":0}}
+{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"ui.navigate\",\"params\":{\"address\":\"0x400100\"}}
 ")
 
 execute_process(COMMAND "${DONKEY_CLI}" serve
@@ -52,12 +53,13 @@ if(NOT status EQUAL 0)
   message(FATAL_ERROR "serve exited with ${status}: ${error}")
 endif()
 
-# Eleven requests get a response: six results, the parse error, and four errors. The
-# notification (no id) gets none.
+# Twelve requests get a response: six results, the parse error, and five errors (the last is
+# `ui.navigate`, a live-only method the CLI server does not list). The notification (no id) gets
+# none.
 string(REGEX MATCHALL "\n" newlines "${output}")
 list(LENGTH newlines response_count)
-if(NOT response_count EQUAL 11)
-  message(FATAL_ERROR "expected 11 response lines, got ${response_count}:\n${output}")
+if(NOT response_count EQUAL 12)
+  message(FATAL_ERROR "expected 12 response lines, got ${response_count}:\n${output}")
 endif()
 
 expect_response("${output}"
@@ -82,6 +84,8 @@ expect_response("${output}"
   "\"id\": 9, \"error\": {\"code\": -32000" "\"donkey_code\": \"rpc.open_failed\"")
 expect_response("${output}"
   "\"id\": 10, \"error\": {\"code\": -32602" "\"donkey_code\": \"rpc.invalid_params\"")
+expect_response("${output}"
+  "\"id\": 12, \"error\": {\"code\": -32601" "\"donkey_code\": \"rpc.method_not_found\"" "ui.navigate")
 
 # A request over the limit is refused with its own code, and the request after it still runs.
 string(REPEAT "x" 16777217 oversized)
@@ -98,4 +102,4 @@ endif()
 expect_response("${large_output}" "\"donkey_code\": \"rpc.too_large\"")
 expect_response("${large_output}" "\"id\": 11, \"result\": {\"protocol\": \"donkey.rpc.v1\"")
 
-message(STATUS "serve: 11 responses, notifications silent, oversized request refused")
+message(STATUS "serve: 12 responses, notifications silent, oversized request refused")

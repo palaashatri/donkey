@@ -299,7 +299,10 @@ TEST(Xdata, AnalysisLinksHandlerFuncletsAsEdges) {
   EXPECT_TRUE(has_edge(analyzed.value().cfg, 0x14000101cULL, 0x140001027ULL));
 }
 
-// The C++ fixture's protected call (0x14000100d) gets edges to both catch handlers.
+// The C++ fixture's protected call (0x14000100d) gets edges to both catch handlers. The FH3
+// scan is bounded to the function's own calls, so no other call in the image (whose IP-state
+// lookup would also land in state 0) gets an edge to catcher's catches: exactly those two
+// edges, both from inside catcher.
 TEST(Xdata, AnalysisLinksCatchHandlersAsEdges) {
   auto loaded = donkey::load_binary(fixture("windows-exceptions-cpp-x64.exe"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
@@ -307,4 +310,80 @@ TEST(Xdata, AnalysisLinksCatchHandlersAsEdges) {
   ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
   EXPECT_TRUE(has_edge(analyzed.value().cfg, 0x14000100dULL, 0x140001ca6ULL));
   EXPECT_TRUE(has_edge(analyzed.value().cfg, 0x14000100dULL, 0x140001ccaULL));
+  auto read = donkey::read_xdata_of_image(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  const donkey::XdataFunction* catcher = find_start(read.value(), 0x140001000ULL);
+  ASSERT_NE(catcher, nullptr);
+  std::size_t catch_edges = 0;
+  for (const donkey::CfgEdge& edge : analyzed.value().cfg.edges) {
+    if (edge.kind != donkey::CfgEdgeKind::ExceptionHandler ||
+        (edge.to != 0x140001ca6ULL && edge.to != 0x140001ccaULL)) {
+      continue;
+    }
+    ++catch_edges;
+    EXPECT_GE(edge.from, catcher->start);
+    EXPECT_LT(edge.from, catcher->start + catcher->size);
+  }
+  EXPECT_EQ(catch_edges, 2U);
+}
+
+// An unnamed handler known only by the FuncInfo magic 0x19930522 is not decoded: FH3 and FH4
+// share that magic, so magic alone cannot tell a decodable FH3 FuncInfo from an FH4 whose
+// tables are encoded differently. Both the inline and the pointed-to forms are recognised
+// (the magic is recorded) and counted once as undecoded, with no try blocks to make edges from.
+TEST(Xdata, UnnamedSharedMagic22FuncInfoIsNotDecoded) {
+  const auto make_file = [](bool pointed) {
+    std::vector<std::byte> file = synthetic_pe();
+    // 0x6000: version 1, EHANDLER, no unwind codes; handler 0x2000 (no symbol names it).
+    file[kXdata] = std::byte{0x09};
+    put_u32(file, kXdata + 4, 0x2000);
+    // The handler data field at 0x6008: either the FuncInfo itself, or a pointer to one at
+    // 0x6020. Either way the FuncInfo claims one try block and one IP state.
+    const std::size_t func_info = pointed ? kXdata + 0x20 : kXdata + 8;
+    if (pointed) {
+      put_u32(file, kXdata + 8, 0x6020);
+    }
+    put_u32(file, func_info, 0x19930522U);
+    put_u32(file, func_info + 12, 1);       // nTryBlocks
+    put_u32(file, func_info + 16, 0x6040);  // dispTryBlockMap
+    put_u32(file, func_info + 20, 1);       // nIPMapEntries
+    put_u32(file, func_info + 24, 0x6060);  // dispIPToStateMap
+    return file;
+  };
+  for (const bool pointed : {false, true}) {
+    auto read = donkey::read_xdata_of_image(synthetic_image(), make_file(pointed), 1000);
+    ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+    ASSERT_EQ(read.value().functions.size(), 1U);
+    const donkey::XdataFunction& function = read.value().functions[0];
+    EXPECT_TRUE(function.exception.handler_name.empty());
+    EXPECT_EQ(function.exception.kind, donkey::ExceptionData::Kind::Unknown);
+    EXPECT_EQ(function.exception.func_info_magic, 0x19930522U);
+    EXPECT_EQ(function.exception.rva, pointed ? 0x6020U : 0x6008U);
+    EXPECT_TRUE(function.exception.try_blocks.empty());
+    EXPECT_TRUE(function.exception.ip_states.empty());
+    EXPECT_EQ(read.value().handlers, 1U);
+    EXPECT_EQ(read.value().exception_data, 0U);
+    EXPECT_EQ(read.value().undecoded_handlers, 1U);
+  }
+}
+
+// Magics 0x19930520/21 predate __CxxFrameHandler4, so an unnamed handler known only by one of
+// them is still decoded as FH3 (here in the usual pointed-to form, with no try blocks).
+TEST(Xdata, UnnamedMagic20FuncInfoStillDecodes) {
+  std::vector<std::byte> file = synthetic_pe();
+  file[kXdata] = std::byte{0x09};  // version 1, EHANDLER, no codes
+  put_u32(file, kXdata + 4, 0x2000);
+  put_u32(file, kXdata + 8, 0x6020);          // handler data: pointer to the FuncInfo
+  put_u32(file, kXdata + 0x20, 0x19930520U);  // magic, at 0x6020
+  put_u32(file, kXdata + 0x20 + 12, 0);       // nTryBlocks
+  put_u32(file, kXdata + 0x20 + 20, 0);       // nIPMapEntries
+  auto read = donkey::read_xdata_of_image(synthetic_image(), file, 1000);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  ASSERT_EQ(read.value().functions.size(), 1U);
+  const donkey::XdataFunction& function = read.value().functions[0];
+  EXPECT_EQ(function.exception.kind, donkey::ExceptionData::Kind::CxxFrameInfo3);
+  EXPECT_EQ(function.exception.func_info_magic, 0x19930520U);
+  EXPECT_FALSE(function.exception.incomplete);
+  EXPECT_EQ(read.value().exception_data, 1U);
+  EXPECT_EQ(read.value().undecoded_handlers, 0U);
 }

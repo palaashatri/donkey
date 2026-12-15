@@ -137,3 +137,77 @@ TEST(GapStarts, NotOnMachO) {
   ASSERT_TRUE(analysis.has_value());
   EXPECT_EQ(find(analysis.value(), 0x1010), nullptr);
 }
+
+namespace {
+
+void append_u32(std::vector<std::byte>& out, std::uint32_t value) {
+  for (int shift = 0; shift < 32; shift += 8) {
+    out.push_back(static_cast<std::byte>((value >> shift) & 0xFFU));
+  }
+}
+
+// A 32-bit `.eh_frame` with one CIE (augmentation "zR", sdata4 absolute FDE pointers, encoding
+// 0x0b) and one FDE for [`start`, `start` + `size`). The CIE is 17 bytes, so the FDE starts at
+// offset 17 and its CIE-pointer id field (at 21) holds 21.
+std::vector<std::byte> eh_frame_with_one_fde(std::uint32_t start, std::uint32_t size) {
+  std::vector<std::byte> out;
+  append_u32(out, 0);                                       // length, patched below
+  for (const unsigned value : {0x00U, 0x00U, 0x00U, 0x00U,  // CIE id
+                               0x01U,                       // version
+                               0x7AU, 0x52U, 0x00U,         // augmentation "zR"
+                               0x01U,                       // code alignment
+                               0x78U,                       // data alignment
+                               0x10U,                       // return register
+                               0x01U,                       // augmentation data length
+                               0x0BU}) {                    // FDE pc_begin encoding: absptr sdata4
+    out.push_back(static_cast<std::byte>(value & 0xFFU));
+  }
+  const auto cie_length = static_cast<std::uint32_t>(out.size() - 4);
+  for (std::size_t i = 0; i < 4; ++i) {
+    out[i] = static_cast<std::byte>((cie_length >> (8 * i)) & 0xFFU);
+  }
+  append_u32(out, 4 + 4 + 4 + 1);  // FDE length: id, pc_begin, pc_range, augmentation length
+  append_u32(out, 21);             // CIE pointer: id field at offset 21 back to the CIE at 0
+  append_u32(out, start);
+  append_u32(out, size);
+  out.push_back(std::byte{0});  // augmentation data length
+  return out;
+}
+
+}  // namespace
+
+// Regression (G16-T2, #179): collect_seeds gathered the unwind ranges into a local but never
+// handed them to SeedCollection, so gap_function_starts saw an empty set in both analyze_pass
+// and analyze_incremental and invented starts inside FDE ranges. The FDE here covers
+// [0x1000, 0x1040): the candidate at 0x1010 lies inside it (part of that function, not a start),
+// while the candidate at 0x1050 lies outside it and must still be found by the gap rule.
+TEST(GapStarts, CandidateInsideAnUnwindRangeIsNotAStart) {
+  auto data = layout();
+  auto image = text_image(data, ".text");
+  const auto eh_frame = eh_frame_with_one_fde(0x1000, 0x40);
+  donkey::Section eh;
+  eh.name = ".eh_frame";
+  eh.address = 0x2000;
+  eh.file_offset = data.size();
+  eh.file_size = eh_frame.size();
+  eh.virtual_size = eh_frame.size();
+  eh.readable = true;
+  eh.has_file_data = true;
+  data.insert(data.end(), eh_frame.begin(), eh_frame.end());
+  image.file_size = data.size();
+  image.sections.push_back(eh);
+
+  auto analysis = donkey::analyze(image, data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  const auto& result = analysis.value();
+  const auto* entry = find(result, 0x1000);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_TRUE(entry->from_unwind);
+  EXPECT_FALSE(entry->from_gap);
+  // Inside the FDE range [0x1000, 0x1040): not a start, however function-like its bytes look.
+  EXPECT_EQ(find(result, 0x1010), nullptr);
+  // Outside the range: the gap rule still finds it.
+  const auto* outside = find(result, 0x1050);
+  ASSERT_NE(outside, nullptr);
+  EXPECT_TRUE(outside->from_gap);
+}

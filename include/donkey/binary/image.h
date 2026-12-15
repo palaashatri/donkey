@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -29,6 +30,25 @@ enum class Architecture : std::uint8_t {
   Ppc32,
   Mips64,
   Ppc64
+};
+
+/// The ARM instruction set state (G13). ARM code is A32 by default; Thumb code is
+/// 16- or 32-bit and is decoded with Capstone's Thumb mode.
+enum class ArmMode : std::uint8_t { Arm = 0, Thumb };
+
+/// A half-open address range of ARM code in the Thumb state, from an ELF mapping
+/// symbol (`$t`), a Thumb function symbol or the entry point's low bit. Every
+/// address outside these ranges is A32.
+struct ThumbRange {
+  std::uint64_t address = 0;
+  std::uint64_t size = 0;
+
+  /// The end of the range, clamped to the top of the address space.
+  [[nodiscard]] std::uint64_t end() const noexcept {
+    return address > std::numeric_limits<std::uint64_t>::max() - size
+               ? std::numeric_limits<std::uint64_t>::max()
+               : address + size;
+  }
 };
 
 enum class SymbolKind : std::uint8_t {
@@ -75,6 +95,10 @@ struct Section {
   bool writable = false;
   bool executable = false;
   bool has_file_data = true;
+  /// ELF (G21-T6-S2): the section lies in PT_GNU_RELRO, so the loader makes it read-only after
+  /// applying relocations. The flag records the segment only: the file bytes are still the
+  /// pre-relocation values, so they prove nothing about a runtime table entry.
+  bool read_only_after_relocation = false;
   /// ELF SHF_COMPRESSED: the bytes are a compression header plus zlib/zstd
   /// data, not the section contents.
   bool compressed = false;
@@ -120,6 +144,12 @@ struct BinaryImage {
   std::vector<Section> sections;
   std::vector<Symbol> symbols;
   std::vector<Architecture> fat_architectures;
+  /// ARM Thumb code ranges (G13), sorted and disjoint. Empty for every other
+  /// architecture, and for an ARM image with only A32 code.
+  std::vector<ThumbRange> thumb_ranges;
+
+  /// True when `address` lies in a Thumb range.
+  [[nodiscard]] bool is_thumb_address(std::uint64_t address) const noexcept;
 
   /// True when the loader understood the structure but some metadata (for
   /// example a missing entry point) is unavailable. Never set for fatal errors.
@@ -134,6 +164,11 @@ struct BinaryImage {
   [[nodiscard]] const Section* section_for_va(std::uint64_t va) const noexcept;
   [[nodiscard]] const Segment* segment_for_va(std::uint64_t va) const noexcept;
   [[nodiscard]] const Symbol* symbol_at(std::uint64_t va) const noexcept;
+
+  /// True when `address` lies in executable code: an executable section, or, for an image
+  /// without sections, an executable segment. An address in an executable segment but in no
+  /// section is not code when the image has sections: it is a header or padding.
+  [[nodiscard]] bool is_executable_address(std::uint64_t address) const noexcept;
 
   void add_diagnostic(Status status, std::string code, std::string message,
                       std::optional<std::uint64_t> offset = std::nullopt);
@@ -163,6 +198,12 @@ struct LoadOptions {
   bool has_raw_entry_point = false;
   /// Treat the file as untrusted and parse within an isolated OS process boundary.
   bool isolate = false;
+  /// Open one image out of a dyld shared cache: an exact stored image path or
+  /// `#<index>` (G30-T2, CLI `--dyld-image`). Without it a cache file is refused
+  /// (`dyld_cache.needs_image`), never loaded as raw bytes or as its first image.
+  /// Carried to the isolated worker by fork on POSIX like every other option here;
+  /// process isolation itself is unavailable off POSIX and fails closed there.
+  std::optional<std::string> dyld_image;
   /// Token used to observe cancellation during file loading.
   CancellationToken cancellation_token;
   /// Files at least this large are memory-mapped read-only instead of copied

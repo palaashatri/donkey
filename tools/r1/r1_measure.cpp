@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 
 #include "donkey/core/json.h"
 
@@ -201,50 +202,104 @@ bool is_call_reason(const std::string& note) {
           note.compare(note.size() - kClobber.size(), kClobber.size(), kClobber) == 0);
 }
 
-/// The call census of one Partial function (G21): its unresolved calls by kind, and, when the
-/// only specific reasons are unresolved calls (is_call_reason), the kinds and imports that keep it
-/// Partial.
-void count_unresolved_calls(const JsonValue& function, const std::set<std::string>& reasons,
-                            Measure& out) {
+/// A non-negative count member, or 0 when absent or not a plain number.
+std::size_t count_member(const JsonValue& object, std::string_view key) {
+  const JsonValue* value = object.find(key);
+  if (value == nullptr || !value->is_number() || value->text.empty() || value->text.size() > 18) {
+    return 0;
+  }
+  std::size_t parsed = 0;
+  for (const char c : value->text) {
+    if (c < '0' || c > '9') {
+      return 0;
+    }
+    parsed = parsed * 10 + static_cast<std::size_t>(c - '0');
+  }
+  return parsed;
+}
+
+/// The call census of one Partial function (G21): its unresolved calls by kind and by operand
+/// class (G21-T6-S1), and, when the only specific reasons are unresolved calls (is_call_reason),
+/// the kinds and imports that keep it Partial. Returns the calls, or nullopt when the output has
+/// no `unresolved_calls` array (a CLI from before the census).
+std::optional<std::vector<CensusCall>> count_unresolved_calls(const JsonValue& function,
+                                                              const std::set<std::string>& reasons,
+                                                              Measure& out) {
   const JsonValue* calls = function.find("unresolved_calls");
   if (calls == nullptr || !calls->is_array()) {
     out.has_call_census = false;
-    return;
+    return std::nullopt;
   }
   std::set<std::string> kinds;
   std::set<std::string> imports;
+  std::vector<CensusCall> recorded;
   for (const JsonValue& call : calls->items) {
     if (!call.is_object()) {
       continue;
     }
     std::string kind = string_member(call, "kind");
     const std::string name = string_member(call, "name");
-    // An AArch64 call is unresolved whatever its target: the import ones are told apart.
+    // An AArch64 call of an older output is unresolved whatever its target: the import ones are
+    // told apart. G21-T6-S1 classifies AArch64 calls by target kind like every other.
     if (kind == "aarch64") {
       kind = name.empty() ? "aarch64_other" : "aarch64_import";
     }
     ++out.calls_by_kind[kind];
     kinds.insert(kind);
+    CensusCall entry;
+    entry.kind = kind;
+    entry.cls = string_member(call, "class");
+    if (entry.cls.empty()) {
+      entry.cls = kind;
+    }
+    ++out.calls_by_class[entry.cls];
+    const std::string target = string_member(call, "target");
+    if (!target.empty()) {
+      parse_hex(target, entry.target);
+    }
+    const JsonValue* targets = call.find("targets");
+    if (targets != nullptr && targets->is_array() && !targets->items.empty()) {
+      ++out.class_sites_with_targets[entry.cls];
+      for (const JsonValue& one : targets->items) {
+        if (one.is_string()) {
+          ++out.class_targets[entry.cls];
+        }
+      }
+    }
+    if (const std::size_t dropped = count_member(call, "dropped_targets"); dropped != 0) {
+      out.class_dropped_targets[entry.cls] += dropped;
+    }
     if (!name.empty()) {
       imports.insert(name);
     }
+    recorded.push_back(std::move(entry));
   }
-  if (kinds.empty() || reasons.empty() ||
-      !std::all_of(reasons.begin(), reasons.end(), is_call_reason)) {
-    return;
+  if (!kinds.empty() && !reasons.empty() &&
+      std::all_of(reasons.begin(), reasons.end(), is_call_reason)) {
+    ++out.call_only_partial;
+    std::string key;
+    for (const std::string& kind : kinds) {
+      key += (key.empty() ? "" : "+") + kind;
+    }
+    ++out.call_only_by_kinds[key];
+    for (const std::string& name : imports) {
+      ++out.call_only_imports[name];
+    }
   }
-  ++out.call_only_partial;
-  std::string key;
-  for (const std::string& kind : kinds) {
-    key += (key.empty() ? "" : "+") + kind;
-  }
-  ++out.call_only_by_kinds[key];
-  for (const std::string& name : imports) {
-    ++out.call_only_imports[name];
-  }
+  return recorded;
 }
 
 }  // namespace
+
+bool is_call_related_note(std::string_view note) {
+  // The call note, a tail call's, the clobber read, and the undetermined return register: each is
+  // what a resolved call would remove. The return register is assumed when no definition reaches
+  // the return, which is also what a call with no modelled result leaves.
+  return is_call_reason(std::string(note)) ||
+         starts_with(note, "the returned register is not determined") ||
+         starts_with(note, "both rax and xmm0 are written") ||
+         starts_with(note, "both x0 and v0 are written");
+}
 
 Result<Measure> measure_decompile(std::string_view file, std::string_view json) {
   auto parsed = parse_json(json, limits_for(json.size()));
@@ -314,6 +369,7 @@ Result<Measure> measure_decompile(std::string_view file, std::string_view json) 
     }
     if (status == "Complete") {
       ++out.complete;
+      out.complete_starts.insert(start);
     } else if (status == "Unsupported") {
       ++out.unsupported;
     } else if (status == "InvalidIR") {
@@ -330,9 +386,14 @@ Result<Measure> measure_decompile(std::string_view file, std::string_view json) 
       }
       std::set<std::string> seen;
       bool first = true;
+      // Whether a resolved call could clear every reason: the +666 upper bound's filter.
+      bool only_call_reasons = true;
       for (const JsonValue& note : notes->items) {
         if (!note.is_string() || is_generic_note(note.text)) {
           continue;
+        }
+        if (!is_call_related_note(note.text)) {
+          only_call_reasons = false;
         }
         const std::string normalised = normalise_note(note.text);
         if (first) {
@@ -353,6 +414,7 @@ Result<Measure> measure_decompile(std::string_view file, std::string_view json) 
           if (!statement.is_string() || statement.text.empty()) {
             continue;
           }
+          only_call_reasons = false;
           const std::string& text = statement.text;
           const std::string reason =
               text == "operand width is not modelled"
@@ -370,11 +432,56 @@ Result<Measure> measure_decompile(std::string_view file, std::string_view json) 
       if (first) {
         out.unexplained.push_back(Unexplained{address, string_member(function, "name")});
       }
-      count_unresolved_calls(function, seen, out);
+      if (auto calls = count_unresolved_calls(function, seen, out); calls.has_value()) {
+        FunctionCensus record;
+        record.address = start;
+        record.only_call_reasons = only_call_reasons;
+        record.calls = std::move(calls.value());
+        out.census_functions.push_back(std::move(record));
+      }
     } else {
       return r1_error("r1.bad_decompile",
                       std::string(file) + ": a function has an unknown status '" + status + "'");
     }
+  }
+  return out;
+}
+
+std::map<std::string, std::size_t> Measure::upper_bounds() const {
+  std::map<std::string, std::size_t> out;
+  for (const auto& [cls, sites] : calls_by_class) {
+    // The fixpoint: a function is Complete if every call it makes is of the class, or goes to a
+    // function that is Complete already or becomes so.
+    std::set<std::uint64_t> would_complete = complete_starts;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const FunctionCensus& function : census_functions) {
+        // A function with no unresolved call cannot become Complete because a class resolved.
+        if (function.calls.empty() || would_complete.count(function.address) != 0 ||
+            !function.only_call_reasons) {
+          continue;
+        }
+        bool all = true;
+        for (const CensusCall& call : function.calls) {
+          if (call.cls == cls) {
+            continue;
+          }
+          // A direct call of a function of the image resolves when that function is Complete.
+          if (call.kind == "same_image" && call.target != 0 &&
+              would_complete.count(call.target) != 0) {
+            continue;
+          }
+          all = false;
+          break;
+        }
+        if (all) {
+          would_complete.insert(function.address);
+          changed = true;
+        }
+      }
+    }
+    out[cls] = would_complete.size() - complete_starts.size();
   }
   return out;
 }

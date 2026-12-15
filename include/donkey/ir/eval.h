@@ -14,6 +14,13 @@
 
 namespace donkey {
 
+/// A 16-byte value as its two 64-bit halves (G08-T3 stage 1): `low` is the
+/// first eight bytes in memory (little-endian, as both x86-64 ABIs are).
+struct IrWideValue {
+  std::uint64_t low = 0;
+  std::uint64_t high = 0;
+};
+
 /// Byte-addressed memory for the IR interpreter: read-only image sections
 /// plus writable regions the caller adds (stack, argument buffers). Any
 /// access outside a region is an error, never an invented value.
@@ -28,6 +35,10 @@ class IrEvalMemory {
   bool add_region(std::uint64_t base, std::vector<std::uint8_t> bytes, bool writable = true);
   [[nodiscard]] bool read(std::uint64_t address, std::size_t size, std::uint64_t& value) const;
   [[nodiscard]] bool write(std::uint64_t address, std::size_t size, std::uint64_t value);
+  /// A whole 16-byte access (G08-T3 stage 1): every byte must lie in one
+  /// mapped region, exactly as for an 8-byte access.
+  [[nodiscard]] bool read_wide(std::uint64_t address, IrWideValue& value) const;
+  [[nodiscard]] bool write_wide(std::uint64_t address, IrWideValue value);
   /// Bytes of the region that starts at `base` (for checking stores).
   [[nodiscard]] const std::vector<std::uint8_t>* region(std::uint64_t base) const;
 
