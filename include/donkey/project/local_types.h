@@ -38,6 +38,12 @@ struct ResolvedLocalType {
                                                            const TypeTable& known,
                                                            const CDeclarationOptions& options = {});
 
+/// Resolves one type of the store by id, for a surface that chose a row rather than typed a
+/// name (G05-T4): the same shape checks and declaration template as resolving its name, but
+/// exact when two types share a name. `added` is always empty. An id the store does not hold is
+/// refused with `project.local_type_unknown`.
+[[nodiscard]] Result<ResolvedLocalType> resolve_local_type_id(TypeId id, const TypeTable& known);
+
 /// The parser options for the images of a project, as `project type add` computes them: the
 /// layouts of the one ABI every image follows, or the defaults (LP64, bit-fields refused) when
 /// the images follow none or several.
