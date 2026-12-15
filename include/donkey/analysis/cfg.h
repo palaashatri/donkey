@@ -64,6 +64,10 @@ struct Function {
   /// the code it reaches is a function of its own. `tail_call_site` is the jumping instruction.
   bool from_tail_call = false;
   std::uint64_t tail_call_site = 0;
+  /// The start is a method `imp` of the Mach-O Objective-C metadata (G25-T3): a class-list
+  /// method list names it. `name` is then `-[Class selector]` or `+[Class selector]`, unless
+  /// a symbol or stub name at the same address wins.
+  bool from_objc = false;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds
