@@ -42,6 +42,24 @@ class-list order wins the name).  On x86_64 the ``bar:`` imp begins with
 ``objc_chained_x86_64`` is the x86_64 image plus an
 LC_DYLD_CHAINED_FIXUPS command (16 zero payload bytes appended).
 
+``objc_msgsend_x86_64`` / ``objc_msgsend_arm64`` are the same images with
+a larger ``__text``: after the imp slots a 16-byte stub at ``BASE+0x450``
+and five hand-encoded send cases at ``BASE+0x460`` (the entry point), each
+ending in ``ret`` and calling the stub directly:
+  proven     load selref(name) into the selector register, call
+  copy       load selref(bar:) into a scratch register, copy it into the
+             selector register, call
+  wrongreg   load selref(baz) into a non-selector register, call
+  clobbered  load selref(make) into the selector register, zero that
+             register, call
+  nonselref  load the first classlist slot (a class pointer, not a
+             selector) into the selector register, call
+An LC_SYMTAB names one defined symbol ``_objc_msgSend`` at the stub:
+Donkey has no Mach-O ``__stubs`` reader (G15), so a named stub is the only
+way it can know a call goes to ``objc_msgSend`` today (an ELF PLT stub or a
+PE import thunk would be named the same way).  The symbol is a synthetic
+stand-in for that named stub, not a claim about real Mach-O stub symbols.
+
 Regenerate with:  python tests/fixtures/objc/make_sample_objc.py
 Writes the three fixtures here and copies/truncations under
 tests/fuzz/corpus/objc/.
@@ -52,6 +70,11 @@ from pathlib import Path
 
 BASE = 0x100000000
 TEXT_OFF = 0x400
+STUB_REL = 0x50     # stub slot after the five imp slots (__text-relative)
+SENDER_REL = 0x60   # send cases after the stub (__text-relative)
+# Hand-encoded sender lengths (asserted when the bytes are built below).
+SENDER_LEN_X86_64 = 70    # 13 + 16 + 13 + 15 + 13
+SENDER_LEN_ARM64 = 88     # 16 + 20 + 16 + 20 + 16
 DATA_OFF = 0x1000
 IMP_BAR = BASE + TEXT_OFF + 0x00
 IMP_NAME = BASE + TEXT_OFF + 0x10
@@ -88,7 +111,7 @@ def cstr(blob, text):
     return at
 
 
-def build(arch, chained=False):
+def build(arch, chained=False, msgsend=False):
     cputype = 0x01000007 if arch == "x86_64" else 0x0100000C
     relative = arch == "arm64"
     entry_size = 12 if relative else 24
@@ -105,11 +128,22 @@ def build(arch, chained=False):
         if text not in seen:
             seen[text] = cstr(methtype, text)
 
-    text_size = 0x50
+    if msgsend:
+        sender_len = SENDER_LEN_X86_64 if arch == "x86_64" else SENDER_LEN_ARM64
+        text_size = align(SENDER_REL + sender_len, 8)
+    else:
+        text_size = 0x50
     methname_off = align(TEXT_OFF + text_size, 8)
     classname_off = align(methname_off + len(methname), 8)
     methtype_off = align(classname_off + len(classname), 8)
     text_end = methtype_off + len(methtype)
+    # The msgsend fixtures carry one LC_SYMTAB symbol naming the stub (see the
+    # module docstring); its bytes sit after the methtype strings.
+    stub_va = BASE + TEXT_OFF + STUB_REL
+    symtab_off = align(text_end, 8)
+    sym_strings = b"\0_objc_msgSend\0"
+    if msgsend:
+        text_end = symtab_off + 16 + len(sym_strings)
 
     def text_va(off):
         return BASE + off
@@ -186,8 +220,13 @@ def build(arch, chained=False):
     text_cmd = segment(b"__TEXT", BASE, text_end, 0, text_end, 5, sections_text)
     data_cmd = segment(b"__DATA_CONST", BASE + DATA_OFF, data_end - DATA_OFF,
                        DATA_OFF, data_end - DATA_OFF, 1, sections_data)
-    main_cmd = struct.pack("<IIQQ", 0x80000028, 24, TEXT_OFF, 0)
+    entry_off = TEXT_OFF + SENDER_REL if msgsend else TEXT_OFF
+    main_cmd = struct.pack("<IIQQ", 0x80000028, 24, entry_off, 0)
     commands = [text_cmd, data_cmd, main_cmd]
+    if msgsend:
+        # LC_SYMTAB: one nlist64, _objc_msgSend (N_SECT|N_EXT, section 1) at the stub.
+        commands.append(struct.pack("<IIIIII", 0x2, 24, symtab_off, 1,
+                                    symtab_off + 16, len(sym_strings)))
     chained_payload_off = data_end
     if chained:
         commands.append(struct.pack("<IIII", 0x80000034, 16,
@@ -210,6 +249,100 @@ def build(arch, chained=False):
         code += (b"\xc3" + b"\xcc" * 15) * 4
     else:
         code += struct.pack("<I", 0xD65F03C0) * 20  # ret
+    if msgsend:
+        sender_va = BASE + TEXT_OFF + SENDER_REL
+        classlist_va = BASE + classlist_off
+        if arch == "x86_64":
+            code += b"\xc3" + b"\xcc" * 15  # the stub: ret, padded
+            sender = bytearray()
+
+            def at():
+                return sender_va + len(sender)
+
+            def mov_load(modrm, target_va):
+                sender.extend(b"\x48\x8b" + bytes([modrm]) +
+                              struct.pack("<i", target_va - (at() + 7)))
+
+            def call_stub():
+                sender.extend(b"\xe8" + struct.pack("<i", stub_va - (at() + 5)))
+
+            # proven: mov rsi, [rip+selref(name)]; call stub; ret
+            mov_load(0x35, selref_va["name"])
+            call_stub()
+            sender += b"\xc3"
+            # copy: mov rax, [rip+selref(bar:)]; mov rsi, rax; call stub; ret
+            mov_load(0x05, selref_va["bar:"])
+            sender += b"\x48\x89\xc6"
+            call_stub()
+            sender += b"\xc3"
+            # wrongreg: mov rdx, [rip+selref(baz)]; call stub; ret
+            mov_load(0x15, selref_va["baz"])
+            call_stub()
+            sender += b"\xc3"
+            # clobbered: mov rsi, [rip+selref(make)]; xor esi, esi; call stub; ret
+            mov_load(0x35, selref_va["make"])
+            sender += b"\x31\xf6"
+            call_stub()
+            sender += b"\xc3"
+            # nonselref: mov rsi, [rip+classlist]; call stub; ret
+            mov_load(0x35, classlist_va)
+            call_stub()
+            sender += b"\xc3"
+            assert len(sender) == SENDER_LEN_X86_64, len(sender)
+        else:
+            code += struct.pack("<I", 0xD65F03C0) * 4  # the stub: ret
+            sender = bytearray()
+
+            def emit(word):
+                sender.extend(struct.pack("<I", word))
+
+            def adrp(rd, target_va):
+                imm21 = ((target_va & ~0xFFF) - (at() & ~0xFFF)) >> 12 & 0x1FFFFF
+                emit(0x90000000 | ((imm21 & 0x3) << 29) | (((imm21 >> 2) & 0x7FFFF) << 5) | rd)
+
+            def ldr_from(rd, target_va):
+                # rd currently holds the page of target_va (the adrp just emitted).
+                emit(0xF9400000 | (((target_va & 0xFFF) // 8) << 10) | (rd << 5) | rd)
+
+            def at():
+                return sender_va + len(sender)
+
+            def call_stub():
+                emit(0x94000000 | (((stub_va - at()) // 4) & 0x3FFFFFF))
+
+            # proven: adrp x1, selref(name); ldr x1, [x1, #off]; bl stub; ret
+            adrp(1, selref_va["name"])
+            ldr_from(1, selref_va["name"])
+            call_stub()
+            emit(0xD65F03C0)
+            # copy: adrp x0, selref(bar:); ldr x0, [x0, #off]; mov x1, x0; bl stub; ret
+            adrp(0, selref_va["bar:"])
+            ldr_from(0, selref_va["bar:"])
+            emit(0xAA0003E1)  # mov x1, x0
+            call_stub()
+            emit(0xD65F03C0)
+            # wrongreg: adrp x2, selref(baz); ldr x2, [x2, #off]; bl stub; ret
+            adrp(2, selref_va["baz"])
+            ldr_from(2, selref_va["baz"])
+            call_stub()
+            emit(0xD65F03C0)
+            # clobbered: adrp x1, selref(make); ldr x1, [x1, #off]; mov x1, #0;
+            #            bl stub; ret
+            adrp(1, selref_va["make"])
+            ldr_from(1, selref_va["make"])
+            emit(0xD2800001)  # movz x1, #0
+            call_stub()
+            emit(0xD65F03C0)
+            # nonselref: adrp x1, classlist; ldr x1, [x1, #off]; bl stub; ret
+            adrp(1, classlist_va)
+            ldr_from(1, classlist_va)
+            call_stub()
+            emit(0xD65F03C0)
+            assert len(sender) == SENDER_LEN_ARM64, len(sender)
+        code += sender
+        # The x86_64 sender length is not 8-aligned; pad to text_size with traps.
+        while len(code) < text_size:
+            code += b"\xcc" if arch == "x86_64" else struct.pack("<I", 0xD65F03C0)
     assert len(code) == text_size
     blob_out += code
     assert len(blob_out) == methname_off
@@ -218,6 +351,13 @@ def build(arch, chained=False):
     blob_out += classname
     blob_out += b"\0" * (methtype_off - len(blob_out))
     blob_out += methtype
+    if msgsend:
+        blob_out += b"\0" * (symtab_off - len(blob_out))
+        assert len(blob_out) == symtab_off
+        # nlist64: strx 1, N_SECT|N_EXT (0x0f), section 1 (__text), desc 0, value stub.
+        blob_out += struct.pack("<IBBHQ", 1, 0x0F, 1, 0, stub_va)
+        blob_out += sym_strings
+        assert len(blob_out) == text_end, (len(blob_out), text_end)
     blob_out += b"\0" * (DATA_OFF - len(blob_out))
 
     # --- __objc_const: class_ro_t x4 ---------------------------------------
@@ -293,13 +433,18 @@ def main():
     x86 = build("x86_64")
     arm = build("arm64")
     chained = build("x86_64", chained=True)
+    send_x86 = build("x86_64", msgsend=True)
+    send_arm = build("arm64", msgsend=True)
     for name, data in (("objc_x86_64", x86), ("objc_arm64", arm),
-                       ("objc_chained_x86_64", chained)):
+                       ("objc_chained_x86_64", chained),
+                       ("objc_msgsend_x86_64", send_x86),
+                       ("objc_msgsend_arm64", send_arm)):
         (here / name).write_bytes(data)
         (corpus / name).write_bytes(data)
     (corpus / "objc_x86_64.truncated").write_bytes(x86[:0x900])
     print(f"x86_64 {len(x86)} bytes, arm64 {len(arm)} bytes, "
-          f"chained {len(chained)} bytes")
+          f"chained {len(chained)} bytes, msgsend x86_64 {len(send_x86)} bytes, "
+          f"msgsend arm64 {len(send_arm)} bytes")
 
 
 if __name__ == "__main__":

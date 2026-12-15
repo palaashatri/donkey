@@ -66,9 +66,10 @@ struct ObjcMetadata {
   /// is absent and counted in `malformed`; its methods are not guessed at.
   std::vector<ObjcClass> classes;
   /// Selector-reference slots that could be read: slot address to selector string. A slot to
-  /// a call site is a data cross-reference the analysis already has; which `objc_msgSend`
-  /// call a selector belongs to needs block-local dataflow and is a recorded follow-up, not
-  /// guessed here.
+  /// a call site is a data cross-reference the analysis already has; associating a slot with
+  /// the `objc_msgSend` call it feeds is the analysis's block-local dataflow (G25-T3
+  /// follow-up), for a direct call to a named `objc_msgSend` whose selector register
+  /// provably holds the slot's contents — never guessed from proximity.
   std::map<std::uint64_t, std::string> selector_refs;
   /// Entries skipped as unreadable: a bad class/ro/method-list/selector/selref pointer, a
   /// bad entry size, a list running past its section, or a name outside the printable/length
