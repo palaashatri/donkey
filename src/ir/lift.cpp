@@ -737,15 +737,68 @@ std::string high_lane(const std::string& xmm) {
 /// wrap-around add/subtract of G08-T2, which are lowered lane by lane.
 bool is_scalar_sse(const std::string& mnemonic) {
   static const char* const kNames[] = {
-      "addss",    "addsd",    "subss",     "subsd",     "mulss",    "mulsd",    "divss",
-      "divsd",    "sqrtss",   "sqrtsd",    "movss",     "movsd",    "movaps",   "movapd",
-      "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "ucomiss",
-      "ucomisd",  "comiss",   "comisd",    "xorps",     "xorpd",    "pxor",     "andps",
-      "andpd",    "andnps",   "andnpd",    "orps",      "orpd",     "cmpltsd",  "addps",
-      "addpd",    "subps",    "subpd",     "mulps",     "mulpd",    "divps",    "divpd",
-      "movups",   "movupd",   "movdqa",    "movdqu",    "paddb",    "paddw",    "paddd",
-      "paddq",    "psubb",    "psubw",     "psubd",     "psubq",    "movq",     "movd",
-      "movlps",   "movhps",   "movlpd",    "movhpd",    "movlhps",  "movhlps",
+      "addss",
+      "addsd",
+      "subss",
+      "subsd",
+      "mulss",
+      "mulsd",
+      "divss",
+      "divsd",
+      "sqrtss",
+      "sqrtsd",
+      "movss",
+      "movsd",
+      "movaps",
+      "movapd",
+      "cvtsi2ss",
+      "cvtsi2sd",
+      "cvttss2si",
+      "cvttsd2si",
+      "cvtss2sd",
+      "cvtsd2ss",
+      "ucomiss",
+      "ucomisd",
+      "comiss",
+      "comisd",
+      "xorps",
+      "xorpd",
+      "pxor",
+      "andps",
+      "andpd",
+      "andnps",
+      "andnpd",
+      "orps",
+      "orpd",
+      "cmpltsd",
+      "addps",
+      "addpd",
+      "subps",
+      "subpd",
+      "mulps",
+      "mulpd",
+      "divps",
+      "divpd",
+      "movups",
+      "movupd",
+      "movdqa",
+      "movdqu",
+      "paddb",
+      "paddw",
+      "paddd",
+      "paddq",
+      "psubb",
+      "psubw",
+      "psubd",
+      "psubq",
+      "movq",
+      "movd",
+      "movlps",
+      "movhps",
+      "movlpd",
+      "movhpd",
+      "movlhps",
+      "movhlps",
       "paddsb",
       "paddsw",
       "paddusb",
@@ -760,8 +813,31 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "pcmpeqb",
       "pcmpeqw",
       "pcmpeqd",
+      "pcmpeqq",
       "pand",
       "por",
+      "pandn",
+      // The high multiplies, the paired multiply-add and the horizontal
+      // add/subtract (G08-T2 remainder, high-multiply slice).
+      "pmulhw",
+      "pmulhuw",
+      "pmaddwd",
+      "phaddw",
+      "phaddd",
+      "phsubw",
+      "phsubd",
+      // Packed shifts and the SSSE3 byte shuffle (G08-T2 shifts slice).
+      "psrlw",
+      "psraw",
+      "psllw",
+      "psrld",
+      "psrad",
+      "pslld",
+      "psrlq",
+      "psllq",
+      "psrldq",
+      "pslldq",
+      "pshufb",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -787,6 +863,50 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vmovupd",
       "vmovdqa",
       "vmovdqu",
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice).
+      "vpsrlw",
+      "vpsraw",
+      "vpsllw",
+      "vpsrld",
+      "vpsrad",
+      "vpslld",
+      "vpsrlq",
+      "vpsllq",
+      "vpsrldq",
+      "vpslldq",
+      "vpshufb",
+      // VEX forms of the remainder slice (G08-T2): saturating add/subtract,
+      // the low/widening multiplies, compare-to-mask and the integer
+      // logicals.
+      "vpaddsb",
+      "vpaddsw",
+      "vpaddusb",
+      "vpaddusw",
+      "vpsubsb",
+      "vpsubsw",
+      "vpsubusb",
+      "vpsubusw",
+      "vpmullw",
+      "vpmulld",
+      "vpmuludq",
+      "vpcmpeqb",
+      "vpcmpeqw",
+      "vpcmpeqd",
+      "vpand",
+      "vpor",
+      "vpxor",
+      "vpandn",
+      // The high multiplies, the paired multiply-add and the horizontal
+      // add/subtract in their VEX forms (G08-T2 remainder, high-multiply
+      // slice).
+      "vpmulhw",
+      "vpmulhuw",
+      "vpmaddwd",
+      "vpcmpeqq",
+      "vphaddw",
+      "vphaddd",
+      "vphsubw",
+      "vphsubd",
       "vzeroupper",
   };
   return std::find(std::begin(kNames), std::end(kNames), mnemonic) != std::end(kNames);
@@ -2734,6 +2854,172 @@ struct Lifter {
         }
         return false;
       }
+      // VEX packed shifts and byte shuffle (G08-T2 shifts slice): the
+      // three-operand forms of the legacy shifts above, at width 32 for
+      // YMM operands (the byte shifts and the shuffle stay inside each
+      // 128-bit lane) and width 16 for XMM operands (the write zeroes
+      // bits 255:128, as VEX.128 requires). A variable count operand is
+      // a 128-bit XMM register or memory operand at either width, loaded
+      // at 16 bytes (its low 64 bits are the count); the byte shifts
+      // take an immediate byte count only.
+      {
+        struct VexShiftForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+          bool byte_shift;
+        };
+        static const VexShiftForm kVexShifts[] = {
+            {"vpsrlw", IrOp::PackedShiftRightLogical, 2, false},
+            {"vpsraw", IrOp::PackedShiftRightArithmetic, 2, false},
+            {"vpsllw", IrOp::PackedShiftLeft, 2, false},
+            {"vpsrld", IrOp::PackedShiftRightLogical, 4, false},
+            {"vpsrad", IrOp::PackedShiftRightArithmetic, 4, false},
+            {"vpslld", IrOp::PackedShiftLeft, 4, false},
+            {"vpsrlq", IrOp::PackedShiftRightLogical, 8, false},
+            {"vpsllq", IrOp::PackedShiftLeft, 8, false},
+            {"vpsrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+            {"vpslldq", IrOp::PackedByteShiftLeft, 16, true},
+        };
+        const VexShiftForm* vex_shift = nullptr;
+        for (const VexShiftForm& form : kVexShifts) {
+          if (m == form.mnemonic) {
+            vex_shift = &form;
+            break;
+          }
+        }
+        if (vex_shift != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          IrOperand count;
+          if (ops[2].kind == OperandKind::Immediate) {
+            count =
+                IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+          } else {
+            if (vex_shift->byte_shift || (is_vector_register(ops[2]) && !is_xmm(ops[2]))) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[2], 16);
+            if (!source) {
+              return false;
+            }
+            count = *source;
+          }
+          IrStatement statement =
+              statement_of(vex_shift->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), count, width, instruction);
+          statement.lane_width = vex_shift->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+        if (m == "vpshufb") {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(IrOp::PackedShuffleBytes, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = 1;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
+      // The VEX forms of the G08-T2 remainder slice: the three-operand
+      // saturating add/subtract, the low multiplies (pmullw, pmulld), the
+      // widening unsigned dword multiply and the compare-to-mask forms,
+      // modelled by the same wide statement as their legacy forms, at
+      // width 16 (XMM) or 32 (YMM): a YMM destination covers both 128-bit
+      // lanes, an XMM one the low lane, whose write zeroes bits 255:128 as
+      // VEX.128 requires. The per-lane rules are the legacy ones, widened
+      // over the whole value by the interpreter (the packed_*_wide helpers
+      // take the total byte count).
+      {
+        struct VexRemainderForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+        };
+        static const VexRemainderForm kVexRemainder[] = {
+            {"vpaddsb", IrOp::SaturatingAddSigned, 1},
+            {"vpaddsw", IrOp::SaturatingAddSigned, 2},
+            {"vpaddusb", IrOp::SaturatingAddUnsigned, 1},
+            {"vpaddusw", IrOp::SaturatingAddUnsigned, 2},
+            {"vpsubsb", IrOp::SaturatingSubSigned, 1},
+            {"vpsubsw", IrOp::SaturatingSubSigned, 2},
+            {"vpsubusb", IrOp::SaturatingSubUnsigned, 1},
+            {"vpsubusw", IrOp::SaturatingSubUnsigned, 2},
+            {"vpmullw", IrOp::Mul, 2},
+            {"vpmulld", IrOp::Mul, 4},
+            {"vpmuludq", IrOp::MultiplyUnsignedDwords, 4},
+            {"vpcmpeqb", IrOp::CompareEqualMask, 1},
+            {"vpcmpeqw", IrOp::CompareEqualMask, 2},
+            {"vpcmpeqd", IrOp::CompareEqualMask, 4},
+            {"vpcmpeqq", IrOp::CompareEqualMask, 8},
+            {"vpmulhw", IrOp::MultiplyHighSigned, 2},
+            {"vpmulhuw", IrOp::MultiplyHighUnsigned, 2},
+            {"vpmaddwd", IrOp::MultiplyAddAdjacent, 2},
+            {"vphaddw", IrOp::PackedHorizontalAdd, 2},
+            {"vphaddd", IrOp::PackedHorizontalAdd, 4},
+            {"vphsubw", IrOp::PackedHorizontalSub, 2},
+            {"vphsubd", IrOp::PackedHorizontalSub, 4},
+        };
+        const VexRemainderForm* vex_remainder = nullptr;
+        for (const VexRemainderForm& form : kVexRemainder) {
+          if (m == form.mnemonic) {
+            vex_remainder = &form;
+            break;
+          }
+        }
+        if (vex_remainder != nullptr) {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+              vector_width(ops[1]) != vector_width(ops[0])) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          const auto source = sse_source(block, instruction, ops[2], width);
+          if (!source) {
+            return false;
+          }
+          IrStatement statement =
+              statement_of(vex_remainder->op, IrOperand::register_ref(ops[0].reg, width),
+                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+          statement.lane_width = vex_remainder->lane_width;
+          push(block, std::move(statement));
+          return true;
+        }
+      }
+      // The VEX integer logicals: dest = src1 OP src2 on the whole value, one
+      // wide statement at width 16 or 32. The bitwise rule is its own per-bit
+      // rule at every width; the wide And/Or/Xor cases of the interpreter
+      // apply it quarter by quarter.
+      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn") {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0])) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        const IrOp op = m == "vpand"   ? IrOp::And
+                        : m == "vpor"  ? IrOp::Or
+                        : m == "vpxor" ? IrOp::Xor
+                                       : IrOp::AndNot;
+        push(block,
+             statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                          IrOperand::register_ref(ops[1].reg, width), *source, width, instruction));
+        return true;
+      }
       return false;  // every other VEX form stays Unsupported
     }
     const bool single = m.size() >= 2 && m.compare(m.size() - 2, 2, "ss") == 0;
@@ -2842,7 +3128,8 @@ struct Lifter {
     }
 
     // Packed saturating arithmetic, multiplies and compare-to-mask
-    // (G08-T2 remainder slice): legacy SSE2 forms (pmulld is SSE4.1) lift
+    // (G08-T2 remainder slice): legacy SSE2 forms (pmulld and pcmpeqq are
+    // SSE4.1, the horizontal forms SSSE3) lift
     // to one width-16 statement at the lane width their own semantics
     // state, like the wrap-around forms above but with their own IR
     // operations where the lane operation is not the scalar one:
@@ -2851,15 +3138,17 @@ struct Lifter {
     // and pmulld keep the low bits of each lane product (the scalar `Mul`
     // of the lane width, masked per lane, is exactly that, signedness
     // aside); pmuludq widens the even 32-bit lanes' unsigned products to
-    // 64 bits; pcmpeqb/pcmpeqw/pcmpeqd write an all-ones mask lane per
-    // equal lane. None of these is the wrap-around lowering, and none
-    // needs a rounding assumption, so the functions can be Complete. A
+    // 64 bits; pcmpeqb/pcmpeqw/pcmpeqd/pcmpeqq write an all-ones mask lane
+    // per equal lane; pmulhw/pmulhuw keep the signed or unsigned high half
+    // of each 16-bit product; pmaddwd sums adjacent signed 16-bit products
+    // into 32-bit lanes (wrapping); phaddw/phaddd and phsubw/phsubd pair
+    // adjacent lanes within each 128-bit lane of each operand; pandn is
+    // ~destination & source. None of these is the wrap-around lowering,
+    // and none needs a rounding assumption, so the functions can be
+    // Complete. A
     // memory source is loaded whole (one 16-byte load into a temporary)
     // before the destination is written, and a register source that is
     // the destination itself is read whole before it is overwritten.
-    // The VEX forms of these instructions and the high multiplies
-    // (pmulhw/pmulhuw), pmaddwd and pcmpeqq are not modelled here and
-    // stay Unsupported.
     struct PackedRemainderForm {
       const char* mnemonic;
       IrOp op;
@@ -2880,6 +3169,15 @@ struct Lifter {
         {"pcmpeqb", IrOp::CompareEqualMask, 1},
         {"pcmpeqw", IrOp::CompareEqualMask, 2},
         {"pcmpeqd", IrOp::CompareEqualMask, 4},
+        {"pcmpeqq", IrOp::CompareEqualMask, 8},
+        {"pmulhw", IrOp::MultiplyHighSigned, 2},
+        {"pmulhuw", IrOp::MultiplyHighUnsigned, 2},
+        {"pmaddwd", IrOp::MultiplyAddAdjacent, 2},
+        {"phaddw", IrOp::PackedHorizontalAdd, 2},
+        {"phaddd", IrOp::PackedHorizontalAdd, 4},
+        {"phsubw", IrOp::PackedHorizontalSub, 2},
+        {"phsubd", IrOp::PackedHorizontalSub, 4},
+        {"pandn", IrOp::AndNot, 0},
     };
     const PackedRemainderForm* remainder_form = nullptr;
     for (const PackedRemainderForm& form : kPackedRemainder) {
@@ -2900,6 +3198,84 @@ struct Lifter {
       IrStatement statement =
           statement_of(remainder_form->op, destination, destination, *source, 16, instruction);
       statement.lane_width = remainder_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    // Packed shifts and the pshufb byte shuffle (G08-T2 shifts slice):
+    // legacy SSE2/SSSE3 forms lift to one width-16 statement. The per-lane
+    // shifts take their count from an immediate operand or from the low
+    // 64 bits of a 128-bit XMM register or memory source operand (there
+    // is no GP-register count encoding for these forms); the interpreter
+    // applies the unmasked count per lane (zero or sign fill past the
+    // lane width). The byte shifts psrldq/pslldq take an immediate byte
+    // count only, at lane width 16. pshufb takes a register or memory
+    // index operand. There is no psraq encoding, so none is modelled;
+    // the MMX register forms (no 66 prefix) stay Unsupported, as every
+    // other MMX form does, because the destination is not an XMM register.
+    struct PackedShiftForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+      bool byte_shift;
+    };
+    static const PackedShiftForm kPackedShifts[] = {
+        {"psrlw", IrOp::PackedShiftRightLogical, 2, false},
+        {"psraw", IrOp::PackedShiftRightArithmetic, 2, false},
+        {"psllw", IrOp::PackedShiftLeft, 2, false},
+        {"psrld", IrOp::PackedShiftRightLogical, 4, false},
+        {"psrad", IrOp::PackedShiftRightArithmetic, 4, false},
+        {"pslld", IrOp::PackedShiftLeft, 4, false},
+        {"psrlq", IrOp::PackedShiftRightLogical, 8, false},
+        {"psllq", IrOp::PackedShiftLeft, 8, false},
+        {"psrldq", IrOp::PackedByteShiftRightLogical, 16, true},
+        {"pslldq", IrOp::PackedByteShiftLeft, 16, true},
+    };
+    const PackedShiftForm* shift_form = nullptr;
+    for (const PackedShiftForm& form : kPackedShifts) {
+      if (m == form.mnemonic) {
+        shift_form = &form;
+        break;
+      }
+    }
+    if (shift_form != nullptr) {
+      if (!is_xmm(ops[0])) {
+        return false;
+      }
+      IrOperand count;
+      if (ops[1].kind == OperandKind::Immediate) {
+        count = IrOperand::constant_value(static_cast<std::uint64_t>(ops[1].immediate) & 0xffU, 1);
+      } else {
+        if (shift_form->byte_shift) {
+          return false;
+        }
+        if (is_vector_register(ops[1]) && !is_xmm(ops[1])) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], 16);
+        if (!source) {
+          return false;
+        }
+        count = *source;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(shift_form->op, destination, destination, count, 16, instruction);
+      statement.lane_width = shift_form->lane_width;
+      push(block, std::move(statement));
+      return true;
+    }
+    if (m == "pshufb") {
+      if (!is_xmm(ops[0]) || (is_vector_register(ops[1]) && !is_xmm(ops[1]))) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement = statement_of(IrOp::PackedShuffleBytes, destination, destination,
+                                           *source, 16, instruction);
+      statement.lane_width = 1;
       push(block, std::move(statement));
       return true;
     }

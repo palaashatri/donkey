@@ -880,8 +880,10 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         if (o.function.rfind("c_call_", 0) != 0) {
           continue;
         }
-        // The indirect dispatches (G21-T6-S6) have no AArch64 target record yet (T6-S7): they
-        // stay Partial, and IndirectCallsAgreeWithTheCompiledCode checks them where one is proved.
+        // The indirect dispatches (G21-T6-S6): the bounded table is checked by
+        // IndirectCallsAgreeWithTheCompiledCode wherever the AArch64 resolver (G21-T6-S7)
+        // produces a record; the others stay Partial and are asserted there. -O0 loads the
+        // pointer from a stack slot, so no record is produced.
         if (o.function == "c_call_table" || o.function == "c_call_choice" ||
             o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
           continue;
@@ -1430,6 +1432,16 @@ TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
       if (std::strcmp(entry.name, "c_call_table") == 0 &&
           std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
         EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+      // G21-T6-S7: where the AArch64 resolver produces the bounded table's record, its three
+      // targets agree, so the IR must claim exactly that set and the function must be
+      // Complete. The level is recorded, not required, until the AArch64 corpus measures
+      // which levels produce the record (-O0 loads the pointer from a stack slot).
+      if (std::strcmp(entry.name, "c_call_table") == 0 && !proven.empty()) {
         EXPECT_EQ(claimed, proven) << library.level;
         EXPECT_FALSE(lifted.value().partial) << library.level;
       }
@@ -2028,32 +2040,32 @@ struct PackedFunction {
 };
 
 constexpr PackedFunction kPackedFunctions[] = {
-    {"simd_copy_ps", true, false},       {"simd_add_ps", true, true},
-    {"simd_sub_ps", true, true},         {"simd_mul_ps", true, true},
-    {"simd_div_ps", true, true},         {"simd_copy_pd", false, false},
-    {"simd_add_pd", false, true},        {"simd_sub_pd", false, true},
-    {"simd_mul_pd", false, true},        {"simd_div_pd", false, true},
-    {"simd_copy_i", false, false, true}, {"simd_add_i8", false, true, true},
-    {"simd_sub_i8", false, true, true},  {"simd_add_i16", false, true, true},
-    {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
-    {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
-    {"simd_sub_i64", false, true, true},
-    {"simd_adds_i8", false, true, true},
-    {"simd_adds_u8", false, true, true},
-    {"simd_adds_i16", false, true, true},
-    {"simd_adds_u16", false, true, true},
-    {"simd_subs_i8", false, true, true},
-    {"simd_subs_u8", false, true, true},
-    {"simd_subs_i16", false, true, true},
-    {"simd_subs_u16", false, true, true},
-    {"simd_mullo_i16", false, true, true},
-    {"simd_mul_epu32", false, true, true},
-    {"simd_cmpeq_i8", false, true, true},
-    {"simd_cmpeq_i16", false, true, true},
-    {"simd_cmpeq_i32", false, true, true},
-    {"simd_and_i", false, false, true},
-    {"simd_or_i", false, false, true},
-    {"simd_xor_i", false, false, true},
+    {"simd_copy_ps", true, false},         {"simd_add_ps", true, true},
+    {"simd_sub_ps", true, true},           {"simd_mul_ps", true, true},
+    {"simd_div_ps", true, true},           {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},          {"simd_sub_pd", false, true},
+    {"simd_mul_pd", false, true},          {"simd_div_pd", false, true},
+    {"simd_copy_i", false, false, true},   {"simd_add_i8", false, true, true},
+    {"simd_sub_i8", false, true, true},    {"simd_add_i16", false, true, true},
+    {"simd_sub_i16", false, true, true},   {"simd_add_i32", false, true, true},
+    {"simd_sub_i32", false, true, true},   {"simd_add_i64", false, true, true},
+    {"simd_sub_i64", false, true, true},   {"simd_adds_i8", false, true, true},
+    {"simd_adds_u8", false, true, true},   {"simd_adds_i16", false, true, true},
+    {"simd_adds_u16", false, true, true},  {"simd_subs_i8", false, true, true},
+    {"simd_subs_u8", false, true, true},   {"simd_subs_i16", false, true, true},
+    {"simd_subs_u16", false, true, true},  {"simd_mullo_i16", false, true, true},
+    {"simd_mul_epu32", false, true, true}, {"simd_cmpeq_i8", false, true, true},
+    {"simd_cmpeq_i16", false, true, true}, {"simd_cmpeq_i32", false, true, true},
+    {"simd_and_i", false, false, true},    {"simd_or_i", false, false, true},
+    {"simd_xor_i", false, false, true},    {"simd_srl_i16", false, true, true},
+    {"simd_sra_i16", false, true, true},   {"simd_sll_i16", false, true, true},
+    {"simd_srl_i32", false, true, true},   {"simd_sra_i32", false, true, true},
+    {"simd_sll_i32", false, true, true},   {"simd_srl_i64", false, true, true},
+    {"simd_sll_i64", false, true, true},   {"simd_srli_i32", false, true, true},
+    {"simd_srai_i32", false, true, true},  {"simd_srli_i64", false, true, true},
+    {"simd_srldq_i", false, true, true},   {"simd_slldq_i", false, true, true},
+    {"simd_mulhi_i16", false, true, true}, {"simd_mulhi_u16", false, true, true},
+    {"simd_madd_i16", false, true, true},  {"simd_andn_i", false, false, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
@@ -2199,7 +2211,13 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
           {"simd_subs_i16", "v_subs_epi16("},   {"simd_subs_u16", "v_subs_epu16("},
           {"simd_mullo_i16", "v_mullo_epi16("}, {"simd_mul_epu32", "v_mul_epu32("},
           {"simd_cmpeq_i8", "v_cmpeq_epi8("},   {"simd_cmpeq_i16", "v_cmpeq_epi16("},
-          {"simd_cmpeq_i32", "v_cmpeq_epi32("},
+          {"simd_cmpeq_i32", "v_cmpeq_epi32("}, {"simd_srl_i16", "v_srl_epi16("},
+          {"simd_sra_i16", "v_sra_epi16("},     {"simd_sll_i16", "v_sll_epi16("},
+          {"simd_srl_i32", "v_srl_epi32("},     {"simd_sra_i32", "v_sra_epi32("},
+          {"simd_sll_i32", "v_sll_epi32("},     {"simd_srl_i64", "v_srl_epi64("},
+          {"simd_sll_i64", "v_sll_epi64("},     {"simd_srli_i32", "v_srl_epi32("},
+          {"simd_srai_i32", "v_sra_epi32("},    {"simd_srli_i64", "v_srl_epi64("},
+          {"simd_srldq_i", "v_srl_si128("},     {"simd_slldq_i", "v_sll_si128("},
       };
       const auto pseudocode = donkey::format_pseudocode(ir_function);
       ASSERT_TRUE(pseudocode.has_value()) << entry.name << ": " << pseudocode.diagnostic().message;
@@ -2312,7 +2330,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 35);
+  EXPECT_EQ(total, 52);
 #endif
 }
 #else

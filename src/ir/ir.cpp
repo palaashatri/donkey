@@ -462,6 +462,48 @@ class Renderer {
         return destination(statement.dest) + " = v_cmpeq_epi" +
                std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
                operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedShiftLeft:
+      case IrOp::PackedShiftRightLogical:
+      case IrOp::PackedShiftRightArithmetic:
+        // psll*/psrl*/psra* shift each lane by the count operand (a
+        // register count or an immediate), at its lane width.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedShiftLeft           ? "v_sll_epi"
+                : statement.op == IrOp::PackedShiftRightLogical ? "v_srl_epi"
+                                                                : "v_sra_epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedByteShiftLeft:
+      case IrOp::PackedByteShiftRightLogical:
+        // pslldq/psrldq shift the whole 128-bit lane by a byte count.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedByteShiftLeft ? "v_sll_si128(" : "v_srl_si128(") +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedShuffleBytes:
+        // pshufb shuffles bytes of `a` by the indices in `b`.
+        return destination(statement.dest) + " = v_shuffle_epi8(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::AndNot:
+        // pandn/vpandn combine the complement of `a` with `b`.
+        return destination(statement.dest) + " = ~" + operand(statement.a) + " & " +
+               operand(statement.b) + ";";
+      case IrOp::MultiplyHighSigned:
+      case IrOp::MultiplyHighUnsigned:
+        // pmulhw/pmulhuw keep the high half of each 16-bit product.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::MultiplyHighSigned ? "v_mulhi_epi16(" : "v_mulhi_epu16(") +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::MultiplyAddAdjacent:
+        // pmaddwd sums the products of adjacent signed 16-bit lanes.
+        return destination(statement.dest) + " = v_madd_epi16(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::PackedHorizontalAdd:
+      case IrOp::PackedHorizontalSub:
+        // phadd*/phsub* pair adjacent lanes within each operand's 128-bit lane.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedHorizontalAdd ? "v_hadd_epi" : "v_hsub_epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
       case IrOp::ZeroExtend:
         return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
                operand(statement.a) + ";";
@@ -954,6 +996,30 @@ const char* ir_op_name(IrOp op) noexcept {
       return "multiply_unsigned_dwords";
     case IrOp::CompareEqualMask:
       return "compare_equal_mask";
+    case IrOp::PackedShiftLeft:
+      return "packed_shift_left";
+    case IrOp::PackedShiftRightLogical:
+      return "packed_shift_right_logical";
+    case IrOp::PackedShiftRightArithmetic:
+      return "packed_shift_right_arithmetic";
+    case IrOp::PackedByteShiftLeft:
+      return "packed_byte_shift_left";
+    case IrOp::PackedByteShiftRightLogical:
+      return "packed_byte_shift_right_logical";
+    case IrOp::PackedShuffleBytes:
+      return "packed_shuffle_bytes";
+    case IrOp::AndNot:
+      return "and_not";
+    case IrOp::MultiplyHighSigned:
+      return "multiply_high_signed";
+    case IrOp::MultiplyHighUnsigned:
+      return "multiply_high_unsigned";
+    case IrOp::MultiplyAddAdjacent:
+      return "multiply_add_adjacent";
+    case IrOp::PackedHorizontalAdd:
+      return "packed_horizontal_add";
+    case IrOp::PackedHorizontalSub:
+      return "packed_horizontal_sub";
   }
   return "unknown";
 }
@@ -1258,11 +1324,47 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                                   (statement.lane_width == 2 || statement.lane_width == 4);
       const bool packed_mul_wide_dwords =
           wide && statement.op == IrOp::MultiplyUnsignedDwords && statement.lane_width == 4;
-      const bool packed_compare_mask =
-          wide && statement.op == IrOp::CompareEqualMask &&
-          (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4);
-      const bool packed_remainder =
-          packed_saturating || packed_mul_low || packed_mul_wide_dwords || packed_compare_mask;
+      const bool packed_compare_mask = wide && statement.op == IrOp::CompareEqualMask &&
+                                       (statement.lane_width == 1 || statement.lane_width == 2 ||
+                                        statement.lane_width == 4 || statement.lane_width == 8);
+      // The high multiplies and pmaddwd read 16-bit lanes (G08-T2 remainder,
+      // high-multiply slice), and the horizontal forms pair lanes at 2 or 4.
+      const bool packed_mul_high = wide &&
+                                   (statement.op == IrOp::MultiplyHighSigned ||
+                                    statement.op == IrOp::MultiplyHighUnsigned) &&
+                                   statement.lane_width == 2;
+      const bool packed_madd =
+          wide && statement.op == IrOp::MultiplyAddAdjacent && statement.lane_width == 2;
+      const bool packed_horizontal = wide &&
+                                     (statement.op == IrOp::PackedHorizontalAdd ||
+                                      statement.op == IrOp::PackedHorizontalSub) &&
+                                     (statement.lane_width == 2 || statement.lane_width == 4);
+      // The packed shifts slice: per-lane shifts at 2, 4 and 8 bytes
+      // (arithmetic right at 2 and 4 only), the byte shifts at lane
+      // width 16 (one 128-bit lane), and pshufb at lane width 1.
+      const bool packed_shift =
+          wide && ((((statement.op == IrOp::PackedShiftLeft ||
+                      statement.op == IrOp::PackedShiftRightLogical) &&
+                     (statement.lane_width == 2 || statement.lane_width == 4 ||
+                      statement.lane_width == 8)) ||
+                    (statement.op == IrOp::PackedShiftRightArithmetic &&
+                     (statement.lane_width == 2 || statement.lane_width == 4))));
+      const bool packed_byte_shift = wide &&
+                                     (statement.op == IrOp::PackedByteShiftLeft ||
+                                      statement.op == IrOp::PackedByteShiftRightLogical) &&
+                                     statement.lane_width == 16;
+      const bool packed_shuffle_bytes =
+          wide && statement.op == IrOp::PackedShuffleBytes && statement.lane_width == 1;
+      // The VEX integer logicals (G08-T2 remainder, VEX forms): a bitwise
+      // And/Or/Xor over the whole 16- or 32-byte value, with no lane width.
+      const bool packed_logical = wide &&
+                                  (statement.op == IrOp::And || statement.op == IrOp::Or ||
+                                   statement.op == IrOp::Xor || statement.op == IrOp::AndNot) &&
+                                  statement.lane_width == 0;
+      const bool packed_remainder = packed_saturating || packed_mul_low || packed_mul_wide_dwords ||
+                                    packed_compare_mask || packed_shift || packed_byte_shift ||
+                                    packed_shuffle_bytes || packed_mul_high || packed_madd ||
+                                    packed_horizontal;
       const bool vector_return = statement.op == IrOp::Return &&
                                  statement.a.kind == IrOperandKind::Register &&
                                  (statement.a.width == 16 || statement.a.width == 32);
@@ -1271,7 +1373,7 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                                 statement.b.width == 16 || statement.b.width == 32 ||
                                 statement.c.width == 16 || statement.c.width == 32;
       if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !packed_remainder &&
-          !vector_return) {
+          !packed_logical && !vector_return) {
         return fail("ir.bad_width",
                     "16- and 32-byte widths are only modelled for assign, load and store, for "
                     "packed arithmetic with a lane width, and for a vector return");
@@ -1283,16 +1385,31 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
       // The remainder slice's operations exist only as wide packed forms:
       // at a scalar width there is no lane to saturate, widen or mask, and
       // running them at 64 bits would invent a scalar semantics.
-      const bool packed_remainder_op = statement.op == IrOp::SaturatingAddSigned ||
-                                       statement.op == IrOp::SaturatingAddUnsigned ||
-                                       statement.op == IrOp::SaturatingSubSigned ||
-                                       statement.op == IrOp::SaturatingSubUnsigned ||
-                                       statement.op == IrOp::MultiplyUnsignedDwords ||
-                                       statement.op == IrOp::CompareEqualMask;
+      const bool packed_remainder_op =
+          statement.op == IrOp::SaturatingAddSigned ||
+          statement.op == IrOp::SaturatingAddUnsigned ||
+          statement.op == IrOp::SaturatingSubSigned ||
+          statement.op == IrOp::SaturatingSubUnsigned ||
+          statement.op == IrOp::MultiplyUnsignedDwords || statement.op == IrOp::CompareEqualMask ||
+          statement.op == IrOp::PackedShiftLeft || statement.op == IrOp::PackedShiftRightLogical ||
+          statement.op == IrOp::PackedShiftRightArithmetic ||
+          statement.op == IrOp::PackedByteShiftLeft ||
+          statement.op == IrOp::PackedByteShiftRightLogical ||
+          statement.op == IrOp::PackedShuffleBytes || statement.op == IrOp::MultiplyHighSigned ||
+          statement.op == IrOp::MultiplyHighUnsigned || statement.op == IrOp::MultiplyAddAdjacent ||
+          statement.op == IrOp::PackedHorizontalAdd || statement.op == IrOp::PackedHorizontalSub;
+      // The packed shifts whose count operand may be an immediate (the
+      // per-lane shifts and the byte shifts); pshufb's indices never are.
+      const bool packed_shift_count = statement.op == IrOp::PackedShiftLeft ||
+                                      statement.op == IrOp::PackedShiftRightLogical ||
+                                      statement.op == IrOp::PackedShiftRightArithmetic ||
+                                      statement.op == IrOp::PackedByteShiftLeft ||
+                                      statement.op == IrOp::PackedByteShiftRightLogical;
       if (packed_remainder_op && !packed_remainder) {
         return fail("ir.bad_width",
-                    "saturating, widening-multiply and compare-to-mask operations are only "
-                    "modelled as 16- and 32-byte packed forms with a lane width");
+                    "saturating, widening-multiply, compare-to-mask, packed-shift and "
+                    "byte-shuffle operations are only modelled as 16- and 32-byte packed "
+                    "forms with a lane width");
       }
       switch (statement.op) {
         case IrOp::Nop:
@@ -1531,6 +1648,20 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
         case IrOp::SaturatingSubUnsigned:
         case IrOp::MultiplyUnsignedDwords:
         case IrOp::CompareEqualMask:
+        case IrOp::PackedShiftLeft:
+        case IrOp::PackedShiftRightLogical:
+        case IrOp::PackedShiftRightArithmetic:
+        case IrOp::PackedByteShiftLeft:
+        case IrOp::PackedByteShiftRightLogical:
+        case IrOp::PackedShuffleBytes:
+        // The high-multiply slice's forms (G08-T2 remainder) are binary
+        // operations of the same shape too.
+        case IrOp::AndNot:
+        case IrOp::MultiplyHighSigned:
+        case IrOp::MultiplyHighUnsigned:
+        case IrOp::MultiplyAddAdjacent:
+        case IrOp::PackedHorizontalAdd:
+        case IrOp::PackedHorizontalSub:
           if (statement.dest.kind != IrOperandKind::Register ||
               statement.a.kind == IrOperandKind::None || statement.b.kind == IrOperandKind::None) {
             return fail("ir.malformed_binary",
@@ -1547,19 +1678,32 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           // sources are registers or memory, loaded whole by the lifter.
           // The remainder slice's wide forms (a packed low multiply and
           // the saturating, widening and compare-to-mask forms) read the
-          // same way.
+          // same way. The packed shifts are the exception for the count
+          // operand: their immediate forms carry the count as a constant
+          // (the value operand `a` is still a register, never a constant).
           if (statement.width >= 16 &&
               (statement.op == IrOp::Add || statement.op == IrOp::Sub ||
                statement.op == IrOp::Mul || packed_remainder_op) &&
               (statement.a.kind == IrOperandKind::Constant ||
-               statement.b.kind == IrOperandKind::Constant)) {
+               (statement.b.kind == IrOperandKind::Constant && !packed_shift_count))) {
             return fail("ir.type_width_mismatch",
                         "wide packed arithmetic reads register or memory operands, not "
                         "constants");
           }
-          if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar) {
+          if ((statement.op == IrOp::PackedByteShiftLeft ||
+               statement.op == IrOp::PackedByteShiftRightLogical) &&
+              statement.b.kind != IrOperandKind::Constant) {
+            return fail("ir.type_width_mismatch",
+                        "a packed byte shift count must be an immediate constant");
+          }
+          if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar ||
+              packed_shift_count) {
+            // A packed shift's variable count is a 128-bit operand (its
+            // low 64 bits), also at width 32, where the destination is
+            // 32 bytes but the count operand stays 16.
             if (statement.b.kind == IrOperandKind::Register &&
-                statement.b.width != statement.dest.width && statement.b.width != 1) {
+                statement.b.width != statement.dest.width && statement.b.width != 1 &&
+                !(packed_shift_count && statement.b.width == 16)) {
               return fail("ir.type_width_mismatch",
                           "shift count register width must match operand or be 1 byte");
             }

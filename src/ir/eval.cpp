@@ -231,6 +231,23 @@ IrWideValue packed_int_wide(bool add, const IrWideValue& x, const IrWideValue& y
   return out;
 }
 
+/// A bitwise operation on a whole 16- or 32-byte value (G08-T2 remainder,
+/// VEX logicals): And, Or or Xor applied 64 bits at a time -- the same
+/// per-bit rule the scalar operation has, at every lane width.
+IrWideValue packed_bitwise_wide(IrOp op, const IrWideValue& x, const IrWideValue& y,
+                                unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned quarter = 0; quarter < total_bytes / 8U; ++quarter) {
+    const std::uint64_t a = wide_quarter(x, quarter);
+    const std::uint64_t b = wide_quarter(y, quarter);
+    wide_quarter_mut(out, quarter) = op == IrOp::And      ? (a & b)
+                                     : op == IrOp::Or     ? (a | b)
+                                     : op == IrOp::AndNot ? (~a & b)
+                                                          : (a ^ b);
+  }
+  return out;
+}
+
 /// One saturating lane (G08-T2 remainder): padds*/psubs* clamp each lane to
 /// its range instead of wrapping -- the signed range of the lane width, or
 /// [0, 2^(8*width) - 1] unsigned, where a subtraction below zero clamps to
@@ -312,6 +329,139 @@ IrWideValue packed_compare_equal_wide(const IrWideValue& x, const IrWideValue& y
     put_wide_lane(
         out, lane, lane_width,
         wide_lane(x, lane, lane_width) == wide_lane(y, lane, lane_width) ? mask(lane_width) : 0);
+  }
+  return out;
+}
+
+/// A packed high multiply on a whole 16- or 32-byte value (pmulhw/pmulhuw,
+/// G08-T2 remainder, high-multiply slice): each 16-bit result lane is the
+/// high half of the signed or unsigned product of the corresponding input
+/// lanes.
+IrWideValue packed_mul_high_wide(const IrWideValue& x, const IrWideValue& y, bool is_signed,
+                                 unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / 2U; ++lane) {
+    const std::uint64_t a = wide_lane(x, lane, 2);
+    const std::uint64_t b = wide_lane(y, lane, 2);
+    const std::uint64_t product =
+        is_signed ? static_cast<std::uint64_t>(sign_extend(a, 2) * sign_extend(b, 2)) : a * b;
+    put_wide_lane(out, lane, 2, product >> 16);
+  }
+  return out;
+}
+
+/// A packed multiply-add on a whole 16- or 32-byte value (pmaddwd): each
+/// 32-bit result lane is the sum of the products of its two adjacent signed
+/// 16-bit input lanes, wrapping at 32 bits (Intel documents the 0x80000000
+/// wrap when both pairs are 0x8000 * 0x8000).
+IrWideValue packed_madd_wide(const IrWideValue& x, const IrWideValue& y, unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / 4U; ++lane) {
+    std::uint64_t sum = 0;
+    for (unsigned part = 0; part < 2; ++part) {
+      const std::int64_t a = sign_extend(wide_lane(x, 2U * lane + part, 2), 2);
+      const std::int64_t b = sign_extend(wide_lane(y, 2U * lane + part, 2), 2);
+      sum += static_cast<std::uint64_t>(a * b);
+    }
+    put_wide_lane(out, lane, 4, sum);
+  }
+  return out;
+}
+
+/// A packed horizontal add or subtract on a whole 16- or 32-byte value
+/// (phaddw/phaddd, phsubw/phsubd): within each 128-bit lane, adjacent pairs
+/// of lanes of `a` are combined, then the same for `b`, and the results
+/// concatenated into the lane; each result wraps at the lane width.
+IrWideValue packed_horizontal_wide(bool add, const IrWideValue& x, const IrWideValue& y,
+                                   std::uint8_t lane_width, unsigned total_bytes) {
+  IrWideValue out;
+  const unsigned lanes_per_128 = 16U / lane_width;
+  for (unsigned source = 0; source < 2; ++source) {
+    const IrWideValue& value = source == 0 ? x : y;
+    for (unsigned lane128 = 0; lane128 < total_bytes / 16U; ++lane128) {
+      for (unsigned pair = 0; pair < lanes_per_128 / 2U; ++pair) {
+        const unsigned index = lane128 * lanes_per_128 + 2U * pair;
+        const std::uint64_t a = wide_lane(value, index, lane_width);
+        const std::uint64_t b = wide_lane(value, index + 1U, lane_width);
+        const unsigned result_lane = lane128 * lanes_per_128 + source * (lanes_per_128 / 2U) + pair;
+        put_wide_lane(out, result_lane, lane_width, add ? a + b : a - b);
+      }
+    }
+  }
+  return out;
+}
+
+/// One packed-shift lane (G08-T2 shifts slice): the lane value shifted by
+/// `count` bits within its lane width. Unlike the scalar shifts, the count
+/// is not masked: a count at or past the lane width in bits gives zero for
+/// a logical or left shift and the sign fill for an arithmetic right
+/// shift, exactly as the packed instructions behave on the native host.
+std::uint64_t packed_shift_lane(IrOp op, std::uint64_t value, std::uint64_t count,
+                                std::uint8_t lane_width) {
+  const unsigned bits = static_cast<unsigned>(lane_width) * 8U;
+  if (op == IrOp::PackedShiftRightArithmetic) {
+    if (count >= bits) {
+      return sign_extend(value, lane_width) < 0 ? mask(lane_width) : 0;
+    }
+    return static_cast<std::uint64_t>(sign_extend(value, lane_width) >> static_cast<int>(count)) &
+           mask(lane_width);
+  }
+  if (count >= bits) {
+    return 0;
+  }
+  if (op == IrOp::PackedShiftLeft) {
+    return (value << count) & mask(lane_width);
+  }
+  return (value & mask(lane_width)) >> count;
+}
+
+/// A packed per-lane shift on a whole 16- or 32-byte value: every lane is
+/// shifted by the same count, with no bit crossing a lane boundary.
+IrWideValue packed_shift_wide(IrOp op, const IrWideValue& x, std::uint64_t count,
+                              std::uint8_t lane_width, unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned lane = 0; lane < total_bytes / lane_width; ++lane) {
+    put_wide_lane(out, lane, lane_width,
+                  packed_shift_lane(op, wide_lane(x, lane, lane_width), count, lane_width));
+  }
+  return out;
+}
+
+/// A packed byte shift on a whole 16- or 32-byte value (pslldq/psrldq):
+/// each 128-bit lane shifts by whole bytes toward the high (left) or low
+/// (right) end of its own lane, zero filling; bytes never cross between
+/// the two 128-bit lanes of a 256-bit value.
+IrWideValue packed_byte_shift_wide(bool left, const IrWideValue& x, std::uint64_t byte_count,
+                                   unsigned total_bytes) {
+  IrWideValue out;
+  if (byte_count >= 16) {
+    return out;
+  }
+  for (unsigned segment = 0; segment < total_bytes / 16U; ++segment) {
+    for (unsigned byte = 0; byte < 16; ++byte) {
+      const unsigned source =
+          left ? byte >= byte_count ? byte - static_cast<unsigned>(byte_count) : 16U
+               : byte + static_cast<unsigned>(byte_count);
+      const std::uint64_t value = source < 16 ? wide_lane(x, segment * 16U + source, 1) : 0;
+      put_wide_lane(out, segment * 16U + byte, 1, value);
+    }
+  }
+  return out;
+}
+
+/// A packed byte shuffle on a whole 16- or 32-byte value (pshufb): each
+/// result byte is the byte of `x` in the same 128-bit lane at index
+/// `y & 0x0f`, or zero when the index byte's high bit is set.
+IrWideValue packed_shuffle_bytes_wide(const IrWideValue& x, const IrWideValue& y,
+                                      unsigned total_bytes) {
+  IrWideValue out;
+  for (unsigned segment = 0; segment < total_bytes / 16U; ++segment) {
+    for (unsigned byte = 0; byte < 16; ++byte) {
+      const std::uint64_t index = wide_lane(y, segment * 16U + byte, 1);
+      const std::uint64_t value =
+          (index & 0x80U) != 0 ? 0 : wide_lane(x, segment * 16U + (index & 0x0fU), 1);
+      put_wide_lane(out, segment * 16U + byte, 1, value);
+    }
   }
   return out;
 }
@@ -1594,10 +1744,33 @@ class Machine {
                (s.lane_width == 1 || s.lane_width == 2)) ||
               (s.op == IrOp::Mul && (s.lane_width == 2 || s.lane_width == 4)) ||
               (s.op == IrOp::MultiplyUnsignedDwords && s.lane_width == 4) ||
-              (s.op == IrOp::CompareEqualMask &&
-               (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4));
+              (s.op == IrOp::CompareEqualMask && (s.lane_width == 1 || s.lane_width == 2 ||
+                                                  s.lane_width == 4 || s.lane_width == 8)) ||
+              (((s.op == IrOp::PackedShiftLeft || s.op == IrOp::PackedShiftRightLogical) &&
+                (s.lane_width == 2 || s.lane_width == 4 || s.lane_width == 8)) ||
+               (s.op == IrOp::PackedShiftRightArithmetic &&
+                (s.lane_width == 2 || s.lane_width == 4)) ||
+               ((s.op == IrOp::PackedByteShiftLeft || s.op == IrOp::PackedByteShiftRightLogical) &&
+                s.lane_width == 16) ||
+               (s.op == IrOp::PackedShuffleBytes && s.lane_width == 1));
+          // The VEX integer logicals (G08-T2 remainder): a bitwise And/Or/Xor
+          // (or and-not) over the whole value, which the cases below apply
+          // quarter by quarter.
+          const bool packed_logical = (s.op == IrOp::And || s.op == IrOp::Or || s.op == IrOp::Xor ||
+                                       s.op == IrOp::AndNot) &&
+                                      s.lane_width == 0;
+          // The high multiplies, pmaddwd and the horizontal forms (G08-T2
+          // remainder, high-multiply slice) at the lane widths their
+          // instructions define.
+          const bool packed_high =
+              ((s.op == IrOp::MultiplyHighSigned || s.op == IrOp::MultiplyHighUnsigned ||
+                s.op == IrOp::MultiplyAddAdjacent) &&
+               s.lane_width == 2) ||
+              ((s.op == IrOp::PackedHorizontalAdd || s.op == IrOp::PackedHorizontalSub) &&
+               (s.lane_width == 2 || s.lane_width == 4));
           const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
-          if (!packed_fp && !packed_int && !packed_remainder && !vector_return) {
+          if (!packed_fp && !packed_int && !packed_remainder && !packed_logical && !packed_high &&
+              !vector_return) {
             fail("ir.eval_unsupported",
                  "a wide statement other than a move, packed arithmetic with a lane width or "
                  "a vector return is not modelled");
@@ -1715,15 +1888,120 @@ class Machine {
                  assign_wide(s.dest, packed_compare_equal_wide(*x, *y, s.lane_width, w));
             break;
           }
+          case IrOp::PackedShiftLeft:
+          case IrOp::PackedShiftRightLogical:
+          case IrOp::PackedShiftRightArithmetic:
+          case IrOp::PackedByteShiftLeft:
+          case IrOp::PackedByteShiftRightLogical: {
+            // Packed shifts (G08-T2 shifts slice): the value operand is
+            // read whole and the count is read before the write, so a
+            // destination that is its own count source keeps its count.
+            // The count is an immediate constant, or the low 64 bits of
+            // a 128-bit count operand (a scalar-width count operand is
+            // read as a scalar value); it is not masked to the lane
+            // width: counts past the lane shift to zero or the sign
+            // fill, as the instructions do.
+            const auto count_of = [&]() -> std::optional<std::uint64_t> {
+              if (s.b.width >= 16) {
+                const auto wide = value_of_wide(s.b);
+                return wide ? std::optional<std::uint64_t>(wide->low) : std::nullopt;
+              }
+              return value_of(s.b);
+            };
+            const auto x = value_of_wide(s.a);
+            const auto count = x ? count_of() : std::nullopt;
+            ok = x.has_value() && count.has_value();
+            if (ok) {
+              if (s.op == IrOp::PackedByteShiftLeft || s.op == IrOp::PackedByteShiftRightLogical) {
+                ok = assign_wide(s.dest, packed_byte_shift_wide(s.op == IrOp::PackedByteShiftLeft,
+                                                                *x, *count, w));
+              } else {
+                ok = assign_wide(s.dest, packed_shift_wide(s.op, *x, *count, s.lane_width, w));
+              }
+            }
+            break;
+          }
+          case IrOp::PackedShuffleBytes: {
+            // pshufb (G08-T2 shifts slice): data and index operands are
+            // both read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_shuffle_bytes_wide(*x, *y, w));
+            break;
+          }
+          case IrOp::MultiplyHighSigned:
+          case IrOp::MultiplyHighUnsigned: {
+            // pmulhw/pmulhuw (G08-T2 remainder, high-multiply slice): the
+            // high half of each 16-bit product, read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest,
+                             packed_mul_high_wide(*x, *y, s.op == IrOp::MultiplyHighSigned, w));
+            break;
+          }
+          case IrOp::MultiplyAddAdjacent: {
+            // pmaddwd: adjacent signed 16-bit products summed per 32-bit
+            // lane, wrapping, read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() && assign_wide(s.dest, packed_madd_wide(*x, *y, w));
+            break;
+          }
+          case IrOp::PackedHorizontalAdd:
+          case IrOp::PackedHorizontalSub: {
+            // phadd*/phsub*: adjacent lanes paired within each operand's
+            // 128-bit lane, read whole before the write.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_horizontal_wide(s.op == IrOp::PackedHorizontalAdd, *x,
+                                                            *y, s.lane_width, w));
+            break;
+          }
           case IrOp::And:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
+            // A width-16/32 bitwise operation (G08-T2 remainder, VEX
+            // logicals) applies the same per-bit rule over the whole value;
+            // both operands are read whole before the write.
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
+            }
             break;
           case IrOp::Or:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x | y; });
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x | y; });
+            }
             break;
           case IrOp::Xor:
-            ok = binary([](std::uint64_t x, std::uint64_t y) { return x ^ y; });
+            if (w >= 16) {
+              const auto x = value_of_wide(s.a);
+              const auto y = value_of_wide(s.b);
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            } else {
+              ok = binary([](std::uint64_t x, std::uint64_t y) { return x ^ y; });
+            }
             break;
+          case IrOp::AndNot: {
+            // vpandn/pandn (G08-T2 remainder, high-multiply slice): ~a & b,
+            // modelled only as a wide packed form.
+            const auto x = value_of_wide(s.a);
+            const auto y = value_of_wide(s.b);
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+            break;
+          }
           case IrOp::Shl:
             ok = binary([&](std::uint64_t x, std::uint64_t y) { return x << (y & shift_mask); });
             break;

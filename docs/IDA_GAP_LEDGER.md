@@ -4091,7 +4091,7 @@ display, and only a value the analysis computed is evidence.
   Not done: no corpus case (the call-heavy corpus has no function-pointer dispatch, and the
   target-coverage oracle is T6-S6's `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode`);
   the S2 resolver records `call` sites only, so no record feeds the tail-call paths yet; the
-  AArch64 record is never produced yet (T6-S2's AArch64 shape, T6-S7); the vtable slot name and
+  AArch64 record was not produced at S3 (T6-S7 adds its resolver); the vtable slot name and
   the target list are not cross-checked; the evaluator's membership check is T6-S4; the
   verifier rules and CLI output are T6-S5. No Complete count moved.
 - **T6-S4 The evaluator.** File: `src/ir/eval.cpp`. A call with `indirect_targets` takes its
@@ -4182,7 +4182,8 @@ display, and only a value the analysis computed is evidence.
   Not done: `c_call_choice` is not Complete, though the plan expected it "where the convention
   resolves": S2's conservative join rule keeps paths that prove different constants incomplete,
   and at -O2 GCC selects the pointer with `cmov`, which S2 does not model. `c_call_table` is not
-  proven at -O0 either. No AArch64 record exists (T6-S7), and no Complete count moved.
+  proven at -O0 either. No AArch64 record existed at S6 (T6-S7 adds one), and no Complete count
+  moved.
 - **T6-S7 AArch64.** Files: `src/ir/lift_aarch64.cpp`, `src/ir/lift.cpp` (the shared merge) and
   `tests/unit/decompiler_corpus_test.cpp`. `blr xN` and `br xN` (a tail call) use the same
   agreement rule; the caller-saved set at a call is AAPCS64. The resolver's AArch64 bound shape
@@ -4190,6 +4191,29 @@ display, and only a value the analysis computed is evidence.
   the unit test injects the record and the qemu corpus requires Complete only where the record is
   produced. Tests: `Ir.AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature` and the
   AArch64 half of `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode`.
+  Status (2026-12-16): **RECONCILED WITH G24-T7**. G24-T7's AArch64 resolver landed
+  first (#205, #235), and the S7 branch's own resolver duplicated it, so the merged
+  `resolve_aarch64_indirect_call_targets` in `src/analysis/cfg.cpp` is G24-T7's reviewed
+  one, with S7's one proven addition ported: an indexed load may be its own index
+  register's destination (GCC reuses the register for the address), because the load
+  consumes the index for its address, while any other write of the index between the
+  bound and the call still refuses the proof. S7's `Aarch64BoundsCheck` helper and its
+  seeding of a table base computed before the check were dropped in favour of G24-T7's
+  bounds and base handling. S7's joined-paths union is not carried: paths that disagree
+  on the table base produce NoInformation with no target rather than a union, which
+  `Cfg.AArch64JoinedPathsThatDisagreeKeepNoTargets` records. Tests kept:
+  `Cfg.AArch64IndirectCallThroughABoundedTableIsAgreed`,
+  `Cfg.AArch64IndirectCallWithOneTargetIsSingle`,
+  `Cfg.AArch64IndirectCallWhoseLoadOverwritesTheIndexIsProven`,
+  `Cfg.AArch64IndirectCallWithOneBadEntryIsNotComplete`,
+  `Cfg.AArch64IndirectCallWithoutABoundHasNoInformation`,
+  `Ir.AnAArch64IndirectCallToAgreeingCalleesCarriesTheirSignature`. The AArch64
+  corpus assertions are enabled where the record is produced and stay asserted
+  Partial elsewhere. Not measured here: this host is Windows x86-64, so no AArch64
+  corpus library ran; which levels produce the record is recorded, not required,
+  until the AArch64 CI measures it. Not done: `br` tail-call sites get no record from
+  the S2 record (it records `call` sites only), and `csel`/mask selection
+  (`c_call_choice`) is not modelled.
 - **T6-S8 R1 and the docs.** Measure R1 before and after on x86-64 and AArch64, run the ratchet,
   put the gain and the resolved-site count in the PR, and update the G21 row,
   `docs/SUPPORT_MATRIX.md`, `docs/DESIGN.md` §17.2 and `docs/PARITY.md` row 6.
