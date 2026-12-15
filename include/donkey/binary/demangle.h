@@ -1,8 +1,9 @@
 #pragma once
 
-// An Itanium C++ ABI demangler (G10-T1). Written from the public ABI grammar; it does not
-// use any demangler's source. The output follows GNU c++filt's spelling, which is what the
-// corpus test (tests/fixtures/cpp/itanium-pairs.txt) records.
+// Demanglers for the Itanium C++ ABI (G10-T1), MSVC decoration (G10-T2) and Rust legacy and
+// v0 mangling (G25-T2). Each is written from the public grammar of its scheme; no demangler's
+// source was used. The output follows the reference tool's spelling (GNU c++filt,
+// llvm-undname, rustfilt), which the corpus tests record.
 
 #include <cstddef>
 #include <string>
@@ -40,6 +41,28 @@ struct DemangleOptions {
 /// that grammar (templates, arrays, string literals, vftables, `__thiscall`) are `Unsupported`
 /// (`demangle.unsupported`), never guessed; malformed names are `demangle.syntax`.
 [[nodiscard]] Result<std::string> demangle_msvc(std::string_view name,
+                                                const DemangleOptions& options = {});
+
+/// True when `name` is a Rust symbol in either mangling scheme (G25-T2): a v0 name (`_R`
+/// followed by a path tag, RFC 2603), or a legacy name (`_ZN` length-prefixed elements ending
+/// in the hash element `h` followed by 16 hex digits, optionally followed by a `.` or `@`
+/// suffix). The one extra underscore of a Mach-O spelling (`__R`, `__ZN`) is accepted.
+/// A legacy Rust name also satisfies `is_itanium_name`, so callers that offer both schemes
+/// must ask this first.
+[[nodiscard]] bool is_rust_name(std::string_view name) noexcept;
+
+/// Demangles a Rust name in the legacy or the v0 (RFC 2603) scheme. The output follows
+/// `rustfilt`'s spelling, which the corpus (tests/fixtures/rust/rust-pairs.txt) records:
+/// legacy `$...$` escapes are decoded and the hash element is dropped; v0 paths print with
+/// their generic arguments, const arguments, binders and lifetimes, back references are
+/// expanded, and Punycode identifiers are decoded. The extra leading underscore of a Mach-O
+/// spelling is accepted. Errors are `InvalidInput` with a code under `demangle.`:
+/// `not_mangled` for a name in neither scheme, `syntax` for a malformed name (a bad length,
+/// a bad Punycode identifier, a back reference to before the path, a malformed legacy hash
+/// element), `unsupported` for a name outside the implemented grammar, and `too_long`,
+/// `too_deep` and `too_large` for the limits in `DemangleOptions`. A rejected name is never
+/// returned as a best-effort demangling; the caller keeps the raw name.
+[[nodiscard]] Result<std::string> demangle_rust(std::string_view name,
                                                 const DemangleOptions& options = {});
 
 }  // namespace donkey
