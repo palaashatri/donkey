@@ -652,6 +652,7 @@ void Session::save_project(const std::string& path) {
     // connection (and its WAL checkpoint) is released before busy_ is cleared.
     std::string failure;
     std::int64_t saved_image_id = 0;
+    std::size_t skipped_types = 0;
     {
       auto project = Project::create(path);
       if (generation_.load() != generation) {
@@ -660,7 +661,16 @@ void Session::save_project(const std::string& path) {
       if (!project) {
         failure = project.diagnostic().message + " [" + project.diagnostic().code + "]";
       } else {
-        auto image_id = project.value().import(document->loaded, document->analysis);
+        // The document's DWARF types (G05-T1) go into the project's type store with the image.
+        ImportOptions import_options;
+        DebugTypeAttach attached_types;
+        if (document->debug_info) {
+          import_options.debug_info = document->debug_info.get();
+          import_options.types = &attached_types;
+        }
+        auto image_id =
+            project.value().import(document->loaded, document->analysis, import_options);
+        skipped_types = attached_types.skipped;
         if (!image_id) {
           failure = image_id.diagnostic().message + " [" + image_id.diagnostic().code + "]";
         } else {
@@ -700,6 +710,9 @@ void Session::save_project(const std::string& path) {
       image_id_ = saved_image_id;
       dirty_ = false;
       status_ = "Saved project " + path;
+      if (skipped_types != 0) {
+        status_ += " (" + std::to_string(skipped_types) + " DWARF types skipped)";
+      }
       busy_.store(false);
     }
   });
@@ -1232,6 +1245,11 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
     error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
     return false;
   }
+  if (!type.empty() && variable.rfind("reg:", 0) == 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a register local (reg:<register>) can be named but not typed yet";
+    return false;
+  }
   if (type.empty()) {
     std::lock_guard<std::mutex> lock(mutex_);
     apply_local_type_edit_locked(function_address, variable, "", true);
@@ -1260,6 +1278,34 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
   return true;
 }
 
+bool Session::set_local_type_id(std::uint64_t function_address, const std::string& variable,
+                                TypeId type_id) {
+  if (!local_variable_key_valid(variable)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
+    return false;
+  }
+  if (!type_id.valid()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    apply_local_type_edit_locked(function_address, variable, "", true);
+    return true;
+  }
+  // Resolve against the document's type-store snapshot outside the lock, as set_local_type does.
+  const auto document_snapshot = document();
+  const TypeTable known = document_snapshot != nullptr && document_snapshot->types != nullptr
+                              ? *document_snapshot->types
+                              : TypeTable{};
+  auto resolved = resolve_local_type_id(type_id, known);
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!resolved) {
+    error_ = resolved.diagnostic().message + " [" + resolved.diagnostic().code + "]";
+    return false;
+  }
+  apply_local_type_edit_locked(function_address, variable, resolved.value().declaration_template,
+                               true);
+  return true;
+}
+
 void Session::set_local_name(std::uint64_t function_address, const std::string& variable,
                              const std::string& name) {
   const bool key_ok = local_variable_key_valid(variable);
@@ -1268,7 +1314,7 @@ void Session::set_local_name(std::uint64_t function_address, const std::string& 
   if (!key_ok || !name_ok) {
     error_ =
         "a local name must be a C identifier that is not a keyword, at most 128 bytes, and "
-        "its key must be arg:<index> or frame:<base register>:<offset>";
+        "its key must be arg:<index>, frame:<base register>:<offset> or reg:<register>";
     return;
   }
   apply_local_name_edit_locked(function_address, variable, name, true);

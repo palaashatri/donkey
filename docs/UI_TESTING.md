@@ -45,7 +45,10 @@ xvfb-run -a build/dev-linux/apps/donkey/donkey --renderer software \
 | `search` | G17-T2 | The Search window: bytes (with ?? wildcards) find the one `/lib64` at 0x318, an immediate number (8) finds `sub rsp, 8` at 0x1004, a regular expression finds the pushes, and refused patterns report `search.pattern`, `search.regex` and `search.value`. Hits are shown with their bytes or instruction text. Runs on Linux x86-64 only, because it asserts that debuggee's fixed offsets. |
 | `command_palette` | G17-T1 | Ctrl/Cmd+Shift+P opens the palette; words filter the commands, Down and Enter run the chosen one, Escape closes it; a "Show" command shows and focuses its window; a disabled command (Undo with nothing to undo) is listed but does not run. Checked by mutation: Undo always enabled fails it. |
 | `rename` | G12-T3 | F2 in the Decompiler renames the selected local through the session: a parameter, then a frame slot; the typed name appears in the pseudocode, undo/redo take it back and reapply it, and a C keyword is refused in the modal. |
+| `types` | G05-T4 | The Types panel lists a project's type store (`ui_point` and the `int` its fields use), shows the selected type's declaration and ABI size/alignment, and "Set Type…" from the palette applies it to main's first parameter by id: the Locals list and the pseudocode show `struct ui_point a0`, and undo/redo take it back and reapply it. The project is built from the debuggee by the CLI, so it runs on every platform. |
 | `sync` | G17-T5 | The disassembly, hex dump, decompiler and graph share one selection: a selection made in one view reaches the others, and turning Follow Selection off freezes them where they were until it is turned back on. Addresses are looked up by name, so it runs on every platform. |
+| `emulate` | G27-T3 | The Decompiler's Emulate panel gesture (`emulate_run`, as its Run button and the menu/palette entries drive it) interprets the selected function's verified IR on a scheduler thread: the debuggee's `donkey_debuggee_tick` with `rdi=7` and a writable image returns (the preset register is asserted in the outcome) and the result is stored as a comment at the function and asserted; read-only, the same run stops with `ir.eval_memory` and that comment is stored too. Runs on x86-64 hosts only, because the preset register name is x86-64's. |
+| `emulate_stop` | G27-T4b | The "Emulate from stop" gesture (`emulate_from_stop`, as the Debugger panel's stopped-only button and the menu/palette entries drive it) captures a debugger stop through T4a on a scheduler thread: with no target stopped it is refused `emulation.target_not_stopped` (asserted on every host); behind `require_native_debugger`, a real breakpoint stop at `donkey_debuggee_tick` is emulated from -- the captured static PC is that function (`assert_emulate_from_stop_pc`, `assert_emulate_from_stop_ran`: a completed outcome, or T4a's `emulation.address_space` refusal at the ASLR stop, which is the core outcome on Windows x64) and the target is still stopped there afterwards (`assert_debug_stopped`), never resumed or written. The from-stop comment store is not script-proven (no outcome exists at that ASLR stop; the store paths are `emulate`'s). |
 | `classes` | G10-T4 | The Classes window lists the hierarchy fixture's RTTI (passed as FILE): each class's direct bases in declaration order (`assert_rtti_class`, `assert_rtti_bases`; a mutated expectation fails the script). Runs on ELF hosts (Linux and FreeBSD); the PE and Mach-O readers do not load Itanium RTTI. |
 | `readable_names` | G10-T4 | Function names are shown readable (`_ZN5ShapeD2Ev` as `Shape::~Shape()`, `main` as `main`) through `assert_function_name`, which reads the text the Functions list and the other views draw with. Runs on Linux x86-64 only, because it asserts that fixture's addresses. |
 | `responsiveness` | DESIGN §12.2 | With 8 background analysis threads, input-to-frame p95 ≤ 50 ms. |
@@ -104,9 +107,20 @@ macOS and Ctrl elsewhere, `ctrl+z`, `alt+left`, `semicolon`,
 `theme_open`, `theme_close`, `theme_set_font_scale F`, `theme_reset`,
 `focus_window WINDOW`, `os_focus_lost` (an unmarked focus loss in the same
 frame as the next input), `select_function NAME`, `select_local ROW|KEY-PREFIX`
-(selects the local F2 renames), `select_in_view VIEW ADDRESS|NAME`,
+(selects the local F2 renames), `select_type NAME|-` (selects a row of the Types
+panel, `-` clears it), `select_in_view VIEW ADDRESS|NAME`,
 `follow_selection 0|1`, `screenshot NAME`,
-`debug_run_to NAME`, `debug_terminate`.
+`debug_run_to NAME`, `debug_terminate`, `assert_debug_stopped` (fails unless
+the target is stopped). Emulation (G27-T3): `emulate_run
+[--writable] [--heap BYTES] [--max-steps N] [name=value ...]` (runs the selected
+function with the Emulate panel's inputs), `wait_emulate` (blocks until the run
+finishes; scripts only, like `wait_search`), `emulate_store_comment`,
+`emulate_store_data` (stores the last run's result as an ordinary annotation).
+Emulation from a stop (G27-T4b): `emulate_from_stop` (runs the stopped-only
+gesture; refused `emulation.target_not_stopped` while no target is stopped),
+`assert_emulate_from_stop_ran` (a core outcome was reached: an emulation
+outcome, or the `emulation.address_space` refusal at an ASLR stop),
+`assert_emulate_from_stop_pc ADDRESS|NAME` (the captured stop's static PC).
 
 Flow: `frames N`, `wait_idle [ms]`, `wait_pseudocode [ms]` (until the decompiler has finished the
 function containing the selection), `measure LABEL FRAMES`,
@@ -123,6 +137,11 @@ Assertions: `assert_selected ADDRESS|NAME`, `assert_view_followed VIEW ADDRESS|N
 contains TEXT), `assert_pseudocode_absent TEXT` (it does not),
 `assert_annotation rename|comment|code|data ADDRESS|NAME TEXT|-` (`-` means the
 annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
+`assert_annotation_contains rename|comment|code|data ADDRESS|NAME TEXT` (the
+stored annotation contains TEXT),
+`assert_emulate_returned [VALUE]` (decimal or 0x; omitted checks only that the
+run returned), `assert_emulate_stopped CODE`, `assert_emulate_register NAME VALUE`,
+`assert_emulate_error CODE` (the run was refused with that diagnostic code),
 `assert_local_rows_min N` (the Decompiler's Locals list),
 `assert_local_key ROW KEY`, `assert_local_kind ROW arg|frame`,
 `assert_local_shown ROW NAME|-` (the name the list shows),
@@ -131,6 +150,9 @@ annotation is absent; `data` takes the DataRange text, `ELEMENT:COUNT`),
 `assert_local_type FUNCTION ROW TEXT...|-` (the stored type template for that row),
 `assert_local_type_selected FUNCTION TEXT...|-` (for the selected row),
 `assert_local_type_shown ROW TEXT...|-` (the declaration the Locals list shows for that row),
+`assert_type_rows N` (the Types panel's rows under its filter), `assert_type_rows_min N` (at least
+N rows: a save also attaches the debuggee's DWARF types, G05-T1), `assert_type_selected NAME|-`,
+`assert_type_detail TEXT...` (the summary the Types panel shows for the selected type),
 `assert_focus WINDOW`, `assert_text_input 0|1`, `assert_ime_rect`,
 `assert_scale F`, `assert_window_on_display`, `assert_graphics_resets N`,
 `assert_floating WINDOW`, `assert_docked WINDOW`,

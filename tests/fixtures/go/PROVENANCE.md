@@ -26,8 +26,14 @@ Go 1.23 linker actually writes):
 | `go-darwin-arm64-stripped` | `__DATA_CONST,__gopclntab` at 0x10009a500, 334344 bytes | `__DATA,__go_buildinfo` |
 
 The reader therefore matches the Mach-O section component after the comma. Build
-information is not parsed by G25-T1 (names and ranges only); the sections above are
-recorded so a later task need not re-measure them.
+information is parsed by the G25-T1 follow-up reader (`read_gobuildinfo_of_image`,
+`GoBuildInfo.*` tests) from exactly these named sections, at offset 0; the blob is
+never searched for in the file. Both fixture sections are 272 bytes and hold the
+inline (Go 1.18+) form: Go version `go1.23.0`, main-package path and main module
+`donkeyfixture` at version `(devel)` with an empty sum, and seven build settings
+(`-buildmode=exe`, `-compiler=gc`, `-ldflags="-s -w"`, `CGO_ENABLED=0`, `GOARCH`,
+`GOOS`, and `GOAMD64=v1` on linux/amd64 or `GOARM64=v8.0` on darwin/arm64).
+`donkey-cli info` reports them as its `go_buildinfo` field.
 
 SHA-256 (committed stripped builds):
 
@@ -55,3 +61,8 @@ malformed, so analyzing either fixture is Partial with
 
 Fuzz seeds `tests/fuzz/corpus/gopclntab/go-linux-amd64.pclntab` and
 `go-darwin-arm64.pclntab` are the two tables above extracted byte-for-byte.
+`tests/fuzz/corpus/gobuildinfo/go-linux-amd64.buildinfo` and
+`go-darwin-arm64.buildinfo` are the two build-info sections above extracted
+byte-for-byte (272 bytes each, at file offset 0xec000 in both binaries);
+SHA-256 `e89b24d5123d328d96a53b97037d627657342923af2d45f4f08d5191a8bb6800` (linux)
+and `f206688ab7015de80aa104c6b89df6e5f680e503d15b1930d1756d81ed5d264b` (darwin).

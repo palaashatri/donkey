@@ -1029,7 +1029,13 @@ int Project::schema_version() const noexcept {
   return impl_ != nullptr ? impl_->schema_version : 0;
 }
 
-Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisResult& analysis) {
+namespace {
+// Defined below; an import with debug information writes the attached types in its transaction.
+Result<void> write_type_rows(sqlite3* db, const TypeTable& table);
+}  // namespace
+
+Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisResult& analysis,
+                                     const ImportOptions& options) {
   if (!is_open()) {
     return make_error<std::int64_t>(Status::InvalidInput, "project.not_open",
                                     "no project database is open");
@@ -1195,6 +1201,39 @@ Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisR
     }
   }
 
+  // The image's DWARF types join the project's type store in the same transaction (G05-T1). A
+  // type that cannot be represented is skipped and reported by attach_debug_types; only a
+  // storage failure fails the import.
+  // The caller's counts describe this import only: a reused ImportOptions starts at zero, whether
+  // or not this image has any types to attach.
+  if (options.types != nullptr) {
+    *options.types = DebugTypeAttach{};
+  }
+  if (options.debug_info != nullptr && !options.debug_info->types.empty()) {
+    auto stored = types();
+    if (!stored) {
+      // A stored table that cannot be read or validated is reported, not a reason to fail the
+      // import: the image rows do not depend on the types.
+      if (options.type_diagnostics != nullptr) {
+        options.type_diagnostics->push_back(
+            Diagnostic::make(stored.diagnostic().status, "type.dwarf_existing_invalid",
+                             "no DWARF types attached: the stored type table is not usable: " +
+                                 stored.diagnostic().message));
+      }
+    } else {
+      DebugTypeAttach attached;
+      const TypeTable merged = attach_debug_types(stored.value(), *options.debug_info, &attached,
+                                                  options.type_diagnostics);
+      if (options.types != nullptr) {
+        *options.types = attached;
+      }
+      if (auto written = write_type_rows(db, merged); !written) {
+        return fail(written.diagnostic().status, written.diagnostic().code,
+                    written.diagnostic().message);
+      }
+    }
+  }
+
   if (!execute(db, "COMMIT")) {
     const std::string message = storage_error(db, "project.commit_failed", "commit").message;
     execute(db, "ROLLBACK");
@@ -1337,6 +1376,21 @@ bool local_variable_key_valid(const std::string& variable) noexcept {
     // "-0" is not a canonical offset, so each offset has exactly one text.
     return !(negative && magnitude == 0);
   }
+  if (variable.rfind("reg:", 0) == 0) {
+    // A register name (G12-T3): 1 to 16 letters or digits. The underscore is not allowed, so
+    // a var_N temporary can never be a key: its number is lifter allocation order.
+    const std::string rest = variable.substr(4);
+    if (rest.empty() || rest.size() > 16) {
+      return false;
+    }
+    for (const char c : rest) {
+      const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+      if (!alnum) {
+        return false;
+      }
+    }
+    return true;
+  }
   return false;
 }
 
@@ -1351,8 +1405,9 @@ Result<void> Project::set_local_name(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index> or frame:<base register>:<offset>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!name.empty() && !local_name_valid(name)) {
     return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -1451,8 +1506,13 @@ Result<void> Project::set_local_type(std::int64_t image_id, std::uint64_t functi
                            function_address);
   }
   if (!local_variable_key_valid(variable)) {
-    return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                           "local key must be arg:<index> or frame:<base register>:<offset>");
+    return make_void_error(
+        Status::InvalidInput, "project.local_key_invalid",
+        "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
+  }
+  if (!type.empty() && variable.rfind("reg:", 0) == 0) {
+    return make_void_error(Status::InvalidInput, "project.local_type_unsupported",
+                           "a register local (reg:<register>) can be named but not typed yet");
   }
   if (!type.empty() && !local_type_valid(type)) {
     return make_void_error(
@@ -2054,8 +2114,9 @@ Result<void> Project::replace_local_names(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index> or frame:<base register>:<offset>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_name_valid(entry.name)) {
       return make_void_error(Status::InvalidInput, "project.local_name_invalid",
@@ -2129,13 +2190,18 @@ Result<void> Project::replace_local_types(std::int64_t image_id,
                              entry.function_address);
     }
     if (!local_variable_key_valid(entry.variable)) {
-      return make_void_error(Status::InvalidInput, "project.local_key_invalid",
-                             "local key must be arg:<index> or frame:<base register>:<offset>");
+      return make_void_error(
+          Status::InvalidInput, "project.local_key_invalid",
+          "local key must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
     }
     if (!local_type_valid(entry.type)) {
       return make_void_error(
           Status::InvalidInput, "project.local_type_invalid",
           "local type must be a declaration around " + std::string(kLocalTypeDeclaratorText));
+    }
+    if (entry.variable.rfind("reg:", 0) == 0) {
+      return make_void_error(Status::InvalidInput, "project.local_type_unsupported",
+                             "a register local (reg:<register>) can be named but not typed yet");
     }
   }
   {
