@@ -81,6 +81,7 @@ donkey_apply_warnings(donkey_foundation)
 
 add_library(donkey_binary STATIC
   src/binary/archive.cpp
+  src/binary/dyld_cache.cpp
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
@@ -101,6 +102,7 @@ add_library(donkey_binary STATIC
   src/binary/pe.cpp
   src/binary/demangle.cpp
   src/binary/demangle_msvc.cpp
+  src/binary/demangle_rust.cpp
   src/binary/rtti.cpp
   src/binary/rtti_msvc.cpp
   src/binary/link.cpp
@@ -142,6 +144,7 @@ add_library(donkey_analysis STATIC
   src/analysis/analysis.cpp
   src/analysis/analysis_cache.cpp
   src/analysis/cfg.cpp
+  src/analysis/diff.cpp
   src/analysis/no_return.cpp
   src/analysis/signatures.cpp
   src/analysis/signature_gen.cpp
@@ -471,6 +474,12 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_archive PRIVATE cxx_std_20)
   target_compile_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_dyld_cache fuzz/fuzz_dyld_cache.cpp)
+  target_link_libraries(fuzz_dyld_cache PRIVATE donkey::binary)
+  target_compile_features(fuzz_dyld_cache PRIVATE cxx_std_20)
+  target_compile_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_dyld_cache PRIVATE ${DONKEY_FUZZ_SANITIZE})
 
   add_executable(fuzz_cdecl fuzz/fuzz_cdecl.cpp)
   target_link_libraries(fuzz_cdecl PRIVATE donkey::project)

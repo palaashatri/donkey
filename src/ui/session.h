@@ -205,7 +205,8 @@ class Session {
   void define_string16(std::uint64_t address);
 
   /// Name one local of the function at `function_address` (G12-T3). `variable` is a local key
-  /// ("arg:<index>" or "frame:<base>:<offset>"), `name` a C identifier that is not a keyword; an
+  /// ("arg:<index>", "frame:<base>:<offset>" or "reg:<register>"), `name` a C identifier that
+  /// is not a keyword; an
   /// empty name clears the name. An invalid key or name is refused with an error and nothing
   /// changes. Names are display-only, so no analysis re-runs. One call is one undo step.
   void set_local_name(std::uint64_t function_address, const std::string& variable,
@@ -220,6 +221,14 @@ class Session {
   /// analysis re-runs. One call is one undo step.
   bool set_local_type(std::uint64_t function_address, const std::string& variable,
                       const std::string& type);
+
+  /// Type one local by the id of a type in the open document's type store (G05-T4), as the Types
+  /// panel does: the exact type, even when two share a name, through resolve_local_type_id. A
+  /// zero id clears the type. Returns false, with the refusal in take_error(), when the key is
+  /// malformed or the id is unknown or not a usable local type, and then nothing changes.
+  /// Display-only, one undo step, like set_local_type.
+  bool set_local_type_id(std::uint64_t function_address, const std::string& variable,
+                         TypeId type_id);
 
   /// True when a function-boundary edit is waiting for the worker to be free.
   [[nodiscard]] bool reanalysis_pending() const;

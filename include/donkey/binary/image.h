@@ -96,8 +96,8 @@ struct Section {
   bool executable = false;
   bool has_file_data = true;
   /// ELF (G21-T6-S2): the section lies in PT_GNU_RELRO, so the loader makes it read-only after
-  /// applying relocations. Its file bytes are then a runtime value (a relocated table), even
-  /// though the section is writable in the file.
+  /// applying relocations. The flag records the segment only: the file bytes are still the
+  /// pre-relocation values, so they prove nothing about a runtime table entry.
   bool read_only_after_relocation = false;
   /// ELF SHF_COMPRESSED: the bytes are a compression header plus zlib/zstd
   /// data, not the section contents.
@@ -198,6 +198,12 @@ struct LoadOptions {
   bool has_raw_entry_point = false;
   /// Treat the file as untrusted and parse within an isolated OS process boundary.
   bool isolate = false;
+  /// Open one image out of a dyld shared cache: an exact stored image path or
+  /// `#<index>` (G30-T2, CLI `--dyld-image`). Without it a cache file is refused
+  /// (`dyld_cache.needs_image`), never loaded as raw bytes or as its first image.
+  /// Carried to the isolated worker by fork on POSIX like every other option here;
+  /// process isolation itself is unavailable off POSIX and fails closed there.
+  std::optional<std::string> dyld_image;
   /// Token used to observe cancellation during file loading.
   CancellationToken cancellation_token;
   /// Files at least this large are memory-mapped read-only instead of copied
