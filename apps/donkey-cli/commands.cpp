@@ -1091,6 +1091,9 @@ std::uint8_t emulate_preset_width(const std::string& name, Architecture architec
                        [](char c) { return c >= '0' && c <= '9'; });
   };
   if (architecture == Architecture::AArch64) {
+    if (name == "wsp") {
+      return 4;
+    }
     if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
       return 4;
     }
@@ -1113,11 +1116,21 @@ std::uint8_t emulate_preset_width(const std::string& name, Architecture architec
   if (kFour.count(name) != 0) {
     return 4;
   }
-  if (name.size() >= 3 && name[0] == 'r' && name.back() == 'd' &&
+  // r8d..r15d, r8w..r15w and r8b..r15b: a digit run and one width suffix. The
+  // digit run is checked by the evaluator, which refuses names that are no
+  // register at all.
+  if (name.size() >= 3 && name[0] == 'r' &&
       std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
-    // r8d..r15d; the digit run is checked by the evaluator, which refuses
-    // names that are no register at all.
-    return 4;
+    switch (name.back()) {
+      case 'd':
+        return 4;
+      case 'w':
+        return 2;
+      case 'b':
+        return 1;
+      default:
+        break;
+    }
   }
   return 8;
 }
@@ -2636,6 +2649,11 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
           !parse_emulate_hex_bytes(value.substr(equal + 1), bytes)) {
         return usage_error("invalid --map value (expected ADDRESS=HEXBYTES)");
       }
+      if (parsed > std::numeric_limits<std::uint64_t>::max() - bytes.size()) {
+        // Refused here: a range that runs past the top of the address space
+        // has no end, and saturating it would hide an overlap.
+        return usage_error("--map region runs past the top of the address space");
+      }
       map_bytes_total += bytes.size();
       if (map_bytes_total > kMaxMapBytesTotal) {
         return usage_error("--map regions total more than 16 MiB");
@@ -2713,6 +2731,11 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
                                  request.function_address.value()));
   }
 
+  // The stack top: a 32-bit x86 image's stack lies below 2^32, where its
+  // 32-bit addresses reach it; the other architectures use the 64-bit default.
+  const std::uint64_t stack_top = loaded.image.architecture == Architecture::X86
+                                      ? 0x7fff'f000ULL
+                                      : 0x7fff'f000'0000ULL;
   // The emulation memory bounds, computed before anything is copied.
   if (const auto bounds = emulation_memory_bounds(loaded.image, request.stack_size,
                                                   static_cast<std::size_t>(map_bytes_total));
@@ -2735,8 +2758,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
         return usage_error("--map region overlaps an image section");
       }
     }
-    constexpr std::uint64_t kStackTop = 0x7fff'f000'0000ULL;
-    if (ranges_overlap(a_base, a_bytes.size(), kStackTop - request.stack_size,
+    if (ranges_overlap(a_base, a_bytes.size(), stack_top - request.stack_size,
                        request.stack_size)) {
       return usage_error("--map region overlaps the emulation stack");
     }
@@ -2768,6 +2790,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   emulate_options.eval.convention = emulate_convention(loaded.image);
   emulate_options.eval.max_steps = request.max_steps;
   emulate_options.eval.stack_size = request.stack_size;
+  emulate_options.eval.stack_top = stack_top;
   emulate_options.eval.callees = callees.get();
   for (const auto& [name, value] : request.registers) {
     emulate_options.initial_registers.push_back(

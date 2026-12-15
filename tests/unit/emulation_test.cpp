@@ -425,6 +425,31 @@ TEST(Emulation, PresetWidthFourZeroExtendsAndSnapshotExcludesTemporaries) {
   EXPECT_EQ(register_value(r8.value(), "r8"), std::optional<std::uint64_t>(7));
 }
 
+TEST(Emulation, RefusesNonCanonicalSpellingsWrappingRangesAndOverCapStacks) {
+  IrFunction returns_rax = hand_function();
+  returns_rax.blocks[0].statements.push_back(return_rax(0x1000));
+
+  // r08 is a second spelling of r8: refused, so the preset cannot be written to a name
+  // that IR never reads.
+  donkey::IrEmulationOptions options = x86_options();
+  options.initial_registers = {{"r08", 7, 8}};
+  donkey::IrEvalMemory memory;
+  auto refused = donkey::emulate_ir(returns_rax, {}, memory, options);
+  ASSERT_FALSE(refused.has_value());
+  EXPECT_EQ(refused.diagnostic().code, "emulation.invalid_register");
+
+  // A range that runs past the top of the address space is refused, not wrapped.
+  donkey::IrEvalMemory wrap;
+  EXPECT_FALSE(wrap.add_region(~0ULL, std::vector<std::uint8_t>(1, 0)));
+  EXPECT_TRUE(wrap.add_region(~0ULL - 1, std::vector<std::uint8_t>(1, 0)));
+
+  // The stack alone over the 512 MiB cap is refused, with or without sections.
+  const BinaryImage empty = synthetic_image(0, Architecture::X86_64);
+  EXPECT_FALSE(static_cast<bool>(
+      donkey::emulation_memory_bounds(empty, 512ULL * 1024ULL * 1024ULL + 1, 0)));
+  EXPECT_TRUE(static_cast<bool>(donkey::emulation_memory_bounds(empty, 64 * 1024, 0)));
+}
+
 TEST(Emulation, MemoryWritesAreCappedAndFlagged) {
   // mov rax, 0x0101010101010101; test esi, esi; je done;
   // loop: mov [rdi], rax; add rdi, 8; sub esi, 1; jne loop; done: ret
