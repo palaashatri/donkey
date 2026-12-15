@@ -109,7 +109,8 @@ class Decoder {
   Decoder(const Decoder&) = delete;
   Decoder& operator=(const Decoder&) = delete;
 
-  [[nodiscard]] static Result<Decoder> create(Architecture architecture, Endian endian);
+  [[nodiscard]] static Result<Decoder> create(Architecture architecture, Endian endian,
+                                              ArmMode arm_mode = ArmMode::Arm);
 
   [[nodiscard]] Result<Instruction> decode_one(std::span<const std::byte> bytes,
                                                std::uint64_t address) const;
@@ -118,6 +119,9 @@ class Decoder {
 
   [[nodiscard]] Architecture architecture() const noexcept;
   [[nodiscard]] Endian endian() const noexcept;
+  /// The ARM state the decoder was opened in (A32 or Thumb). Only meaningful for
+  /// `Architecture::Arm`.
+  [[nodiscard]] ArmMode arm_mode() const noexcept;
 
  private:
   struct Impl;

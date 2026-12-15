@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -77,6 +78,14 @@ bool socket_in_progress(int error) {
 bool socket_interrupted(int error) {
   return error == EINTR;
 }
+#endif
+
+/// A peer that closes mid-flood must surface as a write diagnostic, not as
+/// SIGPIPE terminating the process (where the platform offers the choice).
+#if defined(MSG_NOSIGNAL)
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSendFlags = 0;
 #endif
 
 std::string socket_error_text(int error) {
@@ -184,7 +193,7 @@ class TcpTransport final : public remote::Transport {
     std::size_t sent = 0;
     while (sent < data.size()) {
       const int written = ::send(socket_, reinterpret_cast<const char*>(data.data() + sent),
-                                 static_cast<int>(data.size() - sent), 0);
+                                 static_cast<int>(data.size() - sent), kSendFlags);
       if (written < 0) {
         const int error = last_socket_error();
         if (socket_interrupted(error)) {
@@ -370,6 +379,116 @@ struct GdbRemoteAdapter::Impl {
     }
     return make_error<bool>(Status::InternalError, "debug.rsp_unexpected_reply",
                             std::string(what) + " got an unexpected reply: " + reply.substr(0, 32));
+  }
+
+  /// The described register with this name, if any. Empty names never match:
+  /// a description may contain unnamed registers, but they are not addressable
+  /// by name. This is the one name-to-number mapping shared by `g`, `p`, `P`
+  /// and `G`.
+  [[nodiscard]] const remote::TargetRegister* find_register(std::string_view name) const {
+    if (name.empty() || !description) {
+      return nullptr;
+    }
+    for (const remote::TargetRegister& reg : description->registers) {
+      if (reg.name == name) {
+        return &reg;
+      }
+    }
+    return nullptr;
+  }
+
+  /// Split a `g` reply into one hexadecimal field per described register, in
+  /// description order (the same layout `p` replies to one by one and `G`
+  /// sends back). With `require_complete` a reply holding fewer registers is
+  /// an error; otherwise a reply ending exactly on a register boundary may
+  /// hold a prefix of the set, as `read_registers` has always allowed. A
+  /// reply ending mid-field or running past the described set is an error
+  /// either way.
+  [[nodiscard]] Result<std::vector<std::string_view>> split_register_fields(
+      std::string_view payload, bool require_complete) const {
+    using Fields = std::vector<std::string_view>;
+    std::vector<std::string_view> fields;
+    if (!description) {
+      return make_error<Fields>(Status::Unsupported, "debug.rsp_no_register_description",
+                                "the target does not describe its registers");
+    }
+    fields.reserve(description->registers.size());
+    std::size_t pos = 0;
+    for (const remote::TargetRegister& reg : description->registers) {
+      const std::size_t bytes = reg.size_bytes();
+      if (bytes == 0) {
+        fields.emplace_back();
+        continue;
+      }
+      if (pos + bytes * 2 > payload.size()) {
+        if (require_complete) {
+          return make_error<Fields>(Status::InternalError, "debug.rsp_register_mismatch",
+                                    "the g reply is shorter than the register description "
+                                    "(register `" +
+                                        reg.name + "` is missing)");
+        }
+        if (pos != payload.size()) {
+          return make_error<Fields>(
+              Status::InternalError, "debug.rsp_register_mismatch",
+              "the g reply ends in the middle of register `" + reg.name + "`");
+        }
+        break;  // the server returned only the registers it has
+      }
+      fields.push_back(payload.substr(pos, bytes * 2));
+      pos += bytes * 2;
+    }
+    if (pos < payload.size()) {
+      return make_error<Fields>(Status::InternalError, "debug.rsp_register_mismatch",
+                                "the g reply is longer than the register description");
+    }
+    return fields;
+  }
+
+  /// Decode one register field (a `g` slice or a whole `p` reply) in the
+  /// target byte order. An `x`-marked field is unavailable and yields no
+  /// value; a field wider than 64 bits is consumed but yields no value
+  /// either, because `RegisterValue` cannot carry it.
+  [[nodiscard]] Result<std::optional<std::uint64_t>> decode_register_value(
+      std::string_view text, std::size_t bytes) const {
+    const bool unavailable =
+        std::any_of(text.begin(), text.end(), [](char c) { return c == 'x' || c == 'X'; });
+    if (unavailable) {
+      return std::optional<std::uint64_t>{};
+    }
+    auto decoded = remote::hex_decode(text);
+    if (!decoded) {
+      return Result<std::optional<std::uint64_t>>(decoded.diagnostic());
+    }
+    if (bytes == 0 || bytes > 8) {
+      return std::optional<std::uint64_t>{};
+    }
+    std::uint64_t value = 0;
+    for (std::size_t i = 0; i < decoded.value().size(); ++i) {
+      const std::size_t index = little_endian ? i : decoded.value().size() - 1 - i;
+      value |= std::to_integer<std::uint64_t>(decoded.value()[i]) << (8 * index);
+    }
+    return std::optional<std::uint64_t>(value);
+  }
+
+  /// Encode one register value at the described width, for `P` and `G`.
+  /// A value that does not fit is refused rather than silently truncated.
+  [[nodiscard]] Result<std::string> encode_register_value(std::uint64_t value,
+                                                          const remote::TargetRegister& reg) const {
+    const std::size_t bytes = reg.size_bytes();
+    if (bytes == 0) {
+      return make_error<std::string>(Status::Unsupported, "debug.register_too_wide",
+                                     "register `" + reg.name + "` has zero size");
+    }
+    if (bytes > 8) {
+      return make_error<std::string>(Status::Unsupported, "debug.register_too_wide",
+                                     "register `" + reg.name + "` is wider than 64 bits");
+    }
+    if (bytes < 8 && (value >> (bytes * 8)) != 0) {
+      return make_error<std::string>(Status::InvalidInput, "debug.register_value_overflow",
+                                     "the value does not fit in register `" + reg.name + "` (" +
+                                         std::to_string(bytes) + " bytes)");
+    }
+    return remote::hex_encode(value, bytes, little_endian);
   }
 
   Result<std::string> read_xfer(const std::string& object, const std::string& annex,
@@ -561,10 +680,32 @@ struct GdbRemoteAdapter::Impl {
   }
 
   /// Read packets until a stop reply arrives or the timeout expires. A
-  /// timeout with nothing readable is StopInfo{None}, not an error.
+  /// timeout with nothing readable is StopInfo{None}, not an error. The
+  /// timeout is total across skipped output packets: console output flooding
+  /// in on a running target cannot keep this (or `poll_packet`'s callers)
+  /// alive past it. A zero timeout still polls once, so `poll_events` can
+  /// consume a stop that is already waiting.
   Result<StopInfo> receive_stop(int timeout_ms) {
+    const bool bounded = timeout_ms >= 0;
+    const auto deadline =
+        bounded ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms)
+                : std::chrono::steady_clock::time_point{};
+    bool first_poll = true;
     while (true) {
-      auto packet = client->poll_packet(timeout_ms);
+      int poll_timeout_ms = timeout_ms;
+      if (bounded && !first_poll) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   deadline - std::chrono::steady_clock::now())
+                                   .count();
+        if (remaining <= 0) {
+          return StopInfo{};
+        }
+        poll_timeout_ms = remaining > std::numeric_limits<int>::max()
+                              ? std::numeric_limits<int>::max()
+                              : static_cast<int>(remaining);
+      }
+      first_poll = false;
+      auto packet = client->poll_packet(poll_timeout_ms);
       if (!packet) {
         state = SessionState::Error;
         return Result<StopInfo>(packet.diagnostic());
@@ -574,6 +715,9 @@ struct GdbRemoteAdapter::Impl {
       }
       const std::string& payload = *packet.value();
       if (!payload.empty() && (payload[0] == 'O' || payload[0] == 'N')) {
+        if (bounded && std::chrono::steady_clock::now() >= deadline) {
+          return StopInfo{};  // total timeout spent skipping output
+        }
         continue;  // console output or a notification, not a stop
       }
       auto reply = remote::parse_stop_reply(payload);
@@ -1062,43 +1206,76 @@ Result<std::vector<RegisterValue>> GdbRemoteAdapter::read_registers() {
         Status::InternalError, "debug.rsp_remote_error",
         "reading registers was refused by the GDB server (error " + payload.substr(1) + ")");
   }
+  auto fields = d.split_register_fields(payload, false);
+  if (!fields) {
+    return Result<std::vector<RegisterValue>>(fields.diagnostic());
+  }
   std::vector<RegisterValue> out;
-  std::size_t pos = 0;
-  for (const remote::TargetRegister& reg : d.description->registers) {
+  const auto& registers = d.description->registers;
+  for (std::size_t i = 0; i < fields.value().size() && i < registers.size(); ++i) {
+    const remote::TargetRegister& reg = registers[i];
     const std::size_t bytes = reg.size_bytes();
     if (bytes == 0) {
       continue;
     }
-    if (pos + bytes * 2 > payload.size()) {
-      break;  // the server returned only the registers it has
-    }
-    const std::string text = payload.substr(pos, bytes * 2);
-    pos += bytes * 2;
-    const bool unavailable =
-        std::any_of(text.begin(), text.end(), [](char c) { return c == 'x' || c == 'X'; });
-    if (unavailable) {
-      continue;
-    }
-    auto decoded = remote::hex_decode(text);
+    auto decoded = d.decode_register_value(fields.value()[i], bytes);
     if (!decoded) {
       return Result<std::vector<RegisterValue>>(decoded.diagnostic());
     }
-    if (bytes > 8 || reg.name.empty()) {
-      continue;  // RegisterValue carries at most 64 bits
+    if (!decoded.value() || reg.name.empty()) {
+      continue;  // unavailable, wider than 64 bits, or unnamed
     }
-    std::uint64_t value = 0;
-    for (std::size_t i = 0; i < decoded.value().size(); ++i) {
-      const std::size_t index = d.little_endian ? i : decoded.value().size() - 1 - i;
-      value |= std::to_integer<std::uint64_t>(decoded.value()[i]) << (8 * index);
-    }
-    out.push_back(RegisterValue{reg.name, value, static_cast<std::uint8_t>(bytes)});
-  }
-  if (pos < payload.size()) {
-    return make_error<std::vector<RegisterValue>>(
-        Status::InternalError, "debug.rsp_register_mismatch",
-        "the g reply is longer than the register description");
+    out.push_back(
+        RegisterValue{reg.name, decoded.value().value(), static_cast<std::uint8_t>(bytes)});
   }
   return out;
+}
+
+Result<RegisterValue> GdbRemoteAdapter::read_register(const std::string& name) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("read a register"); !ok) {
+    return Result<RegisterValue>(ok.diagnostic());
+  }
+  auto loaded = d.load_registers();
+  if (!loaded) {
+    return Result<RegisterValue>(loaded.diagnostic());
+  }
+  const remote::TargetRegister* found = d.find_register(name);
+  if (found == nullptr) {
+    return make_error<RegisterValue>(Status::InvalidInput, "debug.no_register",
+                                     "the target has no register named `" + name + "`");
+  }
+  const std::size_t bytes = found->size_bytes();
+  if (bytes == 0 || bytes > 8) {
+    return make_error<RegisterValue>(Status::Unsupported, "debug.register_too_wide",
+                                     "register `" + name + "` is wider than 64 bits");
+  }
+  auto reply = d.client->request("p" + remote::hex_encode(found->number));
+  if (!reply) {
+    return Result<RegisterValue>(reply.diagnostic());
+  }
+  const std::string& payload = reply.value();
+  if (!payload.empty() && payload[0] == 'E') {
+    return make_error<RegisterValue>(Status::InternalError, "debug.rsp_remote_error",
+                                     "reading register `" + name +
+                                         "` was refused by the GDB server (error " +
+                                         payload.substr(1) + ")");
+  }
+  if (payload.size() != bytes * 2) {
+    return make_error<RegisterValue>(
+        Status::InternalError, "debug.rsp_register_mismatch",
+        "the p reply for register `" + name + "` has " + std::to_string(payload.size()) +
+            " hexadecimal characters, expected " + std::to_string(bytes * 2));
+  }
+  auto decoded = d.decode_register_value(payload, bytes);
+  if (!decoded) {
+    return Result<RegisterValue>(decoded.diagnostic());
+  }
+  if (!decoded.value()) {
+    return make_error<RegisterValue>(Status::Unsupported, "debug.rsp_register_unavailable",
+                                     "register `" + name + "` is unavailable on the target");
+  }
+  return RegisterValue{found->name, decoded.value().value(), static_cast<std::uint8_t>(bytes)};
 }
 
 Result<bool> GdbRemoteAdapter::write_register(const std::string& name, std::uint64_t value) {
@@ -1110,29 +1287,103 @@ Result<bool> GdbRemoteAdapter::write_register(const std::string& name, std::uint
   if (!loaded) {
     return loaded;
   }
-  const remote::TargetRegister* found = nullptr;
-  for (const remote::TargetRegister& reg : d.description->registers) {
-    if (reg.name == name) {
-      found = &reg;
-      break;
-    }
-  }
+  const remote::TargetRegister* found = d.find_register(name);
   if (found == nullptr) {
     return make_error<bool>(Status::InvalidInput, "debug.no_register",
                             "the target has no register named `" + name + "`");
   }
-  const std::size_t bytes = found->size_bytes();
-  if (bytes == 0 || bytes > 8) {
-    return make_error<bool>(Status::Unsupported, "debug.register_too_wide",
-                            "register `" + name + "` is wider than 64 bits");
+  auto text = d.encode_register_value(value, *found);
+  if (!text) {
+    return Result<bool>(text.diagnostic());
   }
-  const std::string text = remote::hex_encode(value, bytes, d.little_endian);
-  auto reply = d.client->request("P" + remote::hex_encode(found->number) + "=" + text);
+  auto reply = d.client->request("P" + remote::hex_encode(found->number) + "=" + text.value());
   if (!reply) {
     return Result<bool>(reply.diagnostic());
   }
   if (reply.value() != "OK") {
     return Impl::unexpected_reply("write register", reply.value());
+  }
+  return true;
+}
+
+Result<bool> GdbRemoteAdapter::write_registers(std::span<const RegisterValue> values) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("write registers"); !ok) {
+    return ok;
+  }
+  if (values.empty()) {
+    return make_error<bool>(Status::InvalidInput, "debug.no_register_values",
+                            "writing registers with G needs at least one register value");
+  }
+  auto loaded = d.load_registers();
+  if (!loaded) {
+    return loaded;
+  }
+  // Validate and encode every assignment before any packet is sent, so a
+  // bad entry cannot leave a half-applied set behind.
+  std::map<std::uint32_t, std::string> encoded;
+  for (const RegisterValue& entry : values) {
+    const remote::TargetRegister* found = d.find_register(entry.name);
+    if (found == nullptr) {
+      return make_error<bool>(Status::InvalidInput, "debug.no_register",
+                              "the target has no register named `" + entry.name + "`");
+    }
+    if (encoded.contains(found->number)) {
+      return make_error<bool>(Status::InvalidInput, "debug.duplicate_register",
+                              "register `" + entry.name + "` is given more than once");
+    }
+    auto text = d.encode_register_value(entry.value, *found);
+    if (!text) {
+      return Result<bool>(text.diagnostic());
+    }
+    encoded.emplace(found->number, std::move(text.value()));
+  }
+  // G must carry every described register. Registers the caller did not name
+  // are preserved verbatim from a g reply that matches the description
+  // exactly; anything else would mean inventing their values.
+  auto current = d.client->request("g");
+  if (!current) {
+    return Result<bool>(current.diagnostic());
+  }
+  const std::string& payload = current.value();
+  if (!payload.empty() && payload[0] == 'E') {
+    return make_error<bool>(Status::InternalError, "debug.rsp_remote_error",
+                            "reading registers before G was refused by the GDB server (error " +
+                                payload.substr(1) + ")");
+  }
+  auto fields = d.split_register_fields(payload, true);
+  if (!fields) {
+    return Result<bool>(fields.diagnostic());
+  }
+  std::string packet = "G";
+  const auto& registers = d.description->registers;
+  for (std::size_t i = 0; i < registers.size(); ++i) {
+    const remote::TargetRegister& reg = registers[i];
+    const auto replacement = encoded.find(reg.number);
+    if (replacement != encoded.end()) {
+      packet.append(replacement->second);
+      continue;
+    }
+    const std::string_view field = fields.value()[i];
+    const bool unavailable =
+        std::any_of(field.begin(), field.end(), [](char c) { return c == 'x' || c == 'X'; });
+    if (unavailable) {
+      return make_error<bool>(
+          Status::Unsupported, "debug.rsp_register_unavailable",
+          "register `" + reg.name + "` is unavailable on the target and G cannot preserve it");
+    }
+    auto decoded = remote::hex_decode(field);
+    if (!decoded) {
+      return Result<bool>(decoded.diagnostic());
+    }
+    packet.append(field);
+  }
+  auto reply = d.client->request(packet);
+  if (!reply) {
+    return Result<bool>(reply.diagnostic());
+  }
+  if (reply.value() != "OK") {
+    return Impl::unexpected_reply("write registers", reply.value());
   }
   return true;
 }

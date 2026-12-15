@@ -192,6 +192,23 @@ class Backend {
                     "type.apply needs a project: start serve with --project <database>"};
   }
 
+  /// The project's stored local types for the open binary (CLI backend).
+  /// The live session keeps no type store in memory, so it refuses like the
+  /// type-store methods above.
+  virtual std::optional<RpcError> local_types(std::vector<LocalType>& /*out*/) const {
+    return RpcError{kNoProject, "rpc.no_project",
+                    "local_types.list needs a project: start serve with --project <database>"};
+  }
+  /// Set (or, with an empty `type`, clear) one local's stored type. On
+  /// success `stored_type` is the template saved in the project.
+  virtual std::optional<RpcError> set_local_type(std::uint64_t /*function_address*/,
+                                                 const std::string& /*variable*/,
+                                                 const std::string& /*type*/,
+                                                 std::string& /*stored_type*/) {
+    return RpcError{kNoProject, "rpc.no_project",
+                    "local_type needs a project: start serve with --project <database>"};
+  }
+
   /// Patches staged in this backend session, shared by both transports'
   /// `patch.*` methods. A backend resets them when its binary changes
   /// (`prepare_patches` runs before every patch method).

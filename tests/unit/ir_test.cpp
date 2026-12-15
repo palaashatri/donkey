@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
@@ -577,7 +578,8 @@ TEST(Ir, StructuresCountedLoopAsFor) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("for (rax = 0x0; rax < 0xa; rax = rax + 0x1) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {"), std::string::npos)
+      << code;
   EXPECT_NE(code.find("rbx = rbx + 0x2;"), std::string::npos) << code;
   const std::size_t header_init = code.find("rax = 0x0;");
   EXPECT_EQ(code.find("rax = 0x0;", header_init + 1), std::string::npos)
@@ -615,7 +617,7 @@ TEST(Ir, LoopWithoutAnInitStaysWhile) {
   auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   const std::string& code = text.value();
-  EXPECT_NE(code.find("while (rax < 0xa) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("while ((i64)rax < 0xa) {"), std::string::npos) << code;
   EXPECT_EQ(code.find("for ("), std::string::npos) << code;
   EXPECT_NE(code.find("rdx = 0x0;"), std::string::npos) << code;
 }
@@ -1140,7 +1142,7 @@ TEST(Ir, NegatedIntegerComparisonIsWrittenAsItsComplement) {
 
   const auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("if (rdi >= 0x7) {"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("if ((i64)rdi >= 0x7) {"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("!("), std::string::npos) << text.value();
 }
 
@@ -1294,7 +1296,7 @@ TEST(Ir, SignatureInferenceDistinguishesSystemVAndWindowsX64) {
 
 TEST(Ir, VerifierRejectsBadSignatureWidth) {
   IrFunction function = single_block_function();
-  function.parameters.push_back(IrParameter{"a0", 3, "rdi", false, std::string()});
+  function.parameters.push_back(IrParameter{"a0", 3, "rdi", false, std::string(), std::string()});
   auto verified = donkey::verify_ir(function);
   ASSERT_FALSE(verified.has_value());
   EXPECT_EQ(verified.diagnostic().code, "ir.bad_parameter");
@@ -1336,6 +1338,11 @@ TEST(Ir, LiftsExtensionsLeaAndIndirectCall) {
   EXPECT_NE(code.find("rcx = (u64)(0x"), std::string::npos) << code;
   EXPECT_EQ(code.find("(u64)&*"), std::string::npos) << code;
   EXPECT_NE(code.find("((void (*)(void))rax)();"), std::string::npos) << code;
+  // The census records the call through the register as such (G21-T6-S1).
+  ASSERT_EQ(lifted.value().unresolved_calls.size(), 1U);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].kind, donkey::IrUnresolvedCall::Kind::Indirect);
+  EXPECT_EQ(lifted.value().unresolved_calls[0].operand_class,
+            donkey::IrUnresolvedCall::OperandClass::Register);
 }
 
 TEST(Ir, LiftsHighByteRegistersWithoutInvalidWidths) {
@@ -2669,7 +2676,8 @@ TEST(Ir, PointerRecoveryCountsAMemoryDivisor) {
   // is inferred only if recovery visits the divisor as well as the other operands.
   donkey::IrFunction function;
   function.name = "divide_by_field";
-  function.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, std::string()});
+  function.parameters.push_back(
+      donkey::IrParameter{"a0", 8, "rdi", false, std::string(), std::string()});
   donkey::IrBlock block;
   donkey::IrStatement load;
   load.op = donkey::IrOp::Assign;
@@ -3138,6 +3146,103 @@ TEST(Ir, AFollowedPointerAtAJoinNeedsBothPaths) {
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   EXPECT_NE(text.value().find("p->next"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("p->next->"), std::string::npos) << text.value();
+}
+
+/// A load of `width` bytes at `offset` from `base` into a register.
+donkey::IrStatement load_statement(const char* dest, std::uint8_t dest_width, const char* base,
+                                   std::int64_t offset, std::uint8_t width) {
+  donkey::IrStatement statement;
+  statement.op = donkey::IrOp::Load;
+  statement.dest = donkey::IrOperand::register_ref(dest, dest_width);
+  statement.a = donkey::IrOperand::memory_reference(base, "", 1, offset, width);
+  statement.width = width;
+  return statement;
+}
+
+/// A one-parameter function (a0 in x0) whose first statement spills x0 to [sp + 8]; `statements`
+/// follow it, and the block returns x0.
+donkey::IrFunction spilled_parameter_function(std::vector<donkey::IrStatement> statements) {
+  donkey::IrFunction function;
+  donkey::IrParameter parameter;
+  parameter.name = "a0";
+  parameter.width = 8;
+  parameter.abi_register = "x0";
+  function.parameters.push_back(parameter);
+  function.return_width = 8;
+  function.signature_inferred = true;
+  donkey::IrBlock block;
+  donkey::IrStatement store;
+  store.op = donkey::IrOp::Store;
+  store.a = donkey::IrOperand::memory_reference("sp", "", 1, 8, 8);
+  store.b = donkey::IrOperand::register_ref("x0", 8);
+  store.width = 8;
+  block.statements.push_back(store);
+  for (donkey::IrStatement& statement : statements) {
+    block.statements.push_back(std::move(statement));
+  }
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  ret.a = donkey::IrOperand::register_ref("x0", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  return function;
+}
+
+/// The prototype `long long f(struct pair *p)` of a one-parameter function.
+donkey::IrPrototype pair_prototype(const donkey::IrFunction& function,
+                                   donkey::IrTypeLayout layout) {
+  donkey::IrPrototype prototype;
+  prototype.name = "read_pair";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, std::move(layout)});
+  return prototype;
+}
+
+TEST(Ir, ASpilledParameterIsOnlyCarriedByAFullWidthReload) {
+  // str x0, [sp, 8]; ldr w0, [sp, 8]; ldr w1, [x0, 8]; ldr x0, [sp, 8]; ldr w2, [x0, 8]; ret x0.
+  // The 4-byte reload keeps only the low half of the pointer, so the access after it is not
+  // through the parameter; the 8-byte (full-width) reload restores it, and that access is.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("w0", 4, "sp", 8, 4),
+      load_statement("w1", 4, "x0", 8, 4),
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w2", 4, "x0", 8, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  std::size_t count = 0;
+  for (std::size_t at = text.value().find("p->value"); at != std::string::npos;
+       at = text.value().find("p->value", at + 1)) {
+    ++count;
+  }
+  EXPECT_EQ(count, 1U) << text.value();
+}
+
+TEST(Ir, ASpilledParameterAccessAtAnUnknownOffsetStaysUntyped) {
+  // str x0, [sp, 8]; ldr x0, [sp, 8]; ldr w1, [x0, 12]; ret x0: the reload carries the
+  // parameter, but offset 12 is no member of the layout, so the access keeps its plain form.
+  donkey::IrFunction function = spilled_parameter_function({
+      load_statement("x0", 8, "sp", 8, 8),
+      load_statement("w1", 4, "x0", 12, 4),
+  });
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrTypeLayout layout;
+  layout.name = "pair";
+  layout.fields = {donkey::IrTypeField{"value", 8, 4, nullptr}};
+  auto applied = donkey::apply_prototype(function, pair_prototype(function, layout));
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("p->"), std::string::npos) << text.value();
 }
 
 TEST(Ir, X86ReturnIsDeterminedWhenOnePathWritesFourBytes) {
@@ -4368,6 +4473,1953 @@ TEST(Ir, FloatingPointEvaluationRoundsToNearestWhateverTheCallerSet) {
   EXPECT_EQ(result, 0x3ff0000000000000ULL);
 }
 
+/// The little-endian bytes of four 32-bit lanes, and of two 64-bit lanes.
+std::vector<std::uint8_t> pack32_lanes(const std::array<std::uint32_t, 4>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint32_t lane : lanes) {
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::vector<std::uint8_t> pack64_lanes(const std::array<std::uint64_t, 2>& lanes) {
+  std::vector<std::uint8_t> bytes;
+  for (const std::uint64_t lane : lanes) {
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+      bytes.push_back(static_cast<std::uint8_t>((lane >> shift) & 0xffU));
+    }
+  }
+  return bytes;
+}
+
+std::array<std::uint32_t, 4> unpack32_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint32_t, 4> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 4; ++part) {
+      lanes[lane] |= static_cast<std::uint32_t>(bytes[lane * 4 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+std::array<std::uint64_t, 2> unpack64_lanes(const std::vector<std::uint8_t>& bytes) {
+  std::array<std::uint64_t, 2> lanes{};
+  for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+    for (unsigned part = 0; part < 8; ++part) {
+      lanes[lane] |= static_cast<std::uint64_t>(bytes[lane * 8 + part]) << (8 * part);
+    }
+  }
+  return lanes;
+}
+
+/// Runs a packed SSE byte sequence on SysV pointer arguments (rdi, rsi, rdx):
+/// the 16 bytes at `a` and `b` and a 16-byte output buffer. Returns the output
+/// bytes. The expected lane bits in the tests below come from running the same
+/// operations natively (x86-64 SSE intrinsics), not from host arithmetic here.
+std::vector<std::uint8_t> run_packed(const std::vector<std::byte>& code,
+                                     const std::vector<std::uint8_t>& a,
+                                     const std::vector<std::uint8_t>& b) {
+  using donkey::IrCallingConvention;
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  const auto verified = donkey::verify_ir(function);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  donkey::IrEvalMemory memory;
+  EXPECT_TRUE(memory.add_region(0x10000, a));
+  EXPECT_TRUE(memory.add_region(0x20000, b));
+  EXPECT_TRUE(memory.add_region(0x30000, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x10000, 0x20000, 0x30000}, memory, options);
+  EXPECT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x30000);
+  if (out == nullptr) {
+    return {};
+  }
+  return *out;
+}
+
+bool has_unsupported_statement(const donkey::IrFunction& function);
+
+/// Runs a 256-bit packed byte sequence on SysV pointer arguments (rdi, rsi,
+/// rdx): 32 bytes at `a` and `b` and a 32-byte output buffer (G08-T3 stage 4).
+std::vector<std::uint8_t> run_packed256(const std::vector<std::byte>& code,
+                                        const std::vector<std::uint8_t>& a,
+                                        const std::vector<std::uint8_t>& b) {
+  using donkey::IrCallingConvention;
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  const auto verified = donkey::verify_ir(function);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  EXPECT_FALSE(has_unsupported_statement(function));
+  donkey::IrEvalMemory memory;
+  EXPECT_TRUE(memory.add_region(0x10000, a));
+  EXPECT_TRUE(memory.add_region(0x20000, b));
+  EXPECT_TRUE(memory.add_region(0x30000, std::vector<std::uint8_t>(32, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x10000, 0x20000, 0x30000}, memory, options);
+  EXPECT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x30000);
+  if (out == nullptr) {
+    return {};
+  }
+  return *out;
+}
+
+bool has_unsupported_statement(const donkey::IrFunction& function) {
+  for (const auto& block : function.blocks) {
+    for (const auto& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Unsupported) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// G08-T1: packed single arithmetic on a memory source, lane by lane. The first
+// block of lanes is 1.5, a signalling NaN, +inf and the smallest denormal
+// against 2.25, 1.0, -inf and the smallest denormal; the second is 0, -1, a
+// quiet NaN with a payload and -0 against +inf, 2, 1 and +0. Every lane checks
+// one rule: rounding, NaN quieting with its payload kept, the default NaN of
+// an invalid operation, or the exact sign of a zero.
+TEST(Ir, PackedSingleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> a2{0x00000000U, 0xbf800000U, 0x7fc00002U, 0x80000000U};
+  const std::array<std::uint32_t, 4> b2{0x7f800000U, 0x40000000U, 0x3f800000U, 0x00000000U};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint32_t, 4> lhs;
+    std::array<std::uint32_t, 4> rhs;
+    std::array<std::uint32_t, 4> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}, "addps"},
+      {0x5c, a, b, {0xbf400000U, 0x7fc00001U, 0x7f800000U, 0x00000000U}, "subps"},
+      {0x59, a, b, {0x40580000U, 0x7fc00001U, 0xff800000U, 0x00000000U}, "mulps"},
+      {0x5e, a, b, {0x3f2aaaabU, 0x7fc00001U, 0xffc00000U, 0x3f800000U}, "divps"},
+      {0x58, a2, b2, {0x7f800000U, 0x3f800000U, 0x7fc00002U, 0x00000000U}, "addps (second)"},
+      {0x5c, a2, b2, {0xff800000U, 0xc0400000U, 0x7fc00002U, 0x80000000U}, "subps (second)"},
+      {0x59, a2, b2, {0xffc00000U, 0xc0000000U, 0x7fc00002U, 0x80000000U}, "mulps (second)"},
+      {0x5e, a2, b2, {0x00000000U, 0xbf000000U, 0x7fc00002U, 0xffc00000U}, "divps (second)"},
+  };
+  for (const Case& c : cases) {
+    // movups xmm0, [rdi]; <op>ps xmm0, [rsi]; movups [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{c.opcode},
+        std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+    const auto out = run_packed(code, pack32_lanes(c.lhs), pack32_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack32_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: packed double arithmetic on a memory source. Lane 0 of the first pair
+// is 1.5 against -2.5; lane 1 is a signalling NaN payload against 1.0. The
+// second pair is +inf against -inf and 0 against 0.
+TEST(Ir, PackedDoubleArithmeticMatchesNativeLanes) {
+  const std::array<std::uint64_t, 2> a{0x3ff8000000000000ULL, 0x7ff0000000000001ULL};
+  const std::array<std::uint64_t, 2> b{0xc004000000000000ULL, 0x3ff0000000000000ULL};
+  const std::array<std::uint64_t, 2> a2{0x7ff0000000000000ULL, 0x0000000000000000ULL};
+  const std::array<std::uint64_t, 2> b2{0xfff0000000000000ULL, 0x0000000000000000ULL};
+  struct Case {
+    std::uint8_t opcode;
+    std::array<std::uint64_t, 2> lhs;
+    std::array<std::uint64_t, 2> rhs;
+    std::array<std::uint64_t, 2> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0x58, a, b, {0xbff0000000000000ULL, 0x7ff8000000000001ULL}, "addpd"},
+      {0x59, a, b, {0xc00e000000000000ULL, 0x7ff8000000000001ULL}, "mulpd"},
+      {0x5c, a2, b2, {0x7ff0000000000000ULL, 0x0000000000000000ULL}, "subpd"},
+      {0x5e, a2, b2, {0xfff8000000000000ULL, 0xfff8000000000000ULL}, "divpd"},
+  };
+  for (const Case& c : cases) {
+    // movupd xmm0, [rdi]; <op>pd xmm0, [rsi]; movupd [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0x66}, std::byte{0x0f},     std::byte{0x10}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0x66}, std::byte{0x0f},
+        std::byte{0x11}, std::byte{0x02},     std::byte{0xc3}};
+    const auto out = run_packed(code, pack64_lanes(c.lhs), pack64_lanes(c.rhs));
+    ASSERT_EQ(out.size(), 16U) << c.name;
+    const auto lanes = unpack64_lanes(out);
+    for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
+      EXPECT_EQ(lanes[lane], c.expected[lane])
+          << c.name << " lane " << lane << ": got 0x" << std::hex << lanes[lane] << ", want 0x"
+          << c.expected[lane] << std::dec;
+    }
+  }
+}
+
+// G08-T1: the register-register packed form, the packed moves through memory,
+// and the honesty boundary: a packed arithmetic function is Partial for the
+// MXCSR reason (as scalar FP is) and contains no Unsupported statement; a
+// packed form outside the modelled set (haddps) stays Unsupported. Since
+// G08-T3 stage 3 the register-register form lifts to one whole 16-byte
+// statement and prints as `v_add_ps`, with no per-lane float lines.
+TEST(Ir, PackedFormsLiftLaneWiseAndUnknownPackedFormsStayUnsupported) {
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; addps xmm0, xmm1; movups [rdx], xmm0; ret
+  const std::vector<std::byte> add_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x58}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction added = lift_x86_64_code(add_code);
+  EXPECT_TRUE(added.partial) << "packed arithmetic is MXCSR rounding-dependent";
+  bool saw_mxcsr_note = false;
+  for (const std::string& note : added.notes) {
+    saw_mxcsr_note = saw_mxcsr_note || note.find("MXCSR") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_mxcsr_note) << "the Partial reason must name the MXCSR assumption";
+  EXPECT_FALSE(has_unsupported_statement(added));
+  EXPECT_TRUE(donkey::verify_ir(added).has_value());
+  const auto added_text = donkey::format_pseudocode(added);
+  ASSERT_TRUE(added_text.has_value()) << added_text.diagnostic().message;
+  EXPECT_NE(added_text.value().find("v_add_ps(xmm0, xmm1)"), std::string::npos)
+      << added_text.value();
+  EXPECT_EQ(added_text.value().find("/* float */"), std::string::npos) << added_text.value();
+  const auto added_out = run_packed(add_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(added_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(added_out),
+            (std::array<std::uint32_t, 4>{0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}));
+
+  // movups xmm0, [rdi]; movups [rdx], xmm0; ret: a packed copy through memory.
+  const std::vector<std::byte> copy_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x11}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  const donkey::IrFunction copied = lift_x86_64_code(copy_code);
+  EXPECT_FALSE(has_unsupported_statement(copied));
+  const auto copied_out = run_packed(copy_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(copied_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(copied_out), a);
+
+  // movups xmm0, [rdi]; addps xmm0, xmm0; movups [rdx], xmm0; ret: the source is
+  // the destination register, so each lane must be read before it is overwritten
+  // (a lane-ordering mistake doubles the wrong lane or re-reads a result).
+  const std::vector<std::byte> self_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x58},
+      std::byte{0xc0}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const auto self_out = run_packed(self_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(self_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(self_out),
+            (std::array<std::uint32_t, 4>{0x40400000U, 0x7fc00001U, 0x7f800000U, 0x00000002U}));
+
+  // haddps xmm0, xmm1; ret is not modelled: it stays Unsupported and Partial.
+  const donkey::IrFunction hadd = lift_x86_64_code(
+      {std::byte{0xf2}, std::byte{0x0f}, std::byte{0x7c}, std::byte{0xc1}, std::byte{0xc3}});
+  EXPECT_TRUE(hadd.partial);
+  EXPECT_TRUE(has_unsupported_statement(hadd));
+
+  // movups [rdi], xmm0; ret stores a register nothing wrote: since G08-T3
+  // stage 4 the evaluator seeds a vector argument whole, so the stored
+  // high lane is the caller's and no high-lane Partial reason is recorded.
+  // (The function is still Partial for its undetermined integer return.)
+  const donkey::IrFunction stored =
+      lift_x86_64_code({std::byte{0x0f}, std::byte{0x11}, std::byte{0x07}, std::byte{0xc3}});
+  bool saw_high_lane_note = false;
+  for (const std::string& note : stored.notes) {
+    saw_high_lane_note = saw_high_lane_note || note.find("high 64-bit lane") != std::string::npos;
+  }
+  EXPECT_FALSE(saw_high_lane_note) << "a seeded whole vector argument needs no such note";
+  ASSERT_GE(stored.parameters.size(), 2U);
+  EXPECT_EQ(stored.parameters[1].abi_register, "xmm0");
+  EXPECT_EQ(stored.parameters[1].width, 16);
+}
+
+// G08-T2: packed integer wrap-around add/subtract at 8/16/32/64-bit lanes on a
+// memory source. The expected bytes come from running the same instructions
+// natively (SSE2 intrinsics): lane 0 of the inputs is 0x7f, 0xff, 0x80, 0x01
+// against 0x01, 0x01, 0x80, 0xff, so a byte add wraps 0xff + 0x01 to 0x00 in
+// its own lane and must not carry into the next lane, at every width.
+TEST(Ir, PackedIntegerArithmeticMatchesNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xfc,
+       {0x80, 0x00, 0x00, 0x00, 0x81, 0x81, 0x00, 0x03, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "paddb"},
+      {0xf8,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x54, 0x00,
+        0xfe},
+       "psubb"},
+      {0xfd,
+       {0x80, 0x00, 0x00, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x81, 0x00, 0x00, 0x01, 0x00,
+        0x00},
+       "paddw"},
+      {0xf9,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubw"},
+      {0xfe,
+       {0x80, 0x00, 0x01, 0x01, 0x81, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x00, 0x01, 0x01,
+        0x00},
+       "paddd"},
+      {0xfa,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubd"},
+      {0xd4,
+       {0x80, 0x00, 0x01, 0x01, 0x82, 0x81, 0x00, 0x04, 0x00, 0x01, 0x82, 0x00, 0x01, 0x01, 0x01,
+        0x00},
+       "paddq"},
+      {0xfb,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7e, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0xa9, 0x53, 0x00,
+        0xfe},
+       "psubq"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    const auto out = run_packed(code, a, b);
+    EXPECT_EQ(out, c.expected) << c.name;
+  }
+
+  // movdqu xmm0, [rdi]; paddd xmm0, xmm0; movdqu [rdx], xmm0; ret: the source is
+  // the destination register, read lane by lane before each lane is overwritten.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xfe}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0xfe, 0xfe, 0x01, 0x03, 0x00, 0xfc, 0xfe, 0x05,
+                                                0x00, 0xff, 0xff, 0x02, 0xaa, 0x54, 0x01, 0xfe};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "paddd xmm0, xmm0";
+}
+
+// G08-T2: the integer packed moves copy all 16 bytes through memory, aligned
+// (movdqa) and unaligned (movdqu) forms alike.
+TEST(Ir, PackedIntegerMovesCopyAllBytes) {
+  const std::vector<std::uint8_t> a{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+  const std::vector<std::uint8_t> b(16, 0);
+  // movdqa xmm0, [rdi]; movdqa [rdx], xmm0; ret
+  const std::vector<std::byte> aligned{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6f},
+                                       std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                       std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(aligned)));
+  EXPECT_EQ(run_packed(aligned, a, b), a) << "movdqa";
+  // movdqu xmm0, [rdi]; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> unaligned{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                         std::byte{0x07}, std::byte{0xf3}, std::byte{0x0f},
+                                         std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(unaligned)));
+  EXPECT_EQ(run_packed(unaligned, a, b), a) << "movdqu";
+}
+
+// G08-T2 remainder: saturating packed add/subtract at 8/16-bit lanes. The
+// expected bytes are the native ones: they were produced by running the
+// SSE intrinsics natively on this host (a MinGW x86-64 program using
+// _mm_adds_epi8 and friends on the a/b inputs below), re-derived
+// independently lane by lane in Python from the Intel saturation rules
+// (clamp to [-128,127] / [0,255] for bytes, [-32768,32767] / [0,65535] for
+// words), and the three agree byte for byte. The assembler confirms the
+// encodings (66 0f ec/ed/dc/dd for adds, e8/e9/d8/d9 for subs).
+TEST(Ir, PackedSaturatingArithmeticMatchesNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {0xec,
+       {0x7f, 0x00, 0x80, 0x00, 0x81, 0x7f, 0x00, 0x03, 0x80, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x00,
+        0x00},
+       "paddsb",
+       "v_adds_epi8("},
+      {0xed,
+       {0x80, 0x00, 0x00, 0x01, 0xff, 0x7f, 0x00, 0x04, 0x00, 0x01, 0x81, 0x00, 0x00, 0x01, 0x00,
+        0x00},
+       "paddsw",
+       "v_adds_epi16("},
+      {0xdc,
+       {0x80, 0xff, 0xff, 0xff, 0x81, 0x81, 0xff, 0x03, 0xff, 0xff, 0x81, 0xff, 0xff, 0xff, 0x00,
+        0xff},
+       "paddusb",
+       "v_adds_epu8("},
+      {0xdd,
+       {0xff, 0xff, 0xff, 0xff, 0x81, 0x81, 0x00, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff},
+       "paddusw",
+       "v_adds_epu16("},
+      {0xe8,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0x7f, 0x80, 0x00,
+        0xfe},
+       "psubsb",
+       "v_subs_epi8("},
+      {0xe9,
+       {0x7e, 0xfe, 0x00, 0x02, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x02, 0x00, 0x80, 0x00,
+        0xfe},
+       "psubsw",
+       "v_subs_epi16("},
+      {0xd8,
+       {0x7e, 0xfe, 0x00, 0x00, 0x00, 0x7b, 0xfe, 0x01, 0x00, 0xfe, 0x7d, 0x00, 0x00, 0x54, 0x00,
+        0xfe},
+       "psubusb",
+       "v_subs_epu8("},
+      {0xd9,
+       {0x7e, 0xfe, 0x00, 0x00, 0x7f, 0x7a, 0xfe, 0x01, 0x00, 0xfe, 0x00, 0x00, 0xaa, 0x53, 0x00,
+        0xfe},
+       "psubusw",
+       "v_subs_epu16("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": saturating integer forms are exact";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // paddsb xmm0, xmm0: the source is the destination register itself.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xec}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x7f, 0xfe, 0x80, 0x02, 0x00, 0x7f, 0xfe, 0x04,
+                                                0x80, 0xfe, 0x7f, 0x02, 0x7f, 0x80, 0x00, 0xfe};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "paddsb xmm0, xmm0";
+}
+
+// G08-T2 remainder: packed multiplies. pmullw returns the low 16 bits of
+// each 16-bit product and pmulld the low 32 bits of each 32-bit product
+// (the low bits are the same signed or unsigned); pmuludq multiplies only
+// the even (low) 32-bit lanes of each operand as unsigned and widens each
+// product into a 64-bit lane, ignoring the odd lanes. Expected bytes from
+// the native intrinsics program (_mm_mullo_epi16, _mm_mullo_epi32,
+// _mm_mul_epu32) on this host, re-derived independently in Python; the
+// assembler confirms 66 0f d5 (pmullw), 66 0f 38 40 (pmulld) and
+// 66 0f f4 (pmuludq). pmulld has no corpus function: the packed corpus
+// builds at -msse2, and this hand-encoded native-lane proof carries it.
+TEST(Ir, PackedMultiplyFormsMatchNativeLanes) {
+  const std::vector<std::uint8_t> a{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                    0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> b{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                    0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  struct Case {
+    std::vector<std::uint8_t> opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {{0xd5},
+       {0x7f, 0x7e, 0x00, 0x40, 0x00, 0x7e, 0xff, 0x01, 0x00, 0x40, 0xfe, 0x83, 0xc7, 0x54, 0x00,
+        0x00},
+       "pmullw",
+       "v_mullo_epi16("},
+      {{0x38, 0x40},
+       {0x7f, 0x7e, 0x00, 0xc3, 0x00, 0x7e, 0x38, 0xff, 0x00, 0x40, 0xff, 0xbe, 0xc7, 0x54, 0xaa,
+        0xe3},
+       "pmulld",
+       "v_mullo_epi32("},
+      {{0xf4},
+       {0x7f, 0x7e, 0x00, 0xc3, 0x00, 0x3f, 0x80, 0x01, 0x00, 0x40, 0xff, 0xbe, 0x82, 0x82, 0x7e,
+        0x01},
+       "pmuludq",
+       "v_mul_epu32("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    std::vector<std::byte> code{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                std::byte{0x07}, std::byte{0x66}, std::byte{0x0f}};
+    for (const std::uint8_t byte : c.opcode) {
+      code.push_back(std::byte{byte});
+    }
+    code.insert(code.end(), {std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+                             std::byte{0x02}, std::byte{0xc3}});
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": packed multiplies are exact";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // pmuludq xmm0, xmm0: widening with the destination as its own source.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xf4}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> self_expected{0x01, 0x41, 0xfe, 0x7b, 0xff, 0x42, 0x02, 0x00,
+                                                0x00, 0x40, 0x00, 0x80, 0xfe, 0x3f, 0x02, 0x00};
+  EXPECT_EQ(run_packed(self_code, a, b), self_expected) << "pmuludq xmm0, xmm0";
+}
+
+// G08-T2 remainder: pcmpeqb/pcmpeqw/pcmpeqd write an all-ones mask lane
+// where the lanes are equal and zero where they are not (no flags). The
+// c/d inputs put equal and unequal lanes at every width (native
+// _mm_cmpeq_epi8/16/32 on this host, re-derived in Python; assembler:
+// 66 0f 74/75/76).
+TEST(Ir, PackedCompareEqualMasksMatchNativeLanes) {
+  const std::vector<std::uint8_t> left{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                       0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10};
+  const std::vector<std::uint8_t> right{0x01, 0xff, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                        0x09, 0x0a, 0x0b, 0x0c, 0xdd, 0xee, 0x0f, 0x10};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+    const char* intrinsic;
+  };
+  const Case cases[] = {
+      {0x74,
+       {0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff,
+        0xff},
+       "pcmpeqb",
+       "v_cmpeq_epi8("},
+      {0x75,
+       {0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0xff,
+        0xff},
+       "pcmpeqw",
+       "v_cmpeq_epi16("},
+      {0x76,
+       {0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x00},
+       "pcmpeqd",
+       "v_cmpeq_epi32("},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name;
+    EXPECT_FALSE(function.partial) << c.name << ": compare-to-mask is exact";
+    EXPECT_EQ(run_packed(code, left, right), c.expected) << c.name;
+    const auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << c.name << ": " << text.diagnostic().message;
+    EXPECT_NE(text.value().find(c.intrinsic), std::string::npos)
+        << c.name << " must print as " << c.intrinsic << ":\n"
+        << text.value();
+  }
+  // pcmpeqd xmm0, xmm0: every lane equals itself, so every mask lane is ones.
+  const std::vector<std::byte> self_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x76}, std::byte{0xc0}, std::byte{0xf3}, std::byte{0x0f},
+      std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(self_code, left, right), std::vector<std::uint8_t>(16, 0xff))
+      << "pcmpeqd xmm0, xmm0";
+}
+
+// G08-T2 remainder: pand/por/pxor with a 128-bit memory source (the
+// register forms of pxor existed; pand/por register forms lift through
+// the same per-half logic). Expected bytes from native
+// _mm_and_si128/_mm_or_si128/_mm_xor_si128 on this host, re-derived in
+// Python (plain bitwise per byte); assembler: 66 0f db/eb/ef, ModRM 06
+// for [rsi] and c1 for xmm0, xmm1.
+TEST(Ir, PackedLogicalMemoryFormsMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  struct Case {
+    std::uint8_t opcode;
+    std::vector<std::uint8_t> expected;
+    const char* name;
+  };
+  const Case cases[] = {
+      {0xdb,
+       {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f},
+       "pand"},
+      {0xeb,
+       {0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+        0x3f},
+       "por"},
+      {0xef,
+       {0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x30},
+       "pxor"},
+  };
+  for (const Case& c : cases) {
+    // movdqu xmm0, [rdi]; <op> xmm0, [rsi]; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> code{
+        std::byte{0xf3}, std::byte{0x0f},     std::byte{0x6f}, std::byte{0x07}, std::byte{0x66},
+        std::byte{0x0f}, std::byte{c.opcode}, std::byte{0x06}, std::byte{0xf3}, std::byte{0x0f},
+        std::byte{0x7f}, std::byte{0x02},     std::byte{0xc3}};
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_FALSE(has_unsupported_statement(function)) << c.name << " (memory form)";
+    EXPECT_EQ(run_packed(code, a, b), c.expected) << c.name << " (memory form)";
+    // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; <op> xmm0, xmm1; movdqu [rdx], xmm0; ret
+    const std::vector<std::byte> reg_code{
+        std::byte{0xf3},     std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+        std::byte{0x0f},     std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+        std::byte{c.opcode}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+        std::byte{0x02},     std::byte{0xc3}};
+    EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(reg_code)))
+        << c.name << " (register form)";
+    EXPECT_EQ(run_packed(reg_code, a, b), c.expected) << c.name << " (register form)";
+  }
+}
+
+// G08-T2 boundary after the remainder slice: forms this slice does not
+// model stay Unsupported (with the function Partial) rather than being
+// lowered by guesswork: pshufb (SSSE3 byte shuffle with high-bit
+// zeroing), the high multiply forms pmulhw/pmulhuw, the widening paired
+// pmaddwd, and the 64-bit compare pcmpeqq.
+TEST(Ir, PackedRemainingIntegerFormsStayUnsupported) {
+  const std::vector<std::byte> codes[] = {
+      // pshufb xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x00}, std::byte{0xc1},
+       std::byte{0xc3}},
+      // pmulhw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe5}, std::byte{0xc1}, std::byte{0xc3}},
+      // pmulhuw xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xe4}, std::byte{0xc1}, std::byte{0xc3}},
+      // pmaddwd xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0xf5}, std::byte{0xc1}, std::byte{0xc3}},
+      // pcmpeqq xmm0, xmm1; ret
+      {std::byte{0x66}, std::byte{0x0f}, std::byte{0x38}, std::byte{0x29}, std::byte{0xc1},
+       std::byte{0xc3}},
+  };
+  for (const auto& code : codes) {
+    const donkey::IrFunction function = lift_x86_64_code(code);
+    EXPECT_TRUE(function.partial);
+    EXPECT_TRUE(has_unsupported_statement(function));
+  }
+}
+
+// G08 follow-up (MSVC CI): MSVC splits a 128-bit intrinsics copy into 64-bit
+// movq loads and stores (`movq xmm0, qword ptr [rcx]`), unlike the movups
+// forms GCC/Clang emit. These hand-encoded sequences are the movq/movd (and
+// movlps/movhps) lane moves: a movq load zeroes the high lane, a movd load
+// zeroes everything above bit 31, and the stores write only their lane. The
+// MinGW host cannot reproduce MSVC codegen; these byte sequences are the
+// local proof, and the MSVC corpus run in CI is the other half.
+TEST(Ir, PackedMovqLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto first8 = [](const std::vector<std::uint8_t>& v) {
+    return std::vector<std::uint8_t>(v.begin(), v.begin() + 8);
+  };
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // The MSVC-shaped copy: movq xmm0, [rdi]; movq xmm1, [rdi+8];
+  // movq [rdx], xmm0; movq [rdx+8], xmm1; ret
+  const std::vector<std::byte> copy_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x7e}, std::byte{0x4f}, std::byte{0x08}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xd6}, std::byte{0x02}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xd6}, std::byte{0x4a}, std::byte{0x08}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(copy_code)));
+  EXPECT_EQ(run_packed(copy_code, a, b), a) << "movq pair copy";
+
+  // movups xmm0, [rdi]; movq xmm0, [rsi]; movups [rdx], xmm0; ret: the movq
+  // load replaces the low lane and zeroes the high lane the movups set.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  EXPECT_EQ(run_packed(zeroing_code, a, b), joined(first8(b), zeros)) << "movq zeroes high lane";
+
+  // movups xmm0, [rdi]; movq [rdx], xmm0; ret: the store writes the low lane only.
+  const std::vector<std::byte> store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0xd6},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(store_code, a, b), joined(first8(a), zeros)) << "movq store low lane";
+
+  // movq xmm0, rdi; movups [rdx], xmm0; ret: rdi is run_packed's first buffer
+  // address, 0x10000, zero-extended into the low lane, high lane zeroed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                            std::byte{0x6e}, std::byte{0xc7}, std::byte{0x0f},
+                                            std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(
+      run_packed(gp_load_code, a, b),
+      joined(std::vector<std::uint8_t>{0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, zeros))
+      << "movq from GP register zeroes high lane";
+
+  // movups xmm0, [rdi]; movq rax, xmm0; mov [rdx], rax; ret
+  const std::vector<std::byte> gp_store_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                             std::byte{0x66}, std::byte{0x48}, std::byte{0x0f},
+                                             std::byte{0x7e}, std::byte{0xc0}, std::byte{0x48},
+                                             std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(gp_store_code, a, b), joined(first8(a), zeros)) << "movq to GP register";
+}
+
+TEST(Ir, PackedMovdLaneMovesMatchNativeBytes) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const std::vector<std::uint8_t> zeros12(12, 0);
+
+  // movd xmm0, [rdi]; movd [rdx], xmm0; ret: the low 32 bits through memory.
+  const std::vector<std::byte> mem_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                        std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+                                        std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(mem_code)));
+  std::vector<std::uint8_t> want{a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(mem_code, a, b), want) << "movd memory load/store";
+
+  // movups xmm0, [rdi]; movd xmm0, [rsi]; movups [rdx], xmm0; ret: the movd
+  // load zeroes bits 127:32, the preset high bytes included.
+  const std::vector<std::byte> zeroing_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(zeroing_code)));
+  want = {b[0], b[1], b[2], b[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(zeroing_code, a, b), want) << "movd zeroes bits 127:32";
+
+  // movd xmm0, edi; movd [rdx], xmm0; ret: edi is 0x10000 in run_packed.
+  const std::vector<std::byte> gp_load_code{std::byte{0x66}, std::byte{0x0f}, std::byte{0x6e},
+                                            std::byte{0xc7}, std::byte{0x66}, std::byte{0x0f},
+                                            std::byte{0x7e}, std::byte{0x02}, std::byte{0xc3}};
+  want = {0x00, 0x00, 0x01, 0x00};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_load_code, a, b), want) << "movd from GP register";
+
+  // movups xmm0, [rdi]; movd eax, xmm0; mov [rdx], eax; ret
+  const std::vector<std::byte> gp_store_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0x7e}, std::byte{0xc0}, std::byte{0x89}, std::byte{0x02}, std::byte{0xc3}};
+  want = {a[0], a[1], a[2], a[3]};
+  want.insert(want.end(), zeros12.begin(), zeros12.end());
+  EXPECT_EQ(run_packed(gp_store_code, a, b), want) << "movd to GP register";
+}
+
+TEST(Ir, PackedMovlpsMovhpsKeepTheOtherLane) {
+  const std::vector<std::uint8_t> a{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  const std::vector<std::uint8_t> b{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                    0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  const auto joined = [](const std::vector<std::uint8_t>& x, const std::vector<std::uint8_t>& y) {
+    std::vector<std::uint8_t> both = x;
+    both.insert(both.end(), y.begin(), y.end());
+    return both;
+  };
+  const std::vector<std::uint8_t> b_first8{b.begin(), b.begin() + 8};
+  const std::vector<std::uint8_t> a_first8{a.begin(), a.begin() + 8};
+  const std::vector<std::uint8_t> a_last8{a.begin() + 8, a.end()};
+  const std::vector<std::uint8_t> zeros(8, 0);
+
+  // movups xmm0, [rdi]; movlps xmm0, [rsi]; movups [rdx], xmm0; ret: low lane
+  // from b, high lane kept from a.
+  const std::vector<std::byte> low_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x12},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(low_code)));
+  EXPECT_EQ(run_packed(low_code, a, b), joined(b_first8, a_last8)) << "movlps keeps high lane";
+
+  // movups xmm0, [rdi]; movhps xmm0, [rsi]; movups [rdx], xmm0; ret: high lane
+  // from b's first 8 bytes, low lane kept from a.
+  const std::vector<std::byte> high_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x16},
+      std::byte{0x06}, std::byte{0x0f}, std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(high_code)));
+  EXPECT_EQ(run_packed(high_code, a, b), joined(a_first8, b_first8)) << "movhps keeps low lane";
+
+  // movups xmm0, [rdi]; movlps [rdx], xmm0; ret stores the low lane only;
+  // movhps [rdx], xmm0 stores the high lane only.
+  const std::vector<std::byte> low_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                         std::byte{0x0f}, std::byte{0x13}, std::byte{0x02},
+                                         std::byte{0xc3}};
+  EXPECT_EQ(run_packed(low_store, a, b), joined(a_first8, zeros)) << "movlps store";
+  const std::vector<std::byte> high_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x0f}, std::byte{0x17}, std::byte{0x02},
+                                          std::byte{0xc3}};
+  EXPECT_EQ(run_packed(high_store, a, b), joined(a_last8, zeros)) << "movhps store";
+
+  // movlpd/movhpd are the double forms of the same half moves.
+  const std::vector<std::byte> lowpd_code{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                          std::byte{0x66}, std::byte{0x0f}, std::byte{0x12},
+                                          std::byte{0x06}, std::byte{0x0f}, std::byte{0x11},
+                                          std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lowpd_code)));
+  EXPECT_EQ(run_packed(lowpd_code, a, b), joined(b_first8, a_last8)) << "movlpd keeps high lane";
+  const std::vector<std::byte> highpd_store{std::byte{0x0f}, std::byte{0x10}, std::byte{0x07},
+                                            std::byte{0x66}, std::byte{0x0f}, std::byte{0x17},
+                                            std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(highpd_store, a, b), joined(a_last8, zeros)) << "movhpd store";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movlhps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's high lane becomes xmm1's low lane.
+  const std::vector<std::uint8_t> b_last8{b.begin() + 8, b.end()};
+  const std::vector<std::byte> lh_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x16}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(lh_code)));
+  EXPECT_EQ(run_packed(lh_code, a, b), joined(a_first8, b_first8)) << "movlhps";
+
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; movhlps xmm0, xmm1;
+  // movups [rdx], xmm0; ret: xmm0's low lane becomes xmm1's high lane.
+  const std::vector<std::byte> hl_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x12}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(hl_code)));
+  EXPECT_EQ(run_packed(hl_code, a, b), joined(b_last8, a_last8)) << "movhlps";
+}
+
+// G08-T3 stage 1: a true 16-byte IR move. A width-16 Load into xmm0, a
+// width-16 Assign xmm1 = xmm0 and a width-16 Store to [rsi] copy all 16 bytes
+// as single statements (the lifter still splits packed moves into two 8-byte
+// halves; stage 1 adds only the verifier width and the interpreter's 16-byte
+// memory accesses, with the high half held in the existing xmm0_hi slot).
+// The bytes copied are the same origin-naming pattern the native movdqu copy
+// is checked against below, so the 16-byte form is proved against executing
+// the packed instruction, not against itself.
+TEST(Ir, Wide16LoadAssignStoreCopiesSixteenBytes) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  auto wide_statement = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 16;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_copy";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(wide_statement(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                                            IrOperand::memory_reference("rdi", "", 1, 0, 16),
+                                            IrOperand::none()));
+  block.statements.push_back(wide_statement(IrOp::Assign, IrOperand::register_ref("xmm1", 16),
+                                            IrOperand::register_ref("xmm0", 16),
+                                            IrOperand::none()));
+  block.statements.push_back(wide_statement(IrOp::Store, IrOperand::none(),
+                                            IrOperand::memory_reference("rsi", "", 1, 0, 16),
+                                            IrOperand::register_ref("xmm1", 16)));
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+
+  const auto verified = donkey::verify_ir(function);
+  ASSERT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  const auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("__m128"), std::string::npos) << text.value();
+
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto result =
+      donkey::evaluate_ir(function, std::vector<std::uint64_t>{0x10000, 0x20000}, memory, options);
+  ASSERT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  const std::vector<std::uint8_t>* out = memory.region(0x20000);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(*out, pattern);
+
+  // The same copy as the native packed instruction (movdqu xmm0, [rdi];
+  // movdqu [rdx], xmm0; ret) over the same bytes.
+  const std::vector<std::byte> copy_code{std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f},
+                                         std::byte{0x07}, std::byte{0xf3}, std::byte{0x0f},
+                                         std::byte{0x7f}, std::byte{0x02}, std::byte{0xc3}};
+  EXPECT_EQ(run_packed(copy_code, pattern, std::vector<std::uint8_t>(16, 0)), pattern);
+
+  // The passes after lifting must leave the 16-byte moves executing the same
+  // copy (run_ir_passes is what the pipeline runs before the corpus oracle).
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  donkey::IrEvalMemory passed_memory;
+  ASSERT_TRUE(passed_memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(passed_memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  const auto passed_result = donkey::evaluate_ir(
+      passed, std::vector<std::uint64_t>{0x10000, 0x20000}, passed_memory, options);
+  ASSERT_TRUE(passed_result.has_value())
+      << (passed_result.has_value() ? "" : passed_result.diagnostic().code);
+  const std::vector<std::uint8_t>* passed_out = passed_memory.region(0x20000);
+  ASSERT_NE(passed_out, nullptr);
+  EXPECT_EQ(*passed_out, pattern);
+
+  // Half coherence: after a 16-byte load into xmm0, the existing 8-byte views
+  // read its halves (xmm0 the low half, xmm0_hi the high half), so storing
+  // xmm0 at [rsi] and xmm0_hi at [rsi + 8] reassembles the same 16 bytes.
+  IrFunction halves;
+  halves.address = 0x1000;
+  halves.name = "wide_halves";
+  IrBlock halves_block;
+  halves_block.address = 0x1000;
+  halves_block.statements.push_back(wide_statement(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                                                   IrOperand::memory_reference("rdi", "", 1, 0, 16),
+                                                   IrOperand::none()));
+  auto store8 = [](std::int64_t displacement, const char* reg) {
+    IrStatement statement;
+    statement.op = IrOp::Store;
+    statement.a = IrOperand::memory_reference("rsi", "", 1, displacement, 8);
+    statement.b = IrOperand::register_ref(reg, 8);
+    statement.width = 8;
+    return statement;
+  };
+  halves_block.statements.push_back(store8(0, "xmm0"));
+  halves_block.statements.push_back(store8(8, "xmm0_hi"));
+  halves_block.statements.push_back(ret);
+  halves.blocks.push_back(std::move(halves_block));
+  ASSERT_TRUE(donkey::verify_ir(halves).has_value());
+  donkey::IrEvalMemory halves_memory;
+  ASSERT_TRUE(halves_memory.add_region(0x10000, pattern));
+  ASSERT_TRUE(halves_memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+  const auto halves_result = donkey::evaluate_ir(
+      halves, std::vector<std::uint64_t>{0x10000, 0x20000}, halves_memory, options);
+  ASSERT_TRUE(halves_result.has_value())
+      << (halves_result.has_value() ? "" : halves_result.diagnostic().code);
+  const std::vector<std::uint8_t>* halves_out = halves_memory.region(0x20000);
+  ASSERT_NE(halves_out, nullptr);
+  EXPECT_EQ(*halves_out, pattern);
+}
+
+// G08-T3 stage 1 boundary, as narrowed by stages 3 and 4: width 16 is
+// modelled for the moves above, for packed arithmetic with a lane width,
+// for vector parameters on XMM registers and for vector returns. A
+// width-16 add with no lane width and a 16-byte constant (an IrOperand
+// constant is 64 bits) stay rejected by the verifier, and the interpreter
+// refuses the unmodelled forms even without the verifier instead of
+// truncating them to 64 bits.
+TEST(Ir, Wide16OutsideLoadAssignStoreStaysRejected) {
+  auto one_statement_function = [](IrStatement body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide_bad";
+    IrBlock block;
+    block.address = 0x1000;
+    block.statements.push_back(std::move(body));
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  auto statement16 = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 16;
+    return statement;
+  };
+
+  const IrFunction add16 = one_statement_function(
+      statement16(IrOp::Add, IrOperand::register_ref("xmm0", 16),
+                  IrOperand::register_ref("xmm0", 16), IrOperand::register_ref("xmm1", 16)));
+  const auto add_verified = donkey::verify_ir(add16);
+  ASSERT_FALSE(add_verified.has_value());
+  EXPECT_EQ(add_verified.diagnostic().code, "ir.bad_width");
+  donkey::IrEvalMemory add_memory;
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto add_result = donkey::evaluate_ir(add16, {}, add_memory, options);
+  ASSERT_FALSE(add_result.has_value())
+      << "a 16-byte add must fail in the interpreter, not truncate to 64 bits";
+
+  const IrFunction constant16 =
+      one_statement_function(statement16(IrOp::Assign, IrOperand::register_ref("xmm0", 16),
+                                         IrOperand::constant_value(0, 16), IrOperand::none()));
+  const auto constant_verified = donkey::verify_ir(constant16);
+  ASSERT_FALSE(constant_verified.has_value());
+  EXPECT_EQ(constant_verified.diagnostic().code, "ir.bad_width");
+
+  IrFunction parameter16 =
+      one_statement_function(statement16(IrOp::Assign, IrOperand::register_ref("xmm0", 16),
+                                         IrOperand::register_ref("xmm1", 16), IrOperand::none()));
+  parameter16.parameters.push_back(donkey::IrParameter{"a0", 16, "xmm0", true, "", ""});
+  // A 16-byte parameter on an XMM register is a vector argument by value,
+  // seeded whole since G08-T3 stage 4.
+  EXPECT_TRUE(donkey::verify_ir(parameter16).has_value());
+
+  IrFunction return16 = one_statement_function(
+      statement16(IrOp::Load, IrOperand::register_ref("xmm0", 16),
+                  IrOperand::memory_reference("rdi", "", 1, 0, 16), IrOperand::none()));
+  return16.blocks[0].statements.back().a = IrOperand::register_ref("xmm0", 16);
+  // A 16-byte return operand is a vector result by value since stage 4.
+  EXPECT_TRUE(donkey::verify_ir(return16).has_value());
+
+  // A 16-byte load whose second half is outside mapped memory fails instead
+  // of copying the first half and inventing the rest.
+  IrFunction truncated = return16;
+  truncated.blocks[0].statements.back().a = IrOperand::none();
+  donkey::IrEvalMemory truncated_memory;
+  ASSERT_TRUE(truncated_memory.add_region(0x10000, std::vector<std::uint8_t>(8, 0x5a)));
+  const auto truncated_result = donkey::evaluate_ir(truncated, std::vector<std::uint64_t>{0x10000},
+                                                    truncated_memory, options);
+  EXPECT_FALSE(truncated_result.has_value());
+}
+
+// G08-T3 stage 1: the interpreter memory's 16-byte accessors round-trip a
+// whole 16-byte value (low half in the first eight bytes) and check bounds
+// as one access: an address whose second half leaves the region, and a
+// write to a read-only region, both fail.
+TEST(Ir, WideMemoryAccess16RoundTripsAndChecksBounds) {
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x10000, std::vector<std::uint8_t>(16, 0)));
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0), false));
+  const donkey::IrWideValue value{0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL};
+  EXPECT_TRUE(memory.write_wide(0x10000, value));
+  donkey::IrWideValue read_back;
+  ASSERT_TRUE(memory.read_wide(0x10000, read_back));
+  EXPECT_EQ(read_back.low, value.low);
+  EXPECT_EQ(read_back.high, value.high);
+  const std::vector<std::uint8_t>* bytes = memory.region(0x10000);
+  ASSERT_NE(bytes, nullptr);
+  EXPECT_EQ(*bytes, (std::vector<std::uint8_t>{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                               0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}));
+  EXPECT_FALSE(memory.read_wide(0x10008, read_back));  // second half outside the region
+  EXPECT_FALSE(memory.write_wide(0x10008, value));     // ditto, and nothing is written halfway
+  EXPECT_FALSE(memory.write_wide(0x20000, value));     // read-only region
+  EXPECT_FALSE(memory.read_wide(0x30000, read_back));  // unmapped
+}
+
+// G08-T3 stage 2 (the register file): a wide register is one 128-bit cell
+// whose 8-byte views are its low half (`xmm0`) and its high half (`xmm0_hi`),
+// not two independent registers. The stage 1 interim model held the halves in
+// the canonical slot and a sibling `<canonical>_hi` slot, which the passes
+// treated as unrelated registers: dead-write elimination could delete a
+// high-half write a later width-16 store needs, copy propagation kept a
+// high-half copy fact across a width-16 write, and slot forwarding kept a
+// stored high half across a width-16 load into the base register. Each test
+// below evaluates the hand-built IR directly (correct on the interim model)
+// and after run_ir_passes (wrong there), so the failure is the passes'
+// split-half view of the register file, not the interpreter's values.
+
+// G08-T3 stage 2: a width-16 store after separate width-8 writes to the low
+// and high views of xmm0 stores both halves, before and after the passes.
+TEST(Ir, Wide16RegisterFileKeepsTheHighHalfThroughThePasses) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  auto assign8 = [](const char* reg, std::uint64_t value) {
+    IrStatement statement;
+    statement.op = IrOp::Assign;
+    statement.dest = IrOperand::register_ref(reg, 8);
+    statement.a = IrOperand::constant_value(value, 8);
+    statement.width = 8;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_halves_first";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(assign8("xmm0_hi", 0x1f1e1d1c1b1a1918ULL));
+  block.statements.push_back(assign8("xmm0", 0x1716151413121110ULL));
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 16);
+  store.b = IrOperand::register_ref("xmm0", 16);
+  store.width = 16;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x30000, 0x20000};
+  auto evaluate = [&arguments, &options](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    return out == nullptr ? std::vector<std::uint8_t>() : *out;
+  };
+  EXPECT_EQ(evaluate(function), pattern);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), pattern)
+      << "the passes must not delete the xmm0_hi write a width-16 store reads";
+}
+
+// G08-T3 stage 2: a width-16 write to xmm0 replaces the whole cell, so a copy
+// fact recorded for its high half (`xmm0_hi = xmm1_hi`) must not survive it:
+// the width-8 read of xmm0_hi afterwards is the wide write's high half.
+TEST(Ir, Wide16RegisterFileWideWriteForgetsHalfCopyFacts) {
+  auto assign8 = [](const char* reg, std::uint64_t value) {
+    IrStatement statement;
+    statement.op = IrOp::Assign;
+    statement.dest = IrOperand::register_ref(reg, 8);
+    statement.a = IrOperand::constant_value(value, 8);
+    statement.width = 8;
+    return statement;
+  };
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_copy_fact";
+  IrBlock block;
+  block.address = 0x1000;
+  block.statements.push_back(assign8("xmm1_hi", 0xc1c1c1c1c1c1c1c1ULL));
+  block.statements.push_back(assign8("xmm2", 0x2222222222222222ULL));
+  block.statements.push_back(assign8("xmm2_hi", 0x2b2b2b2b2b2b2b2bULL));
+  IrStatement copy_hi;
+  copy_hi.op = IrOp::Assign;
+  copy_hi.dest = IrOperand::register_ref("xmm0_hi", 8);
+  copy_hi.a = IrOperand::register_ref("xmm1_hi", 8);
+  copy_hi.width = 8;
+  block.statements.push_back(copy_hi);
+  IrStatement wide;
+  wide.op = IrOp::Assign;
+  wide.dest = IrOperand::register_ref("xmm0", 16);
+  wide.a = IrOperand::register_ref("xmm2", 16);
+  wide.width = 16;
+  block.statements.push_back(wide);
+  IrStatement read_hi;
+  read_hi.op = IrOp::Assign;
+  read_hi.dest = IrOperand::register_ref("rax", 8);
+  read_hi.a = IrOperand::register_ref("xmm0_hi", 8);
+  read_hi.width = 8;
+  block.statements.push_back(read_hi);
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store.b = IrOperand::register_ref("rax", 8);
+  store.width = 8;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  const std::vector<std::uint8_t> expected(8, 0x2b);
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x30000, 0x20000};
+  auto evaluate = [&arguments, &options](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(8, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    return out == nullptr ? std::vector<std::uint8_t>() : *out;
+  };
+  EXPECT_EQ(evaluate(function), expected);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), expected)
+      << "a width-16 write must forget the xmm0_hi copy fact it overwrites";
+}
+
+// G08-T3 stage 2: a slot holding xmm0's high half keeps that value across a
+// width-16 load into xmm0 (the load changes the register, not the slot), so
+// forwarding must forget the slot fact at the wide write, not keep reloading
+// the register's new high half in place of the stored one.
+TEST(Ir, Wide16RegisterFileSlotForwardingForgetsWideWrites) {
+  const std::vector<std::uint8_t> pattern{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                          0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+                                          0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                                          0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f};
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_slot_fact";
+  IrBlock block;
+  block.address = 0x1000;
+  // The high half comes from memory, so no constant or copy fact can stand in
+  // for the slot's contents later; only the slot forwarding below can.
+  IrStatement set_hi;
+  set_hi.op = IrOp::Load;
+  set_hi.dest = IrOperand::register_ref("xmm0_hi", 8);
+  set_hi.a = IrOperand::memory_reference("rdi", "", 1, 8, 8);
+  set_hi.width = 8;
+  block.statements.push_back(set_hi);
+  IrStatement store_slot;
+  store_slot.op = IrOp::Store;
+  store_slot.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store_slot.b = IrOperand::register_ref("xmm0_hi", 8);
+  store_slot.width = 8;
+  block.statements.push_back(store_slot);
+  // The width-16 load changes xmm0's high half (to the fourth pattern block)
+  // but not the slot, which still holds the second block.
+  IrStatement load;
+  load.op = IrOp::Load;
+  load.dest = IrOperand::register_ref("xmm0", 16);
+  load.a = IrOperand::memory_reference("rdi", "", 1, 16, 16);
+  load.width = 16;
+  block.statements.push_back(load);
+  IrStatement load_slot;
+  load_slot.op = IrOp::Load;
+  load_slot.dest = IrOperand::register_ref("rax", 8);
+  load_slot.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  load_slot.width = 8;
+  block.statements.push_back(load_slot);
+  IrStatement store_out;
+  store_out.op = IrOp::Store;
+  store_out.a = IrOperand::memory_reference("rsi", "", 1, 16, 8);
+  store_out.b = IrOperand::register_ref("rax", 8);
+  store_out.width = 8;
+  block.statements.push_back(store_out);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  const std::vector<std::uint8_t> expected{0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const std::vector<std::uint64_t> arguments{0x10000, 0x20000};
+  auto evaluate = [&arguments, &options, &pattern](const IrFunction& fn) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(0x10000, pattern));
+    EXPECT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(32, 0)));
+    const auto result = donkey::evaluate_ir(fn, arguments, memory, options);
+    EXPECT_TRUE(result.has_value())
+        << (result.has_value() ? ""
+                               : result.diagnostic().code + ": " + result.diagnostic().message);
+    const std::vector<std::uint8_t>* out = memory.region(0x20000);
+    if (out == nullptr || out->size() < 24) {
+      return std::vector<std::uint8_t>();
+    }
+    return std::vector<std::uint8_t>(out->begin() + 16, out->begin() + 24);
+  };
+  EXPECT_EQ(evaluate(function), expected);
+
+  IrFunction passed = function;
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(passed, pass_options);
+  EXPECT_TRUE(donkey::verify_ir(passed).has_value());
+  EXPECT_EQ(evaluate(passed), expected)
+      << "slot forwarding must forget the stored high half at a width-16 write to xmm0";
+}
+
+// G08-T3 stages 2 and 4 (decision (1), signature inference): a register read
+// at width 16 before any write is a __m128 argument by value. Stage 2
+// inferred it as an 8-byte Partial parameter (the seeded low half); stage 4
+// seeds vector arguments whole, so the parameter is 16 bytes and the
+// stored high lane is the caller's second chunk, not a seeded zero.
+TEST(Ir, Wide16ArgumentReadIsSeededWholeAsVectorParameter) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "wide_argument";
+  IrBlock block;
+  block.address = 0x1000;
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 16);
+  store.b = IrOperand::register_ref("xmm0", 16);
+  store.width = 16;
+  block.statements.push_back(store);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(std::move(block));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  donkey::PassOptions pass_options;
+  pass_options.architecture = Architecture::X86_64;
+  pass_options.format = donkey::BinaryFormat::Elf;
+  donkey::run_ir_passes(function, pass_options);
+  const auto verified = donkey::verify_ir(function);
+  ASSERT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+  EXPECT_FALSE(function.partial);
+  ASSERT_GE(function.parameters.size(), 2U);
+  EXPECT_EQ(function.parameters[1].abi_register, "xmm0");
+  EXPECT_EQ(function.parameters[1].width, 16);
+
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(16, 0xcc)));
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function, std::vector<std::uint64_t>{0x20000, 0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL},
+      memory, options);
+  ASSERT_TRUE(result.has_value()) << (result.has_value() ? ""
+                                                         : result.diagnostic().code + ": " +
+                                                               result.diagnostic().message);
+  const std::vector<std::uint8_t>* out = memory.region(0x20000);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(*out, (std::vector<std::uint8_t>{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                                             0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f}));
+}
+
+// G08-T3 stage 3: packed arithmetic on a whole 16-byte value prints as the
+// intrinsic form (`v_add_ps(a, b)`, `v_add_epi32(a, b)`) with a `__m128`
+// vector type, reached from the real packed instructions, and still executes
+// lane for lane exactly as the G08-T1/T2 decomposition did (the expected
+// bits below are the native ones those tests check). The floating-point form
+// stays Partial for the MXCSR reason; the integer form stays Complete.
+TEST(Ir, Wide16PackedArithmeticPrintsIntrinsicForms) {
+  // movups xmm0, [rdi]; movups xmm1, [rsi]; addps xmm0, xmm1; movups [rdx], xmm0; ret
+  const std::vector<std::byte> addps_code{
+      std::byte{0x0f}, std::byte{0x10}, std::byte{0x07}, std::byte{0x0f}, std::byte{0x10},
+      std::byte{0x0e}, std::byte{0x0f}, std::byte{0x58}, std::byte{0xc1}, std::byte{0x0f},
+      std::byte{0x11}, std::byte{0x02}, std::byte{0xc3}};
+  const donkey::IrFunction added = lift_x86_64_code(addps_code);
+  EXPECT_TRUE(added.partial) << "packed FP arithmetic keeps its MXCSR Partial reason";
+  EXPECT_TRUE(donkey::verify_ir(added).has_value());
+  const auto added_text = donkey::format_pseudocode(added);
+  ASSERT_TRUE(added_text.has_value()) << added_text.diagnostic().message;
+  EXPECT_NE(added_text.value().find("v_add_ps(xmm0, xmm1)"), std::string::npos)
+      << added_text.value();
+  EXPECT_NE(added_text.value().find("__m128"), std::string::npos) << added_text.value();
+  EXPECT_EQ(added_text.value().find("/* float */"), std::string::npos) << added_text.value();
+
+  const std::array<std::uint32_t, 4> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U};
+  const std::array<std::uint32_t, 4> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U};
+  const auto added_out = run_packed(addps_code, pack32_lanes(a), pack32_lanes(b));
+  ASSERT_EQ(added_out.size(), 16U);
+  EXPECT_EQ(unpack32_lanes(added_out),
+            (std::array<std::uint32_t, 4>{0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U}));
+
+  // movdqu xmm0, [rdi]; movdqu xmm1, [rsi]; paddd xmm0, xmm1; movdqu [rdx], xmm0; ret
+  const std::vector<std::byte> paddd_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xfe}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+      std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> ia{0x7f, 0xff, 0x80, 0x01, 0x00, 0x7e, 0xff, 0x02,
+                                     0x80, 0xff, 0x7f, 0x01, 0x55, 0xaa, 0x00, 0xff};
+  const std::vector<std::uint8_t> ib{0x01, 0x01, 0x80, 0xff, 0x81, 0x03, 0x01, 0x01,
+                                     0x80, 0x01, 0x02, 0xff, 0xab, 0x56, 0x00, 0x01};
+  const std::vector<std::uint8_t> paddd_want{0x80, 0x00, 0x01, 0x01, 0x81, 0x81, 0x00, 0x04,
+                                             0x00, 0x01, 0x82, 0x00, 0x00, 0x01, 0x01, 0x00};
+  const donkey::IrFunction paddded = lift_x86_64_code(paddd_code);
+  EXPECT_FALSE(paddded.partial) << "packed integer arithmetic stays Complete";
+  const auto paddded_text = donkey::format_pseudocode(paddded);
+  ASSERT_TRUE(paddded_text.has_value()) << paddded_text.diagnostic().message;
+  EXPECT_NE(paddded_text.value().find("v_add_epi32(xmm0, xmm1)"), std::string::npos)
+      << paddded_text.value();
+  EXPECT_EQ(run_packed(paddd_code, ia, ib), paddd_want);
+
+  // paddb: a byte lane wraps in its own lane and must not carry into the next;
+  // the printed form names the 8-bit lane width.
+  const std::vector<std::byte> paddb_code{
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x07}, std::byte{0xf3},
+      std::byte{0x0f}, std::byte{0x6f}, std::byte{0x0e}, std::byte{0x66}, std::byte{0x0f},
+      std::byte{0xfc}, std::byte{0xc1}, std::byte{0xf3}, std::byte{0x0f}, std::byte{0x7f},
+      std::byte{0x02}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> paddb_want{0x80, 0x00, 0x00, 0x00, 0x81, 0x81, 0x00, 0x03,
+                                             0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00};
+  const auto paddb_text = donkey::format_pseudocode(lift_x86_64_code(paddb_code));
+  ASSERT_TRUE(paddb_text.has_value()) << paddb_text.diagnostic().message;
+  EXPECT_NE(paddb_text.value().find("v_add_epi8(xmm0, xmm1)"), std::string::npos)
+      << paddb_text.value();
+  EXPECT_EQ(run_packed(paddb_code, ia, ib), paddb_want);
+}
+
+// G08-T3 stage 3 boundary: a lane width is modelled only for the packed
+// forms it names. Every other width-16 arithmetic form, a lane width at any
+// other width, a memory operand in packed FP arithmetic and a constant
+// operand in packed integer arithmetic stay rejected by the verifier, and
+// the interpreter refuses them even without the verifier.
+TEST(Ir, Wide16PackedArithmeticBoundariesStayRejected) {
+  auto one_statement_function = [](IrStatement body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide_packed_bad";
+    IrBlock block;
+    block.address = 0x1000;
+    block.statements.push_back(std::move(body));
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  auto packed16 = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b, std::uint8_t lane_width) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 16;
+    statement.lane_width = lane_width;
+    return statement;
+  };
+  const IrOperand xmm0 = IrOperand::register_ref("xmm0", 16);
+  const IrOperand xmm1 = IrOperand::register_ref("xmm1", 16);
+  const auto rejects = [](const IrFunction& function, const char* code) {
+    const auto verified = donkey::verify_ir(function);
+    EXPECT_FALSE(verified.has_value());
+    if (!verified.has_value()) {
+      EXPECT_EQ(verified.diagnostic().code, code);
+    }
+  };
+
+  // sqrtps is not a binary packed operation: no lane width models it.
+  const IrFunction sqrt16 =
+      one_statement_function(packed16(IrOp::FSqrt, xmm0, xmm0, IrOperand::none(), 4));
+  rejects(sqrt16, "ir.bad_width");
+  {
+    donkey::IrEvalMemory memory;
+    donkey::IrEvalOptions options;
+    options.architecture = Architecture::X86_64;
+    options.convention = donkey::IrCallingConvention::SysV64;
+    EXPECT_FALSE(donkey::evaluate_ir(sqrt16, {}, memory, options).has_value())
+        << "a 16-byte sqrt must fail in the interpreter, not truncate to 64 bits";
+  }
+  // Packed FP lane widths are 4 (ps) and 8 (pd) only.
+  rejects(one_statement_function(packed16(IrOp::FAdd, xmm0, xmm0, xmm1, 2)), "ir.bad_width");
+  // Packed FP arithmetic reads registers, as scalar FP does; a memory source
+  // is loaded whole by the lifter, never read by the arithmetic itself.
+  rejects(one_statement_function(packed16(IrOp::FAdd, xmm0, xmm0,
+                                          IrOperand::memory_reference("rsi", "", 1, 0, 16), 4)),
+          "ir.malformed_float");
+  // Packed integer lane widths are 1, 2, 4 and 8 only for add/subtract.
+  // A packed low multiply has forms at lane widths 2 and 4 only
+  // (pmullw/pmulld, G08-T2 remainder): lanes 1 and 8 stay rejected, as do
+  // lane widths outside each remainder form's own set (saturating at 4,
+  // the widening multiply at 2, compare-to-mask at 8).
+  rejects(one_statement_function(packed16(IrOp::Add, xmm0, xmm0, xmm1, 3)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 1)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 8)), "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::SaturatingAddSigned, xmm0, xmm0, xmm1, 4)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::MultiplyUnsignedDwords, xmm0, xmm0, xmm1, 2)),
+          "ir.bad_width");
+  rejects(one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 8)),
+          "ir.bad_width");
+  // The remainder operations are wide-only: a scalar-width statement
+  // naming one is rejected rather than run at 64 bits.
+  {
+    IrStatement scalar_sat;
+    scalar_sat.op = IrOp::SaturatingAddSigned;
+    scalar_sat.dest = IrOperand::register_ref("xmm0", 8);
+    scalar_sat.a = IrOperand::register_ref("xmm0", 8);
+    scalar_sat.b = IrOperand::register_ref("xmm1", 8);
+    scalar_sat.width = 8;
+    scalar_sat.lane_width = 1;
+    rejects(one_statement_function(scalar_sat), "ir.bad_width");
+  }
+  // A 16-byte constant cannot carry a packed operand (it is 64 bits).
+  rejects(
+      one_statement_function(packed16(IrOp::Add, xmm0, xmm0, IrOperand::constant_value(1, 8), 4)),
+      "ir.type_width_mismatch");
+  // A lane width at width 8 is not a packed form either.
+  {
+    IrStatement scalar;
+    scalar.op = IrOp::FAdd;
+    scalar.dest = IrOperand::register_ref("xmm0", 8);
+    scalar.a = IrOperand::register_ref("xmm0", 8);
+    scalar.b = IrOperand::register_ref("xmm1", 8);
+    scalar.width = 8;
+    scalar.lane_width = 4;
+    rejects(one_statement_function(scalar), "ir.bad_width");
+  }
+  // The modelled forms verify: packed integer add at lane width 4, a
+  // packed low multiply at lane widths 2 and 4, saturating add at 1 and
+  // 2, the widening dword multiply at 4 and compare-to-mask at 1, 2, 4.
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Add, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 2)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(packed16(IrOp::Mul, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    packed16(IrOp::SaturatingAddUnsigned, xmm0, xmm0, xmm1, 1)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(
+                                    packed16(IrOp::MultiplyUnsignedDwords, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(packed16(IrOp::CompareEqualMask, xmm0, xmm0, xmm1, 4)))
+                  .has_value());
+}
+
+// G08-T3 stage 4: VEX-encoded 256-bit forms lift as whole 32-byte values
+// (two 128-bit lanes) and execute exactly as the packed instructions do
+// natively. The encodings are the assembler's (as in the stage 3 test):
+// vmovups ymm0, [rdi]; vmovups ymm1, [rsi]; vaddps ymm0, ymm0, ymm1;
+// vmovups [rdx], ymm0; vzeroupper; ret. vzeroupper comes after the last
+// 256-bit use, where compiled code puts it; on values it is a no-op.
+TEST(Ir, Wide32VexPackedFormsMatchNativeLanes) {
+  const std::vector<std::byte> addps_code{
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x07}, std::byte{0xc5},
+      std::byte{0xfc}, std::byte{0x10}, std::byte{0x0e}, std::byte{0xc5}, std::byte{0xfc},
+      std::byte{0x58}, std::byte{0xc1}, std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11},
+      std::byte{0x02}, std::byte{0xc5}, std::byte{0xf8}, std::byte{0x77}, std::byte{0xc3}};
+  const std::array<std::uint32_t, 8> a{0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U,
+                                       0xbf800000U, 0x3f800000U, 0x00000000U, 0x40000000U};
+  const std::array<std::uint32_t, 8> b{0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U,
+                                       0x3f800000U, 0xbf800000U, 0x7f800000U, 0xbf800000U};
+  const std::array<std::uint32_t, 8> want{0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U,
+                                          0x00000000U, 0x00000000U, 0x7f800000U, 0x3f800000U};
+  auto pack256 = [](const std::array<std::uint32_t, 8>& lanes) {
+    std::vector<std::uint8_t> bytes = pack32_lanes({lanes[0], lanes[1], lanes[2], lanes[3]});
+    const std::vector<std::uint8_t> upper = pack32_lanes({lanes[4], lanes[5], lanes[6], lanes[7]});
+    bytes.insert(bytes.end(), upper.begin(), upper.end());
+    return bytes;
+  };
+  const donkey::IrFunction added = lift_x86_64_code(addps_code);
+  EXPECT_FALSE(has_unsupported_statement(added));
+  EXPECT_TRUE(added.partial) << "256-bit packed FP arithmetic keeps its MXCSR Partial reason";
+  EXPECT_TRUE(donkey::verify_ir(added).has_value());
+  const auto added_text = donkey::format_pseudocode(added);
+  ASSERT_TRUE(added_text.has_value()) << added_text.diagnostic().message;
+  EXPECT_NE(added_text.value().find("v_add_ps(ymm0, ymm1)"), std::string::npos)
+      << added_text.value();
+  EXPECT_NE(added_text.value().find("__m256"), std::string::npos) << added_text.value();
+  EXPECT_EQ(run_packed256(addps_code, pack256(a), pack256(b)), pack256(want));
+
+  // vmovups ymm0, [rdi]; vmovups [rdx], ymm0; vzeroupper; ret: a whole
+  // 32-byte copy, one region-checked access each way.
+  const std::vector<std::byte> copy_code{std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10},
+                                         std::byte{0x07}, std::byte{0xc5}, std::byte{0xfc},
+                                         std::byte{0x11}, std::byte{0x02}, std::byte{0xc5},
+                                         std::byte{0xf8}, std::byte{0x77}, std::byte{0xc3}};
+  EXPECT_FALSE(has_unsupported_statement(lift_x86_64_code(copy_code)));
+  EXPECT_EQ(run_packed256(copy_code, pack256(a), pack256(b)), pack256(a));
+
+  // vmovups ymm0, [rdi]; vmovups ymm1, [rsi]; vpaddd ymm0, ymm0, ymm1;
+  // vmovups [rdx], ymm0; ret: 32-bit integer lanes wrap per lane across
+  // both 128-bit halves, and stay Complete.
+  const std::vector<std::byte> paddd_code{
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x07}, std::byte{0xc5},
+      std::byte{0xfc}, std::byte{0x10}, std::byte{0x0e}, std::byte{0xc5}, std::byte{0xfd},
+      std::byte{0xfe}, std::byte{0xc1}, std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11},
+      std::byte{0x02}, std::byte{0xc3}};
+  const std::array<std::uint32_t, 8> ia{0x7fffffffU, 0xffffffffU, 0x00010000U, 0x80000000U,
+                                        0x00000001U, 0x00ff00ffU, 0xdeadbeefU, 0x00008000U};
+  const std::array<std::uint32_t, 8> ib{0x00000001U, 0x00000001U, 0xffff0000U, 0x80000000U,
+                                        0xff000000U, 0x00000100U, 0x11111111U, 0x00008000U};
+  const std::array<std::uint32_t, 8> iw{0x80000000U, 0x00000000U, 0x00000000U, 0x00000000U,
+                                        0xff000001U, 0x00ff01ffU, 0xefbed000U, 0x00010000U};
+  const donkey::IrFunction paddded = lift_x86_64_code(paddd_code);
+  EXPECT_FALSE(has_unsupported_statement(paddded));
+  EXPECT_FALSE(paddded.partial) << "256-bit packed integer arithmetic stays Complete";
+  const auto paddded_text = donkey::format_pseudocode(paddded);
+  ASSERT_TRUE(paddded_text.has_value()) << paddded_text.diagnostic().message;
+  EXPECT_NE(paddded_text.value().find("v_add_epi32(ymm0, ymm1)"), std::string::npos)
+      << paddded_text.value();
+  EXPECT_EQ(run_packed256(paddd_code, pack256(ia), pack256(ib)), pack256(iw));
+}
+
+// G08-T3 stage 4: a VEX.128 write zeroes bits 255:128 of its destination.
+// vmovups ymm0, [rdi]; vmovups xmm1, [rsi]; vaddps xmm0, xmm0, xmm1;
+// vmovups [rdx], ymm0; vzeroupper; ret stores the 128-bit sums in the low
+// lane and zeroes in the high lane, where a width-16 write that preserved
+// the loaded upper lane would store the loaded bytes instead.
+TEST(Ir, Wide32Vex128WritesZeroTheUpperLane) {
+  const std::vector<std::byte> code{
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x07}, std::byte{0xc5},
+      std::byte{0xf8}, std::byte{0x10}, std::byte{0x0e}, std::byte{0xc5}, std::byte{0xf8},
+      std::byte{0x58}, std::byte{0xc1}, std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11},
+      std::byte{0x02}, std::byte{0xc5}, std::byte{0xf8}, std::byte{0x77}, std::byte{0xc3}};
+  const std::vector<std::uint8_t> a{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+                                    0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+                                    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                                    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
+  // Low lane: the stage 3 float sums. High lane: zero, not a's 0x10..0x1f.
+  std::vector<std::uint8_t> want =
+      pack32_lanes({0x40700000U, 0x7fc00001U, 0xffc00000U, 0x00000002U});
+  want.insert(want.end(), 16, 0);
+  const std::vector<std::uint8_t> b =
+      pack32_lanes({0x40100000U, 0x3f800000U, 0xff800000U, 0x00000001U});
+  // The low 16 bytes of `a` are the addends' first operand in this sequence:
+  // replace them with the first operand lanes of the stage 3 case.
+  std::vector<std::uint8_t> first =
+      pack32_lanes({0x3fc00000U, 0x7f800001U, 0x7f800000U, 0x00000001U});
+  first.insert(first.end(), a.begin() + 16, a.end());
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  EXPECT_FALSE(has_unsupported_statement(function));
+  EXPECT_TRUE(donkey::verify_ir(function).has_value());
+  const auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("v_add_ps(xmm0, xmm1)"), std::string::npos) << text.value();
+  EXPECT_EQ(run_packed256(code, first, b), want);
+}
+
+// G08-T3 stage 4 (signature inference): a register read at width 32 before
+// any write is a __m256 argument by value (SysV: ymm0, ymm1, ...), not an
+// 8-byte low-half Partial parameter, and a 32-byte write to the return
+// register is a __m256 result. vaddps ymm0, ymm1, ymm0; ret.
+TEST(Ir, Wide32VectorSignatureIsInferredWhole) {
+  const std::vector<std::byte> code{std::byte{0xc5}, std::byte{0xf4}, std::byte{0x58},
+                                    std::byte{0xc0}, std::byte{0xc3}};
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  EXPECT_FALSE(has_unsupported_statement(function));
+  ASSERT_EQ(function.parameters.size(), 2U);
+  EXPECT_EQ(function.parameters[0].abi_register, "ymm0");
+  EXPECT_EQ(function.parameters[0].width, 32);
+  EXPECT_EQ(function.parameters[1].abi_register, "ymm1");
+  EXPECT_EQ(function.parameters[1].width, 32);
+  EXPECT_EQ(function.return_width, 32);
+  EXPECT_TRUE(function.return_floating_point);
+  const auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("__m256"), std::string::npos) << text.value();
+}
+
+// G08-T3 stage 4 (seeding and read-back whole): a function taking two
+// __m256 arguments by value in SysV (ymm0, ymm1) and returning a __m256
+// (ymm0, single return register) evaluates from eight 64-bit chunks and
+// hands its whole result back. The expected quarters are the native sums
+// of the stage 3 float case (plus zeros and inf in the upper lane).
+TEST(Ir, Wide32VectorArgumentsAndResultsSeedAndReadBackWhole) {
+  const std::vector<std::byte> code{std::byte{0xc5}, std::byte{0xf4}, std::byte{0x58},
+                                    std::byte{0xc0}, std::byte{0xc3}};
+  const donkey::IrFunction function = lift_x86_64_code(code);
+  EXPECT_FALSE(has_unsupported_statement(function));
+  donkey::IrEvalMemory memory;
+  donkey::IrEvalOptions options;
+  options.architecture = Architecture::X86_64;
+  options.convention = donkey::IrCallingConvention::SysV64;
+  const auto result = donkey::evaluate_ir(
+      function,
+      std::vector<std::uint64_t>{// a0 (ymm0): floats 1.5, sNaN, inf, denormal, -1, 1, 0, 2
+                                 0x7f8000013fc00000ULL, 0x000000017f800000ULL,
+                                 0x3f800000bf800000ULL, 0x4000000000000000ULL,
+                                 // a1 (ymm1): floats 2.25, 1, -inf, denormal, 1, -1, inf, -1
+                                 0x3f80000040100000ULL, 0x00000001ff800000ULL,
+                                 0xbf8000003f800000ULL, 0xbf8000007f800000ULL},
+      memory, options);
+  ASSERT_TRUE(result.has_value()) << (result.has_value() ? "" : result.diagnostic().code);
+  ASSERT_TRUE(result.value().has_wide_return);
+  EXPECT_EQ(result.value().wide_return_value.low, 0x7fc0000140700000ULL);
+  EXPECT_EQ(result.value().wide_return_value.high, 0x00000002ffc00000ULL);
+  EXPECT_EQ(result.value().wide_return_value.upper_low, 0x0000000000000000ULL);
+  EXPECT_EQ(result.value().wide_return_value.upper_high, 0x3f8000007f800000ULL);
+  EXPECT_EQ(result.value().return_value, 0x7fc0000140700000ULL);
+
+  // The __m128 form seeds two chunks per argument and reads a 16-byte
+  // result back whole (upper quarters zero): vaddps xmm0, xmm0, xmm1; ret.
+  const std::vector<std::byte> code128{std::byte{0xc5}, std::byte{0xf8}, std::byte{0x58},
+                                       std::byte{0xc1}, std::byte{0xc3}};
+  const donkey::IrFunction function128 = lift_x86_64_code(code128);
+  ASSERT_EQ(function128.parameters.size(), 2U);
+  EXPECT_EQ(function128.parameters[0].width, 16);
+  EXPECT_EQ(function128.return_width, 16);
+  donkey::IrEvalMemory memory128;
+  const auto result128 =
+      donkey::evaluate_ir(function128,
+                          std::vector<std::uint64_t>{0x7f8000013fc00000ULL, 0x000000017f800000ULL,
+                                                     0x3f80000040100000ULL, 0x00000001ff800000ULL},
+                          memory128, options);
+  ASSERT_TRUE(result128.has_value()) << (result128.has_value() ? "" : result128.diagnostic().code);
+  ASSERT_TRUE(result128.value().has_wide_return);
+  EXPECT_EQ(result128.value().wide_return_value.low, 0x7fc0000140700000ULL);
+  EXPECT_EQ(result128.value().wide_return_value.high, 0x00000002ffc00000ULL);
+  EXPECT_EQ(result128.value().wide_return_value.upper_low, 0ULL);
+  EXPECT_EQ(result128.value().wide_return_value.upper_high, 0ULL);
+}
+
+// G08-T3 stage 4: the interpreter memory's 32-byte accessors round-trip a
+// whole 256-bit value, quarters in memory order, and check bounds as one
+// access (nothing is written halfway when the tail leaves the region).
+TEST(Ir, WideMemoryAccess32RoundTripsAndChecksBounds) {
+  donkey::IrEvalMemory memory;
+  ASSERT_TRUE(memory.add_region(0x10000, std::vector<std::uint8_t>(32, 0)));
+  ASSERT_TRUE(memory.add_region(0x20000, std::vector<std::uint8_t>(32, 0), false));
+  const donkey::IrWideValue value{0x0706050403020100ULL, 0x0f0e0d0c0b0a0908ULL,
+                                  0x1716151413121110ULL, 0x1f1e1d1c1b1a1918ULL};
+  EXPECT_TRUE(memory.write_wide32(0x10000, value));
+  donkey::IrWideValue read_back;
+  ASSERT_TRUE(memory.read_wide32(0x10000, read_back));
+  EXPECT_EQ(read_back.low, value.low);
+  EXPECT_EQ(read_back.high, value.high);
+  EXPECT_EQ(read_back.upper_low, value.upper_low);
+  EXPECT_EQ(read_back.upper_high, value.upper_high);
+  const std::vector<std::uint8_t>* bytes = memory.region(0x10000);
+  ASSERT_NE(bytes, nullptr);
+  std::vector<std::uint8_t> want(32);
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    want[i] = static_cast<std::uint8_t>(i);
+  }
+  EXPECT_EQ(*bytes, want);
+  EXPECT_FALSE(memory.read_wide32(0x10008, read_back));  // tail outside the region
+  EXPECT_FALSE(memory.write_wide32(0x10008, value));     // ditto, nothing written halfway
+  EXPECT_EQ(*bytes, want);
+  EXPECT_FALSE(memory.write_wide32(0x20000, value));     // read-only region
+  EXPECT_FALSE(memory.read_wide32(0x30000, read_back));  // unmapped
+}
+
+// G08-T3 stage 4 boundary: width 32 is modelled only for the stage-4
+// statement kinds (the moves and the packed arithmetic of stage 3, over
+// two lanes). Every other 32-byte form, a 32-byte constant and a 32-byte
+// parameter on a non-vector register stay rejected, and a 32-byte load
+// that leaves its region fails as one access.
+TEST(Ir, Wide32BoundariesStayRejected) {
+  auto one_statement_function = [](IrStatement body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide32_bad";
+    IrBlock block;
+    block.address = 0x1000;
+    block.statements.push_back(std::move(body));
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  auto wide32 = [](IrOp op, IrOperand dest, IrOperand a, IrOperand b, std::uint8_t lane_width) {
+    IrStatement statement;
+    statement.op = op;
+    statement.dest = std::move(dest);
+    statement.a = std::move(a);
+    statement.b = std::move(b);
+    statement.width = 32;
+    statement.lane_width = lane_width;
+    return statement;
+  };
+  const IrOperand ymm0 = IrOperand::register_ref("ymm0", 32);
+  const IrOperand ymm1 = IrOperand::register_ref("ymm1", 32);
+  const auto rejects = [](const IrFunction& function, const char* code) {
+    const auto verified = donkey::verify_ir(function);
+    EXPECT_FALSE(verified.has_value());
+    if (!verified.has_value()) {
+      EXPECT_EQ(verified.diagnostic().code, code);
+    }
+  };
+  rejects(one_statement_function(wide32(IrOp::FSqrt, ymm0, ymm0, IrOperand::none(), 4)),
+          "ir.bad_width");
+  rejects(one_statement_function(wide32(IrOp::FAdd, ymm0, ymm0, ymm1, 2)), "ir.bad_width");
+  // A packed low multiply at width 32 carries lane widths 2 and 4 only
+  // (G08-T2 remainder, like packed add/subtract); lane 1 stays rejected.
+  rejects(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 1)), "ir.bad_width");
+  rejects(one_statement_function(wide32(IrOp::And, ymm0, ymm0, ymm1, 0)), "ir.bad_width");
+  rejects(one_statement_function(wide32(IrOp::Add, ymm0, ymm0, IrOperand::constant_value(1, 8), 4)),
+          "ir.type_width_mismatch");
+  rejects(one_statement_function(
+              wide32(IrOp::Assign, ymm0, IrOperand::constant_value(0, 32), IrOperand::none(), 0)),
+          "ir.bad_width");
+  // A 32-byte parameter belongs on a YMM register, not a general register.
+  {
+    IrFunction function =
+        one_statement_function(wide32(IrOp::Assign, ymm0, ymm1, IrOperand::none(), 0));
+    function.parameters.push_back(donkey::IrParameter{"a0", 32, "rax", false, "", ""});
+    rejects(function, "ir.bad_parameter");
+  }
+  // The modelled forms verify: packed FP add at lane width 4 over 32
+  // bytes, and a packed low multiply at lane width 4 (pmulld's lane).
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::FAdd, ymm0, ymm0, ymm1, 4)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(one_statement_function(wide32(IrOp::Mul, ymm0, ymm0, ymm1, 4)))
+                  .has_value());
+  // A 32-byte load whose last bytes leave the region fails as one access.
+  {
+    IrFunction function = one_statement_function(wide32(
+        IrOp::Load, ymm0, IrOperand::memory_reference("rdi", "", 1, 0, 32), IrOperand::none(), 0));
+    function.blocks[0].statements.pop_back();
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.width = 8;
+    function.blocks[0].statements.push_back(ret);
+    donkey::IrEvalMemory memory;
+    ASSERT_TRUE(memory.add_region(0x10000, std::vector<std::uint8_t>(24, 0x5a)));
+    donkey::IrEvalOptions options;
+    options.architecture = Architecture::X86_64;
+    options.convention = donkey::IrCallingConvention::SysV64;
+    EXPECT_FALSE(donkey::evaluate_ir(function, std::vector<std::uint64_t>{0x10000}, memory, options)
+                     .has_value());
+  }
+}
+
+// G08-T3 stage 4 (the frame check): as at width 16, the check follows
+// 64-bit values conservatively at width 32 -- a width-32 copy through
+// pointer arguments passes, and a width-32 result computed from entry YMM
+// registers stored to memory is rejected as foreign.
+TEST(Ir, Wide32FrameCheckFollowsTheLowHalfConservatively) {
+  auto wide_function = [](std::vector<IrStatement> body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide32_frame";
+    IrBlock block;
+    block.address = 0x1000;
+    for (auto& statement : body) {
+      block.statements.push_back(std::move(statement));
+    }
+    IrStatement zero_rax;
+    zero_rax.op = IrOp::Assign;
+    zero_rax.dest = IrOperand::register_ref("rax", 8);
+    zero_rax.a = IrOperand::constant_value(0, 8);
+    zero_rax.width = 8;
+    block.statements.push_back(zero_rax);
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.a = IrOperand::register_ref("rax", 8);
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  const IrOperand ymm0 = IrOperand::register_ref("ymm0", 32);
+  IrStatement load;
+  load.op = IrOp::Load;
+  load.dest = ymm0;
+  load.a = IrOperand::memory_reference("rdi", "", 1, 0, 32);
+  load.width = 32;
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 32);
+  store.b = ymm0;
+  store.width = 32;
+
+  const IrFunction copy = wide_function({load, store});
+  EXPECT_TRUE(donkey::verify_ir(copy).has_value());
+  EXPECT_FALSE(donkey::internal::check_frame(copy, Architecture::X86_64,
+                                             donkey::internal::FrameContract::Callee)
+                   .has_value());
+
+  IrStatement add;
+  add.op = IrOp::FAdd;
+  add.dest = ymm0;
+  add.a = ymm0;
+  add.b = IrOperand::register_ref("ymm1", 32);
+  add.width = 32;
+  add.lane_width = 4;
+  add.float_model = donkey::IrFloatModel::X86;
+  const IrFunction foreign = wide_function({add, store});
+  EXPECT_TRUE(donkey::verify_ir(foreign).has_value());
+  const auto reason = donkey::internal::check_frame(foreign, Architecture::X86_64,
+                                                    donkey::internal::FrameContract::Callee);
+  ASSERT_TRUE(reason.has_value());
+  EXPECT_NE(reason->find("entry value"), std::string::npos) << *reason;
+}
+
+// G08-T3 stage 3 (the frame check, revisited before lifter adoption as stage
+// 2 recorded): the check follows 64-bit values, so a width-16 move between
+// pointer arguments passes it exactly as its two width-8 halves did, and a
+// width-16 arithmetic result computed from entry XMM registers (which no ABI
+// here passes to a callee) stored to memory is still rejected as foreign.
+TEST(Ir, Wide16FrameCheckFollowsTheLowHalfConservatively) {
+  auto wide_function = [](std::vector<IrStatement> body) {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "wide_frame";
+    IrBlock block;
+    block.address = 0x1000;
+    for (auto& statement : body) {
+      block.statements.push_back(std::move(statement));
+    }
+    // A callee that leaves rax at its entry value fails the frame check's
+    // result rule whatever its width story, so write it, as compiled code
+    // leaving a value in the result register does.
+    IrStatement zero_rax;
+    zero_rax.op = IrOp::Assign;
+    zero_rax.dest = IrOperand::register_ref("rax", 8);
+    zero_rax.a = IrOperand::constant_value(0, 8);
+    zero_rax.width = 8;
+    block.statements.push_back(zero_rax);
+    IrStatement ret;
+    ret.op = IrOp::Return;
+    ret.a = IrOperand::register_ref("rax", 8);
+    ret.width = 8;
+    block.statements.push_back(ret);
+    function.blocks.push_back(std::move(block));
+    return function;
+  };
+  const IrOperand xmm0 = IrOperand::register_ref("xmm0", 16);
+  IrStatement load;
+  load.op = IrOp::Load;
+  load.dest = xmm0;
+  load.a = IrOperand::memory_reference("rdi", "", 1, 0, 16);
+  load.width = 16;
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.a = IrOperand::memory_reference("rsi", "", 1, 0, 16);
+  store.b = xmm0;
+  store.width = 16;
+
+  const IrFunction copy = wide_function({load, store});
+  EXPECT_TRUE(donkey::verify_ir(copy).has_value());
+  EXPECT_FALSE(donkey::internal::check_frame(copy, Architecture::X86_64,
+                                             donkey::internal::FrameContract::Callee)
+                   .has_value())
+      << "a width-16 copy through pointer arguments is a sound callee";
+
+  IrStatement add;
+  add.op = IrOp::FAdd;
+  add.dest = xmm0;
+  add.a = xmm0;
+  add.b = IrOperand::register_ref("xmm1", 16);
+  add.width = 16;
+  add.lane_width = 4;
+  add.float_model = donkey::IrFloatModel::X86;
+  const IrFunction foreign = wide_function({add, store});
+  EXPECT_TRUE(donkey::verify_ir(foreign).has_value());
+  const auto reason = donkey::internal::check_frame(foreign, Architecture::X86_64,
+                                                    donkey::internal::FrameContract::Callee);
+  ASSERT_TRUE(reason.has_value());
+  EXPECT_NE(reason->find("entry value"), std::string::npos) << *reason;
+}
+
 /// The lifted AArch64 function for the code (the first function found).
 donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto image = synthetic_image(data.size());
@@ -4381,6 +6433,89 @@ donkey::IrFunction lift_aarch64_code(const std::vector<std::byte>& data) {
   auto lifted = donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
   EXPECT_TRUE(lifted.has_value());
   return lifted.has_value() ? lifted.value() : none;
+}
+
+TEST(Ir, AArch64SpilledStructParameterIsAccessedThroughTheParameter) {
+  // The shape an unoptimised AArch64 build makes of `long long c_point_sum(const struct
+  // corpus_point *p)`: the parameter is stored to a frame slot and reloaded into x0 before
+  // every access, and the access overwrites x0 with the member it read:
+  //   sub sp, sp, #16
+  //   str x0, [sp, #8]
+  //   ldr x0, [sp, #8]
+  //   ldr w1, [x0]          ; p->x
+  //   ldr x0, [sp, #8]
+  //   ldr x0, [x0, #8]      ; p->z, overwrites x0
+  //   add x1, x1, x0
+  //   ldr x0, [sp, #8]
+  //   ldrb w0, [x0, #16]    ; p->tag, overwrites x0
+  //   add x0, x1, x0
+  //   add sp, sp, #16
+  //   ret
+  // After each access the slot is the only home of the pointer, so the reloads must carry the
+  // parameter's type from the slot (G05-T3).
+  donkey::IrFunction function = lift_aarch64_code(aarch64_bytes({
+      0xd10043ff,  // sub sp, sp, #16
+      0xf90007e0,  // str x0, [sp, #8]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xb9400001,  // ldr w1, [x0]
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0xf9400400,  // ldr x0, [x0, #8]
+      0x8b000021,  // add x1, x1, x0
+      0xf94007e0,  // ldr x0, [sp, #8]
+      0x39404000,  // ldrb w0, [x0, #16]
+      0x8b000020,  // add x0, x1, x0
+      0x910043ff,  // add sp, sp, #16
+      0xd65f03c0,  // ret
+  }));
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  // struct corpus_point { int x; int y; long long z; unsigned char tag; } at 0, 4, 8, 16:
+  // x = 3, y = 5, z = 100, tag = 7. The code reads x, z and tag.
+  std::vector<std::uint8_t> point(24, 0);
+  point[0] = 3;
+  point[4] = 5;
+  point[8] = 100;
+  point[16] = 7;
+  constexpr std::uint64_t kPoint = 0x10000;
+  const std::array<std::uint64_t, 1> arguments{kPoint};
+  const auto evaluate = [&](const donkey::IrFunction& candidate) {
+    donkey::IrEvalMemory memory;
+    EXPECT_TRUE(memory.add_region(kPoint, point, false));
+    donkey::IrEvalOptions options;
+    options.architecture = Architecture::AArch64;
+    options.convention = donkey::IrCallingConvention::Aapcs64;
+    return donkey::evaluate_ir(candidate, arguments, memory, options);
+  };
+  auto before = evaluate(function);
+  ASSERT_TRUE(before.has_value()) << before.diagnostic().message;
+  EXPECT_EQ(before.value().return_value, 110U);  // 3 + 100 + 7
+
+  donkey::IrTypeLayout layout;
+  layout.name = "corpus_point";
+  layout.fields = {
+      donkey::IrTypeField{"x", 0, 4, nullptr},
+      donkey::IrTypeField{"y", 4, 4, nullptr},
+      donkey::IrTypeField{"z", 8, 8, nullptr},
+      donkey::IrTypeField{"tag", 16, 1, nullptr},
+  };
+  donkey::IrPrototype prototype;
+  prototype.name = "c_point_sum";
+  prototype.return_width = function.return_width;
+  prototype.parameters.push_back(donkey::IrPrototypeParameter{"p", 8, false, layout});
+  auto applied = donkey::apply_prototype(function, prototype);
+  ASSERT_TRUE(applied.has_value())
+      << applied.diagnostic().code << ": " << applied.diagnostic().message;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("(struct corpus_point *p)"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->x"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
+
+  // Only names changed: the value is the same.
+  auto after = evaluate(function);
+  ASSERT_TRUE(after.has_value()) << after.diagnostic().message;
+  EXPECT_EQ(after.value().return_value, before.value().return_value);
 }
 
 TEST(Ir, AArch64FloatingPointParametersAndReturnAreRenderedAsDouble) {
@@ -4514,12 +6649,21 @@ TEST(Ir, X86ZeroingIdiomClearsTheLowLane) {
   EXPECT_EQ(run_x86_64(f, {double_bits(7.0)}), 0U);
 }
 
-// movaps copies both 64-bit lanes, which the IR keeps as two registers. xmm1 is the only register
-// the function reads, so it is the argument, and the return value is the low lane of xmm0.
-TEST(Ir, X86MovapsCopiesBothLanesWithoutMakingTheFunctionPartial) {
+// movaps copies both 64-bit lanes. xmm1 is the only register the function
+// reads, so it is the argument; since G08-T3 stage 4 the evaluator seeds
+// that __m128 argument whole (the caller supplies both chunks), so the
+// copy is Complete and the return is a whole __m128 result -- under the
+// inferred signature the low-lane result below is its low chunk. (Stage 3
+// kept this Partial with an 8-byte low-half parameter, until vector
+// arguments were seeded whole.)
+TEST(Ir, X86MovapsCopiesBothLanesFromAVectorArgument) {
   donkey::IrFunction f;  // movaps xmm0, xmm1; ret
   ASSERT_TRUE(lift_raw_x86_64({0x0f, 0x28, 0xc1, 0xc3}, f));
   EXPECT_FALSE(f.partial);
+  ASSERT_EQ(f.parameters.size(), 1U);
+  EXPECT_EQ(f.parameters[0].abi_register, "xmm1");
+  EXPECT_EQ(f.parameters[0].width, 16);
+  EXPECT_EQ(f.return_width, 16);
   EXPECT_EQ(bits_as_double(run_x86_64(f, {double_bits(7.5)})), 7.5);
 }
 
@@ -4740,7 +6884,7 @@ std::string skip_layout_text(bool floating) {
 // G04-T3 step 3: an integer `!(a < b)` prints as `a >= b`, and no `!( )` wrapper is left.
 TEST(Ir, NegatedIntegerCompareIsPrintedAsItsComplement) {
   const std::string text = skip_layout_text(/*floating=*/false);
-  EXPECT_NE(text.find("if (rdi >= rsi) {"), std::string::npos) << text;
+  EXPECT_NE(text.find("if ((i64)rdi >= (i64)rsi) {"), std::string::npos) << text;
   EXPECT_EQ(text.find("!("), std::string::npos) << text;
 }
 
@@ -4950,12 +7094,13 @@ bool lift_raw_x86_64_at_entry(const std::vector<std::uint8_t>& raw, std::uint64_
 }  // namespace
 
 // Goal 4, cause 1: the entry is not the lowest block, and a block below it is reached from it
-// (here `ret` at offset 0, reached by `jmp 0` from the entry at offset 2). The verifier starts at
+// (here `ret` at offset 1, reached by a backward jump from the entry at offset 3; the push before
+// it keeps it from being seeded as a tail-call target). The verifier starts at
 // block 0, so the entry used to be unreachable. The lifter now puts a trampoline at block 0 that
 // branches to the entry, and the function verifies.
 TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   donkey::IrFunction f;
-  ASSERT_TRUE(lift_raw_x86_64_at_entry({0xc3, 0x90, 0xeb, 0xfc}, 2, f));
+  ASSERT_TRUE(lift_raw_x86_64_at_entry({0x50, 0xc3, 0x90, 0xeb, 0xfc}, 3, f));
   ASSERT_GE(f.blocks.size(), 2U);
   // Block 0 is the trampoline: it only branches to the block at the entry address.
   const donkey::IrBlock& trampoline = f.blocks[0];
@@ -4963,7 +7108,7 @@ TEST(Ir, EntryBelowAReachableBlockGetsATrampolineAndVerifies) {
   ASSERT_EQ(trampoline.statements[0].op, IrOp::Branch);
   const std::uint32_t target = trampoline.statements[0].a.block;
   ASSERT_LT(target, f.blocks.size());
-  EXPECT_EQ(f.blocks[target].address, 0x1002U);
+  EXPECT_EQ(f.blocks[target].address, 0x1003U);
   auto verified = donkey::verify_ir(f);
   ASSERT_TRUE(verified.has_value()) << verified.diagnostic().message;
   auto text = donkey::format_pseudocode(f);
@@ -5189,6 +7334,279 @@ TEST(Ir, VerifierAcceptsAStackSlotArgumentAndRejectsAnotherMemoryArgument) {
   const auto indexed = verify_argument(donkey::IrOperand::memory_reference("rsp", "rax", 8, 0, 8));
   ASSERT_FALSE(indexed.has_value());
   EXPECT_EQ(indexed.diagnostic().code, "ir.call_signature");
+}
+
+namespace {
+
+/// Lifts the function that starts at `entry_offset` of a raw x86-64 blob as a PE image, so the
+/// Microsoft x64 calling convention is selected by the image format, not by a guess. `extra_starts`
+/// are further function starts (a tail jump's target is not seeded as one by the analysis alone).
+bool lift_raw_x86_64_pe_at(const std::vector<std::uint8_t>& raw, std::uint64_t entry_offset,
+                           donkey::IrFunction& out,
+                           const std::vector<std::uint64_t>& extra_starts = {}) {
+  std::vector<std::byte> data;
+  for (const std::uint8_t b : raw) {
+    data.push_back(static_cast<std::byte>(b));
+  }
+  auto image = synthetic_image(data.size());
+  image.architecture = Architecture::X86_64;
+  image.format = donkey::BinaryFormat::Pe;
+  image.entry_point = 0x1000 + entry_offset;
+  std::vector<std::uint64_t> starts = {image.entry_point};
+  starts.insert(starts.end(), extra_starts.begin(), extra_starts.end());
+  for (const std::uint64_t start : starts) {
+    donkey::Symbol symbol;
+    symbol.name = "f_" + std::to_string(start - 0x1000);
+    symbol.address = start;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  auto analyzed = donkey::analyze(image, data);
+  if (!analyzed.has_value()) {
+    return false;
+  }
+  for (const donkey::Function& function : analyzed.value().functions) {
+    if (function.address != image.entry_point) {
+      continue;
+    }
+    auto lifted = donkey::lift_function(image, analyzed.value(), function);
+    if (!lifted.has_value()) {
+      return false;
+    }
+    out = std::move(lifted.value());
+    return true;
+  }
+  return false;
+}
+
+/// The first call statement of `function`, or null.
+const donkey::IrStatement* win64_first_call(const donkey::IrFunction& function) {
+  for (const donkey::IrBlock& block : function.blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call) {
+        return &statement;
+      }
+    }
+  }
+  return nullptr;
+}
+
+/// The notes of `function`, for a failure message.
+std::string notes_of(const donkey::IrFunction& function) {
+  std::string text;
+  for (const std::string& note : function.notes) {
+    text += note + "; ";
+  }
+  return text;
+}
+
+}  // namespace
+
+// Win64 (PE x86-64) arguments (G21-T2): the first four integer arguments are rcx, rdx, r8 and r9,
+// in that order, and the result is rax. Layout: the caller at 0x1000 loads 1..4 into them and
+// calls the callee at 0x1020, which adds them up.
+TEST(Ir, Win64CallCarriesFourRegisterArguments) {
+  const std::vector<std::uint8_t> bytes = {
+      0xb9, 0x01, 0x00, 0x00, 0x00,        // 0x1000: mov ecx, 1
+      0xba, 0x02, 0x00, 0x00, 0x00,        // 0x1005: mov edx, 2
+      0x41, 0xb8, 0x03, 0x00, 0x00, 0x00,  // 0x100a: mov r8d, 3
+      0x41, 0xb9, 0x04, 0x00, 0x00, 0x00,  // 0x1010: mov r9d, 4
+      0xe8, 0x05, 0x00, 0x00, 0x00,        // 0x1016: call 0x1020
+      0xc3,                                // 0x101b: ret
+      0xcc, 0xcc, 0xcc, 0xcc,              // padding
+      0x48, 0x89, 0xc8,                    // 0x1020: mov rax, rcx
+      0x48, 0x01, 0xd0,                    // 0x1023: add rax, rdx
+      0x4c, 0x01, 0xc0,                    // 0x1026: add rax, r8
+      0x4c, 0x01, 0xc8,                    // 0x1029: add rax, r9
+      0xc3,                                // 0x102c: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 4U);
+  EXPECT_EQ(call->call_arguments[0].reg, "rcx");
+  EXPECT_EQ(call->call_arguments[1].reg, "rdx");
+  EXPECT_EQ(call->call_arguments[2].reg, "r8");
+  EXPECT_EQ(call->call_arguments[3].reg, "r9");
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_EQ(call->dest.width, 8U);
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 stack arguments (G21-T2/T3): the fifth argument is at entry rsp + 40, after the return
+// address and the 32-byte shadow space the caller allocates. The caller reserves 0x28, writes the
+// fifth argument at [rsp+0x20] and calls; the callee reads [rsp+0x28]. The call passes the
+// caller's slot, [rsp+0x20], and the caller is Complete.
+TEST(Ir, Win64CallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0x83, 0xec, 0x28,                                // 0x1000: sub rsp, 0x28
+      0x48, 0xc7, 0x44, 0x24, 0x20, 0x09, 0x00, 0x00, 0x00,  // 0x1004: mov qword ptr [rsp+0x20], 9
+      0xe8, 0x0e, 0x00, 0x00, 0x00,                          // 0x100d: call 0x1020
+      0x48, 0x83, 0xc4, 0x28,                                // 0x1012: add rsp, 0x28
+      0xc3,                                                  // 0x1016: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1020: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1025: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x20U);
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->dest.reg, "rax");
+  auto verified = donkey::verify_ir(f);
+  EXPECT_TRUE(verified.has_value()) << (verified ? "" : verified.diagnostic().message);
+}
+
+// Win64 tail calls (G21-T2/T3): at a tail jump no return address is pushed, so the callee's
+// [rsp+0x28] is the caller's own [rsp+0x28], not [rsp+0x20] as at a call. The shadow space of the
+// callee's future caller is already where it will be.
+TEST(Ir, Win64TailCallPassesStackArgumentsAfterTheShadowSpace) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe9, 0x0b, 0x00, 0x00, 0x00,                          // 0x1000: jmp 0x1010
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc,                                            //
+      0x48, 0x8b, 0x44, 0x24, 0x28,                          // 0x1010: mov rax, [rsp+0x28]
+      0xc3,                                                  // 0x1015: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f, {0x1010}));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->call_arguments[0].reg, "rsp");
+  EXPECT_EQ(call->call_arguments[0].constant, 0x28U);
+}
+
+// Win64 floating-point arguments take xmm0 to xmm3 by position (G21-T2): the signature reads a
+// movsd of each into xmm4 as four floating-point parameters in that order. Their values are not
+// passed to a call until G01 models floating point, so a callee that reads them stays unresolved.
+TEST(Ir, Win64SignatureNamesFloatingPointArgumentsInXmmOrder) {
+  const std::vector<std::uint8_t> bytes = {
+      0xf2, 0x0f, 0x10, 0xe0,  // movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,  // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,  // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,  // movsd xmm4, xmm3
+      0xc3,                    // ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  ASSERT_EQ(f.parameters.size(), 4U) << notes_of(f);
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(f.parameters[i].abi_register, "xmm" + std::to_string(i));
+    EXPECT_TRUE(f.parameters[i].floating_point);
+  }
+}
+
+// A Win64 callee that reads a floating-point argument register stays unresolved (G21-T2): the
+// call passes integer registers only, so the caller is Partial and no signature is claimed. The
+// callee itself is Complete: its refusal is the floating-point parameter, not another reason.
+TEST(Ir, Win64CalleeWithFloatingPointArgumentsStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xf2, 0x0f, 0x10, 0xe0,  // 0x1020: movsd xmm4, xmm0
+      0xf2, 0x0f, 0x10, 0xe1,                                      // movsd xmm4, xmm1
+      0xf2, 0x0f, 0x10, 0xe2,                                      // movsd xmm4, xmm2
+      0xf2, 0x0f, 0x10, 0xe3,                                      // movsd xmm4, xmm3
+      0x31, 0xc0,                                                  // xor eax, eax
+      0xc3,                                                        // ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->call_arguments.empty());
+}
+
+// A Win64 callee whose result is in xmm0 stays unresolved (G21-T2): the call's result register is
+// the integer rax, so a floating-point result is not claimed. The callee itself is Complete.
+TEST(Ir, Win64CalleeReturningInXmm0StaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0x0f, 0x57, 0xc0,  // 0x1020: xorps xmm0, xmm0
+      0xc3,                                                  // 0x1022: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// The negative case (G21-T2): the second Win64 argument register is read, but the first one is
+// clobbered before it is ever read, so the argument positions cannot be proven: the call stays
+// unresolved and the caller is Partial. Never guess rcx as an argument. The callee itself is
+// Complete.
+TEST(Ir, Win64CalleeThatClobbersAnArgumentRegisterBeforeReadingItStaysUnresolved) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x1b, 0x00, 0x00, 0x00,                                // 0x1000: call 0x1020
+      0xc3,                                                        // 0x1005: ret
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,  // padding
+      0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+      0xcc, 0xcc, 0xcc, 0xcc, 0x48, 0xc7, 0xc1, 0x05, 0x00, 0x00, 0x00,  // 0x1020: mov rcx, 5
+      0x48, 0x89, 0xd0,                                                  // 0x1027: mov rax, rdx
+      0xc3,                                                              // 0x102a: ret
+  };
+  donkey::IrFunction callee;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0x20, callee));
+  EXPECT_FALSE(callee.partial) << notes_of(callee);
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_TRUE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+}
+
+// Win64 callee-saved registers (G21-T1/T2): rdi is callee-saved, so a callee that saves and
+// restores it may resolve, and the caller's rdi survives the call. The frame check proves the
+// restore (rdi holds its entry value at the return), so the caller is Complete.
+TEST(Ir, Win64KeepsRdiAcrossAResolvedCall) {
+  const std::vector<std::uint8_t> bytes = {
+      0xe8, 0x07, 0x00, 0x00, 0x00,  // 0x1000: call 0x100c
+      0x48, 0x89, 0xf8,              // 0x1005: mov rax, rdi
+      0xc3,                          // 0x1008: ret
+      0xcc, 0xcc, 0xcc,              // padding
+      0x57,                          // 0x100c: push rdi
+      0x48, 0x89, 0xc8,              // 0x100d: mov rax, rcx
+      0x5f,                          // 0x1010: pop rdi
+      0xc3,                          // 0x1011: ret
+  };
+  donkey::IrFunction f;
+  ASSERT_TRUE(lift_raw_x86_64_pe_at(bytes, 0, f));
+  EXPECT_FALSE(f.partial) << notes_of(f);
+  const donkey::IrStatement* call = win64_first_call(f);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
 }
 
 // Structuring (G8): a conditional branch to the enclosing loop's exit is `if (cond) break;`, not an
@@ -7606,6 +10024,13 @@ class CodeLayout {
                static_cast<std::uint8_t>(rel >> 16), static_cast<std::uint8_t>(rel >> 24)});
   }
 
+  void put_qword(std::uint64_t address, std::uint64_t value) {
+    put(address, {static_cast<std::uint8_t>(value), static_cast<std::uint8_t>(value >> 8),
+                  static_cast<std::uint8_t>(value >> 16), static_cast<std::uint8_t>(value >> 24),
+                  static_cast<std::uint8_t>(value >> 32), static_cast<std::uint8_t>(value >> 40),
+                  static_cast<std::uint8_t>(value >> 48), static_cast<std::uint8_t>(value >> 56)});
+  }
+
   [[nodiscard]] const std::vector<std::uint8_t>& bytes() const { return code_; }
 
  private:
@@ -7942,6 +10367,338 @@ TEST(Ir, ACutCalleeIsResolvedWhenALaterCallReachesItNearTheTop) {
   auto result = run_program(*second, callees);
   ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
   EXPECT_EQ(result.value().return_value, 7u);
+}
+
+// G21-T6-S3: an indirect call carries a signature only when its whole target set is proven and
+// every target's summary agrees.
+namespace {
+
+/// The layout of the agreement tests: the caller at 0x1000 dispatches through the four-entry
+/// table at 0x1080, reached from two paths (the two sides of the first bounds check) that both
+/// read it, so the resolver proves the same set on every path. `unbounded_second_path` makes the
+/// second path carry no proven value (mov rax, rdi instead of the table's lea), which keeps the
+/// record incomplete. Each test puts its targets at 0x1040 and 0x1050 or 0x1060.
+CodeLayout indirect_dispatch_layout(std::initializer_list<std::uint64_t> table,
+                                    bool unbounded_second_path = false) {
+  CodeLayout code(0x1000);
+  code.put(0x1000, {0x83, 0xff, 0x01});                          // cmp edi, 1
+  code.put(0x1003, {0x77, 0x1b});                                // ja 0x1020
+  code.put(0x1005, {0x48, 0x8d, 0x05, 0x74, 0x00, 0x00, 0x00});  // lea rax, [rip+0x74]
+  code.put(0x100c, {0x83, 0xff, 0x03});                          // cmp edi, 3
+  code.put(0x100f, {0x77, 0x1f});                                // ja 0x1030
+  code.put(0x1011, {0xff, 0x14, 0xf8});                          // call [rax+rdi*8]
+  code.put(0x1014, {0xc3});                                      // ret
+  if (unbounded_second_path) {
+    code.put(0x1020, {0x48, 0x89, 0xf8, 0xeb, 0xe7});  // mov rax, rdi; jmp 0x100c
+  } else {
+    code.put(0x1020, {0x48, 0x8d, 0x05, 0x59, 0x00, 0x00, 0x00});  // lea rax, [rip+0x59]
+    code.put(0x1027, {0xeb, 0xe3});                                // jmp 0x100c
+  }
+  code.put(0x1030, {0x31, 0xc0, 0xc3});  // xor eax, eax; ret
+  std::size_t index = 0;
+  for (const std::uint64_t entry : table) {
+    code.put_qword(0x1080 + 8 * index, entry);
+    ++index;
+  }
+  return code;
+}
+
+}  // namespace
+
+TEST(Ir, IndirectTargetsThatAgreeCarryTheirSignature) {
+  // Two targets read the same argument and return the same width, and differ only in the extra
+  // register each writes: the call gets the agreed signature and the union of the writes.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040,
+           {0x89, 0xf8, 0xb9, 0x05, 0x00, 0x00, 0x00, 0xc3});  // mov eax, edi; mov ecx, 5; ret
+  code.put(0x1050,
+           {0x89, 0xf8, 0xba, 0x05, 0x00, 0x00, 0x00, 0xc3});  // mov eax, edi; mov edx, 5; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+  ASSERT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_FALSE(caller->partial) << (caller->notes.empty() ? "" : caller->notes.back());
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  EXPECT_EQ(call->indirect_targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  // The call is never rewritten to a direct one: its operand stays the indirect memory read.
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->a.reg, "rax");
+  EXPECT_EQ(call->a.index, "rdi");
+  ASSERT_EQ(call->call_arguments.size(), 1u);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+  EXPECT_EQ(call->call_arguments[0].width, 4u);
+  EXPECT_EQ(call->dest.reg, "rax");
+  EXPECT_NE(std::find(call->call_writes.begin(), call->call_writes.end(), "rcx"),
+            call->call_writes.end());
+  EXPECT_NE(std::find(call->call_writes.begin(), call->call_writes.end(), "rdx"),
+            call->call_writes.end());
+  auto text = donkey::format_pseudocode(*caller);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  const std::string& printed = text.value();
+  EXPECT_NE(printed.find("2 proven targets"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("sub_1040 | sub_1050"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("signature agreed"), std::string::npos) << printed;
+  EXPECT_NE(printed.find("((void (*)(void))"), std::string::npos) << printed;
+}
+
+TEST(Ir, IndirectTargetsThatDisagreeKeepTheCallUnresolved) {
+  // The targets disagree on arity (one parameter against two): no signature is claimed, and the
+  // call keeps its indirect operand.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});              // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0x01, 0xf0, 0xc3});  // mov eax, edi; add eax, esi; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  EXPECT_TRUE(has_note(*caller, "disagree"));
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Memory);
+  EXPECT_EQ(call->a.reg, "rax");
+}
+
+TEST(Ir, AnIncompleteTargetSetIsIgnored) {
+  // One path proves the table's targets and the other carries no value: the record is a lower
+  // bound, and a lower bound is never read for a signature.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050},
+                                             /*unbounded_second_path=*/true);
+  code.put(0x1040, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_FALSE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+  // Nothing was read: neither gate's note appears.
+  EXPECT_FALSE(has_note(*caller, "disagree"));
+  EXPECT_FALSE(has_note(*caller, "no summary"));
+}
+
+TEST(Ir, ATargetWithANegativeSummaryKeepsTheCallUnresolved) {
+  // The record is complete, but 0x1060 reads a stack slot through an unbounded index: its
+  // summary is not Positive, so no target set is claimed.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1060, 0x1040, 0x1060});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});        // mov eax, edi; ret
+  code.put(0x1060, {0x8b, 0x04, 0xfc, 0xc3});  // mov eax, [rsp + rdi*8]; ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1060});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto caller = lift_at(*analysed, 0x1000);
+  ASSERT_TRUE(caller.has_value());
+  EXPECT_TRUE(caller->partial);
+  EXPECT_TRUE(has_note(*caller, "no summary"));
+  const donkey::IrStatement* call = first_call(*caller);
+  ASSERT_NE(call, nullptr);
+  EXPECT_FALSE(call->signature_inferred);
+  EXPECT_TRUE(call->indirect_targets.empty());
+  EXPECT_TRUE(call->call_arguments.empty());
+}
+
+TEST(Ir, ACalleeWithAResolvedIndirectCallGetsASummary) {
+  // 0x1000 contains the resolved indirect call; 0x2000 calls 0x1000 directly. The outer call
+  // resolves only when compute_summary reads 0x1000's indirect targets as its own callees.
+  CodeLayout code = indirect_dispatch_layout({0x1040, 0x1050, 0x1040, 0x1050});
+  code.put(0x1040, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.put(0x1050, {0x89, 0xf8, 0xc3});  // mov eax, edi; ret
+  code.call(0x2000, 0x1000);
+  code.put(0x2005, {0xc3});  // ret
+  const auto analysed = analyse_code(code.bytes(), {0x1040, 0x1050, 0x2000});
+  ASSERT_TRUE(analysed.has_value());
+  const donkey::IndirectCallTargets* record = analysed->analysis.cfg.indirect_call_at(0x1011);
+  ASSERT_NE(record, nullptr);
+  ASSERT_TRUE(record->complete());
+
+  const auto outer = lift_at(*analysed, 0x2000);
+  ASSERT_TRUE(outer.has_value());
+  EXPECT_FALSE(outer->partial) << (outer->notes.empty() ? "" : outer->notes.back());
+  const donkey::IrStatement* call = first_call(*outer);
+  ASSERT_NE(call, nullptr);
+  EXPECT_TRUE(call->signature_inferred);
+  EXPECT_EQ(call->a.kind, donkey::IrOperandKind::Constant);
+  EXPECT_EQ(call->a.constant, 0x1000u);
+  ASSERT_EQ(call->call_arguments.size(), 1u);
+  EXPECT_EQ(call->call_arguments[0].reg, "rdi");
+}
+
+TEST(Ir, IndirectTargetCommentIsBounded) {
+  // Six proven targets print four names and the count of the rest.
+  IrFunction f;
+  f.address = 0x1000;
+  f.name = "bounded";
+  IrBlock block = make_block(0x1000);
+  IrStatement load;
+  load.op = IrOp::Assign;
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::constant_value(0x1010, 8);
+  load.width = 8;
+  block.statements.push_back(load);
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::register_ref("rax", 8);
+  call.width = 8;
+  call.signature_inferred = true;
+  call.indirect_targets = {0x1010, 0x1020, 0x1030, 0x1040, 0x1050, 0x1060};
+  block.statements.push_back(call);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  f.blocks.push_back(block);
+  auto text = donkey::format_pseudocode(f);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("6 proven targets"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("sub_1010 | sub_1020 | sub_1030 | sub_1040 and 2 more"),
+            std::string::npos)
+      << text.value();
+}
+
+// G21-T6-S5: the verifier checks the proven target record of a resolved indirect call, and the
+// printer's verifier checks the targets against the analysis' function starts when given them.
+namespace {
+
+/// One block: a call (through rax when `through_register`, else to 0x2000), then `return;`.
+IrFunction call_function(bool through_register) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  function.blocks.push_back(make_block(0x1000));
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a =
+      through_register ? IrOperand::register_ref("rax", 8) : IrOperand::constant_value(0x2000, 8);
+  call.width = 8;
+  function.blocks[0].statements.push_back(call);
+  function.blocks[0].statements.push_back(return_statement());
+  return function;
+}
+
+/// The one-call function made resolved with `targets`.
+IrFunction resolved_call(std::vector<std::uint64_t> targets) {
+  IrFunction function = call_function(true);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(targets);
+  return function;
+}
+
+}  // namespace
+
+TEST(Ir, VerifierAcceptsAResolvedIndirectCall) {
+  IrFunction function = resolved_call({0x1040, 0x1050});
+  EXPECT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1000, 0x1040, 0x1050};
+  context.function_starts = &starts;
+  EXPECT_TRUE(donkey::verify_ir(function, context).has_value());
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithoutASignature) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_without_signature");
+}
+
+TEST(Ir, VerifierRejectsAnUnsortedOrDuplicatedTarget) {
+  for (const std::vector<std::uint64_t>& targets :
+       {std::vector<std::uint64_t>{0x1050, 0x1040}, std::vector<std::uint64_t>{0x1040, 0x1040},
+        std::vector<std::uint64_t>{0}}) {
+    const auto rejected = donkey::verify_ir(resolved_call(targets));
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "ir.bad_indirect_target");
+  }
+}
+
+TEST(Ir, VerifierRejectsAnIndirectTargetThatIsNotAFunctionStart) {
+  donkey::IrVerifyContext context;
+  const std::vector<std::uint64_t> starts = {0x1040};  // 0x1050 is not a function start
+  context.function_starts = &starts;
+  const auto rejected = donkey::verify_ir(resolved_call({0x1040, 0x1050}), context);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, VerifierRejectsAnInferredSignatureWithoutTargets) {
+  IrFunction function = call_function(true);
+  function.blocks[0].statements[0].signature_inferred = true;
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_signature_without_targets");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsWithANamedSignature) {
+  IrFunction function = resolved_call({0x1040});
+  function.blocks[0].statements[0].signature_source = "a library prototype";
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_with_a_named_signature");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOnADirectCall) {
+  IrFunction function = call_function(false);
+  IrStatement& call = function.blocks[0].statements[0];
+  call.signature_inferred = true;
+  call.indirect_targets = {0x1040};
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_direct_call");
+}
+
+TEST(Ir, VerifierRejectsIndirectTargetsOutsideACall) {
+  IrFunction function = call_function(false);
+  IrStatement statement = assign_register_statement("rax", 1);
+  statement.indirect_targets = {0x1040};
+  function.blocks[0].statements.insert(function.blocks[0].statements.begin(), statement);
+  const auto rejected = donkey::verify_ir(function);
+  ASSERT_FALSE(rejected.has_value());
+  EXPECT_EQ(rejected.diagnostic().code, "ir.indirect_targets_on_non_call");
+}
+
+TEST(Ir, PrinterChecksIndirectTargetsAgainstFunctionStartsWhenGiven) {
+  donkey::PseudocodeOptions options;
+  const std::vector<std::uint64_t> starts = {0x1040};
+  options.function_starts = &starts;
+  const auto text = donkey::format_pseudocode(resolved_call({0x1050}), options);
+  ASSERT_FALSE(text.has_value());
+  EXPECT_EQ(text.diagnostic().code, "ir.indirect_target_is_not_a_function");
+}
+
+TEST(Ir, AnUnresolvedIndirectCallPrintsNoTargetComment) {
+  // No proven set, no signature: the call prints as it did before G21-T6, with the indirect
+  // operand and no target comment.
+  auto text = donkey::format_pseudocode(call_function(true));
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("((void (*)(void))rax)();"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("proven target"), std::string::npos) << text.value();
 }
 
 // ---- fs/gs-relative memory (thread-local storage) is not lifted as an absolute address ----
@@ -8667,6 +11424,98 @@ TEST(IrEval, AnAArch64NestedCallRunsOnTheCallersStack) {
   EXPECT_EQ(run_with_callees(program, caller, {50, 8}), std::optional<std::uint64_t>(42));
 }
 
+namespace {
+
+/// A caller whose block loads `runtime_target` into rax, calls it indirectly with
+/// `proven_targets` as the proven set, and returns the result.
+IrFunction indirect_call_caller(std::uint64_t runtime_target,
+                                std::vector<std::uint64_t> proven_targets) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "caller";
+  IrBlock block = make_block(0x1000);
+  IrStatement load;
+  load.op = IrOp::Assign;
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::constant_value(runtime_target, 8);
+  load.width = 8;
+  block.statements.push_back(load);
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::register_ref("rax", 8);
+  call.dest = IrOperand::register_ref("rax", 8);
+  call.width = 8;
+  call.signature_inferred = true;
+  call.indirect_targets = std::move(proven_targets);
+  block.statements.push_back(call);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::register_ref("rax", 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+/// A callee that returns `value`.
+IrFunction returns_constant(std::uint64_t address, std::uint64_t value) {
+  IrFunction function;
+  function.address = address;
+  function.name = "callee";
+  IrBlock block = make_block(address);
+  IrStatement ret;
+  ret.op = IrOp::Return;
+  ret.a = IrOperand::constant_value(value, 8);
+  ret.width = 8;
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+  return function;
+}
+
+}  // namespace
+
+TEST(IrEval, AResolvedIndirectCallRunsItsRuntimeTarget) {
+  // Two proven targets: the runtime value selects which one runs, and each returns its own value.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto first = run_program(indirect_call_caller(0x1010, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(first.has_value()) << first.diagnostic().message;
+  EXPECT_EQ(first.value().return_value, 11u);
+  auto second = run_program(indirect_call_caller(0x1020, {0x1010, 0x1020}), callees);
+  ASSERT_TRUE(second.has_value()) << second.diagnostic().message;
+  EXPECT_EQ(second.value().return_value, 22u);
+}
+
+TEST(IrEval, AResolvedIndirectCallToAnUnlistedTargetFails) {
+  // 0x1030 has callee IR, but it is not in the proven set: the call fails rather than running it.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)},
+                                                    {0x1030, returns_constant(0x1030, 33)}};
+  auto result = run_program(indirect_call_caller(0x1030, {0x1010, 0x1020}), callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_indirect_target");
+}
+
+TEST(IrEval, AnUnresolvedIndirectCallKeepsItsRuntimeLookup) {
+  // No proven set: today's behaviour, the runtime target is looked up in the callees and runs.
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)}};
+  auto result = run_program(indirect_call_caller(0x1010, {}), callees);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(result.value().return_value, 11u);
+}
+
+TEST(IrEval, AResolvedIndirectCallWithNoRuntimeValueFails) {
+  // The call's operand cannot be read (rbx is 0 and nothing is mapped there): the call fails
+  // with the read's error, and never falls back to a target from the proven list.
+  IrFunction function = indirect_call_caller(0, {0x1010, 0x1020});
+  function.blocks[0].statements[0].a = IrOperand::memory_reference("rbx", "", 1, 0, 8);
+  const std::map<std::uint64_t, IrFunction> callees{{0x1010, returns_constant(0x1010, 11)},
+                                                    {0x1020, returns_constant(0x1020, 22)}};
+  auto result = run_program(function, callees);
+  ASSERT_FALSE(result.has_value());
+  EXPECT_EQ(result.diagnostic().code, "ir.eval_memory");
+}
+
 TEST(Ir, AnOptimisedSysVCallPassesItsStackArguments) {
   // The shape GCC -O2 emits for `k_many(a..h) + 1` under System V (read from a sysv_abi build of
   // the corpus source, where Linux's long is 64-bit):
@@ -9370,4 +12219,61 @@ TEST(Ir, AFunctionThatOnlyReachesNoReturnCallsStaysPartial) {
   EXPECT_TRUE(function.partial);
   EXPECT_TRUE(has_note_containing(function, "no path returns"));
   EXPECT_TRUE(function.unresolved_calls.empty());
+}
+
+// G23-T4: a function with an LSDA protected range is never Complete. Its calls are marked with
+// the landing pad they may unwind to, and the landing pad is a function of its own (the handler
+// code is lifted separately, since the IR does not model exception edges).
+TEST(Ir, LsdaLandingPadFunctionStaysPartial) {
+  const std::string path = std::string(DONKEY_FIXTURE_DIR) + "/rtti/hierarchy-aarch64-nopie";
+  auto loaded = donkey::load_binary(path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analyzed = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* owner = function_at(analyzed.value(), 0x400a84);
+  ASSERT_NE(owner, nullptr) << "use_hierarchy";
+  ASSERT_EQ(owner->exception_ranges.size(), 1U);
+  EXPECT_EQ(owner->exception_ranges[0].start, 0x400b30U);
+  EXPECT_EQ(owner->exception_ranges[0].end, 0x400b50U);
+  EXPECT_EQ(owner->exception_ranges[0].landing_pad, 0x400b90U);
+
+  auto lifted = donkey::lift_function(loaded.value().image, analyzed.value(), *owner);
+  ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  ASSERT_TRUE(donkey::verify_ir(lifted.value()).has_value());
+  EXPECT_TRUE(lifted.value().partial);
+  bool noted = false;
+  for (const std::string& note : lifted.value().notes) {
+    if (note.find("exception handling is not modelled") != std::string::npos) {
+      noted = true;
+    }
+  }
+  EXPECT_TRUE(noted);
+  std::size_t marked = 0;
+  for (const donkey::IrBlock& block : lifted.value().blocks) {
+    for (const donkey::IrStatement& statement : block.statements) {
+      if (statement.op == donkey::IrOp::Call && statement.exception_handler == 0x400b90) {
+        ++marked;
+      }
+    }
+  }
+  EXPECT_EQ(marked, 2U) << "the two blr calls in the protected range";
+
+  auto text = donkey::format_pseudocode(lifted.value());
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("may throw: landing pad 0x400b90"), std::string::npos);
+
+  // The handler is its own function, entered from the exception table, and it is Partial too.
+  const donkey::Function* handler = function_at(analyzed.value(), 0x400b90);
+  ASSERT_NE(handler, nullptr);
+  EXPECT_TRUE(handler->from_exception_handler);
+  auto lifted_handler = donkey::lift_function(loaded.value().image, analyzed.value(), *handler);
+  ASSERT_TRUE(lifted_handler.has_value()) << lifted_handler.diagnostic().message;
+  EXPECT_TRUE(lifted_handler.value().partial);
+  bool handler_noted = false;
+  for (const std::string& note : lifted_handler.value().notes) {
+    if (note.find("entered as an exception landing pad") != std::string::npos) {
+      handler_noted = true;
+    }
+  }
+  EXPECT_TRUE(handler_noted);
 }

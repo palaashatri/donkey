@@ -7,12 +7,19 @@
 #include <string_view>
 #include <vector>
 
+#include "donkey/analysis/analysis_cache.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/rtti.h"
 #include "donkey/project/project.h"
 #include "donkey/rpc/rpc.h"
 
 namespace donkey::cli {
+
+// The serve session's analysis cache is the library's IncrementalAnalysisCache (G16-T2):
+// a boundary write invalidates the current result but keeps it as the incremental baseline,
+// so the next read re-analyses with `analyze_incremental` and falls back to a full analysis
+// on any doubt.
+using ServeAnalysisCache = IncrementalAnalysisCache;
 
 /// The `donkey-cli serve` backend over G31-T2's shared dispatch: one loaded
 /// binary, a cached analysis rebuilt from the project's annotations after a
@@ -51,6 +58,10 @@ class CliBackend final : public rpc::Backend {
   std::optional<rpc::RpcError> type_applications(std::vector<TypeApplication>& out) const override;
   std::optional<rpc::RpcError> set_type_application(TypeApplicationKind kind, std::uint64_t address,
                                                     TypeId type_id) override;
+  std::optional<rpc::RpcError> local_types(std::vector<LocalType>& out) const override;
+  std::optional<rpc::RpcError> set_local_type(std::uint64_t function_address,
+                                             const std::string& variable,
+                                             const std::string& type) override;
 
  private:
   [[nodiscard]] std::optional<rpc::RpcError> project_image_id(std::int64_t& image_id) const;
@@ -58,7 +69,9 @@ class CliBackend final : public rpc::Backend {
 
   bool open_ = false;
   LoadedBinary loaded_;
-  std::optional<AnalysisResult> analysis_;
+  // The cached analysis and the options that produced it, plus the previous pair retained
+  // across a boundary-write invalidation for incremental re-analysis (G16-T2).
+  ServeAnalysisCache analysis_cache_;
   std::shared_ptr<const RttiInfo> rtti_;
   std::string project_path_;
   std::optional<Project> project_;

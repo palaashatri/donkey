@@ -85,10 +85,17 @@ bool wait_readable(TestSocket socket, int timeout_ms) {
   return ::select(static_cast<int>(socket) + 1, &read_set, nullptr, nullptr, &timeout) > 0;
 }
 
+#if defined(MSG_NOSIGNAL)
+constexpr int kTestSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kTestSendFlags = 0;
+#endif
+
 bool send_all(TestSocket socket, const std::string& data) {
   std::size_t sent = 0;
   while (sent < data.size()) {
-    const int written = ::send(socket, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+    const int written =
+        ::send(socket, data.data() + sent, static_cast<int>(data.size() - sent), kTestSendFlags);
     if (written <= 0) {
       return false;
     }
@@ -246,6 +253,10 @@ struct MockReply {
   bool skip_ack = false;  ///< do not acknowledge the client packet (send a NAK instead)
   std::string retry_raw;  ///< sent when the client NAKs the frame just sent
   bool close_after = false;
+  /// When set, this (already framed) chunk is sent again and again until the
+  /// server is stopped or the send fails, instead of `payload`. Simulates a
+  /// peer flooding the client with output bytes.
+  std::string flood_raw;
 };
 
 /// A minimal RSP server on a loopback TCP socket. It frames and checks the
@@ -401,6 +412,11 @@ class MockGdbServer {
     if (!no_ack_mode_ && !reply.skip_ack) {
       send_all(client, "+");
     }
+    if (!reply.flood_raw.empty()) {
+      while (!stopping_ && send_all(client, reply.flood_raw)) {
+      }
+      return;
+    }
     if (!reply.send) {
       return;
     }
@@ -458,8 +474,15 @@ struct FakeTarget {
   bool hold_continue = false;
   bool exit_on_continue = false;
   bool console_before_stop = false;
+  bool flood_output_on_continue = false;
   int exit_code = 0;
   bool watch_on_continue = false;
+  /// One-shot reply payload overrides for the register packets, so tests can
+  /// hand the adapter malformed, short or refused replies.
+  std::optional<std::string> next_p_reply;
+  std::optional<std::string> next_g_reply;
+  std::optional<std::string> next_G_reply;
+  std::string last_g_write_payload;  ///< hex after `G`, as received
   MemoryFault next_memory_fault = MemoryFault::None;
   std::uint64_t rip = 0x1010;
   std::uint64_t rsp = 0x2000;
@@ -678,6 +701,74 @@ struct FakeTarget {
     return reply;
   }
 
+  MockReply read_register(const std::string& packet) {
+    MockReply reply;
+    if (next_p_reply) {
+      reply.payload = std::move(next_p_reply.value());
+      next_p_reply.reset();
+      return reply;
+    }
+    auto number = remote::parse_hex_u64(std::string_view(packet).substr(1));
+    if (!number) {
+      reply.payload = "E01";
+      return reply;
+    }
+    switch (number.value()) {
+      case 0:
+        reply.payload = remote::hex_encode(rax, 8);
+        break;
+      case 1:
+        reply.payload = remote::hex_encode(rip, 8);
+        break;
+      case 2:
+        reply.payload = remote::hex_encode(rsp, 8);
+        break;
+      case 3:
+        reply.payload = remote::hex_encode(rbp, 8);
+        break;
+      case 4:
+        reply.payload = remote::hex_encode(eflags, 4);
+        break;
+      case 5:  // xmm0, as in register_payload
+        reply.payload = std::string(32, '1');
+        break;
+      default:
+        reply.payload = "E01";
+        break;
+    }
+    return reply;
+  }
+
+  MockReply write_all_registers(const std::string& packet) {
+    MockReply reply;
+    if (next_G_reply) {
+      reply.payload = std::move(next_G_reply.value());
+      next_G_reply.reset();
+      return reply;
+    }
+    auto bytes = remote::hex_decode(std::string_view(packet).substr(1));
+    // rax, rip, rsp, rbp (8 each), eflags (4) and xmm0 (16).
+    if (!bytes || bytes.value().size() != 52) {
+      reply.payload = "E01";
+      return reply;
+    }
+    last_g_write_payload = packet.substr(1);
+    const auto word = [&bytes](std::size_t offset, std::size_t count) {
+      std::uint64_t value = 0;
+      for (std::size_t i = 0; i < count; ++i) {
+        value |= std::to_integer<std::uint64_t>(bytes.value()[offset + i]) << (8 * i);
+      }
+      return value;
+    };
+    rax = word(0, 8);
+    rip = word(8, 8);
+    rsp = word(16, 8);
+    rbp = word(24, 8);
+    eflags = static_cast<std::uint32_t>(word(32, 4));
+    reply.payload = "OK";
+    return reply;
+  }
+
   MockReply handle(const std::string& packet) {
     MockReply reply;
     if (packet == "\x03") {
@@ -733,11 +824,22 @@ struct FakeTarget {
       return reply;
     }
     if (packet == "g") {
+      if (next_g_reply) {
+        reply.payload = std::move(next_g_reply.value());
+        next_g_reply.reset();
+        return reply;
+      }
       reply.payload = register_payload();
       return reply;
     }
+    if (packet.rfind("p", 0) == 0) {
+      return read_register(packet);
+    }
     if (packet.rfind("P", 0) == 0) {
       return write_register(packet);
+    }
+    if (packet.rfind("G", 0) == 0) {
+      return write_all_registers(packet);
     }
     if (packet.rfind("m", 0) == 0) {
       return read_memory(packet);
@@ -762,6 +864,11 @@ struct FakeTarget {
       return reply;
     }
     if (packet == "c" || packet == "vCont;c") {
+      if (flood_output_on_continue) {
+        reply.flood_raw = remote::encode_packet("Ohello");
+        reply.send = false;
+        return reply;
+      }
       if (hold_continue) {
         reply.send = false;
         return reply;
@@ -812,6 +919,64 @@ struct FakeTarget {
     return reply;
   }
 };
+
+// --- scripted/flooding transport for direct Client tests -------------------------
+
+/// A transport that serves scripted chunks in order, then (when `repeat`
+/// is set) cycles those bytes forever, ignoring the caller's timeout the
+/// way a peer whose bytes are always already waiting would. Writes are
+/// recorded.
+class ScriptedTransport final : public remote::Transport {
+ public:
+  std::vector<std::string> script;
+  std::string_view repeat;
+  std::string written;
+  std::size_t reads = 0;
+
+  donkey::Result<std::size_t> read(std::span<std::byte> buffer, int timeout_ms) override {
+    ++reads;
+    (void)timeout_ms;
+    if (script_index_ < script.size()) {
+      const std::string& chunk = script[script_index_];
+      const std::size_t count = std::min(buffer.size(), chunk.size() - script_offset_);
+      if (count > 0) {
+        std::memcpy(buffer.data(), chunk.data() + script_offset_, count);
+      }
+      script_offset_ += count;
+      if (script_offset_ >= chunk.size()) {
+        ++script_index_;
+        script_offset_ = 0;
+      }
+      return count;
+    }
+    if (!repeat.empty()) {
+      for (std::size_t i = 0; i < buffer.size(); ++i) {
+        buffer[i] = static_cast<std::byte>(static_cast<unsigned char>(repeat[repeat_offset_]));
+        repeat_offset_ = (repeat_offset_ + 1) % repeat.size();
+      }
+      return buffer.size();
+    }
+    return std::size_t{0};
+  }
+
+  donkey::Result<bool> write(std::span<const std::byte> data) override {
+    written.append(reinterpret_cast<const char*>(data.data()), data.size());
+    return true;
+  }
+
+  void close() noexcept override {}
+
+ private:
+  std::size_t script_index_ = 0;
+  std::size_t script_offset_ = 0;
+  std::size_t repeat_offset_ = 0;
+};
+
+remote::RspOptions client_options(int timeout_ms) {
+  remote::RspOptions options;
+  options.timeout_ms = timeout_ms;
+  return options;
+}
 
 // --- fixtures -------------------------------------------------------------------
 
@@ -1021,6 +1186,7 @@ TEST(GdbRemote, ThreadListsAreParsed) {
   EXPECT_EQ(ids.size(), 3U);
   EXPECT_FALSE(remote::parse_thread_list("mzz", ids));
   EXPECT_FALSE(remote::parse_thread_list("", ids));
+  EXPECT_FALSE(remote::parse_thread_list("m", ids));
 }
 
 // --- target description and libraries ----------------------------------------------
@@ -1068,6 +1234,100 @@ TEST(GdbRemote, LibrariesXmlIsParsed) {
   EXPECT_EQ(libraries.value()[0].name, "/lib/libc.so.6");
   EXPECT_EQ(libraries.value()[0].load_address, 0x7f0000000000U);
   EXPECT_FALSE(remote::parse_libraries_xml("<library-list><library name=\"a\""));
+}
+
+// --- total deadlines: a flooding peer cannot keep a wait alive -------------------
+
+TEST(GdbRemote, ClientRequestAndWaitStopStillWorkOverScriptedTransport) {
+  auto transport = std::make_unique<ScriptedTransport>();
+  transport->script = {"+", remote::encode_packet("OK"), "+", remote::encode_packet("Ohello"),
+                       remote::encode_packet("T05thread:1;")};
+  remote::Client client(std::move(transport), client_options(1000));
+  auto reply = client.request("g");
+  ASSERT_TRUE(reply);
+  EXPECT_EQ(reply.value(), "OK");
+  auto stop = client.request_stop("c", 1000);
+  ASSERT_TRUE(stop);
+  EXPECT_EQ(stop.value(), "T05thread:1;");
+}
+
+TEST(GdbRemote, AnAckFloodTimesOutAtTheTotalDeadline) {
+  auto transport = std::make_unique<ScriptedTransport>();
+  ScriptedTransport* raw = transport.get();
+  raw->repeat = "+";
+  remote::Client client(std::move(transport), client_options(100));
+  const auto started = std::chrono::steady_clock::now();
+  auto reply = client.request("g");
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_FALSE(reply);
+  EXPECT_EQ(reply.diagnostic().code, "debug.rsp_timeout");
+  EXPECT_GE(elapsed, 90);
+  EXPECT_LT(elapsed, 2000);
+  EXPECT_GT(raw->reads, 1U);
+}
+
+TEST(GdbRemote, ABadFrameFloodTimesOutAtTheAckDeadline) {
+  auto transport = std::make_unique<ScriptedTransport>();
+  transport->repeat = "$abc#00";
+  remote::Client client(std::move(transport), client_options(100));
+  const auto started = std::chrono::steady_clock::now();
+  auto reply = client.request("g");
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_FALSE(reply);
+  EXPECT_EQ(reply.diagnostic().code, "debug.rsp_timeout");
+  EXPECT_GE(elapsed, 90);
+  EXPECT_LT(elapsed, 2000);
+}
+
+TEST(GdbRemote, APacketFloodBeforeTheAckIsBounded) {
+  const std::string flood = remote::encode_packet("Ohello");
+  auto transport = std::make_unique<ScriptedTransport>();
+  transport->repeat = flood;
+  remote::Client client(std::move(transport), client_options(100));
+  const auto started = std::chrono::steady_clock::now();
+  auto reply = client.request("g");
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_FALSE(reply);
+  EXPECT_EQ(reply.diagnostic().code, "debug.rsp_pending_limit");
+  EXPECT_LT(elapsed, 2000);
+}
+
+TEST(GdbRemote, AnOutputFloodTimesOutAtTheStopDeadline) {
+  const std::string flood = remote::encode_packet("Ohello");
+  auto transport = std::make_unique<ScriptedTransport>();
+  transport->repeat = flood;
+  remote::Client client(std::move(transport), client_options(1000));
+  const auto started = std::chrono::steady_clock::now();
+  auto stop = client.wait_stop(100);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_FALSE(stop);
+  EXPECT_EQ(stop.diagnostic().code, "debug.rsp_timeout");
+  EXPECT_GE(elapsed, 90);
+  EXPECT_LT(elapsed, 2000);
+}
+
+TEST(GdbRemote, AZeroTimeoutPollConsumesOneBatchOnly) {
+  auto transport = std::make_unique<ScriptedTransport>();
+  ScriptedTransport* raw = transport.get();
+  raw->repeat = "+";
+  remote::Client client(std::move(transport), client_options(1000));
+  const auto started = std::chrono::steady_clock::now();
+  auto packet = client.poll_packet(0);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_TRUE(packet);
+  EXPECT_FALSE(packet.value().has_value());
+  EXPECT_EQ(raw->reads, 1U);
+  EXPECT_LT(elapsed, 2000);
 }
 
 // --- the adapter against the mock server -----------------------------------------
@@ -1141,6 +1401,190 @@ TEST_F(GdbRemoteTest, WritesARegister) {
   EXPECT_EQ(registers.value()[1].value, 0x12345678U);
   EXPECT_FALSE(adapter->write_register("nosuchreg", 1));
   EXPECT_FALSE(adapter->write_register("xmm0", 1));  // wider than 64 bits
+}
+
+TEST_F(GdbRemoteTest, ReadsASingleRegisterWithP) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  auto rip = adapter->read_register("rip");
+  ASSERT_TRUE(rip);
+  EXPECT_EQ(rip.value().name, "rip");
+  EXPECT_EQ(rip.value().value, 0x1010U);
+  EXPECT_EQ(rip.value().size, 8);
+  auto eflags = adapter->read_register("eflags");
+  ASSERT_TRUE(eflags);
+  EXPECT_EQ(eflags.value().value, 0x202U);
+  EXPECT_EQ(eflags.value().size, 4);
+  const auto packets = server_.packets();
+  EXPECT_NE(std::find(packets.begin(), packets.end(), "p1"), packets.end());
+  EXPECT_NE(std::find(packets.begin(), packets.end(), "p4"), packets.end());
+
+  auto unknown = adapter->read_register("nosuchreg");
+  ASSERT_FALSE(unknown);
+  EXPECT_EQ(unknown.diagnostic().code, "debug.no_register");
+  auto wide = adapter->read_register("xmm0");
+  ASSERT_FALSE(wide);
+  EXPECT_EQ(wide.diagnostic().code, "debug.register_too_wide");
+  const auto after = server_.packets();
+  EXPECT_EQ(std::count(after.begin(), after.end(), "p5"), 0);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+}
+
+TEST_F(GdbRemoteTest, MalformedSingleRegisterRepliesAreRejected) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+
+  target_.next_p_reply = "abcd";  // two bytes where rax needs eight
+  auto short_reply = adapter->read_register("rax");
+  ASSERT_FALSE(short_reply);
+  EXPECT_EQ(short_reply.diagnostic().code, "debug.rsp_register_mismatch");
+
+  target_.next_p_reply = std::string(18, '0');  // nine bytes where rax needs eight
+  auto long_reply = adapter->read_register("rax");
+  ASSERT_FALSE(long_reply);
+  EXPECT_EQ(long_reply.diagnostic().code, "debug.rsp_register_mismatch");
+
+  target_.next_p_reply = "";
+  auto empty_reply = adapter->read_register("rax");
+  ASSERT_FALSE(empty_reply);
+  EXPECT_EQ(empty_reply.diagnostic().code, "debug.rsp_register_mismatch");
+
+  target_.next_p_reply = "zzzzzzzzzzzzzzzz";
+  auto bad_hex = adapter->read_register("rax");
+  ASSERT_FALSE(bad_hex);
+  EXPECT_EQ(bad_hex.diagnostic().code, "debug.rsp_bad_hex");
+
+  target_.next_p_reply = std::string(16, 'x');  // marked unavailable
+  auto unavailable = adapter->read_register("rax");
+  ASSERT_FALSE(unavailable);
+  EXPECT_EQ(unavailable.diagnostic().code, "debug.rsp_register_unavailable");
+
+  target_.next_p_reply = "E01";
+  auto refused = adapter->read_register("rax");
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.diagnostic().code, "debug.rsp_remote_error");
+
+  auto recovered = adapter->read_register("rax");
+  ASSERT_TRUE(recovered);
+  EXPECT_EQ(recovered.value().value, 0x42U);
+}
+
+TEST_F(GdbRemoteTest, WritesAllRegistersWithG) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  const std::vector<donkey::debug::RegisterValue> values{{"rax", 0x1111, 8}, {"eflags", 0x303, 4}};
+  ASSERT_TRUE(adapter->write_registers(values));
+  const std::string expected =
+      remote::hex_encode(0x1111ULL, 8) + remote::hex_encode(target_.rip, 8) +
+      remote::hex_encode(target_.rsp, 8) + remote::hex_encode(target_.rbp, 8) +
+      remote::hex_encode(0x303ULL, 4) + std::string(32, '1');
+  EXPECT_EQ(target_.last_g_write_payload, expected);
+  const auto packets = server_.packets();
+  EXPECT_NE(std::find(packets.begin(), packets.end(), "G" + expected), packets.end());
+  EXPECT_EQ(target_.rax, 0x1111U);
+  EXPECT_EQ(target_.eflags, 0x303U);
+  EXPECT_EQ(target_.rip, 0x1010U);
+  EXPECT_EQ(target_.rsp, 0x2000U);
+  auto registers = adapter->read_registers();
+  ASSERT_TRUE(registers);
+  EXPECT_EQ(registers.value()[0].value, 0x1111U);
+  EXPECT_EQ(registers.value()[4].value, 0x303U);
+}
+
+TEST_F(GdbRemoteTest, GRefusesUnsafeAssignmentsWithoutSendingG) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  const auto g_count = [this] {
+    const auto packets = server_.packets();
+    return std::count_if(packets.begin(), packets.end(),
+                         [](const std::string& packet) { return packet.rfind("G", 0) == 0; });
+  };
+
+  const std::vector<donkey::debug::RegisterValue> empty;
+  auto refused_empty = adapter->write_registers(empty);
+  ASSERT_FALSE(refused_empty);
+  EXPECT_EQ(refused_empty.diagnostic().code, "debug.no_register_values");
+
+  const std::vector<donkey::debug::RegisterValue> unknown{{"nosuchreg", 1, 8}};
+  auto refused_unknown = adapter->write_registers(unknown);
+  ASSERT_FALSE(refused_unknown);
+  EXPECT_EQ(refused_unknown.diagnostic().code, "debug.no_register");
+
+  const std::vector<donkey::debug::RegisterValue> duplicate{{"rax", 1, 8}, {"rax", 2, 8}};
+  auto refused_duplicate = adapter->write_registers(duplicate);
+  ASSERT_FALSE(refused_duplicate);
+  EXPECT_EQ(refused_duplicate.diagnostic().code, "debug.duplicate_register");
+
+  const std::vector<donkey::debug::RegisterValue> wide{{"xmm0", 1, 8}};
+  auto refused_wide = adapter->write_registers(wide);
+  ASSERT_FALSE(refused_wide);
+  EXPECT_EQ(refused_wide.diagnostic().code, "debug.register_too_wide");
+
+  const std::vector<donkey::debug::RegisterValue> overflow{{"eflags", 0x100000000ULL, 8}};
+  auto refused_overflow = adapter->write_registers(overflow);
+  ASSERT_FALSE(refused_overflow);
+  EXPECT_EQ(refused_overflow.diagnostic().code, "debug.register_value_overflow");
+
+  EXPECT_EQ(g_count(), 0);
+  auto rax = adapter->read_register("rax");
+  ASSERT_TRUE(rax);
+  EXPECT_EQ(rax.value().value, 0x42U);
+}
+
+TEST_F(GdbRemoteTest, GRefusesWhenTheCurrentReplyDoesNotMatchTheDescription) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  const auto g_count = [this] {
+    const auto packets = server_.packets();
+    return std::count_if(packets.begin(), packets.end(),
+                         [](const std::string& packet) { return packet.rfind("G", 0) == 0; });
+  };
+  const std::vector<donkey::debug::RegisterValue> values{{"rax", 0x99, 8}};
+
+  target_.next_g_reply = remote::hex_encode(target_.rax, 8);  // one register only
+  auto short_reply = adapter->write_registers(values);
+  ASSERT_FALSE(short_reply);
+  EXPECT_EQ(short_reply.diagnostic().code, "debug.rsp_register_mismatch");
+
+  target_.next_g_reply = target_.register_payload() + "00";  // one byte too many
+  auto long_reply = adapter->write_registers(values);
+  ASSERT_FALSE(long_reply);
+  EXPECT_EQ(long_reply.diagnostic().code, "debug.rsp_register_mismatch");
+
+  target_.next_g_reply = "E01";
+  auto refused = adapter->write_registers(values);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.diagnostic().code, "debug.rsp_remote_error");
+  EXPECT_EQ(g_count(), 0);
+
+  // An unavailable register that G would have to preserve cannot be invented,
+  // but supplying its replacement makes the same reply usable.
+  const std::string unavailable_rip = remote::hex_encode(target_.rax, 8) + std::string(16, 'x') +
+                                      target_.register_payload().substr(32);
+  target_.next_g_reply = unavailable_rip;
+  auto preserved = adapter->write_registers(values);
+  ASSERT_FALSE(preserved);
+  EXPECT_EQ(preserved.diagnostic().code, "debug.rsp_register_unavailable");
+  EXPECT_EQ(g_count(), 0);
+
+  target_.next_g_reply = unavailable_rip;
+  const std::vector<donkey::debug::RegisterValue> writes_rip{{"rip", 0x2000, 8}};
+  ASSERT_TRUE(adapter->write_registers(writes_rip));
+  EXPECT_EQ(g_count(), 1);
+  EXPECT_EQ(target_.rip, 0x2000U);
+}
+
+TEST_F(GdbRemoteTest, AGErrorReplyIsADiagnostic) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  target_.next_G_reply = "E01";
+  const std::vector<donkey::debug::RegisterValue> values{{"rax", 0x777, 8}};
+  auto refused = adapter->write_registers(values);
+  ASSERT_FALSE(refused);
+  EXPECT_EQ(refused.diagnostic().code, "debug.rsp_remote_error");
+  EXPECT_EQ(target_.rax, 0x42U);
+  ASSERT_TRUE(adapter->write_registers(values));
+  EXPECT_EQ(target_.rax, 0x777U);
 }
 
 TEST_F(GdbRemoteTest, ReadsMemoryInChunksThatFitThePacket) {
@@ -1235,6 +1679,25 @@ TEST_F(GdbRemoteTest, ConsoleOutputBeforeAStopIsSkipped) {
   auto event = adapter->wait_for_event(1000);
   ASSERT_TRUE(event);
   EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+}
+
+TEST_F(GdbRemoteTest, AnOutputFloodCannotKeepReceiveStopAlive) {
+  target_.flood_output_on_continue = true;
+  auto adapter = connect_adapter(200);
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->resume());
+  const auto started = std::chrono::steady_clock::now();
+  auto event = adapter->wait_for_event(300);
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  ASSERT_TRUE(event);
+  EXPECT_EQ(event.value().reason, StopReason::None);
+  EXPECT_LT(elapsed, 3000);
+  EXPECT_EQ(adapter->state(), SessionState::Running);
+  // terminate closes the socket its ack wait times out on; destroying the
+  // adapter afterwards also unblocks the mock server's flood loop.
+  EXPECT_TRUE(adapter->terminate());
 }
 
 TEST_F(GdbRemoteTest, TerminateKillsTheTarget) {

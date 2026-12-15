@@ -1,0 +1,16 @@
+# G17 part 2 (same --config-dir as theme_save, via the CTest fixture): the
+# font scale theme_save saved is loaded at startup, and Reset restores the
+# built-in tokens (font scale 1, the default accent) and saves them.
+frames 5
+assert_no_error
+assert_theme_font_scale 1.25
+
+theme_open
+assert_theme_open 1
+theme_reset
+assert_theme_font_scale 1
+assert_theme_accent 0.35 0.62 0.94 1
+theme_close
+assert_theme_open 0
+frames 2
+assert_no_error

@@ -1,0 +1,24 @@
+# G17 part 1: the Theme window opens, a font-scale change applies live and is
+# saved to theme.ini in the configuration directory (the same file
+# theme_restore reopens). theme_set_font_scale drives the same
+# apply-and-save path as the window's slider; the harness has no mouse-drag
+# command for a slider, so the value is set the way search_run sets a query.
+frames 5
+assert_no_error
+assert_theme_open 0
+assert_theme_font_scale 1
+assert_theme_accent 0.35 0.62 0.94 1
+
+theme_open
+assert_theme_open 1
+focus_window Theme
+frames 3
+assert_focus Theme
+
+theme_set_font_scale 1.25
+assert_theme_font_scale 1.25
+assert_theme_accent 0.35 0.62 0.94 1
+
+theme_close
+assert_theme_open 0
+quit

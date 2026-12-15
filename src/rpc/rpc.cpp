@@ -729,6 +729,29 @@ std::optional<Reply> lift_for_method(const JsonValue& params, Backend& backend,
                        applied.diagnostic().code + ": " + applied.diagnostic().message);
       }
     }
+    // Stored local types (G12-T3) print after the names. A backend with no
+    // project has none to apply, exactly as `donkey-cli decompile` without
+    // --project skips them; any other failure is reported.
+    std::vector<LocalType> stored_types;
+    if (auto error = backend.local_types(stored_types)) {
+      if (error->code != kNoProject) {
+        return failure(*error);
+      }
+    } else {
+      std::vector<UserLocalType> user_types;
+      for (const LocalType& entry : stored_types) {
+        if (entry.function_address == function->address) {
+          user_types.push_back(UserLocalType{entry.variable, entry.type});
+        }
+      }
+      if (!user_types.empty()) {
+        auto applied = apply_user_local_types(lifted.value(), user_types);
+        if (!applied) {
+          return failure(kAnalysisFailed, "rpc.analysis_failed",
+                         applied.diagnostic().code + ": " + applied.diagnostic().message);
+        }
+      }
+    }
   }
   out.snapshot = std::move(snapshot);
   out.function = std::move(lifted.value());
@@ -1022,8 +1045,9 @@ Reply local_rename_method(const JsonValue& params, Backend& backend) {
     return failure(kInvalidParams, "rpc.invalid_params", "name must be a string");
   }
   if (!local_variable_key_valid(variable->text)) {
-    return failure(kInvalidParams, "rpc.invalid_params",
-                   "variable must be arg:<index> or frame:<base register>:<offset>");
+    return failure(
+        kInvalidParams, "rpc.invalid_params",
+        "variable must be arg:<index>, frame:<base register>:<offset> or reg:<register>");
   }
   if (!name->text.empty() && !user_local_name_usable(name->text)) {
     return failure(kInvalidParams, "rpc.invalid_params",
@@ -1078,6 +1102,55 @@ Reply type_apply_method(const JsonValue& params, Backend& backend) {
   return success("{\"method\": \"type.apply\", \"address\": " + quote(hex(address)) +
                  ", \"type_id\": " + std::to_string(type_id) + ", \"kind\": " +
                  quote(kind == TypeApplicationKind::DataSlot ? "data" : "prototype") + "}");
+}
+
+// The user local types the project holds for the open binary, as stored
+// templates (G12-T3).
+Reply local_types_list_method(Backend& backend) {
+  std::vector<LocalType> rows;
+  if (auto error = backend.local_types(rows)) {
+    return failure(*error);
+  }
+  std::vector<std::string> items;
+  for (const LocalType& row : rows) {
+    items.push_back("{\"function\": " + quote(hex(row.function_address)) + ", \"variable\": " +
+                    json_quote_utf8(row.variable) + ", \"type\": " + json_quote_utf8(row.type) +
+                    "}");
+  }
+  return success("{\"count\": " + std::to_string(items.size()) +
+                 ", \"local_types\": " + join(items, "[", "]") + "}");
+}
+
+// Set or clear one local's type (G12-T3). `type` is a type-store name or a
+// declaration snippet, resolved by the backend as `project local-type`
+// resolves it; an empty type clears. Needs a writable backend.
+Reply local_type_method(const JsonValue& params, Backend& backend) {
+  Snapshot snapshot;
+  if (auto refused = write_gate("local_type", backend, snapshot)) {
+    return *refused;
+  }
+  std::uint64_t address = 0;
+  if (auto error = address_param(params, "address", address)) {
+    return failure(*error);
+  }
+  const JsonValue* variable_member = params.find("variable");
+  if (variable_member == nullptr || !variable_member->is_string() ||
+      variable_member->text.empty()) {
+    return failure(kInvalidParams, "rpc.invalid_params", "variable must be a non-empty string");
+  }
+  const JsonValue* type_member = params.find("type");
+  if (type_member == nullptr || !type_member->is_string()) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   "type must be a string: a type-store name or a declaration snippet");
+  }
+  std::string stored_type;
+  if (auto error =
+          backend.set_local_type(address, variable_member->text, type_member->text, stored_type)) {
+    return failure(*error);
+  }
+  return success("{\"method\": \"local_type\", \"address\": " + quote(hex(address)) +
+                 ", \"variable\": " + json_quote_utf8(variable_member->text) + ", \"type\": " +
+                 (stored_type.empty() ? std::string("null") : json_quote_utf8(stored_type)) + "}");
 }
 
 // The file bytes at an address (the read `patch.stage` checks its originals against).
@@ -1652,6 +1725,12 @@ Reply dispatch(std::string_view method, const JsonValue& params, Backend& backen
   if (method == "type.apply") {
     return type_apply_method(params, backend);
   }
+  if (method == "local_types.list") {
+    return local_types_list_method(backend);
+  }
+  if (method == "local_type") {
+    return local_type_method(params, backend);
+  }
   if (method == "make_code") {
     return make_code_method(params, backend);
   }
@@ -1797,6 +1876,7 @@ const std::vector<std::string>& cli_method_names() {
       "decompile",
       "ir",
       "annotations.list",
+      "local_types.list",
       "rename",
       "comment",
       "type.apply",
@@ -1817,6 +1897,7 @@ const std::vector<std::string>& cli_method_names() {
       "search.text",
       "types.list",
       "type.applications",
+      "local_type",
       "analyze",
   };
   return kNames;

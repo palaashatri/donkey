@@ -1,7 +1,12 @@
 #include "theme.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <system_error>
 
@@ -12,7 +17,7 @@ namespace {
 
 // Monospace faces are loaded from the host at runtime (never redistributed) so
 // addresses and hex columns line up. Everything degrades to the built-in font.
-bool load_monospace_font(float scale) {
+bool load_monospace_font() {
   static const char* const kCandidates[] = {
       "/System/Library/Fonts/SFNSMono.ttf",
       "/System/Library/Fonts/Menlo.ttc",
@@ -41,13 +46,20 @@ bool load_monospace_font(float scale) {
   }
   std::fprintf(stderr, "donkey: ui font built-in fallback\n");
   io.Fonts->AddFontDefault();
-  (void)scale;
   return false;
 }
 
-}  // namespace
+struct CurrentTheme {
+  Theme tokens;
+  float scale = 1.0f;
+};
 
-void apply(float scale) {
+CurrentTheme& current_theme() {
+  static CurrentTheme theme;
+  return theme;
+}
+
+void apply_style(float scale, const Theme& tokens) {
   ImGuiStyle& style = ImGui::GetStyle();
   // Start from defaults so re-applying at a new display scale does not
   // compound the previous scale.
@@ -55,17 +67,17 @@ void apply(float scale) {
   ImGui::StyleColorsDark(&style);
   static bool font_loaded = false;
   if (!font_loaded) {
-    load_monospace_font(scale);
+    load_monospace_font();
     font_loaded = true;
   }
 
-  const ImVec4 accent(0.35f, 0.62f, 0.94f, 1.0f);
-  const ImVec4 accent_dim(0.25f, 0.45f, 0.70f, 1.0f);
-  const ImVec4 surface(0.11f, 0.12f, 0.14f, 1.0f);
-  const ImVec4 surface_alt(0.14f, 0.15f, 0.18f, 1.0f);
-  const ImVec4 surface_hi(0.19f, 0.21f, 0.25f, 1.0f);
-  const ImVec4 text(0.88f, 0.90f, 0.94f, 1.0f);
-  const ImVec4 text_dim(0.58f, 0.62f, 0.68f, 1.0f);
+  const ImVec4 accent = tokens.accent;
+  const ImVec4 accent_dim = tokens.accent_dim;
+  const ImVec4 surface = tokens.surface;
+  const ImVec4 surface_alt = tokens.surface_alt;
+  const ImVec4 surface_hi = tokens.surface_hi;
+  const ImVec4 text = tokens.text;
+  const ImVec4 text_dim = tokens.text_dim;
 
   style.Colors[ImGuiCol_Text] = text;
   style.Colors[ImGuiCol_TextDisabled] = text_dim;
@@ -110,7 +122,7 @@ void apply(float scale) {
   style.Colors[ImGuiCol_TableBorderLight] = ImVec4(0.18f, 0.20f, 0.23f, 0.70f);
   style.Colors[ImGuiCol_TableRowBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
   style.Colors[ImGuiCol_TableRowBgAlt] = ImVec4(1.0f, 1.0f, 1.0f, 0.02f);
-  style.Colors[ImGuiCol_TextSelectedBg] = ImVec4(0.35f, 0.62f, 0.94f, 0.35f);
+  style.Colors[ImGuiCol_TextSelectedBg] = ImVec4(accent.x, accent.y, accent.z, 0.35f);
   style.Colors[ImGuiCol_NavCursor] = accent;
 
   style.WindowRounding = 4.0f;
@@ -128,7 +140,191 @@ void apply(float scale) {
   style.ScrollbarSize = 12.0f;
 
   style.ScaleAllSizes(scale);
-  style.FontScaleDpi = scale;
+  // The user's font scale multiplies the display scale; layout sizes above
+  // follow the display scale only.
+  style.FontScaleDpi = scale * tokens.font_scale;
+}
+
+std::string trim(const std::string& text) {
+  const std::size_t first = text.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) {
+    return {};
+  }
+  const std::size_t last = text.find_last_not_of(" \t\r\n");
+  return text.substr(first, last - first + 1);
+}
+
+/// Parse exactly `count` floats covering the whole string.
+bool parse_floats(const std::string& text, float* values, std::size_t count) {
+  const char* cursor = text.c_str();
+  for (std::size_t i = 0; i < count; ++i) {
+    char* end = nullptr;
+    const float value = std::strtof(cursor, &end);
+    if (end == cursor || !std::isfinite(value)) {
+      return false;
+    }
+    values[i] = value;
+    cursor = end;
+    while (*cursor == ' ' || *cursor == '\t') {
+      ++cursor;
+    }
+  }
+  return *cursor == '\0';
+}
+
+bool parse_color(Theme& theme, const std::string& key, const std::string& value) {
+  ImVec4* target = nullptr;
+  if (key == "accent") {
+    target = &theme.accent;
+  } else if (key == "accent_dim") {
+    target = &theme.accent_dim;
+  } else if (key == "surface") {
+    target = &theme.surface;
+  } else if (key == "surface_alt") {
+    target = &theme.surface_alt;
+  } else if (key == "surface_hi") {
+    target = &theme.surface_hi;
+  } else if (key == "text") {
+    target = &theme.text;
+  } else if (key == "text_dim") {
+    target = &theme.text_dim;
+  } else {
+    return false;
+  }
+  float channels[4] = {};
+  if (!parse_floats(value, channels, 4)) {
+    return false;
+  }
+  *target = ImVec4(channels[0], channels[1], channels[2], channels[3]);
+  return true;
+}
+
+void write_color(std::ofstream& out, const char* key, const ImVec4& color) {
+  out << key << '=' << color.x << ' ' << color.y << ' ' << color.z << ' ' << color.w << '\n';
+}
+
+}  // namespace
+
+Theme defaults() {
+  return Theme{};
+}
+
+void clamp(Theme& theme) {
+  const auto clamp_color = [](ImVec4& color) {
+    color.x = std::clamp(color.x, 0.0f, 1.0f);
+    color.y = std::clamp(color.y, 0.0f, 1.0f);
+    color.z = std::clamp(color.z, 0.0f, 1.0f);
+    color.w = std::clamp(color.w, 0.0f, 1.0f);
+  };
+  clamp_color(theme.accent);
+  clamp_color(theme.accent_dim);
+  clamp_color(theme.surface);
+  clamp_color(theme.surface_alt);
+  clamp_color(theme.surface_hi);
+  clamp_color(theme.text);
+  clamp_color(theme.text_dim);
+  theme.font_scale = std::clamp(theme.font_scale, 0.5f, 2.0f);
+}
+
+bool load(const std::filesystem::path& path, Theme& out) {
+  out = defaults();
+  std::ifstream in(path);
+  if (!in) {
+    return false;
+  }
+  std::string line;
+  while (std::getline(in, line)) {
+    const std::string text = trim(line);
+    if (text.empty() || text.front() == '#') {
+      continue;
+    }
+    const std::size_t equals = text.find('=');
+    if (equals == std::string::npos) {
+      continue;
+    }
+    const std::string key = trim(text.substr(0, equals));
+    const std::string value = trim(text.substr(equals + 1));
+    if (key == "font_scale") {
+      float scale = 0.0f;
+      if (parse_floats(value, &scale, 1)) {
+        out.font_scale = scale;
+      }
+      continue;
+    }
+    (void)parse_color(out, key, value);
+  }
+  clamp(out);
+  return true;
+}
+
+bool save(const std::filesystem::path& path, const Theme& theme_in) {
+  if (path.empty()) {
+    return false;
+  }
+  Theme theme = theme_in;
+  clamp(theme);
+  std::filesystem::path temporary = path;
+  temporary += ".tmp";
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      return false;
+    }
+    out << "# Donkey theme tokens (G17); edited in the Theme window.\n";
+    out.precision(6);
+    write_color(out, "accent", theme.accent);
+    write_color(out, "accent_dim", theme.accent_dim);
+    write_color(out, "surface", theme.surface);
+    write_color(out, "surface_alt", theme.surface_alt);
+    write_color(out, "surface_hi", theme.surface_hi);
+    write_color(out, "text", theme.text);
+    write_color(out, "text_dim", theme.text_dim);
+    out << "font_scale=" << theme.font_scale << '\n';
+    out.flush();
+    if (!out) {
+      std::error_code ec;
+      std::filesystem::remove(temporary, ec);
+      return false;
+    }
+  }
+  std::error_code ec;
+  std::filesystem::rename(temporary, path, ec);
+  if (ec) {
+    // Some platforms will not rename over an existing file; replace it.
+    std::filesystem::remove(path, ec);
+    ec.clear();
+    std::filesystem::rename(temporary, path, ec);
+    if (ec) {
+      std::error_code ignored;
+      std::filesystem::remove(temporary, ignored);
+      return false;
+    }
+  }
+  return true;
+}
+
+void apply(float scale) {
+  CurrentTheme& current_theme_ref = current_theme();
+  const float display_scale = scale > 0.0f ? scale : 1.0f;
+  current_theme_ref.scale = display_scale;
+  apply_style(display_scale, current_theme_ref.tokens);
+}
+
+void apply(float scale, const Theme& theme) {
+  CurrentTheme& current_theme_ref = current_theme();
+  current_theme_ref.tokens = theme;
+  clamp(current_theme_ref.tokens);
+  const float display_scale = scale > 0.0f ? scale : 1.0f;
+  current_theme_ref.scale = display_scale;
+  apply_style(display_scale, current_theme_ref.tokens);
+}
+
+Theme current() {
+  return current_theme().tokens;
+}
+
+float current_scale() {
+  return current_theme().scale;
 }
 
 }  // namespace donkey::ui::theme

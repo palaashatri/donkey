@@ -17,6 +17,7 @@
 #include "donkey/core/scheduler.h"
 #include "donkey/debug/controller.h"
 #include "donkey/debug/debug.h"
+#include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
 #include "donkey/ir/local_names.h"
 #include "donkey/patch/patch.h"
@@ -25,23 +26,27 @@
 #include "rpc_live_session.h"
 #include "script_runner.h"
 #include "session.h"
+#include "theme.h"
 
 namespace donkey::ui {
 
-/// A function to lift, with the user's names for its locals (G12-T3).
+/// A function to lift, with the user's names and types for its locals (G12-T3).
 struct LiftRequest {
   Function function;
   std::vector<UserLocalName> locals;
+  std::vector<UserLocalType> local_types;
   /// The user-defined strings of the document, as the literals the pseudocode prints (G12-T2).
   std::map<std::uint64_t, std::string> string_literals;
 };
 
 /// One local of a lifted function (G12-T3): the key a user name is stored under
-/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot) and the
-/// name the pseudocode shows for it.
+/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot,
+/// "reg:<register>" for a register-resident local) and the name the pseudocode shows for it.
 struct LocalEntry {
   std::string variable;
   std::string name;
+  /// The user's type for this local as the pseudocode declares it (G12-T3); empty when untyped.
+  std::string type;
 };
 
 struct AsyncDecompileState {
@@ -110,6 +115,23 @@ struct GalleryState {
 
 void draw_component_gallery(GalleryState& gallery);
 
+/// The Theme window's state (G17, theme_view.cpp): the tokens being edited
+/// and the outcome of the last save.
+struct ThemeEditorState {
+  bool open = false;
+  theme::Theme theme = theme::defaults();
+  std::string status;
+  /// Live edits not yet saved (saved when the edit ends or the application
+  /// shuts down).
+  bool unsaved = false;
+};
+
+/// Draw the Theme window. `on_change(tokens, persist)` applies `tokens` live
+/// and, when `persist` is true, also saves them through the caller's path.
+void draw_theme_editor(
+    ThemeEditorState& state,
+    const std::function<void(const theme::Theme& theme, bool persist)>& on_change);
+
 /// What the Search window looks for (G17): bytes, an immediate number, or a regular expression over
 /// the instruction text.
 enum class SearchKind : int { Bytes = 0, Immediate = 1, Text = 2 };
@@ -157,6 +179,79 @@ enum class SynchronisedView : int { None = 0, Disassembly, Hex, Decompiler, Grap
 
 inline constexpr int kSynchronisedViewCount = static_cast<int>(SynchronisedView::Count);
 
+/// One desktop emulation run's inputs (G27-T3), as typed in the Decompiler's
+/// Emulate panel: register presets are `name=value` lines (unlisted registers
+/// stay zero and no positional arguments are placed), and the step and heap
+/// sizes are the typed text, parsed and refused on the worker like the CLI's.
+/// A selection inside a function emulates from its entry; a mid-function
+/// start is G27-T4.
+struct EmulateRequest {
+  Function function;
+  std::string registers_text;
+  std::string max_steps_text = "1000000";
+  std::string heap_size_text = "1048576";
+  bool writable_image = false;
+  std::size_t stack_size = 64 * 1024;
+  /// G27-T4b: start from a debugger stop instead of `function`'s entry. The
+  /// typed register presets are then ignored (the stop's registers are the
+  /// presets, as T4a captures them); `function` is the function containing
+  /// the stop's static PC (address 0 when none does, which the worker
+  /// refuses), and `debug_controller` is the session's controller, shared so
+  /// it outlives the run even if the Debugger view replaces it.
+  bool from_stop = false;
+  std::shared_ptr<debug::DebugController> debug_controller;
+};
+
+/// The desktop emulation runs (G27-T3). Lifting, verifying and interpreting run
+/// on the scheduler, never on the render thread; only the newest generation's
+/// snapshot is kept. A run in flight is not cancellable (`emulate_ir` has no
+/// token and the step cap is its bound): a newer run supersedes it and its
+/// stale result is discarded. `comment_text` is the provenance stored by
+/// "Store as comment" (`emulation: returned return=0x.. steps=N`, or
+/// `emulation: stopped code=NAME steps=N`); `data_range` is the single
+/// file-backed range the reported writes form, when they form one.
+struct AsyncEmulateState {
+  AsyncEmulateState() = default;
+  ~AsyncEmulateState() = default;
+
+  AsyncEmulateState(const AsyncEmulateState&) = delete;
+  AsyncEmulateState& operator=(const AsyncEmulateState&) = delete;
+
+  /// Starts a run of `request` over `doc`. A run still queued is cancelled
+  /// and a run in flight is superseded; its result is dropped.
+  void start(std::shared_ptr<const Document> doc, EmulateRequest request);
+  /// Blocks until no run is queued or running. UI scripts use it; the window never does.
+  void wait();
+
+  std::mutex mutex;
+  std::uint64_t generation = 0;        // guarded by mutex
+  bool running = false;                // guarded by mutex
+  std::string error;                   // guarded by mutex: "code: message" when a run is refused
+  std::string status;                  // guarded by mutex
+  std::uint64_t function_address = 0;  // guarded by mutex
+  std::string function_name;           // guarded by mutex
+  /// The run's document identity (image sha256 + path): a result run over one
+  /// document is never stored into another's annotations.
+  std::string document_key;                                         // guarded by mutex
+  std::optional<IrEmulationOutcome> outcome;                        // guarded by mutex
+  std::string comment_text;                                         // guarded by mutex
+  std::optional<std::pair<std::uint64_t, std::size_t>> data_range;  // guarded by mutex
+  std::size_t max_steps = 1'000'000;                                // guarded by mutex
+  bool writable_image = false;                                      // guarded by mutex
+  /// G27-T4b: the last run started from a debugger stop, with the capture's
+  /// addresses and diagnostics as the core reported them (the refused
+  /// registers and the runtime-space flag come from T4a's capture on a run
+  /// that got that far; a refusal before the run leaves them empty).
+  bool from_stop = false;                                // guarded by mutex
+  std::uint64_t from_stop_static_pc = 0;                 // guarded by mutex
+  std::uint64_t from_stop_runtime_pc = 0;                // guarded by mutex
+  std::vector<std::string> from_stop_refused_registers;  // guarded by mutex
+  bool from_stop_runtime_space = false;                  // guarded by mutex
+
+  /// Declared last, so it is destroyed first: its workers stop before the members above go.
+  JobScheduler scheduler{1};
+};
+
 /// Selection and filter state shared by every panel. It is render-thread
 /// state only; the parsed document stays immutable.
 struct UiState {
@@ -167,6 +262,13 @@ struct UiState {
   std::string string_filter;
   /// The Classes panel filter (G10-T4).
   std::string class_filter;
+  /// The Types panel (G05-T4): the filter over type names, and the selected type (zero when
+  /// none). The panel lists the open document's type store.
+  std::string type_filter;
+  TypeId selected_type{};
+  /// The type store `selected_type` belongs to: ids are only unique within one store, so a
+  /// selection from another project's store is dropped (see Workspace::sync_selected_type).
+  const void* selected_type_store = nullptr;
   /// The Symbols window filter (G17).
   std::string symbol_filter;
   /// The cross-reference graph's depth: 1 or 2 calls out (G17).
@@ -229,7 +331,35 @@ struct UiState {
     std::snprintf(local_rename_buffer, sizeof(local_rename_buffer), "%s", name.c_str());
     local_rename_modal_requested = true;
   }
-  /// The local the rename gesture acts on: the selected row, or the first one.
+  // --- local type editor (G12-T3) --------------------------------------------
+  // The same gesture family as the rename editor: F2's row menu, the palette, here with no key
+  // of its own. Workspace forwards the typed text to Session::set_local_type, which resolves it
+  // against the type store; a refusal keeps the modal open with the session's error shown.
+  // When the Types panel chose the type (G05-T4), `local_type_id` is that type's id and
+  // `local_type_initial` the text it pre-filled: an unedited field applies the exact type by id
+  // through Session::set_local_type_id, an edited one resolves as typed.
+  bool local_type_modal_requested = false;
+  std::uint64_t local_type_function = 0;
+  std::string local_type_variable;
+  TypeId local_type_id{};
+  std::string local_type_initial;
+  char local_type_buffer[256] = {};
+  std::string local_type_error;
+  void request_local_type(std::uint64_t function, const std::string& variable,
+                          const std::string& snippet, TypeId type_id = TypeId{}) {
+    local_type_function = function;
+    local_type_variable = variable;
+    local_type_id = type_id;
+    local_type_error.clear();
+    std::snprintf(local_type_buffer, sizeof(local_type_buffer), "%s", snippet.c_str());
+    // The baseline is what the field shows (a long name is cut to the buffer), so an unedited
+    // field still counts as unedited.
+    local_type_initial = local_type_buffer;
+    local_type_modal_requested = true;
+  }
+
+  /// The local the rename gesture acts on: the selected row, or the first one. The type
+  /// gesture acts on the same local.
   [[nodiscard]] const LocalEntry* local_to_rename() const {
     for (const LocalEntry& local : pseudocode_locals) {
       if (local.variable == selected_local) {
@@ -261,6 +391,22 @@ struct UiState {
   std::string selected_local;
   bool pseudocode_in_progress = false;
   std::shared_ptr<AsyncDecompileState> async_decompile = std::make_shared<AsyncDecompileState>();
+
+  // --- emulation panel (G27-T3) ---------------------------------------------
+  // The panel in the Decompiler view: typed inputs (render-thread state) and
+  // the run's state. The store buttons set a request; Workspace forwards the
+  // stored result to Session::set_annotation, as the annotation modal does.
+  std::shared_ptr<AsyncEmulateState> emulate = std::make_shared<AsyncEmulateState>();
+  char emulate_registers[1024] = {};
+  char emulate_max_steps[32] = "1000000";
+  char emulate_heap_size[32] = "1048576";
+  bool emulate_writable_image = false;
+  bool emulate_stub_heap = true;
+  bool emulate_store_comment_requested = false;
+  bool emulate_store_data_requested = false;
+  /// The Debugger panel's "Emulate from stop" button (G27-T4b); Workspace
+  /// forwards it to run_emulate_from_stop, as it forwards the store requests.
+  bool emulate_from_stop_requested = false;
 
   // --- navigation history ---------------------------------------------------
   NavigationHistory nav_history;
@@ -359,6 +505,9 @@ struct UiState {
   // runner's live backend may copy the shared pointer to read a snapshot
   // from its own thread, so creation and replacement go through the locked
   // helpers below; a copied pointer keeps its controller alive for the call.
+  /// Shared so an emulate-from-stop run on the scheduler keeps the
+  /// controller (and its worker thread) alive until its capture reads are
+  /// done, even if the Debugger view replaces it meanwhile (G27-T4b).
   mutable std::mutex debug_mutex;
   std::shared_ptr<debug::DebugController> debug_controller;
   debug::DebugController& ensure_debug_controller() {
@@ -440,6 +589,24 @@ class Workspace {
   /// selection then reaches the other views on the next frames.
   void select_in_view(const std::string& view, std::uint64_t address);
 
+  /// The Theme window (G17): the tokens loaded at startup and the callback
+  /// that saves them (the configuration directory's theme.ini). Applying a
+  /// change goes through commit_theme, the same path the editor's fields use.
+  void set_theme(theme::Theme initial, std::function<bool(const theme::Theme& theme)> persist);
+  [[nodiscard]] const theme::Theme& theme() const noexcept { return theme_editor_.theme; }
+  [[nodiscard]] bool theme_editor_open() const noexcept { return theme_editor_.open; }
+  void open_theme_editor() { theme_editor_.open = true; }
+  void close_theme_editor() { theme_editor_.open = false; }
+  /// Restore the built-in tokens, apply them and save them (the Theme
+  /// window's Reset button; UI scripts use it).
+  void reset_theme();
+  /// Set the font scale through the same apply-and-save path as the Theme
+  /// window's slider (UI scripts only).
+  void set_theme_font_scale_for_testing(float scale);
+  /// Save live Theme edits that no finished edit saved yet (application
+  /// shutdown).
+  void save_theme_if_pending();
+
   /// Skip the built-in dock layout because a saved one was loaded.
   void set_layout_restored(bool restored) { layout_initialized_ = restored; }
   /// Rebuild the default dock layout on the next frame.
@@ -461,6 +628,14 @@ class Workspace {
   /// ("arg", "frame", "frame:rbp"). UI scripts set the gesture up with them.
   [[nodiscard]] std::string local_key_at(std::size_t row) const;
   bool select_local(const std::string& selector);
+  /// The Types panel (G05-T4): how many types it lists under the current filter, selecting a
+  /// type by exact name (or clearing with "-"), the selected type's name, and the summary line
+  /// the panel shows for it (kind, provenance, declaration, ABI size and alignment). UI scripts
+  /// read the same state the panel draws.
+  [[nodiscard]] std::size_t type_row_count() const;
+  bool select_type(const std::string& selector);
+  [[nodiscard]] std::string selected_type_name() const;
+  [[nodiscard]] std::string selected_type_summary() const;
   /// The cross-reference graph of the selected function: its node and edge counts and the readable
   /// names of its nodes. False when no function is selected.
   [[nodiscard]] bool xref_graph_snapshot(std::size_t& nodes, std::size_t& edges,
@@ -475,6 +650,42 @@ class Workspace {
   void wait_search();
   /// True when the decompiler has finished the function containing the selection (UI scripts).
   [[nodiscard]] bool pseudocode_ready_for_selection() const;
+  /// Emulate the selected function (the one the pseudocode shows) off the
+  /// render thread, with the Emulate panel's typed inputs: no positional
+  /// arguments, unlisted registers zero (G27-T3). No document or no function
+  /// makes it a no-op.
+  void run_emulate_selected();
+  /// Emulate from the debugger stop (G27-T4b): start the function containing
+  /// the stop's static PC at that PC, with the stop's registers, flags and
+  /// captured stack, on the scheduler (never the render thread). The button,
+  /// menu and palette action are enabled only while the target is stopped;
+  /// a run started otherwise (the UI script's `emulate_from_stop`) is refused
+  /// by the core with `emulation.target_not_stopped`, shown verbatim. The
+  /// panel's step cap, heap size and writable-image choice apply, as in
+  /// run_emulate_selected; the typed register presets do not (the stop's do).
+  void run_emulate_from_stop();
+  /// The static PC of the last emulate-from-stop run's stop (0 if none).
+  [[nodiscard]] std::uint64_t emulate_from_stop_static_pc();
+  /// True when the last emulate-from-stop run reached a core outcome: either
+  /// an emulation outcome, or T4a's `emulation.address_space` refusal at a
+  /// stop under a non-zero ASLR delta (a host property, not a desktop one).
+  [[nodiscard]] bool emulate_from_stop_ran();
+  /// Blocks until the emulation that is running has finished (UI scripts only).
+  void wait_emulate();
+  /// Set the panel's inputs (UI scripts only), as if typed.
+  void set_emulate_inputs(const std::string& registers, bool writable_image,
+                          const std::string& heap_size, const std::string& max_steps);
+  [[nodiscard]] std::string emulate_status();
+  [[nodiscard]] std::string emulate_error();
+  [[nodiscard]] std::string emulate_stop_code();
+  [[nodiscard]] bool emulate_return_value(std::uint64_t& value);
+  [[nodiscard]] bool emulate_register_value(const std::string& name, std::uint64_t& value);
+  /// Store the last run's result as an ordinary annotation at the emulated
+  /// function's address: the provenance comment, or (when the reported
+  /// writes form one file-backed range) `1:<count>` data there. Both are
+  /// undoable Session edits; false when there is nothing to store.
+  bool store_emulate_comment();
+  bool store_emulate_data();
   [[nodiscard]] std::size_t search_hit_count();
   [[nodiscard]] bool search_has_hit(std::uint64_t address);
   /// The shown text of a hit, or false when the address is not a hit.
@@ -502,7 +713,12 @@ class Workspace {
   /// (render) thread. Runs at the top of every frame.
   void drain_pending_ui_actions();
   void draw_command_palette();
+  /// Apply `candidate` live at the current display scale and, when `persist`,
+  /// save it; the Theme window's last-save status is updated either way.
+  void commit_theme(const theme::Theme& candidate, bool persist);
   [[nodiscard]] std::vector<PaletteEntry> palette_entries();
+  /// Drops the selected type when the document's type store is not the one it was chosen in.
+  void sync_selected_type();
   void draw_dockspace();
   void draw_panels();
   void build_default_layout(ImGuiID dockspace_id);
@@ -533,6 +749,7 @@ class Workspace {
   bool show_debugger_ = true;
   bool show_diagnostics_ = true;
   bool show_classes_ = true;
+  bool show_types_ = false;
   bool show_search_ = true;
   bool show_script_console_ = true;
   bool show_symbols_ = true;
@@ -555,6 +772,8 @@ class Workspace {
   char goto_buffer_[256] = {};
   std::string goto_error_;
   GalleryState gallery_;
+  ThemeEditorState theme_editor_;
+  std::function<bool(const theme::Theme& theme)> theme_persist_;
   char path_buffer_[1024] = {};
   char project_path_buffer_[1024] = {};
   char backup_path_buffer_[1024] = {};

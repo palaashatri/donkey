@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -85,6 +86,28 @@ enum class IrOp : std::uint8_t {
   // dest = a * b + c; FMulSub is dest = c - a * b. Both follow the AArch64 rules.
   FMulAdd,
   FMulSub,
+  // Packed saturating arithmetic (x86 padds*/psubs*): each lane's result is
+  // clamped to the lane range instead of wrapping. The signed forms clamp
+  // to the signed range of the lane width and the unsigned forms to
+  // [0, 2^(8*width) - 1]. These operations exist only as whole 16- or
+  // 32-byte packed statements with a lane width of 1 or 2 bytes (the lane
+  // width of the saturating forms SSE defines); `verify_ir` rejects every
+  // other width, and the interpreter refuses them elsewhere rather than
+  // saturating at 64 bits.
+  SaturatingAddSigned,
+  SaturatingAddUnsigned,
+  SaturatingSubSigned,
+  SaturatingSubUnsigned,
+  /// Packed widening unsigned dword multiply (pmuludq): each 64-bit result
+  /// lane is the product of the corresponding even 32-bit input lanes,
+  /// zero-extended; the odd input lanes are ignored. Whole 16- or 32-byte
+  /// statements only, with lane width 4 naming the input lane width.
+  MultiplyUnsignedDwords,
+  /// Packed compare to an all-ones mask (pcmpeqb/w/d): each result lane is
+  /// all ones when the corresponding input lanes are equal and zero
+  /// otherwise. Whole 16- or 32-byte statements only, with a lane width of
+  /// 1, 2 or 4 bytes.
+  CompareEqualMask,
 };
 
 const char* ir_op_name(IrOp op) noexcept;
@@ -143,10 +166,16 @@ struct IrOperand {
   std::int32_t scale = 1;
   /// Target block index for Block operands.
   std::uint32_t block = 0;
-  /// Access/operation width in bytes.
+  /// Access/operation width in bytes. Width 16 exists for assign, load and
+  /// store moves (G08-T3 stage 1) and for packed arithmetic with a lane width
+  /// (stage 3); width 32 carries the same statement kinds over two 128-bit
+  /// lanes (stage 4). `verify_ir` rejects every other wide use. The
+  /// interpreter's register file holds a vector register whole (stage 2,
+  /// extended to 256 bits in stage 4): its 8-byte views are its quarters.
   std::uint8_t width = 0;
-  /// Display name for a memory operand that is a named frame slot (G04-T4). The access is
-  /// unchanged; only the text of the operand is replaced. Empty when the slot is unnamed.
+  /// Display name for a memory operand that is a named frame slot (G04-T4), or for a register
+  /// operand whose register the user renamed (G12-T3, `reg:<register>`). The access is
+  /// unchanged; only the text of the operand is replaced. Empty when unnamed.
   std::string name;
 
   [[nodiscard]] static IrOperand none() { return {}; }
@@ -195,6 +224,15 @@ struct IrStatement {
   /// the value merged in (a sub-word write, or a single-precision result). Zero otherwise.
   /// Return inference reads the width of the value a register holds from this field.
   std::uint8_t merged_width = 0;
+  /// Only for a width-16 or width-32 packed arithmetic statement (G08-T3
+  /// stages 3 and 4): the lane width in bytes the operation applies per lane
+  /// (4 or 8 for packed floating point, four float lanes or two double lanes
+  /// per 128-bit lane; 1, 2, 4 or 8 for packed integer add/subtract; 1 or 2
+  /// for saturating add/subtract; 2 or 4 for a packed low multiply, whose
+  /// `Mul` operation it shares; 4 for the widening unsigned dword multiply
+  /// (the input lane width; result lanes are 8 bytes); 1, 2 or 4 for a
+  /// compare-to-mask). Zero for every other statement.
+  std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).
   std::uint64_t source_address = 0;
@@ -215,6 +253,10 @@ struct IrStatement {
   /// Only for a Call (G24-T3): the callee does not return (a bound no-return import, or a function
   /// propagated from one). The call is followed, in its block, by a Return marked `unreachable`.
   bool no_return = false;
+  /// Only for a Call (G23-T4): the landing pad of the Itanium LSDA call-site range that holds it,
+  /// or 0. Exception handling is not modelled: the handler is not reached from this statement in
+  /// the IR, and the function stays Partial. The printer marks the call with it.
+  std::uint64_t exception_handler = 0;
   /// Only for a Return (G24-T3): the block's last statement after a `no_return` call. It is never
   /// reached: it prints nothing, and the evaluator stops at the call before it.
   bool unreachable = false;
@@ -222,6 +264,12 @@ struct IrStatement {
   /// Complete and makes no calls, so these are every register it can change; a caller-saved
   /// register outside this set keeps its value across the call (the clobber check uses this).
   std::vector<std::string> call_writes;
+  /// Only for a Call whose target set was proven (G21-T6-S3): every function the call can reach,
+  /// sorted and unique. Non-empty only with `signature_inferred`, never with `call_model` or
+  /// `signature_source`. The call's operand stays what it was (a register or a memory reference),
+  /// never a constant: a proven target is not printed as a direct call. The arguments are the
+  /// agreement of the targets' summaries and `call_writes` the union of their write sets.
+  std::vector<std::uint64_t> indirect_targets;
   /// Only for Call (G21-T7): the C library function the call runs, when its target is an import
   /// shown to bind to the C library and the function has an executable model
   /// (donkey/ir/libc_models.h). The arguments then come from the function's C prototype (not an
@@ -261,6 +309,11 @@ struct IrParameter {
   /// Set by apply_prototype when the parameter is a pointer to this structure
   /// (`struct corpus_point *`). Empty when no prototype applies.
   std::string pointee_struct;
+  /// The user's type for this parameter (G12-T3), as a whole C declaration with the parameter's
+  /// name in it (`char *count`). Set only by apply_user_local_types; empty when untyped, and the
+  /// printer then derives the type from the width as before. Display only: neither the evaluator
+  /// nor the verifier reads it, so a type never changes what the function computes.
+  std::string user_declaration;
 };
 
 struct IrLocalVariable {
@@ -269,6 +322,10 @@ struct IrLocalVariable {
   std::int64_t offset = 0;
   std::string base_reg;
   bool is_parameter = false;
+  /// The user's type for this slot (G12-T3), as a whole C declaration with the slot's name in it
+  /// (`int total[4]`). Set only by apply_user_local_types; empty when untyped, and the printer
+  /// then declares the width as before. Display only, like IrParameter::user_declaration.
+  std::string user_declaration;
 };
 
 /// A field of a structure reached through a pointer parameter.
@@ -309,18 +366,48 @@ struct IrUnresolvedCall {
     UnknownTarget,
     /// A call through a register or memory that is no import slot.
     Indirect,
-    /// An AArch64 call: no AArch64 call is resolved yet.
+    /// An AArch64 call, as output of a CLI before G21-T6-S1 classified AArch64 calls by target
+    /// kind like every other architecture. Kept so old census output still reads.
     AArch64,
+  };
+  /// The operand class of a call through a register or memory (G21-T6-S1): the evidence that
+  /// would resolve it, or why it cannot be resolved. None for a direct call.
+  enum class OperandClass : std::uint8_t {
+    None,
+    /// The address is an import's GOT or IAT slot: the import paths own it.
+    ImportSlot,
+    /// The analysis proved the targets of a bounded table (G24-T7).
+    BoundedTable,
+    /// The RTTI proof names the slot (G10-T3). Display only: the call stays indirect.
+    VtableSlot,
+    /// A fixed data address that is no import slot.
+    DataSlot,
+    /// The operand is a register.
+    Register,
+    /// Anything else: memory through registers, with no proof.
+    Other,
   };
   std::uint64_t address = 0;  ///< the call instruction
   std::uint64_t target = 0;   ///< the called address, or the slot address; 0 when indirect
   Kind kind = Kind::Indirect;
+  OperandClass operand_class = OperandClass::None;
+  /// The targets the analysis proved for this site (a bounded table), sorted and unique; empty
+  /// otherwise.
+  std::vector<std::uint64_t> targets;
+  /// The targets of the bounded table that are not function starts: they would make the record
+  /// T6-S2 defines incomplete.
+  std::size_t dropped_targets = 0;
   std::string name;  ///< the import's name for Import and ImportSlot; empty otherwise
 };
 
 /// A stable name for a kind: "import", "import_slot", "same_image", "unknown_target", "indirect",
 /// "aarch64".
 [[nodiscard]] const char* unresolved_call_kind_name(IrUnresolvedCall::Kind kind) noexcept;
+
+/// A stable name for an operand class: "import_slot", "bounded_table", "vtable_slot", "data_slot",
+/// "register", "other", and "" for None.
+[[nodiscard]] const char* unresolved_call_class_name(
+    IrUnresolvedCall::OperandClass operand_class) noexcept;
 
 struct IrFunction {
   std::uint64_t address = 0;
@@ -384,10 +471,22 @@ struct PassOptions {
 /// (DecompilerCorpus.EveryPassPreservesSemantics).
 void run_ir_passes(IrFunction& function, const PassOptions& options);
 
+/// What the verifier checks against besides the function itself (G21-T6-S5).
+struct IrVerifyContext {
+  /// Every function start the analysis found, sorted and unique. When set, a proven indirect
+  /// call target must be one of them: a target the analysis did not decode as a function start
+  /// is a verifier error, never a warning. Null: the check is skipped (a hand-built function has
+  /// no analysis behind it).
+  const std::vector<std::uint64_t>* function_starts = nullptr;
+};
+
 /// Check structural invariants: operand widths, block indices, def-use order
 /// within each block, and required block terminators. Returns InvalidData with
 /// a precise message; never throws.
 [[nodiscard]] Result<bool> verify_ir(const IrFunction& function);
+/// The same, plus the checks that need what the analysis knows (G21-T6-S5): every proven
+/// indirect call target is a decoded function start.
+[[nodiscard]] Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& context);
 
 /// True for `r ^ r` and `r - r` of one register at one width (`xor eax, eax`, `sub rax, rax`): the
 /// result is 0 whatever the register holds, so the statement reads no value of it. A check of
@@ -414,6 +513,9 @@ struct PseudocodeOptions {
   /// exactly that address (a `mov` of an absolute address), prints the literal in place of the
   /// address. Other uses of the address print as before.
   std::map<std::uint64_t, std::string> string_literals;
+  /// Function starts of the image, sorted and unique (G21-T6-S5). When set, the verifier that
+  /// guards the printer also checks that every proven indirect call target is one of them.
+  const std::vector<std::uint64_t>* function_starts = nullptr;
 };
 
 /// Verified C-like rendering of an IR function broken into line records with source addresses.

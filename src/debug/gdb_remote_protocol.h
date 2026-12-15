@@ -7,6 +7,7 @@
 // This header is internal to src/debug, but the unit tests drive it directly
 // and the fuzz target feeds it arbitrary bytes.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -110,11 +111,31 @@ class Transport {
 };
 
 struct RspOptions {
+  /// Total budget, in milliseconds, for one acknowledgement wait and for one
+  /// reply read. Receiving bytes does not extend it: a peer that floods
+  /// acknowledgements, output packets or bad frames is cut off when the total
+  /// expires. A negative value blocks indefinitely (the caller asked for that).
   int timeout_ms = kDefaultTimeoutMs;
   std::size_t max_packet_size = kDefaultMaxPacket;
   /// How often a packet is retransmitted after the server answers `-`.
   int ack_retries = 3;
 };
+
+/// A total deadline spanning every transport read of one acknowledgement wait,
+/// reply read or stop-reply wait. `timeout_ms` 0 still allows one non-blocking
+/// transport read, so a zero-timeout poll can consume data that is already
+/// waiting; after that read the deadline is expired.
+struct ReadDeadline {
+  bool bounded = false;
+  std::chrono::steady_clock::time_point at{};
+  bool transport_read_started = false;
+};
+
+[[nodiscard]] ReadDeadline make_read_deadline(int timeout_ms);
+[[nodiscard]] bool read_deadline_expired(const ReadDeadline& deadline) noexcept;
+/// Milliseconds left until the deadline (0 when none is left), or -1 when the
+/// deadline is unbounded.
+[[nodiscard]] int read_deadline_remaining_ms(const ReadDeadline& deadline) noexcept;
 
 /// One RSP connection: sends packets, acknowledges the server's, retransmits
 /// after a NAK, and hands complete payloads to the caller. It never adds or
@@ -131,11 +152,12 @@ class Client {
   /// Send one packet without waiting for a reply (the acknowledgement is still
   /// consumed in ack mode).
   [[nodiscard]] Result<bool> send(std::string_view payload);
-  /// Read one packet, waiting at most `timeout_ms`; nothing is an empty
+  /// Read one packet within a total `timeout_ms` deadline; nothing is an empty
   /// optional, not an error.
   [[nodiscard]] Result<std::optional<std::string>> poll_packet(int timeout_ms);
   /// Read packets until one is a stop reply, skipping console output (`O`) and
-  /// notifications (`N`).
+  /// notifications (`N`), within a total `timeout_ms` deadline shared by every
+  /// packet read: output flooding cannot extend it.
   [[nodiscard]] Result<std::string> wait_stop(int timeout_ms);
   /// Send one packet and return the first reply that is a stop reply, skipping
   /// console output (`O`) and notifications (`N`).
@@ -153,7 +175,8 @@ class Client {
  private:
   [[nodiscard]] Result<bool> send_packet(std::string_view payload);
   [[nodiscard]] Result<std::string> read_packet(int timeout_ms);
-  [[nodiscard]] Result<DecodeEvent> next_event(int timeout_ms);
+  [[nodiscard]] Result<std::string> read_packet(ReadDeadline& deadline);
+  [[nodiscard]] Result<DecodeEvent> next_event(ReadDeadline& deadline);
   [[nodiscard]] Result<bool> write_raw(std::string_view bytes);
 
   std::unique_ptr<Transport> transport_;

@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "donkey/core/checked.h"
@@ -172,6 +174,8 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
   // Program headers: mapped segments.
   std::uint64_t lowest_load = 0;
   bool have_load = false;
+  // PT_GNU_RELRO ranges: [start, end) made read-only after relocation (G21-T6-S2).
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> relro_ranges;
   const std::uint64_t ph_count = program_count.value();
   if (ph_count != 0) {
     const std::uint64_t program_header_size = is_64 ? 56 : 32;
@@ -225,6 +229,13 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
       if (!p_type || !p_flags || !p_offset || !p_vaddr || !p_filesz || !p_memsz) {
         return elf_error(Status::InternalError, "elf.program_header_read",
                          "failed to read a validated program header", header_offset);
+      }
+      if (p_type.value() == 0x6474e552U) {  // PT_GNU_RELRO
+        std::uint64_t relro_end = 0;
+        if (!checked::add_overflow(p_vaddr.value(), p_memsz.value(), relro_end)) {
+          relro_ranges.emplace_back(p_vaddr.value(), relro_end);
+        }
+        continue;
       }
       if (p_type.value() != 1) {
         continue;  // PT_LOAD only
@@ -416,11 +427,58 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
     image.sections.push_back(std::move(section));
   }
 
+  // A file-backed section wholly inside PT_GNU_RELRO is read-only once the loader has
+  // applied relocations (G21-T6-S2). The flag records the segment only: the file bytes are
+  // pre-relocation values, so no reader may trust them as runtime values. Ranges are
+  // indexed by start with a prefix maximum end, so each section needs one lookup instead
+  // of a scan over every range (the prefix maximum is the end of a single range whose
+  // start is at or before the section, which is exactly the containment test below).
+  std::sort(relro_ranges.begin(), relro_ranges.end());
+  std::vector<std::uint64_t> relro_prefix_end;
+  relro_prefix_end.reserve(relro_ranges.size());
+  std::uint64_t widest_end = 0;
+  for (const auto& [begin, end] : relro_ranges) {
+    (void)begin;
+    widest_end = std::max(widest_end, end);
+    relro_prefix_end.push_back(widest_end);
+  }
+  for (Section& section : image.sections) {
+    if (!section.has_file_data || relro_ranges.empty()) {
+      continue;
+    }
+    const std::uint64_t size = section.virtual_size != 0 ? section.virtual_size : section.file_size;
+    const auto first_after = std::upper_bound(
+        relro_ranges.begin(), relro_ranges.end(), section.address,
+        [](std::uint64_t address, const std::pair<std::uint64_t, std::uint64_t>& known) {
+          return address < known.first;
+        });
+    if (first_after == relro_ranges.begin()) {
+      continue;
+    }
+    const std::uint64_t containing_end =
+        relro_prefix_end[static_cast<std::size_t>(first_after - relro_ranges.begin()) - 1];
+    if (section.address <= containing_end && size <= containing_end - section.address) {
+      section.read_only_after_relocation = true;
+    }
+  }
+
   // Symbols from .symtab and .dynsym.
   using Key = std::tuple<std::string, std::uint64_t, std::uint8_t, bool>;
   std::set<Key> seen;
   std::size_t symbol_count = 0;
   const std::uint64_t symbol_entry_size = is_64 ? 24 : 16;
+  // ARM code-state hints (G13): mapping symbols ($t/$a/$x/$d), Thumb function symbols (low bit
+  // of st_value) and the entry point's low bit. Mapping symbols in a section win over the other
+  // two there, because they are the linker's own statement about every byte.
+  struct ArmMappingMarker {
+    std::uint16_t section = 0;
+    std::uint64_t address = 0;
+    bool thumb = false;
+  };
+  std::vector<ArmMappingMarker> arm_markers;
+  std::vector<std::pair<std::uint16_t, ThumbRange>> arm_function_hints;
+  // Every ARM function start (masked), used to bound a hint that has no size of its own.
+  std::vector<std::pair<std::uint16_t, std::uint64_t>> arm_function_starts;
   for (const RawSection& raw : raw_sections) {
     if (raw.type != 2 && raw.type != 11) {
       continue;
@@ -520,15 +578,30 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
         continue;
       }
       // ARM/AArch64/RISC-V mapping symbols ($x, $d, $a, $t, optionally
-      // ".suffix") mark code/data transitions; they are not names.
+      // ".suffix") mark code/data transitions; they are not names. On ARM the
+      // $t/$a ones are kept as code-state hints (G13).
       if (symbol_type == 0 && (info >> 4U) == 0 && terminator >= 2 && raw_name[0] == '$' &&
           (raw_name[1] == 'x' || raw_name[1] == 'd' || raw_name[1] == 'a' || raw_name[1] == 't') &&
           (terminator == 2 || raw_name[2] == '.')) {
+        if (image.architecture == Architecture::Arm && section_index < raw_sections.size()) {
+          arm_markers.push_back(
+              ArmMappingMarker{section_index, value & ~std::uint64_t{1}, raw_name[1] == 't'});
+        }
         continue;
       }
       Symbol symbol;
       symbol.name = sanitize_name(raw_name.substr(0, terminator));
-      symbol.address = value;
+      std::uint64_t symbol_address = value;
+      if (image.architecture == Architecture::Arm && (symbol_type == 2 || symbol_type == 10) &&
+          section_index != 0 && section_index < raw_sections.size()) {
+        // On ARM bit 0 of a function's value is the Thumb state, not part of the address.
+        arm_function_starts.emplace_back(section_index, value & ~std::uint64_t{1});
+        if ((symbol_address & 1U) != 0) {
+          symbol_address &= ~std::uint64_t{1};
+          arm_function_hints.emplace_back(section_index, ThumbRange{symbol_address, size});
+        }
+      }
+      symbol.address = symbol_address;
       symbol.size = size;
       symbol.imported = section_index == 0;
       const std::uint8_t binding = static_cast<std::uint8_t>(info >> 4U);
@@ -552,6 +625,117 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
                                 .second;
       if (inserted) {
         image.symbols.push_back(std::move(symbol));
+      }
+    }
+  }
+
+  if (image.architecture == Architecture::Arm) {
+    const auto section_end = [&](std::uint16_t index) {
+      const RawSection& section = raw_sections[index];
+      return section.address > std::numeric_limits<std::uint64_t>::max() - section.size
+                 ? std::numeric_limits<std::uint64_t>::max()
+                 : section.address + section.size;
+    };
+    // The entry point's low bit names the state of the entry function (ARM ELF), not an address.
+    const bool entry_thumb = image.entry_point != 0 && (image.entry_point & 1U) != 0;
+    if (entry_thumb) {
+      image.entry_point &= ~std::uint64_t{1};
+    }
+    // Mapping symbols are authoritative over a whole section: between $t and the next marker
+    // the code is Thumb. The entry point and function symbols only fill a section that has no
+    // mapping symbols at all.
+    std::stable_sort(arm_markers.begin(), arm_markers.end(),
+                     [](const ArmMappingMarker& a, const ArmMappingMarker& b) {
+                       return a.section != b.section ? a.section < b.section
+                                                     : a.address < b.address;
+                     });
+    std::set<std::uint16_t> mapped_sections;
+    std::vector<ThumbRange> ranges;
+    std::size_t i = 0;
+    while (i < arm_markers.size()) {
+      std::size_t j = i;
+      while (j < arm_markers.size() && arm_markers[j].section == arm_markers[i].section) {
+        ++j;
+      }
+      mapped_sections.insert(arm_markers[i].section);
+      const RawSection& section = raw_sections[arm_markers[i].section];
+      const std::uint64_t end_of_section = section_end(arm_markers[i].section);
+      std::uint64_t run_start = 0;
+      bool run_thumb = false;
+      for (std::size_t k = i; k < j; ++k) {
+        const ArmMappingMarker& marker = arm_markers[k];
+        if (marker.thumb && !run_thumb) {
+          run_start = std::clamp(marker.address, section.address, end_of_section);
+          run_thumb = true;
+        } else if (!marker.thumb && run_thumb) {
+          const std::uint64_t end = std::clamp(marker.address, run_start, end_of_section);
+          if (end > run_start) {
+            ranges.push_back(ThumbRange{run_start, end - run_start});
+          }
+          run_thumb = false;
+        }
+      }
+      if (run_thumb && end_of_section > run_start) {
+        ranges.push_back(ThumbRange{run_start, end_of_section - run_start});
+      }
+      i = j;
+    }
+    // The entry point is a function start even when it is A32: a hint that has no size of its
+    // own stops there instead of running to the end of the section.
+    std::optional<std::uint16_t> entry_section;
+    if (image.entry_point != 0) {
+      for (std::size_t index = 0; index < raw_sections.size(); ++index) {
+        const RawSection& section = raw_sections[index];
+        if ((section.flags & 0x4U) != 0 && image.entry_point >= section.address &&
+            image.entry_point - section.address < section.size) {
+          entry_section = static_cast<std::uint16_t>(index);
+          arm_function_starts.emplace_back(*entry_section, image.entry_point);
+          break;
+        }
+      }
+    }
+    std::sort(arm_function_starts.begin(), arm_function_starts.end());
+    // The next known function start after `address` in `index`, or the section's end.
+    const auto next_start = [&](std::uint16_t index, std::uint64_t address) {
+      const auto next = std::upper_bound(arm_function_starts.begin(), arm_function_starts.end(),
+                                         std::pair<std::uint16_t, std::uint64_t>{index, address});
+      return next != arm_function_starts.end() && next->first == index ? next->second
+                                                                       : section_end(index);
+    };
+    if (entry_thumb && entry_section.has_value() && mapped_sections.count(*entry_section) == 0) {
+      const std::uint64_t end =
+          std::min(next_start(*entry_section, image.entry_point), section_end(*entry_section));
+      if (end > image.entry_point) {
+        ranges.push_back(ThumbRange{image.entry_point, end - image.entry_point});
+      }
+    }
+    for (const auto& [section_index, hint] : arm_function_hints) {
+      if (section_index >= raw_sections.size() || mapped_sections.count(section_index) != 0) {
+        continue;
+      }
+      const std::uint64_t end_of_section = section_end(section_index);
+      const std::uint64_t start = std::min(hint.address, end_of_section);
+      const std::uint64_t hint_end =
+          hint.size == 0 ? next_start(section_index, start)
+                         : (hint.address > std::numeric_limits<std::uint64_t>::max() - hint.size
+                                ? end_of_section
+                                : hint.address + hint.size);
+      const std::uint64_t end = std::min(hint_end, end_of_section);
+      if (end > start) {
+        ranges.push_back(ThumbRange{start, end - start});
+      }
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const ThumbRange& a, const ThumbRange& b) { return a.address < b.address; });
+    for (const ThumbRange& range : ranges) {
+      if (range.size == 0) {
+        continue;
+      }
+      if (!image.thumb_ranges.empty() && range.address <= image.thumb_ranges.back().end()) {
+        const std::uint64_t end = std::max(image.thumb_ranges.back().end(), range.end());
+        image.thumb_ranges.back().size = end - image.thumb_ranges.back().address;
+      } else {
+        image.thumb_ranges.push_back(range);
       }
     }
   }

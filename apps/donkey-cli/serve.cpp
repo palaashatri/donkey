@@ -11,7 +11,12 @@
 // same validation the desktop session persists through); a boundary write
 // (code start, data range or function start) drops the cached analysis, and
 // the next read re-analyses with options derived from the project's
-// annotations, so a write is observable in the same session.
+// annotations, so a write is observable in the same session. Display-only
+// writes (rename, comment, type.apply, ...) do not change those options and
+// keep the cache. Re-analysis after a boundary write goes through
+// `ServeAnalysisCache` (G16-T2), which retains the previous result and its
+// producing options across the invalidation and re-analyses incrementally,
+// falling back to the full analysis on any doubt.
 
 #include "serve.h"
 
@@ -31,6 +36,7 @@
 #include "donkey/binary/image.h"
 #include "donkey/binary/rtti.h"
 #include "donkey/core/json.h"
+#include "donkey/project/local_types.h"
 
 namespace donkey::cli {
 namespace {
@@ -455,7 +461,8 @@ std::optional<rpc::RpcError> CliBackend::open(std::string_view path,
                          loaded.diagnostic().code + ": " + loaded.diagnostic().message};
   }
   loaded_ = std::move(loaded.value());
-  analysis_.reset();
+  // A new binary: neither the cached result nor the previous pair carries over.
+  analysis_cache_.reset();
   rtti_.reset();
   if (auto rtti = read_rtti(loaded_.image, loaded_.data); rtti.has_value()) {
     rtti_ = std::make_shared<const RttiInfo>(std::move(rtti.value()));
@@ -467,10 +474,12 @@ std::optional<rpc::RpcError> CliBackend::open(std::string_view path,
 }
 
 // Runs the analysis once per opened binary and keeps it for the following
-// requests. A boundary write drops the cache, so the next read lands here
-// and re-analyses with the project's edits.
+// requests. A boundary write invalidates the cache (keeping the previous
+// result and its options, G16-T2), so the next read lands here and re-analyses
+// with the project's edits: incrementally from the retained previous result
+// when `analyze_incremental` allows it, in full on any doubt.
 std::optional<rpc::RpcError> CliBackend::ensure_analysis(const CancellationToken& token) {
-  if (analysis_.has_value()) {
+  if (analysis_cache_.current()) {
     return std::nullopt;
   }
   AnalysisOptions options;
@@ -478,17 +487,16 @@ std::optional<rpc::RpcError> CliBackend::ensure_analysis(const CancellationToken
     return error;
   }
   options.cancellation_token = token;
-  auto result = analyze(loaded_.image, loaded_.data, options);
-  if (!result) {
+  if (auto diagnostic =
+          analysis_cache_.ensure(loaded_.image, loaded_.data.span(), options)) {
     return rpc::RpcError{rpc::kAnalysisFailed, "rpc.analysis_failed",
-                         result.diagnostic().code + ": " + result.diagnostic().message};
+                         diagnostic->code + ": " + diagnostic->message};
   }
-  analysis_ = std::move(result.value());
   return std::nullopt;
 }
 
 std::optional<rpc::RpcError> CliBackend::reanalyze(const CancellationToken& token) {
-  analysis_.reset();
+  analysis_cache_.reset();
   ++generation_;
   return ensure_analysis(token);
 }
@@ -498,8 +506,8 @@ rpc::Snapshot CliBackend::snapshot() const {
   snapshot.has_image = open_;
   if (open_) {
     snapshot.loaded = &loaded_;
-    if (analysis_.has_value()) {
-      snapshot.analysis = &*analysis_;
+    if (analysis_cache_.result.has_value()) {
+      snapshot.analysis = &*analysis_cache_.result;
     }
   }
   snapshot.rtti = rtti_;
@@ -552,9 +560,11 @@ rpc::Snapshot CliBackend::snapshot() const {
 
 // Stores one annotation through the project API (empty text clears it). A
 // boundary edit (function start, code start or data range) changes the
-// analysis, so the cached one is dropped here, the same rule as the desktop
-// session's `after_annotation_change`; the next read re-analyses with the
-// project's annotations applied. Every other kind is display-only.
+// analysis options, so the cached result is invalidated here, the same rule
+// as the desktop session's `after_annotation_change`; the next read
+// re-analyses with the project's annotations applied, incrementally from the
+// retained previous result when that is sound (G16-T2). Every other kind is
+// display-only, does not change the options, and keeps the cache.
 std::optional<rpc::RpcError> CliBackend::store_annotation(AnnotationKind kind,
                                                           std::uint64_t address,
                                                           const std::string& text) {
@@ -569,7 +579,7 @@ std::optional<rpc::RpcError> CliBackend::store_annotation(AnnotationKind kind,
   }
   if (kind == AnnotationKind::FunctionStart || kind == AnnotationKind::CodeStart ||
       kind == AnnotationKind::DataRange) {
-    analysis_.reset();
+    analysis_cache_.invalidate();
     ++generation_;
   }
   return std::nullopt;
@@ -630,6 +640,65 @@ std::optional<rpc::RpcError> CliBackend::set_type_application(TypeApplicationKin
   if (!applied) {
     return rpc::RpcError{rpc::kProjectFailed, "rpc.project_failed",
                          applied.diagnostic().code + ": " + applied.diagnostic().message};
+  }
+  return std::nullopt;
+}
+
+std::optional<rpc::RpcError> CliBackend::local_types(std::vector<LocalType>& out) const {
+  std::int64_t image_id = 0;
+  if (auto error = project_image_id(image_id)) {
+    return error;
+  }
+  auto rows = project_->local_types(image_id);
+  if (!rows) {
+    return rpc::RpcError{rpc::kProjectFailed, "rpc.project_failed",
+                         rows.diagnostic().code + ": " + rows.diagnostic().message};
+  }
+  out = std::move(rows.value());
+  return std::nullopt;
+}
+
+std::optional<rpc::RpcError> CliBackend::set_local_type(std::uint64_t function_address,
+                                                        const std::string& variable,
+                                                        const std::string& type,
+                                                        std::string& stored_type) {
+  std::int64_t image_id = 0;
+  if (auto error = project_image_id(image_id)) {
+    return error;
+  }
+  stored_type.clear();
+  if (!type.empty()) {
+    auto images = project_->images();
+    if (!images) {
+      return rpc::RpcError{rpc::kProjectFailed, "rpc.project_failed",
+                           images.diagnostic().code + ": " + images.diagnostic().message};
+    }
+    const CDeclarationOptions parse_options = cdecl_options_for_images(images.value());
+    auto saved = project_->update_types([&](const TypeTable& known) -> Result<TypeTable> {
+      auto resolved = resolve_local_type(type, known, parse_options);
+      if (!resolved) {
+        return resolved.diagnostic();
+      }
+      stored_type = resolved.value().declaration_template;
+      TypeTable table = known;
+      for (const TypeDefinition& definition : resolved.value().added) {
+        table.put(definition);
+      }
+      auto valid = table.validate();
+      if (!valid) {
+        return valid.diagnostic();
+      }
+      return table;
+    });
+    if (!saved) {
+      return rpc::RpcError{rpc::kProjectFailed, "rpc.project_failed",
+                           saved.diagnostic().code + ": " + saved.diagnostic().message};
+    }
+  }
+  auto written = project_->set_local_type(image_id, function_address, variable, stored_type);
+  if (!written) {
+    return rpc::RpcError{rpc::kProjectFailed, "rpc.project_failed",
+                         written.diagnostic().code + ": " + written.diagnostic().message};
   }
   return std::nullopt;
 }
