@@ -2026,32 +2026,6 @@ bool lift_jump_table_switch(Lifter& lifter, IrBlock& out_block, const AnalysisRe
 
 }  // namespace
 
-namespace {
-
-/// An AArch64 call or tail call for the census (G21): none is resolved, so the kind is AArch64,
-/// with the name of the import its direct target is a stub of.
-IrUnresolvedCall unresolved_aarch64_call(const AnalysisResult& analysis,
-                                         const Instruction& instruction) {
-  IrUnresolvedCall unresolved;
-  unresolved.address = instruction.address;
-  unresolved.target = instruction.direct_target.value_or(0);
-  unresolved.kind = IrUnresolvedCall::Kind::AArch64;
-  if (!instruction.direct_target.has_value()) {
-    return unresolved;
-  }
-  for (const Function& candidate : analysis.functions) {
-    if (candidate.address == instruction.direct_target.value()) {
-      // Only an import name marks an import: a stub of a function the image defines itself names
-      // it in `stub_target`, and a call through it runs the image's own code.
-      unresolved.name = candidate.import_name;
-      break;
-    }
-  }
-  return unresolved;
-}
-
-}  // namespace
-
 Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& analysis,
                                 const Function& function, const LiftOptions& options) {
   Lifter lifter(image, analysis, function, options);
@@ -2192,9 +2166,14 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
           call.op = IrOp::Call;
           call.source_address = instruction.address;
           call.width = kPointerWidth;
-          call.a = instruction.direct_target.has_value()
-                       ? IrOperand::constant_value(instruction.direct_target.value(), kPointerWidth)
-                       : IrOperand::constant_value(0, kPointerWidth);
+          // An indirect jump (br xN) is called through its own operand, as an indirect call is:
+          // the operand is never replaced by a constant.
+          call.a =
+              instruction.direct_target.has_value()
+                  ? IrOperand::constant_value(instruction.direct_target.value(), kPointerWidth)
+              : !instruction.structured_operands.empty()
+                  ? lifter.to_ir_operand(instruction.structured_operands.front(), kPointerWidth)
+                  : IrOperand::constant_value(0, kPointerWidth);
           // A tail call to a modelled C library import (G21-T7). Not in an import stub: its own
           // jump through its slot is the import itself, not a call of it.
           const LibcModel* model = function.import_name.empty() && function.stub_target.empty()
@@ -2213,8 +2192,7 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
             // A tail call of a bound no-return import with a fixed prototype (G21-T5).
             apply_no_return_prototype(image, call, *prototype);
             lifter.push(out_block, std::move(call));
-          } else if (instruction.direct_target.has_value() &&
-                     resolve_known_call(image, analysis, options, instruction, call)) {
+          } else if (resolve_known_call(image, analysis, options, instruction, call, &lifter.out)) {
             // A tail call to a function of the image whose summary resolves: the callee runs with
             // this function's argument registers and its result is what this function returns.
             lifter.push(out_block, std::move(call));
@@ -2225,7 +2203,7 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
             // An import stub's own jump through its slot is the import, not a call of the program.
             if (function.import_name.empty() && function.stub_target.empty()) {
               lifter.out.unresolved_calls.push_back(
-                  unresolved_aarch64_call(lifter.analysis, instruction));
+                  internal::classify_unresolved_call(lifter.analysis, instruction, call.a));
             }
             lifter.push(out_block, std::move(call));
             lifter.mark_partial("jump leaves the function; treated as a tail call");
@@ -2281,12 +2259,12 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
         }
         // A call to a function of the image whose summary resolves (G21-T2 for AAPCS64): the
         // callee's arguments in x0-x7, its result in x0, and the clobber check after the passes.
-        if (resolve_known_call(image, analysis, options, instruction, statement)) {
+        if (resolve_known_call(image, analysis, options, instruction, statement, &lifter.out)) {
           lifter.push(out_block, std::move(statement));
           continue;
         }
         lifter.out.unresolved_calls.push_back(
-            unresolved_aarch64_call(lifter.analysis, instruction));
+            internal::classify_unresolved_call(lifter.analysis, instruction, statement.a));
         lifter.push(out_block, std::move(statement));
         // The callee's effects on registers, memory and NZCV are not modelled.
         lifter.mark_partial("outgoing call arguments and return values follow no modelled ABI");

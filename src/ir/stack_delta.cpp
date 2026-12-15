@@ -52,8 +52,17 @@ State transfer(State state, const IrStatement& statement, const std::string& sta
   const std::string family = internal::register_family(statement.dest.reg);
   const std::string source = register_operand_family(statement.a);
   const bool constant = statement.b.kind == IrOperandKind::Constant;
+  // lea of a constant off a base register: lea rsp, [rsp - 8] is rsp = rsp - 8, and
+  // lea rbp, [rsp + 8] is rbp = rsp + 8.
+  const bool lea = statement.op == IrOp::Lea && statement.a.kind == IrOperandKind::Memory &&
+                   statement.a.index.empty();
+  const std::string lea_base = lea ? internal::register_family(statement.a.reg) : std::string();
   if (family == stack_family) {
-    if (statement.op == IrOp::Add && source == stack_family && constant) {
+    if (lea && lea_base == stack_family) {
+      state.stack = add(state.stack, statement.a.constant);
+    } else if (lea && lea_base == frame_family) {
+      state.stack = add(state.frame, statement.a.constant);
+    } else if (statement.op == IrOp::Add && source == stack_family && constant) {
       state.stack = add(state.stack, statement.b.constant);
     } else if (statement.op == IrOp::Sub && source == stack_family && constant) {
       state.stack = subtract(state.stack, statement.b.constant);
@@ -66,7 +75,11 @@ State transfer(State state, const IrStatement& statement, const std::string& sta
       state.stack = std::nullopt;
     }
   } else if (family == frame_family) {
-    if (statement.op == IrOp::Assign && source == stack_family) {
+    if (lea && lea_base == frame_family) {
+      state.frame = add(state.frame, statement.a.constant);
+    } else if (lea && lea_base == stack_family) {
+      state.frame = add(state.stack, statement.a.constant);
+    } else if (statement.op == IrOp::Assign && source == stack_family) {
       state.frame = state.stack;
     } else if (statement.op == IrOp::Add && source == frame_family && constant) {
       state.frame = add(state.frame, statement.b.constant);

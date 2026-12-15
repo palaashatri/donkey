@@ -36,7 +36,7 @@ std::vector<std::string> split_arguments(const char* text) {
 
 debug::DebugController& controller(UiState& state) {
   if (state.debug_controller == nullptr) {
-    state.debug_controller = std::make_unique<debug::DebugController>(state.debug_simulation);
+    state.debug_controller = std::make_shared<debug::DebugController>(state.debug_simulation);
   }
   return *state.debug_controller;
 }
@@ -195,6 +195,98 @@ void draw_memory(UiState& state, const DebugSnapshot& snap) {
   }
 }
 
+/// "Emulate from stop" (G27-T4b): enabled only while the target is stopped.
+/// The click only sets a request Workspace forwards to the emulation
+/// scheduler -- the capture and the run never touch this thread, and the
+/// target is only read. The last from-stop run's outcome is shown here with
+/// the core's diagnostics verbatim (including `emulation.address_space`
+/// under a non-zero ASLR delta); the full outcome, registers and writes are
+/// in the Decompiler's Emulate panel, which shares the run state.
+void draw_emulate_from_stop(UiState& state, const DebugSnapshot& snap) {
+  const bool stopped = snap.state == SessionState::Stopped;
+  ImGui::BeginDisabled(!stopped);
+  if (ImGui::Button("Emulate from stop")) {
+    state.emulate_from_stop_requested = true;
+  }
+  ImGui::EndDisabled();
+  ImGui::SameLine();
+  if (!stopped) {
+    ImGui::TextDisabled("Available while the target is stopped.");
+  } else {
+    ImGui::TextDisabled("Runs the stop's function from the stop's PC, over a copy.");
+  }
+  if (!state.emulate) {
+    return;
+  }
+  struct Snapshot {
+    bool running = false;
+    bool from_stop = false;
+    std::string error;
+    std::string status;
+    std::optional<IrEmulationOutcome> outcome;
+    std::uint64_t static_pc = 0;
+    std::uint64_t runtime_pc = 0;
+    std::vector<std::string> refused_registers;
+    bool runtime_space = false;
+  };
+  Snapshot last;
+  {
+    std::lock_guard<std::mutex> lock(state.emulate->mutex);
+    last.running = state.emulate->running;
+    last.from_stop = state.emulate->from_stop;
+    last.error = state.emulate->error;
+    last.status = state.emulate->status;
+    last.outcome = state.emulate->outcome;
+    last.static_pc = state.emulate->from_stop_static_pc;
+    last.runtime_pc = state.emulate->from_stop_runtime_pc;
+    last.refused_registers = state.emulate->from_stop_refused_registers;
+    last.runtime_space = state.emulate->from_stop_runtime_space;
+  }
+  if (!last.from_stop) {
+    return;
+  }
+  if (last.running) {
+    ImGui::TextDisabled(
+        "Emulating from the stop on a background thread (the target stays stopped and "
+        "is only read); a newer run replaces this one.");
+    return;
+  }
+  if (!last.error.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextWrapped("%s", last.error.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+  } else if (last.outcome.has_value()) {
+    const IrEmulationOutcome& outcome = *last.outcome;
+    if (outcome.return_value.has_value()) {
+      ImGui::TextColored(components::status_color("Complete"),
+                         "From stop: returned %s in %zu steps",
+                         components::format_address(*outcome.return_value).c_str(), outcome.steps);
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
+      ImGui::TextWrapped("From stop: stopped %s (%s) at %s, block %zu, statement %zu",
+                         outcome.code.c_str(), outcome.message.c_str(),
+                         components::format_address(outcome.source_address).c_str(), outcome.block,
+                         outcome.statement);
+      ImGui::PopStyleColor();
+    }
+  }
+  ImGui::TextDisabled("Stop: static %s, runtime %s.",
+                      components::format_address(last.static_pc).c_str(),
+                      components::format_address(last.runtime_pc).c_str());
+  if (last.runtime_space) {
+    ImGui::TextDisabled("Ran in the runtime address space (non-zero ASLR delta).");
+  }
+  if (!last.refused_registers.empty()) {
+    std::string refused;
+    for (const std::string& name : last.refused_registers) {
+      refused += (refused.empty() ? "" : ", ") + name;
+    }
+    ImGui::TextDisabled("Registers not preset from the stop: %s.", refused.c_str());
+  }
+}
+
 }  // namespace
 
 void debugger(const Document& document, UiState& state) {
@@ -262,6 +354,8 @@ void debugger(const Document& document, UiState& state) {
     ImGui::PopTextWrapPos();
   }
 
+  ImGui::Separator();
+  draw_emulate_from_stop(state, snap);
   ImGui::Separator();
   draw_breakpoints(document, state, snap);
   ImGui::Separator();

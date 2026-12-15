@@ -18,14 +18,23 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `gopclntab.unknown_version`), as do a bad header and a table running past its section
   (`gopclntab.bad_header`/`.truncated`); malformed entries are skipped and counted, and any
   of these leaves the analysis Partial (`analysis.gopclntab_incomplete`) with the other seeds
-  standing. A PE image yields nothing (no named section; the file is never magic-scanned),
-  and build information is not parsed. Tested on hand-built synthetic tables of all four
+  standing. A PE image yields nothing (no named section; the file is never magic-scanned).
+  Build information is parsed from the named `.go.buildinfo` (ELF) and `__go_buildinfo`
+  (Mach-O) sections at offset 0, in both the Go 1.18+ inline form and the pre-1.18 pointer
+  form (pointers resolved only inside file-backed sections): Go version, main-package path,
+  main module path/version/sum and build settings (Go-quoted keys and values unquoted;
+  `dep`/`=>` dependency lines are not surfaced). An image without the section yields an
+  empty result with no diagnostic; a refused section (bad magic, unknown flags, truncated
+  or malformed module lines) carries a `gobuildinfo.*` code. `donkey-cli info` reports the
+  result as its `go_buildinfo` JSON field (null when absent; a refused section adds the
+  diagnostic and makes that output Partial). Tested on hand-built synthetic tables of all four
   layouts and on stripped Go 1.23.0 fixtures (linux/amd64, darwin/arm64) whose starts match
-  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`;
-  `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
+  `go tool nm` on the unstripped builds (`GoPcLnTab.*`, `GoBuildInfo.*`, `Analysis.Go*`,
+  `cli.functions_go_json`, `cli.info_go_buildinfo*`; `tests/fixtures/go/PROVENANCE.md`). One function per fixture has a non-ASCII byte in its
   pclntab name and loses its name (start kept), which alone makes those analyses Partial.
   Fuzzed (`fuzz_gopclntab`: the harness body ran 200,000 mutated inputs clean;
-  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`).
+  libFuzzer itself is not installed on the Windows host; `tests/fuzz/corpus/gopclntab`;
+  `fuzz_gobuildinfo` likewise, 200,000 mutated inputs clean, `tests/fuzz/corpus/gobuildinfo`).
 - Unwind seeds: ELF `.eh_frame` FDEs (`EhFrame.*`, 18 tests, the fixture matches `readelf`) and PE
   x64 `.pdata` entries (`Pdata.*`, 4 tests, the fixture matches `llvm-readobj`). Both fuzzed
   (`fuzz_eh_frame`, `fuzz_pdata`, 60 s each, clean; `tests/fuzz/corpus/eh_frame` and
@@ -98,12 +107,61 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   - static musl still misses 65 assembly functions.
   The 3 extra starts of static musl are `_start`, `_init` and `_fini`. musl's assembly gives them
   NOTYPE symbols, which the FUNC-only ground truth does not count.
+- Code addresses stored in data (G24-T2): a relocation that names an executable address from a
+  data section (ELF `.rela.dyn`/`.rel.dyn` RELATIVE, IRELATIVE, absolute and `GLOB_DAT` entries;
+  PE `.reloc` DIR64 and HIGHLOW base relocations), or a pointer-aligned word of an allocated data
+  section that lands on a decoded instruction boundary, seeds a function marked
+  `from_data_pointer`, with the evidence `relocation at <place>` or `word at <place>`. A candidate
+  inside a known function's blocks or an unwind range does not split it; user data and removed
+  starts are skipped. Metadata sections (relocation, symbol and string tables, `.eh_frame`,
+  `.gcc_except_table`, `.pdata`/`.xdata`, debug data, ...) are not scanned as pointer tables. The
+  scan is capped at 4,096 starts (`analysis.data_pointer_limit`, the analysis is Partial) and
+  65,536 pointer entries; a truncated relocation table gives `analysis.data_pointer_incomplete`.
+  Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
+  low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
+  the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
+- Tail-call targets (G24-T2, x86, x86-64 and AArch64): a direct unconditional jump, or a
+  conditional jump whose fall-through leaves its function too, whose target lies outside every
+  known function, seeds the target marked `from_tail_call`, with the jump site
+  (`Function::tail_call_site`). The target must be executable decoded code, entered only by
+  direct jumps, laid out like a start (after a return, trap, padding or a 16-aligned jump), and
+  outside the rest of the jumping function's span; on x86 and x86-64 its own code must keep the
+  stack balanced: followed from its entry, it never pops above its entry, writes `rsp` only by a
+  constant `add` or `sub`, returns at height zero, and an indirect jump is taken only at zero (a
+  shared epilogue that pops the jumper's frame is no function). A jump into a known function, an
+  unwind range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
+  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*`,
+  `Analysis.ASharedEpilogueOfTheJumperIsNotAFunction`, `Analysis.ATailTargetEndingInAnIndirectJumpIsAFunction`
+  and `Incremental.*TailCall*`. R1 (x86-64, GCC 13.3 on Ubuntu 24.04): the stripped musl-static
+  `lua` goes from 113 to 120 Complete and from 65 to 24 missed starts; the unstripped one stays at
+  125 Complete; the ratchet passes. The 24 includes `__fstatat`, which the walk refuses because it
+  follows the code after a call to `__stack_chk_fail` (a no-return call it cannot yet see on a
+  stripped binary).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
-  code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
+  code no function starts at stays a `Jump` unless the target is seeded as a tail-call target,
+  below). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
+- Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
+  `IndirectCallTargets` record per indirect call site (x86, x86-64 and AArch64), sorted by site, joined
+  over the bounded paths from the owning function's entry: a register set by a full-width
+  immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
+  a constant and whose entries are read from a non-writable section. Only a complete record
+  (`Single`/`Agreed`) resolves `Call` edges, and only to function starts; an incomplete one
+  (`Joined`/`NoInformation`/`Empty`) keeps its lower-bound targets and no edges, and every
+  owning function is estimated. Writable sections are never trusted, including PT_GNU_RELRO
+  ones: their file bytes are pre-relocation values the reader cannot resolve (the
+  `read_only_after_relocation` flag records the segment only). Not proved: a value carried
+  across blocks or calls, stack slots, arithmetic results, partial-register definitions,
+  vtable-slot shapes beyond a bounded table in a non-writable section, x86-32 beyond the
+  same straight-line shapes, and AArch64 indirect calls outside the bounded form (G24-T7): a
+  `blr` of a register loaded by `ldr`/`ldrsw` from a table indexed by the register that a
+  `cmp`/`b.cond` pair bounds, with the base formed by `adrp`/`add`, `adr` or `mov` after that
+  compare. A base formed before the compare, an index wider than the compared register, or an
+  index rewritten before the call gives no edge (the call's record is incomplete, so the
+  function is estimated). `donkey-cli cfg --json` prints every record.
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
   dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
   `entry_size`), and that range is excluded from decoding like declared data: no instruction is
@@ -169,7 +227,8 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   done: a same-image function is never marked by its name (libc's own `abort`); interposition
   (`LD_PRELOAD`) is assumed absent and recorded as such; AArch64 GOT calls are not bound.
 - Calls (G21): a direct call to a same-image integer callee is resolved to its inferred arguments
-  and result (x86-64 System V; Win64 (PE) calls with arguments stay Partial) when the callee lifts Complete,
+  and result (x86-64 System V, Win64 and AArch64; Win64 takes rcx, rdx, r8 and r9, the 32-byte
+  shadow space before the stack arguments, and the result in rax; a Win64 callee that reads rdx but not rcx stays unresolved, as its parameter order is not the register prefix) when the callee lifts Complete,
   with its own calls resolved the same way up to 8 levels deep (G21-T2: call summaries computed bottom-up
   and cached per image; a recursive callee stays unresolved; corpus `c_call_nested`, a two-level chain,
   is verified at -O0, -O2 and -O3). A callee's integer stack arguments (G21-T3) are passed too when
@@ -186,20 +245,24 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `cli.decompile_lea_stack_argument_caller_is_partial`, and the through-a-conditional-move and
   store-and-reload cases). Floating-point arguments (G01) and structures by value are not passed.
   The clobber check and the callee write set are
-  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`). The call-heavy corpus functions
+  tested (`Ir.CallCarries*`, `Ir.CallerSaved*`, `Ir.DirectCallTo*`, `Ir.Win64*` for the Microsoft
+  x64 argument order, the shadow space before the stack arguments, and a tail call's slot). The call-heavy corpus functions
   (`c_call_*`, `c_call_stack` with stack arguments included) are exercised at -O0, -O2, -O3 and
-  -O3-x86-64-v2 (48 vectors each): `c_call_nested` is asserted Complete on System V and every
-  `c_call_*` on AArch64. The
+  -O3-x86-64-v2 (48 vectors each): `c_call_nested` is asserted Complete on System V, every
+  `c_call_*` on AArch64, and every `c_call_*` on Win64 (MinGW-w64 GCC). The
   CLI test `cli.decompile_prints_call_arguments` shows a call with its arguments.
 - Variadic arguments (G21-T4): a call through an import stub with a library prototype of a
-  printf-family function (`printf`, `fprintf`, `snprintf`, `dprintf`, `syslog`, `err`, `warn` and
-  the glibc `__*_chk` forms) takes the integer arguments its constant format string names, after the
+  printf- or scanf-family function (`printf`, `fprintf`, `snprintf`, `dprintf`, `syslog`, `err`,
+  `warn` and the glibc `__*_chk` forms; `scanf`, `fscanf`, `sscanf` and the glibc `__isoc99_*` and
+  `__scanf_chk` forms) takes the integer arguments its constant format string names, after the
   prototype's fixed parameters, in the next System V integer registers (x86-64 only, like the
-  prototype path). The format address is the value the format register holds in the block
-  (`lea`, a move, an add of a constant), and its bytes come from the loaded file. Not done:
-  floating-point arguments (G01), stack arguments past the sixth register (G21-T3), a format from
-  another block or from memory, the scanf family, AArch64 and Win64. The caller of an import stays
-  Partial. Tested: `FormatString.*` and `Ir.Variadic*`.
+  prototype path). Every scanf conversion stores through a pointer, so its arguments are 8 bytes
+  wide, a field width reads nothing and `%*` suppresses the store. The format address is the value
+  the format register holds in the block (`lea`, a move, an add of a constant), and its bytes come
+  from the loaded file. Not done: floating-point arguments (G01), stack arguments past the sixth
+  register (G21-T3), a format from another block or from memory, the wide-character format
+  families, AArch64 and Win64. The caller of an import stays Partial. Tested: `FormatString.*` and
+  `Ir.Variadic*`.
 - C library calls (G21-T7): on x86-64 and AArch64, a call of an import shown to bind to the C library (the
   G24-T3 load scope on ELF, with `--program` for a shared library; a C runtime DLL on PE) to
   `strlen`, `strnlen`, `memchr`, `strchr`, `strrchr`, `strspn`, `strcspn`, `memcpy`, `memmove` or
@@ -259,7 +322,7 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 |---|---|---|---|
 | ELF 32/64, LE/BE | headers, segments, sections | .symtab, .dynsym (ARM mapping symbols become Thumb mode hints) | DWARF 2-5, 32/64-bit; zlib- and zstd-compressed sections read (`inflate` and `zstd_decompress`, checked against zlib and the zstd library); split DWARF reported Unsupported; separate debug files found by build-id or debuglink |
 | PE32 / PE32+ | headers, sections (long names via COFF string table) | exports, imports, COFF symbols | MinGW-style DWARF in PE sections. PDB files are read separately (PDB row). |
-| Mach-O 32/64, universal | load commands (LC_UUID is read), segments, slices | symtab | `__DWARF` sections when present. A `.dSYM` bundle beside the executable is found by its UUID, and `donkey-cli debuginfo --debug-file` checks a named file the same way. Tested with `ld64.lld` and `llvm-dsymutil` output on Linux (`cli.debuginfo_dsym`, `SeparateDebug.DsymFindsTheBundleWhoseUuidMatches`); checked against Apple's `dsymutil` on macOS CI (`cli.debuginfo_json`) |
+| Mach-O 32/64, universal | load commands (LC_UUID is read), segments, slices; one image out of a dyld shared cache by exact path or `#index` (`--dyld-image`, listed by `donkey-cli dyld list`), parsed over the mapped cache with its segments validated against the cache mappings — a cache without a selector is refused, never read raw; a Mach-O kernel collection opens as one kernel image | symtab | `__DWARF` sections when present. A `.dSYM` bundle beside the executable is found by its UUID, and `donkey-cli debuginfo --debug-file` checks a named file the same way. Tested with `ld64.lld` and `llvm-dsymutil` output on Linux (`cli.debuginfo_dsym`, `SeparateDebug.DsymFindsTheBundleWhoseUuidMatches`); checked against Apple's `dsymutil` on macOS CI (`cli.debuginfo_json`). The dyld cache path is tested on the synthetic hand-built fixture in `tests/fixtures/dyld_cache/` only (`DyldCache.*`, `cli.dyld_list`, `cli.dyld_image_info`); no real cache has been tested. Slide info is reported, not applied (the opened image is then partial), sibling subcache files are listed but not opened, and per-kext extraction from a kernel collection's prelink text is not done |
 | ELF relocatable (`ET_REL`, `.o`) | laid out and linked as one image: x86-64 and AArch64 common relocations, GOT forms, COMMON symbols, x86-64 local-exec, initial-exec, global-dynamic and local-dynamic TLS, and AArch64 local-exec, initial-exec and TLSDESC (the dynamic sequences are relaxed to the static offsets as `ld` relaxes them, when the variable is defined in the object); AArch64 `-mtls-dialect=trad` DTPREL forms and the TP-relative load/store forms are reported, not applied | — | — |
 | PDB 7.00 (`pdb.h`) | procedures and code sizes, global data, struct/class/union/enum names and sizes, the instance fields of complete structs with their offsets, base classes with their offsets, vfptrs and vftable shapes, member functions, pointers, arrays, const/volatile and procedures with their parameters, sections, modules, PDB GUID and age. Mapped into the type store (`types_from_pdb`) with enumerators, base subobjects, vfptrs and method prototypes; a class with a virtual base class is reported and left out, because its offset is not fixed. `LF_DERIVED` lists are read, but no fixture contains one. Checked with the MSVC C++ fixture `tests/fixtures/pdb/cxx` (`PdbReader.ReadsCppClassesWithBasesVftablesAndMethods`, `PdbTypes.MapsCppClassLayoutsWithTheirBases`). Not line information | — | — |
 | ELF core (`ET_CORE`) | threads with x86-64 registers, process name, file mappings (`donkey-cli core`); memory is the PT_LOAD segments | — | — |
@@ -272,6 +335,8 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 |---|---|---|---|
 | Import binding (ELF and PE) | Each import is bound to the first linked image, in link order, that exports its name and is a library the importer names: on ELF DT_NEEDED against DT_SONAME or file name, on PE the import descriptor's DLL name against the provider's file name. Unbound imports are counted and listed | Mach-O bindings; ordinal imports; forwarded exports | `Link.*`, `cli.link_binds_imports_to_needed_libraries`, `cli.link_binds_pe_imports_by_dll`, `cli.project_link_*` |
 | Calls across images (ELF and PE) | Calls and jumps through a PLT stub (x86-64 and AArch64, including BTI stubs), on x86-64 a call that reads a GOT slot directly (`call *slot(%rip)`, as `-fno-plt` code makes), and on PE a call that reads an IAT slot or calls a MinGW import thunk are bound to the export. A function the image defines itself is never listed as an import | Calls through a register loaded from a GOT slot first; imports used as data pointers; AArch64 GOT calls; Mach-O stub calls | `LinkCalls.*`, `PltStubs*`, `GotSlots.*`, `cli.link_reports_calls_through_plt_stubs`, `cli.link_reports_calls_through_got_slots`, `cli.link_reports_calls_through_iat_slots`, `cli.link_reports_calls_through_import_thunks` |
+| Function matching between two images (`donkey-cli diff <old> <new> [--json]`, `diff_images`, G28-T1) | Masked byte hash first (x86 address forms proven from the encoded bytes: direct branch/call rel8/rel32, RIP-relative disp32 with no following immediate, trailing `mov`/`movabs` immediates in mapped range; an empty mask on other architectures, so AArch64 matches exact bytes here; the hash key is verified by a full masked-byte comparison and the in-extent targets must agree as offsets from the function start, while external targets stay masked, so functions differing only in an external callee report `identical` by `masked_hash`), then a canonical instruction fingerprint (structured operands, address positions tokenised as `addr` outside the extent and `addr@<offset>` inside it), then call-graph/CFG structure iterated to a fixpoint on a dirty-group worklist under a total candidate-evaluation budget (mutual unique candidates pair as `changed`; exhausting the budget leaves the rest unpaired and marks the result partial); thunks follow their paired targets. Import stubs are never paired, ambiguity is terminal at every stage, and architectures, bit widths and endianness must match (`diff.architecture`). On the Windows/MinGW corpus pair: 40 identical, 4 matched, 1 changed, the identical twins ambiguous, 1 added, 1 removed | No desktop view (G28-T3); the fingerprint needs structured operand detail; function extents are estimates and are reported as such (`extent_estimated`) | `Diff.*`, `cli.diff_corpus_pair_json`, `cli.diff_corpus_pair_added`, `cli.diff_corpus_pair_added_removed`, `cli.diff_refuses_an_architecture_mismatch` |
+| Carrying work to a new build (`donkey-cli project carry <db> <old-image-id> <new-image-id> [--apply] [--json]`, `carry_annotations`, G28-T2) | Both images must already be in the one project, their files must still match the recorded SHA-256 (`project.image_changed`), and the ids must differ (`diff.same_image`). Renames and start comments/bookmarks carry for identical/matched/changed pairs; interior comments/bookmarks, local names (key verbatim) and DataSlot type applications carry only for identical pairs (by offset); a FunctionPrototype application at a paired start follows the pairing and is written with source User (replacing a library application there). Function/code/data annotations never carry. Ambiguous, removed and unpaired items are listed as skipped with a reason. A dry run (the default) writes nothing; `--apply` writes in one transaction, so a failure rolls back every write. An existing different user value (or non-library type application) at a target is a conflict and is kept; an identical value already present is skipped, so a re-apply changes nothing. The JSON report (carried/skipped/conflicts with per-kind counts, old/new keys, match status and evidence, and both images' ids, paths and SHA-256s) is the provenance record; the schema is unchanged (v9) | No durable in-database provenance (a schema v10 column is a named future task); no carrying into a different project; no desktop view (G28-T3) | `DiffCarry.*`, `cli.project_carry_dry_run_json`, `cli.project_carry_applies_and_reports`, `cli.project_carry_refuses_a_changed_file` |
 
 The project does not store the cross-image results: `project link` recomputes them from the saved
 files, and refuses a file whose SHA-256 has changed.
@@ -433,7 +498,18 @@ is a call site too; the jump of an import stub through its own slot is not. The 
 - `indirect`: a call through a register or memory that is no import slot;
 - `unknown_target`: a direct call of an address that is no function;
 - on AArch64, `aarch64_import` for an unresolved call of an import stub with no C library model, and `aarch64_other` for any other unresolved call (a same-image callee whose summary did not
-  resolve, for the reasons above, or a call through a register).
+  resolve, for the reasons above, or a call through a register). This is an output from before G21-T6-S1, which classifies an AArch64 call by target kind as x86-64 does.
+
+A call through a register or memory also carries its operand class (G21-T6-S1), the evidence that
+would resolve it:
+
+- `import_slot`: the address is an import's GOT or IAT slot; the import paths own it;
+- `bounded_table`: the CFG proved the targets of a bounded table (G24-T7). `targets` lists the proven
+  targets that are function starts, and `dropped_targets` counts the ones that are not;
+- `vtable_slot`: the RTTI pass named the slot (G10-T3); display only, the call stays indirect;
+- `data_slot`: a fixed data address that is no import slot;
+- `register`: the operand is a register;
+- `other`: memory through registers, with no proof.
 
 A Partial function counts as Partial only because of calls when every specific reason it gives comes from an
 unresolved call: the call note, a tail call's note, or the clobber check's read of a register after a call that
@@ -493,6 +569,38 @@ The 20 imports those functions call most (a function counted once per import):
 | 11 | `__fprintf_chk` |
 | 11 | `lseek64` |
 
+#### Unresolved calls by class and each class's upper bound (G21-T6-S1)
+
+`donkey-r1 measure` also counts every unresolved call by operand class and computes, for each
+class, how many functions could become Complete if it resolved: a function with at least one
+unresolved call counts when every specific note it carries is one a resolved call would remove,
+and every call it makes is of the class or goes to a function that is Complete or would become so
+(a fixpoint; the +666 method of the G21 section of the ledger). It is an upper bound: nothing is
+lifted or executed for it. `R1.CountsIndirectCallsByClass` checks the counting and the fixpoint on
+a synthetic output.
+
+Measured on 2026-12-11 for this table: R1's x86-64 glibc builds only (libz, lua and sqlite3 at
+-O0 and -O2), rebuilt on the measuring host with WSL gcc 15.2, because the host has no ELF cross
+toolchain for R1's pinned gcc-13 or for the AArch64 and musl builds. The six unstripped binaries
+have 7,448 functions, 1,106 Complete. These are not the pinned R1 bytes, so the counts are not
+comparable with the ones above, and the AArch64 classes are not measured.
+
+| Class | Sites | With proven targets | Proven targets | Dropped targets | Functions that could become Complete |
+|---|---|---|---|---|---|
+| `same_image` | 30330 | 0 | 0 | 0 | +2846 |
+| `import` | 4513 | 0 | 0 | 0 | +373 |
+| `register` | 695 | 0 | 0 | 0 | +394 |
+| `data_slot` | 506 | 0 | 0 | 0 | +105 |
+| `other` | 438 | 0 | 0 | 0 | +38 |
+| `import_slot` | 4 | 0 | 0 | 0 | +0 |
+
+No `bounded_table` or `vtable_slot` site was measured here: the CFG proved no indirect call
+target on these binaries, and no vtable call was named. Among the indirect operand classes,
+`register` is the largest (695 sites, +394), then `data_slot` (506, +105) and `other` (438, +38),
+which sets T6-S2's first shape: the value set of a register. The finer reasons a value set can
+give (an unbounded index, a join, disagreeing targets, a non-function value) need T6-S2's
+resolver; this step records only the class, the targets G24-T7 proves, and the targets it drops.
+
 With the AArch64 sysroot, the no-return imports of the AArch64 builds bind (G24-T3): their blocks end at the
 call, which turns 483 more functions into ones Partial only because of calls (4,793), and Complete is unchanged.
 The C library models on AArch64 then make 44 more functions Complete and leave 4,780. Calls of no-return
@@ -530,6 +638,21 @@ A function the decompiler reports **Complete** that computes anything
 different fails the test. **Partial** results are run too and recorded. The
 full outcome table is `tests/decompiler-corpus-report.json` in the build
 tree.
+
+The call section also has four indirect dispatches (G21-T6-S6):
+`c_call_table` (a read-only three-entry table with a masked, then bounded
+index), `c_call_choice` (a conditional function pointer), `c_call_unbounded`
+(a masked index with no bound) and `c_call_mixed` (targets whose signatures
+disagree). `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` requires
+that a target set the analysis proves is the set the lifted call claims, that
+the function is then Complete, that the target the IR resolves at runtime is
+the one the compiled code called (identified by the targets' distinct
+results) on every vector, and that every proven target is executed by some
+vector; a dispatch whose set is not proven must stay Partial. Measured on
+Windows x86-64 with MinGW GCC 16.2.0: `c_call_table` is Complete and verified
+at -O2, -O3 and -O3-x86-64-v2 with its three targets all executed, and Partial
+at -O0 (the pointer comes from a stack slot); `c_call_choice`,
+`c_call_unbounded` and `c_call_mixed` are Partial at every level.
 
 `tests/corpus/jump_table.c` is a separate library, so the counts above stay as
 they are. It has one function, `jt_dispatch16`, a 16-case switch built at -O2
@@ -575,6 +698,7 @@ listed where the per-function report was read.
 | Clang 18.1, x86-64 Linux | locally, after G02-T3 (59 functions) | 58/59 | 53/59 | 53/59 | SIMD vectorisation, `bsr` |
 | Clang 18.1, x86-64 Linux, `-march=x86-64-v2` | locally, after G02-T3 (59 functions) | not built | not built | 52/59 | SIMD vectorisation, `bsr`, `shld` (`c_rotl5`, not lifted) |
 | MinGW-w64 GCC 14.2, x64 Windows | CI windows-2022 | 39/39 | 36/39 | 30/39 | not itemised |
+| MinGW-w64 GCC 16.2, x64 Windows | locally, after G21-T2 for Win64 (86 functions per level) | 80/86 | 74/86 | 69/86 | SIMD forms not lifted (`pshufd`, `punpckhbw`, `psrldq`, `pmulld`, ...), sign-only comparison results used beyond their sign, `c_popcount64` and `c_clz64_guarded` (inferred signature); at -O3-x86-64-v2, 70/86. Every `c_call_*` function is Complete and verified at every level |
 | GCC 13.3, AArch64 Linux | CI ubuntu-24.04-arm | 39/39 | 36/39 | 30/39 | SIMD, `ccmp` |
 | GCC 13.3, AArch64 Linux | locally, after G02-T1 (42 functions), under qemu-aarch64 | 40/42 | 36/42 | 30/42 | SIMD, `ccmp`, `adc`/`sbc`/`cmn` (not lifted yet) |
 | GCC 13.3, AArch64 Linux | locally, after G02-T2 (53 functions), under qemu-aarch64 | 40/53 | 36/53 | 30/53 | SIMD, `ccmp`, `adc`/`sbc`/`cmn`, `umulh`/`smulh`, `udiv`/`sdiv` (not lifted yet) |
@@ -712,6 +836,169 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
+## Emulation (G27-T1, G27-T2, G27-T3 and G27-T4a partial)
+
+`donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
+[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N] [--writable-image]
+[--heap-size N] [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N]
+[--json]` interprets one function's lifted, verified IR
+over a copy of the image's bytes (`emulate_ir` in `donkey/ir/eval.h`, the same
+machine as the corpus oracle `evaluate_ir`). It never executes native code and
+never writes the file. Arguments are placed by the image's convention (AAPCS64
+for AArch64, Win64 for PE x86-64, cdecl for x86-32, System V otherwise);
+presets apply after them and win. Resolved direct calls run the callee's IR
+(lifted on demand, verified), and C library models run as they do for the
+oracle. Evidence: `Emulation.*` (x86-64 and AArch64 preset runs against
+`evaluate_ir`, stopped runs reporting their registers, a caller-provided stack
+left untouched), `DecompilerCorpus.EmulationMatchesTheOracle` (every corpus
+vector: same return value, steps and output regions as the oracle, or the same
+stop code), and `cli.emulate_*` (the calls fixture's `caller_add(40, 2)`
+returns 43; the tiny ELF `_start` stops at its unmodelled call). G27-T2
+evidence: `Emulation.WritableImageWritesStayInTheCopy` (a store lands in the
+writable copy and loads back, the file bytes and the read-only default are
+unchanged), `Emulation.ImportHookSuppliesResultAndMemory` and
+`Emulation.DeclinedHookStopsAsIrEvalCall` (the hook sees the target, name and
+arguments, its return value, register writes and memory writes flow back, and
+a declined or absent hook stops with `ir.eval_call`),
+`Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt` (deterministic bump
+addresses across two runs; allocation past the heap end stops with
+`emulation.heap_exhausted`), `Emulation.HookStepsAreChargedToTheBudget`, and
+`cli.emulate_writable_image_json` (the check script hashes the raw fixture
+before and after), `cli.emulate_readonly_image_stops`,
+`cli.emulate_import_return_json` and
+`cli.emulate_import_return_unknown_rejected`.
+
+Bounds: `--max-steps` 1 to 100,000,000 (default 1,000,000 statements, calls and
+models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
+64 KiB); `--map` at most 16 MiB in total and 1 MiB per region, overlapping maps,
+image sections or the stack refused as a usage error; an image section over
+256 MiB refused by name (`emulation.section_too_large`) and the mapped total
+over 512 MiB refused, both computed before copying
+(`emulation_memory_bounds`, which also refuses a heap over 64 MiB as
+`emulation.heap_too_large` and counts it in the mapped total). G27-T2
+memory: `--writable-image` makes the image copies writable (the file span is
+copied, never written; without it a store to the image stops with
+`ir.eval_memory`); the stub heap (`--heap-size`, default 1 MiB, 0 to 64 MiB)
+is zero-filled, placed deterministically at or after the end of the highest
+mapped region (`emulation.no_heap_space` when nothing fits), and allocated
+bump-only by import hooks (free-less by design; the base, size and used bytes
+are in the outcome and the CLI's `inputs`). Import hooks run only after a
+no-return check, a C library model and same-image callee IR; the CLI's hook
+is `--import-return NAME_OR_ADDRESS=VALUE` (repeatable), matched against the
+lifted function's `call_names`/unresolved calls and the analysis's import
+names and addresses, with an unmatched or duplicated spec refused before
+running. A run that starts and stops prints its outcome
+registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
+1; precondition failures (an unknown register, two presets of one canonical
+register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
+past the registers with a caller-provided stack) are refused before anything
+runs.
+
+Desktop (G27-T3, partial): the Decompiler view's Emulate panel (and the
+Navigate-menu and command-palette "Emulate selected function" entries,
+enabled only with a document and a selected function) runs the selected
+function -- a selection inside it, from its entry -- on a scheduler thread,
+never the render thread. The worker lifts with a shared summary cache,
+refuses unverified IR (`verify_ir`, reported as `emulation.invalid_ir`),
+resolves same-image callees lifted and verified on demand as the CLI does,
+and runs `emulate_ir` over a copy of the image bytes. Panel inputs:
+`name=value` register preset lines (unlisted registers zero, no positional
+arguments and no `--map` inputs; preset widths from the register name as in
+the CLI), a step cap (1 to 100,000,000, default 1,000,000), a fixed 64 KiB
+stack, the opt-in writable image copy, and the stub heap (checkbox, default
+1 MiB, 0 to 64 MiB). A newer run supersedes an older one (its stale result
+is discarded); a run in flight is not cancellable -- the step cap bounds it,
+stated in the panel. The outcome (return value, or stop code/message and
+location, steps, final registers, changed bytes) is shown in the panel.
+"Store as comment" writes the provenance `emulation: returned
+return=0x.. steps=N` (or `emulation: stopped code=.. steps=N`) as one
+comment at the function's entry through `Session::set_annotation`;
+"Define written data" writes `1:<count>` at the writes' start only when the
+file-backed writes form one range (stack/heap scratch does not count; a
+truncated write list never qualifies). Both are ordinary undoable
+annotations persisted by the project (a data range re-runs analysis through
+the existing path), and a run over one document is never stored into
+another's. Evidence: `ui.script_emulate` (x86-64 hosts: the debuggee's
+`donkey_debuggee_tick` with `rdi=7` preset and a writable image returns --
+the preset register is asserted in the outcome -- and its comment is stored
+and asserted; read-only the same run stops with `ir.eval_memory` and that
+comment is stored too). Partial because the script proves the comment
+round-trip only (the debuggee's written global is in `.bss`, so the
+file-backed data definition is implemented but not script-proven) and the
+panel has no positional arguments, mapped inputs or import returns.
+
+Debugger-stop start (G27-T4a, partial; library and CLI): `emulate_from_stop`
+and `capture_emulation_from_stop` in `donkey/debug/emulate_start.h` convert a
+stopped target into `emulate_ir` inputs: registers canonicalized through the
+evaluator's own preset tables (`canonical_emulation_register`), the
+instruction pointer to a start address, `rflags` (accepted at size 4 or 8,
+the low 32 bits; the Linux adapter reports 8) or `pstate` to preset flag
+bits (`IrFlagBits`, consulted until the first flag-setting statement; the
+outcome exports the live bits), and a bounded copy of the stack range around
+the stack pointer (at most 16 MiB, default 64 KiB: grown outward from the
+pointer in chunks of at most 256 bytes, a refused chunk retried halved down
+to 8 bytes, trimmed to the contiguous readable run containing the pointer).
+Segment registers, the other architecture's flag register and unknown names
+are not preset but are named in `refused_registers`. The target is only
+read, while stopped: never written, never resumed, and the emulation runs
+over a copy of the image bytes plus the captured stack, with the caller's
+stack taken from the stop. A mid-function start is accepted only at a
+statement boundary (`emulation.start_not_at_statement_boundary`,
+`emulation.ambiguous_start` when several statements share the address), and
+nested callees still start at their own entries. Address spaces (M6): at a
+zero ASLR delta the run is over the static image; at a non-zero delta a
+function whose lifted IR contains an absolute in-image operand (a
+base/index-free memory operand at an in-image address, as the lifter folds
+RIP-relative operands, or a constant in-image operand) is refused with
+`emulation.address_space` -- operands are never guess-adjusted -- while
+register/stack code with no such operand runs in the runtime address space
+over image memory built at runtime bases. The CLI form is
+`donkey-cli debug launch <binary> [--emulate-at-stop] [--run] [--break ...]
+[--mock] [--json]`: at the entry stop and at each recorded breakpoint stop
+the first whose static PC is a statement boundary of a lifted, verified
+function is emulated (a stop in no function or at no boundary is passed
+over), and the outcome -- returned, stopped, refused, or no boundary stop --
+is nested under `emulation` in the debug document (with the refused
+registers, captured stack base/size, final registers, flags `cf`/`zf`/`sf`/
+`of`/`pf`/`nzcv`, and changed bytes); the target's lifecycle is exactly as
+without the flag. Evidence: `Emulation.StartsAtAStatementBoundaryWithPresetFlags`,
+`Emulation.RefusesAmbiguousAndNonBoundaryStarts`,
+`Emulation.FlagBitsAgreeWithConditionHolds` (random compare/test operands:
+exported bits reproduce every condition), `Emulation.FromMockStop` (the
+mock adapter's registers and planted stack qword return the hand-computed
+42, a direct `emulate_ir` over the same inputs agrees register for register,
+and the live mock is untouched), `Emulation.AddressSpaceRefusalAndRuntimeSpaceUnderDelta`
+(the M6 probe: fabricated delta, absolute operand refused, register-only
+code runs), `cli.debug_launch_emulate_mock_json` (the hand-built
+`debug-stop-x86_64.elf` fixture returns `0x706050403020100` from the mock
+entry stop), `cli.debug_native_emulate_at_stop_json` and
+`NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget` (a real
+breakpoint stop on the debuggee, behind the existing native host gating;
+under ASLR the run is the named `emulation.address_space` refusal and the
+target still exits 42). The desktop form (G27-T4b) is the Debugger panel's
+"Emulate from stop" button (Navigate-menu and palette entries carry the same
+rule), enabled only while the target is stopped: the capture is T4a's
+verbatim on the emulation scheduler -- registers from the controller's
+published snapshot, stack bytes through `DebugController::read_memory`
+round-trips on the controller thread -- starting the function containing the
+stop's static PC at that PC, with every refusal (`emulation.target_not_stopped`
+when not stopped, a PC in no function, `emulation.address_space` under a
+delta) shown as the core's diagnostic, including the refused registers and
+the runtime-space flag on a completed run; a from-stop result stores through
+the T3 comment/data paths with `from stop` provenance. Evidence:
+`ui.script_emulate_stop` (the not-stopped refusal asserted on every host;
+behind `require_native_debugger`, a real `donkey_debuggee_tick` breakpoint
+stop emulated from with its static PC asserted and the target still stopped
+afterwards, verified on Windows x64, where that stop's core outcome is the
+`emulation.address_space` refusal the script accepts beside a completed
+outcome). Partial because the from-stop comment store is not script-proven
+(no outcome exists to store at that ASLR stop; the store paths are T3's and
+script-proven there) and, under a non-zero delta, functions with absolute
+in-image operands are refused rather than rebased (a lifter change, not an
+emulation guess). G27-T2 is partial in that
+the CLI hook answers a fixed return value only (general host callbacks are
+library-level `IrImportHook`s), and the heap has no free.
+
 ## Debugger
 
 | Capability | Linux x86-64 | Linux AArch64 | Windows x64 | Other |
@@ -738,8 +1025,8 @@ compare, because GCC's table code overwrites `x0`.
 |---|---|---|
 | `donkey-cli serve` (JSON-RPC 2.0, `donkey.rpc.v1`, stdin and stdout) | Implemented (G11-T1, G31-T1) | Read methods `hello`, `open`, `info`, `functions`, `strings`, `xrefs`, `disasm`, `callgraph`, `decompile`, `bytes`, `search.bytes`, `search.immediate`, `search.text`, `types.list`, `type.applications`, `analyze`, `annotations.list` and `local_types.list` (with `--project`), and the write methods `rename`, `comment`, `bookmark`, `type.apply`, `make_code`, `make_data`, `define_string`, `define_string16`, `undefine`, `function_edit`, `local_rename`, `local_type`, `patch.stage`, `patch.list` (read) and `patch.export` (with `--project` and `--allow-write`; the patch methods keep session state and export writes only the destination file) are tested (`cli.serve_session`, `cli.serve_project`) and fuzzed (`fuzz_rpc`). Boundary writes invalidate the cached analysis and the next read re-analyses with the project's annotations, so a write is observable in the same session. Navigation (`ui.*`) and debugger (`debug.*`) methods are live-only (G31-T2) and return `rpc.method_not_found` here. See `docs/RPC.md` for the per-action coverage table |
 | `donkey-cli batch <script.json>` | Implemented | Runs a JSON array of the same requests in one session (`cli.batch_script`) |
-| `donkey-cli project local-name` / `local-names` and `decompile --project` (local names, G12-T3) | Partial | Names a parameter (`arg:<index>`) or a frame slot (`frame:<base>:<offset>`) in a project, lists them, and shows them in the decompiler output (`cli.local_names`; over RPC the `local_rename` write method and `decompile`, `cli.serve_project`, G31-T1). A slot the decompiler did not recover gets a local from its accesses. The desktop Decompiler lists the lifted function's parameters and frame slots and renames them with F2, a row menu or a double click, undoable through the session (`ui.script_rename`). Not done: register locals, the definition address in the key |
-| `donkey-cli project local-type` / `local-types`, `serve` `local_type` / `local_types.list` and `decompile --project` (local types, G12-T3) | Partial | Types a parameter or frame slot in a project (schema v10), by a type-store name or a declaration snippet (`char *`, `struct point *`) resolved through the type store and the bounded C declaration parser; unknown, function, `void` and incomplete-by-value types are refused. The decompiler prints the type in the signature and declaration lines with the local's final name (`cli.local_types`, `cli.serve_project`); untyped locals are unchanged. A slot the decompiler did not recover gets a local. The desktop Decompiler shows a Type column and types a local from the palette or a row menu, undoable through the session (`ui.script_localtype`); snippet-declared types are stored by the CLI and RPC, not from the desktop. Not done: register locals, the definition address in the key, snippet syntax for array/function-pointer declarators |
+| `donkey-cli project local-name` / `local-names` and `decompile --project` (local names, G12-T3) | Partial | Names a parameter (`arg:<index>`), a frame slot (`frame:<base>:<offset>`) or a register (`reg:<register>`: the whole register family, wherever it appears as a value operand; memory bases and indexes keep the register name) in a project, lists them, and shows them in the decompiler output (`cli.local_names`; over RPC the `local_rename` write method and `decompile`, `cli.serve_project`, G31-T1). A slot the decompiler did not recover gets a local from its accesses. The desktop Decompiler lists the lifted function's parameters and frame slots and renames them with F2, a row menu or a double click, undoable through the session (`ui.script_rename`). A register cannot be typed (`project.local_type_unsupported`). Not done: a per-live-range key (the variable number is allocation order and a defining address is not unique, so neither is sound), and DWARF register variables (GCC -O2 emits `.debug_loclists`, which no reader handles) |
+| `donkey-cli project local-type` / `local-types`, `serve` `local_type` / `local_types.list` and `decompile --project` (local types, G12-T3) | Partial | Types a parameter or frame slot in a project (schema v10), by a type-store name or a declaration snippet (`char *`, `struct point *`) resolved through the type store and the bounded C declaration parser; unknown, function, `void` and incomplete-by-value types are refused. The decompiler prints the type in the signature and declaration lines with the local's final name (`cli.local_types`, `cli.serve_project`); untyped locals are unchanged. A slot the decompiler did not recover gets a local. The desktop Decompiler shows a Type column and types a local from the palette or a row menu, undoable through the session (`ui.script_localtype`); the Types panel lists a project's type store with declarations and ABI sizes, and its Set type… (or the palette) applies a chosen type to a local by id, also undoable (`ui.script_types`); snippet-declared types are stored by the CLI and RPC, not from the desktop, and the desktop does not edit the type store. Not done: register locals, the definition address in the key, snippet syntax for array/function-pointer declarators |
 | Python client (`bindings/python`, optional) | Implemented (optional) | Typed wrappers for every `serve` method, including the G31-T1 write methods against a `--project --allow-write` server, tested against the built tool (`python.rpc_client`) |
 
 ## UI
@@ -776,4 +1063,4 @@ the listing draws no data rows, and the decompiler does not print string literal
 | Format and reader (T1) | Done | `TypeLib.*`, `fuzz_typelib` | |
 | Generator (T2) | Done for musl | `TypeLibMake.*`, `cli.typelib_show_musl`; `tools/typelib/make-musl.sh` regenerates `typelibs/musl-1.2.4-x86_64-linux.dtl` byte for byte with `CREATED=2026-11-18`, `musl-dev` 1.2.4-2 and GCC 13.3.0 (checked on Ubuntu 24.04 x86-64 on 2026-11-20 by regenerating and comparing with the committed file using `cmp`) | FreeBSD and MinGW-w64 libraries; `.winmd`; function pointers (40 of the 223 musl declarations listed as skipped are refused for a parenthesised declarator, `pthread_create` among them; the others include variables, function definitions, names declared again, `__builtin_va_list` users, `_Complex` types, arrays without a size and what depends on them; the library lists every skipped declaration with its reason) |
 | Applying a library to code (T3) | Done for import stubs of ELF x86-64 programs whose imports bind to a file the library provides (musl programs), and of PE x64 images (tested with a Win64 test library) | `TypeLib.AppliesALibraryPrototypeToAnImportedName` (a musl-linked fixture), `TypeLib.AppliesAWin64LibraryToPeImportThunks` (the MinGW fixture's msvcrt thunks), `TypeLib.ALibraryDoesNotApplyToAnotherCLibrary`, `TypeLib.AnUnshownProviderAppliesNothing`, `TypeLib.AUserPrototypeWinsOverTheLibraryInBothOrders`, `TypeLib.ALoadStoresItsTypesAndRecordTogether`, `TypeLibApply.*`, `cli.project_type_library_*`, `cli.decompile_notes_a_library_prototype`; on six Alpine 3.18 programs (musl 1.2.4) 727 of 2,428 stubs get a musl prototype, and on the seven glibc audit binaries none does (their imports bind to `libc.so.6`) | calls take a prototype's arguments only in the T4 subset below (x86-64 System V, through a stub, integer and pointer arguments); GOT/IAT calls without a stub; ordinal imports not seen on a fixture; Mach-O refused (its stubs are not bound); a library for glibc; no desktop UI |
-| Typed arguments at calls (T4) | Partial: x86-64 System V calls through an import stub that a library prototype applies to, up to six integer, enum and pointer arguments and the result; a printf-family variadic call also shows the integer arguments of a constant format string (G21-T4) | `TypeLibApply.RegisterPrototypeFollowsTypedefs`, `Ir.APrototypeWithoutASourceIsNotUsed`, `Ir.LibraryPrototypeSuppliesTheArgumentsOfAnImportCall`, `Ir.VariadicPrototypeLeavesTheCallPartial`, `Ir.VariadicCallCountsItsArgumentsFromAConstantFormatString`, `FormatString.*`, `Ir.UnreadArgumentRegisterWriteIsReportedAsAPossibleMismatch`, `Ir.ArgumentRegisterWithinThePrototypeIsNotAMismatch`, `Ir.CallerReadOfAnArgumentRegisterIsNotAnExtraArgument`, `Ir.APeCallTakesNoLibraryPrototype`, `Ir.APrototypeWithANonIntegerParameterIsNotUsed`, `Ir.VerifierAcceptsLibraryArgumentsAndRefusesUnsourcedOnes`, `cli.decompile_prints_library_call_arguments` (the musl program); 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs, with 80 possible-mismatch notes | the caller stays Partial (an import is not executed); a call with an executable C library model (G21-T7) is run instead; GOT calls without a stub, AArch64, Windows x64, floating-point, struct and stack arguments (a seventh integer parameter); a variadic call's floating-point and stack arguments, and a format that is not a constant of the block |
+| Typed arguments at calls (T4) | Partial: x86-64 System V calls through an import stub that a library prototype applies to, up to six integer, enum and pointer arguments and the result; a printf- or scanf-family variadic call also shows the integer arguments of a constant format string (G21-T4) | `TypeLibApply.RegisterPrototypeFollowsTypedefs`, `Ir.APrototypeWithoutASourceIsNotUsed`, `Ir.LibraryPrototypeSuppliesTheArgumentsOfAnImportCall`, `Ir.VariadicPrototypeLeavesTheCallPartial`, `Ir.VariadicCallCountsItsArgumentsFromAConstantFormatString`, `FormatString.*`, `Ir.UnreadArgumentRegisterWriteIsReportedAsAPossibleMismatch`, `Ir.ArgumentRegisterWithinThePrototypeIsNotAMismatch`, `Ir.CallerReadOfAnArgumentRegisterIsNotAnExtraArgument`, `Ir.APeCallTakesNoLibraryPrototype`, `Ir.APrototypeWithANonIntegerParameterIsNotUsed`, `Ir.VerifierAcceptsLibraryArgumentsAndRefusesUnsourcedOnes`, `cli.decompile_prints_library_call_arguments` (the musl program); 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs, with 80 possible-mismatch notes | the caller stays Partial (an import is not executed); a call with an executable C library model (G21-T7) is run instead; GOT calls without a stub, AArch64, Windows x64, floating-point, struct and stack arguments (a seventh integer parameter); a variadic call's floating-point and stack arguments, and a format that is not a constant of the block |
