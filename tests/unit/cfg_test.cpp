@@ -1044,6 +1044,146 @@ TEST(Cfg, X86IndirectCallWithOneBadEntryIsNotComplete) {
   EXPECT_TRUE(estimated);
 }
 
+/// An AArch64 image whose `.text` is `words` at 0x1000 (padded with `ret`) and whose table at
+/// 0x2010 holds `entries` as `entry_size`-byte values, for the indirect-call tests (G24-T7).
+AArch64DispatchImage aarch64_call_image(const std::vector<std::uint32_t>& words,
+                                        std::initializer_list<std::uint64_t> entries,
+                                        std::size_t entry_size = 8) {
+  std::vector<std::uint32_t> text = words;
+  // ret: every table entry address is a decoded instruction. Never truncates a dispatch.
+  text.resize(std::max<std::size_t>(text.size(), 32), 0xd65f03c0U);
+  std::vector<std::uint8_t> table;
+  for (const std::uint64_t entry : entries) {
+    for (std::size_t i = 0; i < entry_size; ++i) {
+      table.push_back(static_cast<std::uint8_t>((entry >> (8U * i)) & 0xffU));
+    }
+  }
+  return aarch64_dispatch_image(text, table);
+}
+
+std::vector<std::uint64_t> aarch64_call_targets(
+    const AArch64DispatchImage& dispatch, std::uint64_t call_address,
+    const std::vector<std::uint64_t>& function_starts = {}) {
+  donkey::AnalysisOptions options;
+  options.user_function_starts = function_starts;
+  auto result = donkey::analyze(dispatch.image, dispatch.data, options);
+  EXPECT_TRUE(result.has_value()) << result.diagnostic().message;
+  std::vector<std::uint64_t> targets;
+  if (!result.has_value()) {
+    return targets;
+  }
+  for (const donkey::CfgEdge& edge : result.value().cfg.edges) {
+    if (edge.from == call_address && edge.kind == donkey::CfgEdgeKind::Call) {
+      targets.push_back(edge.to);
+    }
+  }
+  return targets;
+}
+
+bool function_estimated(const donkey::AnalysisResult& analysis, std::uint64_t address) {
+  for (const donkey::Function& function : analysis.cfg.functions) {
+    if (function.address == address) {
+      return function.estimated;
+    }
+  }
+  return false;
+}
+
+// cmp w0, #3; b.hi 0x1018; adrp x2, 0x2000; add x2, x2, #0x10;
+// ldr x1, [x2, w0, uxtw #3]; blr x1; ret
+TEST(Cfg, AArch64IndirectCallThroughABoundedTableGetsItsTargets) {
+  const AArch64DispatchImage dispatch = aarch64_call_image(
+      {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U, 0xf8605841U, 0xd63f0020U},
+      {0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_EQ(aarch64_call_targets(dispatch, 0x1014),
+            (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_FALSE(function_estimated(result.value(), 0x1000));
+}
+
+// cmp w0, #3; b.hi 0x1020; adrp x2, 0x2000; add x2, x2, #0x10; adrp x3, 0x1000;
+// ldrsw x1, [x2, w0, uxtw #2]; add x1, x3, x1; blr x1: the table holds signed 32-bit offsets.
+TEST(Cfg, AArch64IndirectCallThroughASignedOffsetTableGetsItsTargets) {
+  const AArch64DispatchImage dispatch =
+      aarch64_call_image({0x71000c1fU, 0x540000e8U, 0xb0000002U, 0x91004042U, 0x90000003U,
+                          0xb8a05841U, 0x8b010061U, 0xd63f0020U},
+                         {0x20, 0x30, 0x40, 0x40}, 4);
+  // The offsets are not pointers, so the targets are function starts only by the user's word:
+  // a value that is not a function start is no target (G21-T6-S2).
+  EXPECT_EQ(aarch64_call_targets(dispatch, 0x101c, {0x1020, 0x1030, 0x1040}),
+            (std::vector<std::uint64_t>{0x1020, 0x1030, 0x1040}));
+  EXPECT_TRUE(aarch64_call_targets(dispatch, 0x101c).empty());
+}
+
+TEST(Cfg, AArch64IndirectCallWithOneBadEntryKeepsTheProvenOnes) {
+  // The second entry is in .rodata, not code: it is dropped and the record keeps the others as
+  // a lower bound. The joined record is then incomplete, so no Call edge is added (G21-T6-S2),
+  // and the function is marked estimated.
+  const AArch64DispatchImage dispatch = aarch64_call_image(
+      {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U, 0xf8605841U, 0xd63f0020U},
+      {0x1020, 0x2000, 0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1020, 0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1014).empty());
+  EXPECT_TRUE(function_estimated(result.value(), 0x1000));
+}
+
+TEST(Cfg, AArch64IndirectCallWithoutABoundGetsNoTargets) {
+  // adrp x2, 0x2000; add x2, x2, #0x10; ldr x1, [x2, w0, uxtw #3]; blr x1: no bounds check.
+  EXPECT_EQ(
+      aarch64_call_targets(aarch64_call_image({0xb0000002U, 0x91004042U, 0xf8605841U, 0xd63f0020U},
+                                              {0x1020, 0x1030}),
+                           0x100c),
+      (std::vector<std::uint64_t>{}));
+  // cmp w0, #3; b.hi 0x101c; adrp x2, 0x2000; add x2, x2, #0x10;
+  // ldr x1, [x2, w0, uxtw #3]; mov w0, #1; blr x1: the index is rewritten before the call. The
+  // table has all four bounded entries, valid code, so only the rewrite guard keeps edges out.
+  const AArch64DispatchImage rewritten = aarch64_call_image(
+      {0x71000c1fU, 0x540000c8U, 0xb0000002U, 0x91004042U, 0xf8605841U, 0x52800020U, 0xd63f0020U},
+      {0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_TRUE(aarch64_call_targets(rewritten, 0x1018).empty());
+  auto result = donkey::analyze(rewritten.image, rewritten.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1018);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_TRUE(record->targets.empty());
+}
+
+// A `br` that is not a table dispatch stays unresolved: the block keeps its Indirect edge with
+// no target, and no jump table is invented.
+// The compare bounds w0 only, so an x0 index (all 64 bits, which the compare does not bound)
+// must not be read as the bounded table index.
+TEST(Cfg, AArch64IndirectCallIndexWiderThanTheComparedRegisterGetsNoTargets) {
+  // cmp w0, #3; b.hi 0x1018; adrp x2, 0x2000; add x2, x2, #0x10; ldr x1, [x2, x0, lsl #3]; blr x1
+  const AArch64DispatchImage dispatch = aarch64_call_image(
+      {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U, 0xf8607841U, 0xd63f0020U},
+      {0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_TRUE(aarch64_call_targets(dispatch, 0x1014).empty());
+}
+
+TEST(Cfg, AArch64IndirectJumpThroughANonTableStaysUnresolved) {
+  // adrp x2, 0x2000; add x2, x2, #0x10; cmp w0, #3; b.hi 0x1010; br x2; ret
+  const AArch64DispatchImage dispatch =
+      aarch64_call_image({0xb0000002U, 0x91004042U, 0x71000c1fU, 0x54000028U, 0xd61f0040U}, {});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_TRUE(result.value().cfg.jump_tables.empty());
+  bool indirect = false;
+  for (const donkey::CfgEdge& edge : result.value().cfg.edges) {
+    EXPECT_FALSE(edge.from == 0x1010 && edge.kind == donkey::CfgEdgeKind::JumpTable);
+    if (edge.from == 0x1010 && edge.kind == donkey::CfgEdgeKind::Indirect) {
+      indirect = true;
+      EXPECT_EQ(edge.to, 0U);
+    }
+  }
+  EXPECT_TRUE(indirect);
+}
+
 // A table in a writable section is a guess: a runtime store could change it. PT_GNU_RELRO
 // does not remove that doubt for the file bytes: the loader applies relocations the reader
 // never saw, so a slot's file value can name the wrong function (G21-T6-S2 review).

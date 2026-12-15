@@ -31,6 +31,7 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
@@ -291,9 +292,16 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
   return false;
 }
 
-/// The demangling of `name` (Itanium `_Z` or MSVC `?`), or an empty string when `name` is not a
-/// mangled name or the demangler does not read it. The raw name is always printed too.
+/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z` or MSVC `?`), or an empty string
+/// when `name` is not a mangled name or the demangler does not read it. The raw name is
+/// always printed too. Rust is tried before Itanium because a legacy Rust name is also
+/// `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather than
+/// an Itanium one.
 std::string demangled_name(const std::string& name) {
+  if (is_rust_name(name)) {
+    const auto demangled = demangle_rust(name);
+    return demangled.has_value() ? demangled.value() : std::string();
+  }
   if (is_msvc_name(name)) {
     const auto demangled = demangle_msvc(name);
     return demangled.has_value() ? demangled.value() : std::string();
@@ -1049,6 +1057,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli typelib show <library.dtl>\n"
       "  donkey-cli link <executable> <library>... [--sysroot <dir>] [--library-path <dir>]... "
       "[--program <path>] [--json]\n"
+      "  donkey-cli diff <old> <new> [--json]\n"
       "  donkey-cli project link <database> [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
@@ -3621,6 +3630,170 @@ int command_link(const std::vector<std::string_view>& arguments) {
   return report_link(labels, loaded, json);
 }
 
+int command_diff(const std::vector<std::string_view>& arguments) {
+  bool json = false;
+  LoadOptions load_options;
+  std::vector<std::string_view> positional;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      json = true;
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return usage_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for diff");
+    } else {
+      positional.push_back(argument);
+    }
+  }
+  if (positional.size() != 2) {
+    return usage_error("diff needs an old and a new binary");
+  }
+  std::vector<donkey::LoadedBinary> loaded;
+  loaded.reserve(2);
+  for (const std::string_view path : positional) {
+    auto result = donkey::load_binary(std::string(path), load_options);
+    if (!result) {
+      return fail(result.diagnostic());
+    }
+    loaded.push_back(std::move(result.value()));
+  }
+  std::vector<donkey::AnalysisResult> analyses;
+  analyses.reserve(2);
+  for (const donkey::LoadedBinary& item : loaded) {
+    auto analysis = donkey::analyze(item.image, item.data, analysis_options());
+    if (!analysis) {
+      return fail(analysis.diagnostic());
+    }
+    analyses.push_back(std::move(analysis.value()));
+  }
+  auto diff = donkey::diff_images(loaded[0].image, loaded[0].data, analyses[0], loaded[1].image,
+                                  loaded[1].data, analyses[1]);
+  if (!diff) {
+    return fail(diff.diagnostic());
+  }
+  const donkey::DiffResult& outcome = diff.value();
+  const auto image_object = [&analyses](const std::string_view path, std::size_t index,
+                                        const donkey::LoadedBinary& item) {
+    const donkey::BinaryImage& image = item.image;
+    const bool partial = image.partial || analyses[index].partial;
+    std::string out =
+        "{\"path\": " + quote(std::string(path)) + ", \"sha256\": " + quote(image.sha256) +
+        ", \"format\": " + quote(donkey::format_name(image.format)) +
+        ", \"architecture\": " + quote(donkey::architecture_name(image.architecture)) +
+        ", \"bits\": " + std::to_string(image.bits) + ", \"entry_point\": " +
+        (image.has_entry_point() ? quote(hex(image.entry_point)) : std::string("null")) +
+        ", \"functions\": " + std::to_string(analyses[index].functions.size()) +
+        ", \"partial\": " + (partial ? "true" : "false") + "}";
+    return out;
+  };
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += "  \"old\": " + image_object(positional[0], 0, loaded[0]) + ",\n";
+    out += "  \"new\": " + image_object(positional[1], 1, loaded[1]) + ",\n";
+    out += "  \"partial\": " + std::string(outcome.partial ? "true" : "false") + ",\n";
+    out += "  \"summary\": {\"old_functions\": " + std::to_string(outcome.old_functions) +
+           ", \"new_functions\": " + std::to_string(outcome.new_functions) +
+           ", \"identical\": " + std::to_string(outcome.count(donkey::DiffStatus::Identical)) +
+           ", \"matched\": " + std::to_string(outcome.count(donkey::DiffStatus::Matched)) +
+           ", \"changed\": " + std::to_string(outcome.count(donkey::DiffStatus::Changed)) +
+           ", \"ambiguous\": " + std::to_string(outcome.ambiguous_count()) +
+           ", \"added\": " + std::to_string(outcome.added.size()) +
+           ", \"removed\": " + std::to_string(outcome.removed.size()) +
+           ", \"excluded_stubs\": " + std::to_string(outcome.excluded_stubs) +
+           ", \"excluded_no_extent\": " + std::to_string(outcome.excluded_no_extent) + "},\n";
+    out += "  \"matches\": [";
+    for (std::size_t i = 0; i < outcome.matches.size(); ++i) {
+      const donkey::DiffPair& pair = outcome.matches[i];
+      out += i == 0 ? "\n" : ",\n";
+      out += "    {\"old_address\": " + quote(hex(pair.old_address)) +
+             ", \"new_address\": " + quote(hex(pair.new_address)) +
+             ", \"status\": " + quote(donkey::diff_status_name(pair.status)) +
+             ", \"evidence\": " + quote(pair.evidence) + ", \"old_name\": " + quote(pair.old_name) +
+             ", \"new_name\": " + quote(pair.new_name) +
+             ", \"old_size\": " + std::to_string(pair.old_size) +
+             ", \"new_size\": " + std::to_string(pair.new_size) +
+             ", \"masked_equal\": " + (pair.masked_equal ? "true" : "false") +
+             ", \"extent_estimated\": " + (pair.extent_estimated ? "true" : "false") + "}";
+    }
+    out += outcome.matches.empty() ? "],\n" : "\n  ],\n";
+    out += "  \"ambiguous\": [";
+    for (std::size_t i = 0; i < outcome.ambiguous.size(); ++i) {
+      const donkey::DiffAmbiguous& group = outcome.ambiguous[i];
+      out += i == 0 ? "\n" : ",\n";
+      const auto addresses = [](const std::vector<std::uint64_t>& values) {
+        std::string list = "[";
+        for (std::size_t j = 0; j < values.size(); ++j) {
+          list += (j == 0 ? "" : ", ") + quote(hex(values[j]));
+        }
+        list += "]";
+        return list;
+      };
+      out += "    {\"stage\": " + quote(group.stage) +
+             ", \"old_candidates\": " + addresses(group.old_candidates) +
+             ", \"new_candidates\": " + addresses(group.new_candidates) + "}";
+    }
+    out += outcome.ambiguous.empty() ? "],\n" : "\n  ],\n";
+    const auto append_refs = [&out](const char* field,
+                                    const std::vector<donkey::DiffFunctionRef>& refs, bool last) {
+      out += "  \"";
+      out += field;
+      out += "\": [";
+      for (std::size_t i = 0; i < refs.size(); ++i) {
+        out += i == 0 ? "\n" : ",\n";
+        out += "    {\"address\": " + quote(hex(refs[i].address)) +
+               ", \"name\": " + quote(refs[i].name) +
+               ", \"size\": " + std::to_string(refs[i].size) + "}";
+      }
+      out += refs.empty() ? (last ? "]\n" : "],\n") : (last ? "\n  ]\n" : "\n  ],\n");
+    };
+    append_refs("added", outcome.added, false);
+    append_refs("removed", outcome.removed, true);
+    out += "}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  } else {
+    std::printf(
+        "%zu old functions, %zu new functions: %zu identical, %zu matched, %zu changed, "
+        "%zu ambiguous, %zu added, %zu removed\n",
+        outcome.old_functions, outcome.new_functions, outcome.count(donkey::DiffStatus::Identical),
+        outcome.count(donkey::DiffStatus::Matched), outcome.count(donkey::DiffStatus::Changed),
+        outcome.ambiguous_count(), outcome.added.size(), outcome.removed.size());
+    for (const donkey::DiffPair& pair : outcome.matches) {
+      std::printf("  %s %s -> %s %s %s (%s)\n", hex(pair.old_address).c_str(),
+                  display_name(pair.old_name).c_str(), hex(pair.new_address).c_str(),
+                  display_name(pair.new_name).c_str(), donkey::diff_status_name(pair.status),
+                  pair.evidence.c_str());
+    }
+    for (const donkey::DiffAmbiguous& group : outcome.ambiguous) {
+      std::printf("  ambiguous at %s:", group.stage.c_str());
+      for (const std::uint64_t address : group.old_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf(" ->");
+      for (const std::uint64_t address : group.new_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf("\n");
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.added) {
+      std::printf("  added %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.removed) {
+      std::printf("  removed %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    if (outcome.partial) {
+      std::printf("note: an image was only partly analysed, so extents are lower bounds\n");
+    }
+  }
+  return kExitOk;
+}
+
 int command_project(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
     return usage_error("project needs a subcommand: save, info, link, string or type");
@@ -3673,13 +3846,34 @@ int command_project(const std::vector<std::string_view>& arguments) {
     if (!project) {
       return fail(project.diagnostic());
     }
-    auto image_id = project.value().import(loaded, analysis.value());
+    // The image's DWARF types (G05-T1) are attached to the project's type store with the image.
+    // A binary without debug information imports as before; a type that cannot be represented
+    // is skipped and reported, never guessed.
+    ImportOptions import_options;
+    DebugTypeAttach attached_types;
+    std::vector<Diagnostic> type_diagnostics;
+    std::optional<DebugInfo> debug_info;
+    auto read = read_debug_info(loaded.image, loaded.data);
+    if (read.has_value()) {
+      debug_info = std::move(read.value());
+      import_options.debug_info = &*debug_info;
+      import_options.types = &attached_types;
+      import_options.type_diagnostics = &type_diagnostics;
+    } else if (read.diagnostic().code != "dwarf.not_present") {
+      std::fprintf(stderr, "donkey-cli: no DWARF types attached: %s [%s]\n",
+                   read.diagnostic().message.c_str(), read.diagnostic().code.c_str());
+    }
+    auto image_id = project.value().import(loaded, analysis.value(), import_options);
     if (!image_id) {
       return fail(image_id.diagnostic());
     }
     auto integrity = project.value().check_integrity();
     if (!integrity) {
       return fail(integrity.diagnostic());
+    }
+    for (const Diagnostic& diagnostic : type_diagnostics) {
+      std::fprintf(stderr, "donkey-cli: %s: %s\n", diagnostic.code.c_str(),
+                   diagnostic.message.c_str());
     }
     if (json) {
       std::string out;
@@ -3689,6 +3883,9 @@ int command_project(const std::vector<std::string_view>& arguments) {
       out += "  \"database\": " + quote(database) + ",\n";
       out += "  \"schema\": " + std::to_string(project.value().schema_version()) + ",\n";
       out += "  \"image_id\": " + std::to_string(image_id.value()) + ",\n";
+      out += "  \"types_added\": " + std::to_string(attached_types.added) + ",\n";
+      out += "  \"types_reused\": " + std::to_string(attached_types.reused) + ",\n";
+      out += "  \"types_skipped\": " + std::to_string(attached_types.skipped) + ",\n";
       out += "  \"integrity\": " + std::string(integrity.value() ? "true" : "false") + ",\n";
       out += "  \"sha256\": " + quote(loaded.image.sha256) + "\n";
       out += "}\n";
@@ -3697,6 +3894,10 @@ int command_project(const std::vector<std::string_view>& arguments) {
       std::printf("Database:  %s\n", database.c_str());
       std::printf("Schema:    %d\n", project.value().schema_version());
       std::printf("Image ID:  %lld\n", static_cast<long long>(image_id.value()));
+      if (debug_info) {
+        std::printf("Types:     %zu added, %zu already present, %zu skipped\n",
+                    attached_types.added, attached_types.reused, attached_types.skipped);
+      }
       std::printf("Integrity: %s\n", integrity.value() ? "ok" : "failed");
       std::printf("SHA-256:   %s\n", loaded.image.sha256.c_str());
     }

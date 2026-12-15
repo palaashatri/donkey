@@ -84,6 +84,14 @@ if(NOT MSVC)
   add_library(donkey_ranges_fixture SHARED fixtures/dwarf/ranges.c)
   target_compile_options(donkey_ranges_fixture PRIVATE -O2 -g)
 endif()
+# DWARF types for the G05-T1 attach test: two compilation units describe the same types, and one
+# struct has a _Atomic member that GCC describes with a DIE the reader does not record.
+if(NOT MSVC)
+  add_library(donkey_dwarf_types_fixture SHARED fixtures/dwarf/types_a.c fixtures/dwarf/types_b.c)
+  target_include_directories(donkey_dwarf_types_fixture
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dwarf)
+  target_compile_options(donkey_dwarf_types_fixture PRIVATE -O0 -g)
+endif()
 
 # Decompiler differential corpus (M8): the same source at three
 # optimisation levels, built with the host C compiler.
@@ -134,6 +142,19 @@ if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
 endif()
 list(APPEND DONKEY_CORPUS_LIBRARIES donkey_jump_table_O2)
 
+# Binary-diffing ground truth (G28-T1): two small libraries differing by named function
+# (one changed, one added first so the rest move, one removed, plus identical twins).
+# Built like the corpus libraries but kept out of DONKEY_CORPUS_LIBRARIES so the
+# decompiler corpus counts do not change.
+foreach(diff_version v1 v2)
+  add_library(donkey_diff_${diff_version} SHARED corpus/diff_${diff_version}.c)
+  if(NOT MSVC)
+    target_compile_options(donkey_diff_${diff_version} PRIVATE -O0 -fno-stack-protector)
+  else()
+    target_compile_options(donkey_diff_${diff_version} PRIVATE /Od)
+  endif()
+endforeach()
+
 # Scalar floating-point code (G01-T2 and G01-T3) on x86-64 and AArch64: each host
 # builds its own machine code from the same source. Math errno is off so that sqrt
 # is one instruction and no libm call remains.
@@ -170,8 +191,10 @@ add_executable(donkey_unit_tests
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
+  unit/demangle_rust_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
+  unit/diff_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
   unit/rtti_msvc_test.cpp
@@ -241,6 +264,13 @@ add_executable(donkey_unit_tests
   unit/session_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
+# G21-T1: the native callee probe (tests/corpus/call_probe.S) calls a compiled callee and captures
+# its registers, so the summary the lifter inferred is checked against the real callee.
+if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|aarch64|arm64|ARM64)$")
+  enable_language(ASM)
+  target_sources(donkey_unit_tests PRIVATE corpus/call_probe.S)
+  target_compile_definitions(donkey_unit_tests PRIVATE DONKEY_NATIVE_CALL_PROBE=1)
+endif()
 # G20-T2: the R1 measurement library, and a shared library with an IFUNC symbol (ELF hosts with GCC
 # or Clang) whose symbols the R1 ground truth is compared with readelf on.
 if(TARGET donkey_r1)
@@ -271,6 +301,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_HIERARCHY_NOPIE_PATH="$<TARGET_FILE:donkey_test_hierarchy_nopie>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_LOCALS_PATH="$<TARGET_FILE:donkey_test_locals>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_RANGES_FIXTURE_PATH="$<TARGET_FILE:donkey_ranges_fixture>">
+  $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_DWARF_TYPES_PATH="$<TARGET_FILE:donkey_dwarf_types_fixture>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_R1_PURE_FIXTURE_PATH="$<TARGET_FILE:donkey_r1_pure_fixture>">
   DONKEY_CORPUS_O0_PATH="$<TARGET_FILE:donkey_corpus_O0>"
   DONKEY_CORPUS_O2_PATH="$<TARGET_FILE:donkey_corpus_O2>"
@@ -280,6 +311,8 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<TARGET_EXISTS:donkey_corpus_canary_O3>:DONKEY_CORPUS_CANARY_O3_PATH="$<TARGET_FILE:donkey_corpus_canary_O3>">
   $<$<TARGET_EXISTS:donkey_corpus_O3_v2>:DONKEY_CORPUS_O3_V2_PATH="$<TARGET_FILE:donkey_corpus_O3_v2>">
   DONKEY_JUMP_TABLE_O2_PATH="$<TARGET_FILE:donkey_jump_table_O2>"
+  DONKEY_DIFF_V1_PATH="$<TARGET_FILE:donkey_diff_v1>"
+  DONKEY_DIFF_V2_PATH="$<TARGET_FILE:donkey_diff_v2>"
   $<$<TARGET_EXISTS:donkey_corpus_fp_O0>:DONKEY_CORPUS_FP_O0_PATH="$<TARGET_FILE:donkey_corpus_fp_O0>">
   $<$<TARGET_EXISTS:donkey_corpus_simd_O2>:DONKEY_CORPUS_SIMD_O2_PATH="$<TARGET_FILE:donkey_corpus_simd_O2>">
   DONKEY_CORPUS_REPORT="${CMAKE_CURRENT_BINARY_DIR}/decompiler-corpus-report.json"
@@ -287,13 +320,13 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"
 )
 if(NOT MSVC)
-  add_dependencies(donkey_unit_tests donkey_ranges_fixture)
+  add_dependencies(donkey_unit_tests donkey_ranges_fixture donkey_dwarf_types_fixture)
 endif()
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)
   add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
-add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
+add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} donkey_diff_v1 donkey_diff_v2 test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
 donkey_apply_warnings(donkey_unit_tests)
 
 gtest_discover_tests(donkey_unit_tests DISCOVERY_TIMEOUT 30)
@@ -467,6 +500,16 @@ add_test(NAME cli.info_demangles_itanium_exports_json
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/cpp-exports-x86_64.so --json)
 set_tests_properties(cli.info_demangles_itanium_exports_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6shapes4areaERKNS_3BoxEi\", \"demangled\": \"shapes::area\\(shapes::Box const&, int\\)\"")
+
+# Rust exports keep their raw name and gain the Rust demangling, not an Itanium one (G25-T2).
+add_test(NAME cli.info_demangles_rust_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-exports-x86_64.o)
+set_tests_properties(cli.info_demangles_rust_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "export +_RNvCs6OfmMC9Gti3_6sample5plain +0x[0-9a-f]+ +\\[sample::plain\\]")
+add_test(NAME cli.info_demangles_rust_legacy_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-legacy-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
@@ -1489,6 +1532,26 @@ add_test(NAME cli.link_reports_calls_through_import_thunks
                  ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/pe/provider.dll --json)
 set_tests_properties(cli.link_reports_calls_through_import_thunks PROPERTIES
   PASS_REGULAR_EXPRESSION "\"kind\": \"call\", \"stub\": \"0x[0-9a-f]+\", \"name\": \"provided_thunk_fn\", \"provider\": \"[^\"]*provider.dll\", \"to\": \"0x[0-9a-f]+\"")
+
+# Binary diffing (G28-T1): the corpus pair's changed function is paired as changed, the
+# designed added/removed names are listed, and the identical twins are never paired.
+add_test(NAME cli.diff_corpus_pair_json
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"status\": \"changed\", \"evidence\": \"call_graph_cfg\", \"old_name\": \"_?diff_changed\", \"new_name\": \"_?diff_changed\"")
+add_test(NAME cli.diff_corpus_pair_added_removed
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added_removed PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_removed\", \"size\": [0-9]+")
+add_test(NAME cli.diff_corpus_pair_added
+         COMMAND donkey-cli diff $<TARGET_FILE:donkey_diff_v1> $<TARGET_FILE:donkey_diff_v2> --json)
+set_tests_properties(cli.diff_corpus_pair_added PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_?diff_added\", \"size\": [0-9]+")
+add_test(NAME cli.diff_refuses_an_architecture_mismatch
+         COMMAND donkey-cli diff ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/gen/sig_static)
+set_tests_properties(cli.diff_refuses_an_architecture_mismatch PROPERTIES
+  WILL_FAIL TRUE)
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed
