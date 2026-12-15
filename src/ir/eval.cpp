@@ -2609,11 +2609,13 @@ std::string hex_address(std::uint64_t value) {
 }
 
 /// Resolve a mid-function start (G27-T4, M3) to its (block, statement):
-/// accepted only at a statement boundary. An address no statement starts at
-/// is `emulation.start_not_at_statement_boundary`; one several statements
-/// share is `emulation.ambiguous_start`, unless `start_block` names the one
-/// block holding the start. `start_block` alone is its block's first
-/// statement. Neither given is the function's entry, as before.
+/// accepted only at a statement boundary, or at the function's entry, where
+/// a folded prologue may leave no statement at the entry address itself (the
+/// entry block's first statement is the start then). An address no statement
+/// starts at is `emulation.start_not_at_statement_boundary`; one several
+/// statements share is `emulation.ambiguous_start`, unless `start_block`
+/// names the one block holding the start. `start_block` alone is its block's
+/// first statement. Neither given is the function's entry, as before.
 Result<std::pair<std::size_t, std::size_t>> resolve_start(
     const IrFunction& function, std::optional<std::uint64_t> source_address,
     std::optional<std::size_t> start_block) {
@@ -2656,6 +2658,13 @@ Result<std::pair<std::size_t, std::size_t>> resolve_start(
       }
     }
     if (matches.empty()) {
+      // A stop at the function's entry: a folded prologue can leave no statement
+      // at the entry address itself, and the entry block's first statement is
+      // then the right start.
+      if (*source_address == function.address && !function.blocks.empty() &&
+          !function.blocks.front().statements.empty()) {
+        return Located{0, 0};
+      }
       return not_boundary("no statement starts at " + hex_address(*source_address) +
                           "; a mid-function start must be at a statement boundary");
     }

@@ -5995,7 +5995,10 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     if (!lifted) {
       return;  // no lifted statements to be at a boundary of; try the next stop
     }
-    bool boundary = false;
+    // A stop at the function's entry is a boundary: a folded prologue can leave
+    // no statement at the entry address itself (resolve_start starts at the
+    // entry block's first statement then).
+    bool boundary = static_pc == containing->address;
     for (const IrBlock& block : lifted.value().blocks) {
       for (const IrStatement& statement : block.statements) {
         if (static_pc != 0 && statement.source_address == static_pc) {
