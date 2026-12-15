@@ -120,10 +120,28 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   Mach-O chained fixups are not read (its data is scanned as raw words), and Thumb pointers (the
   low bit set) are not seeded. Tests: `DataPointers.*` (8) and `Incremental.NewDataPointerStartMatchesFull`;
   the fuzz target `fuzz_code_pointers` was smoke-run, not libFuzzed (no clang on the Windows host).
+- Tail-call targets (G24-T2, x86, x86-64 and AArch64): a direct unconditional jump, or a
+  conditional jump whose fall-through leaves its function too, whose target lies outside every
+  known function, seeds the target marked `from_tail_call`, with the jump site
+  (`Function::tail_call_site`). The target must be executable decoded code, entered only by
+  direct jumps, laid out like a start (after a return, trap, padding or a 16-aligned jump), and
+  outside the rest of the jumping function's span; on x86 and x86-64 its own code must keep the
+  stack balanced: followed from its entry, it never pops above its entry, writes `rsp` only by a
+  constant `add` or `sub`, returns at height zero, and an indirect jump is taken only at zero (a
+  shared epilogue that pops the jumper's frame is no function). A jump into a known function, an
+  unwind range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
+  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*`,
+  `Analysis.ASharedEpilogueOfTheJumperIsNotAFunction`, `Analysis.ATailTargetEndingInAnIndirectJumpIsAFunction`
+  and `Incremental.*TailCall*`. R1 (x86-64, GCC 13.3 on Ubuntu 24.04): the stripped musl-static
+  `lua` goes from 113 to 120 Complete and from 65 to 24 missed starts; the unstripped one stays at
+  125 Complete; the ratchet passes. The 24 includes `__fstatat`, which the walk refuses because it
+  follows the code after a call to `__stack_chk_fail` (a no-return call it cannot yet see on a
+  stripped binary).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into
-  code no function starts at stays a `Jump`). The CFG block bound is one block per decoded instruction, with a floor of 200,000
+  code no function starts at stays a `Jump` unless the target is seeded as a tail-call target,
+  below). The CFG block bound is one block per decoded instruction, with a floor of 200,000
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
@@ -317,7 +335,8 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 |---|---|---|---|
 | Import binding (ELF and PE) | Each import is bound to the first linked image, in link order, that exports its name and is a library the importer names: on ELF DT_NEEDED against DT_SONAME or file name, on PE the import descriptor's DLL name against the provider's file name. Unbound imports are counted and listed | Mach-O bindings; ordinal imports; forwarded exports | `Link.*`, `cli.link_binds_imports_to_needed_libraries`, `cli.link_binds_pe_imports_by_dll`, `cli.project_link_*` |
 | Calls across images (ELF and PE) | Calls and jumps through a PLT stub (x86-64 and AArch64, including BTI stubs), on x86-64 a call that reads a GOT slot directly (`call *slot(%rip)`, as `-fno-plt` code makes), and on PE a call that reads an IAT slot or calls a MinGW import thunk are bound to the export. A function the image defines itself is never listed as an import | Calls through a register loaded from a GOT slot first; imports used as data pointers; AArch64 GOT calls; Mach-O stub calls | `LinkCalls.*`, `PltStubs*`, `GotSlots.*`, `cli.link_reports_calls_through_plt_stubs`, `cli.link_reports_calls_through_got_slots`, `cli.link_reports_calls_through_iat_slots`, `cli.link_reports_calls_through_import_thunks` |
-| Function matching between two images (`donkey-cli diff <old> <new> [--json]`, `diff_images`, G28-T1) | Masked byte hash first (x86 address forms proven from the encoded bytes: direct branch/call rel8/rel32, RIP-relative disp32 with no following immediate, trailing `mov`/`movabs` immediates in mapped range; an empty mask on other architectures, so AArch64 matches exact bytes here; the hash key is verified by a full masked-byte comparison and the in-extent targets must agree as offsets from the function start, while external targets stay masked, so functions differing only in an external callee report `identical` by `masked_hash`), then a canonical instruction fingerprint (structured operands, address positions tokenised as `addr` outside the extent and `addr@<offset>` inside it), then call-graph/CFG structure iterated to a fixpoint on a dirty-group worklist under a total candidate-evaluation budget (mutual unique candidates pair as `changed`; exhausting the budget leaves the rest unpaired and marks the result partial); thunks follow their paired targets. Import stubs are never paired, ambiguity is terminal at every stage, and architectures, bit widths and endianness must match (`diff.architecture`). On the Windows/MinGW corpus pair: 40 identical, 4 matched, 1 changed, the identical twins ambiguous, 1 added, 1 removed | No carrying of names/comments/types into a project (G28-T2) and no desktop view (G28-T3); the fingerprint needs structured operand detail; function extents are estimates and are reported as such (`extent_estimated`) | `Diff.*`, `cli.diff_corpus_pair_json`, `cli.diff_corpus_pair_added`, `cli.diff_corpus_pair_added_removed`, `cli.diff_refuses_an_architecture_mismatch` |
+| Function matching between two images (`donkey-cli diff <old> <new> [--json]`, `diff_images`, G28-T1) | Masked byte hash first (x86 address forms proven from the encoded bytes: direct branch/call rel8/rel32, RIP-relative disp32 with no following immediate, trailing `mov`/`movabs` immediates in mapped range; an empty mask on other architectures, so AArch64 matches exact bytes here; the hash key is verified by a full masked-byte comparison and the in-extent targets must agree as offsets from the function start, while external targets stay masked, so functions differing only in an external callee report `identical` by `masked_hash`), then a canonical instruction fingerprint (structured operands, address positions tokenised as `addr` outside the extent and `addr@<offset>` inside it), then call-graph/CFG structure iterated to a fixpoint on a dirty-group worklist under a total candidate-evaluation budget (mutual unique candidates pair as `changed`; exhausting the budget leaves the rest unpaired and marks the result partial); thunks follow their paired targets. Import stubs are never paired, ambiguity is terminal at every stage, and architectures, bit widths and endianness must match (`diff.architecture`). On the Windows/MinGW corpus pair: 40 identical, 4 matched, 1 changed, the identical twins ambiguous, 1 added, 1 removed | No desktop view (G28-T3); the fingerprint needs structured operand detail; function extents are estimates and are reported as such (`extent_estimated`) | `Diff.*`, `cli.diff_corpus_pair_json`, `cli.diff_corpus_pair_added`, `cli.diff_corpus_pair_added_removed`, `cli.diff_refuses_an_architecture_mismatch` |
+| Carrying work to a new build (`donkey-cli project carry <db> <old-image-id> <new-image-id> [--apply] [--json]`, `carry_annotations`, G28-T2) | Both images must already be in the one project, their files must still match the recorded SHA-256 (`project.image_changed`), and the ids must differ (`diff.same_image`). Renames and start comments/bookmarks carry for identical/matched/changed pairs; interior comments/bookmarks, local names (key verbatim) and DataSlot type applications carry only for identical pairs (by offset); a FunctionPrototype application at a paired start follows the pairing and is written with source User (replacing a library application there). Function/code/data annotations never carry. Ambiguous, removed and unpaired items are listed as skipped with a reason. A dry run (the default) writes nothing; `--apply` writes in one transaction, so a failure rolls back every write. An existing different user value (or non-library type application) at a target is a conflict and is kept; an identical value already present is skipped, so a re-apply changes nothing. The JSON report (carried/skipped/conflicts with per-kind counts, old/new keys, match status and evidence, and both images' ids, paths and SHA-256s) is the provenance record; the schema is unchanged (v9) | No durable in-database provenance (a schema v10 column is a named future task); no carrying into a different project; no desktop view (G28-T3) | `DiffCarry.*`, `cli.project_carry_dry_run_json`, `cli.project_carry_applies_and_reports`, `cli.project_carry_refuses_a_changed_file` |
 
 The project does not store the cross-image results: `project link` recomputes them from the saved
 files, and refuses a file whose SHA-256 has changed.
@@ -815,6 +834,38 @@ compare, because GCC's table code overwrites `x0`.
   order and the verifier starts from the first one, so the IR is rejected
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
+
+## Emulation (G27-T1)
+
+`donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
+[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N]
+[--max-instructions N] [--json]` interprets one function's lifted, verified IR
+over a copy of the image's bytes (`emulate_ir` in `donkey/ir/eval.h`, the same
+machine as the corpus oracle `evaluate_ir`). It never executes native code and
+never writes the file. Arguments are placed by the image's convention (AAPCS64
+for AArch64, Win64 for PE x86-64, cdecl for x86-32, System V otherwise);
+presets apply after them and win. Resolved direct calls run the callee's IR
+(lifted on demand, verified), and C library models run as they do for the
+oracle. Evidence: `Emulation.*` (x86-64 and AArch64 preset runs against
+`evaluate_ir`, stopped runs reporting their registers, a caller-provided stack
+left untouched), `DecompilerCorpus.EmulationMatchesTheOracle` (every corpus
+vector: same return value, steps and output regions as the oracle, or the same
+stop code), and `cli.emulate_*` (the calls fixture's `caller_add(40, 2)`
+returns 43; the tiny ELF `_start` stops at its unmodelled call).
+
+Bounds: `--max-steps` 1 to 100,000,000 (default 1,000,000 statements, calls and
+models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
+64 KiB); `--map` at most 16 MiB in total and 1 MiB per region, overlapping maps,
+image sections or the stack refused as a usage error; an image section over
+256 MiB refused by name (`emulation.section_too_large`) and the mapped total
+over 512 MiB refused, both computed before copying
+(`emulation_memory_bounds`). A run that starts and stops prints its outcome
+registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
+1; precondition failures (an unknown register, two presets of one canonical
+register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
+past the registers with a caller-provided stack) are refused before anything
+runs. Not done (G27-T2 to T4): a writable image copy, a heap, import hooks, the
+desktop panel, and starting from a debugger stop.
 
 ## Debugger
 
