@@ -87,6 +87,14 @@ bool is_pure(IrOp op) {
     case IrOp::SaturatingSubUnsigned:
     case IrOp::MultiplyUnsignedDwords:
     case IrOp::CompareEqualMask:
+    // Packed shifts and the pshufb byte shuffle (G08-T2 shifts slice):
+    // like the other packed forms, pure destination-only computations.
+    case IrOp::PackedShiftLeft:
+    case IrOp::PackedShiftRightLogical:
+    case IrOp::PackedShiftRightArithmetic:
+    case IrOp::PackedByteShiftLeft:
+    case IrOp::PackedByteShiftRightLogical:
+    case IrOp::PackedShuffleBytes:
       return true;
     default:
       return false;

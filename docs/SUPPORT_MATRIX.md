@@ -802,9 +802,10 @@ compare, because GCC's table code overwrites `x0`.
   slice lifts the 4 `pmuludq` and 2 `pcmpeqd` (re-counted on this host: the -O3
   build has 3,340 instructions and no saturating, low-multiply,
   `pcmpeqb`/`pcmpeqw` or `pand`/`por` instruction), so all 36 packed
-  integer arithmetic instructions there lift and the vectorised loops stay
-  Partial on `psrldq`/`psrlq` shifts and horizontal/reduction operations
-  (the rest of G08-T2 and T5), not on FP or on wrap-around integer arithmetic.
+  integer arithmetic instructions there lift and the vectorised loops stayed
+  Partial on `psrldq`/`psrlq` shifts (lifted by the shifts slice below) and
+  on horizontal/reduction operations (the rest of G08-T2 and T5), not on FP
+  or on wrap-around integer arithmetic.
   Stage 1 of G08-T3 also lets the verifier and the
   interpreter carry a true 16-byte move (`assign`/`load`/`store` at width 16,
   through `IrEvalMemory::read_wide`/`write_wide`): a hand-built 16-byte
@@ -876,10 +877,51 @@ compare, because GCC's table code overwrites `x0`.
   `Ir.Wide32FrameCheckFollowsTheLowHalfConservatively`), nor are vector
   arguments past the ABI model's eight System V vector registers
   (`xmm0`-`xmm7`/`ymm0`-`ymm7`) or the four Win64 position registers.
+  The G08-T2 remainder slice lifts, on x86-64 at width 16 as whole values
+  (legacy forms only; the IR operations also verify and execute at width
+  32, but no lifter emits the VEX forms): saturating
+  `paddsb`/`paddsw`/`paddusb`/`paddusw` and `psubsb`/`psubsw`/`psubusb`/`psubusw`
+  (their own saturating IR operations, clamped per lane), `pmullw` and
+  `pmulld` (the scalar `Mul` at lane widths 2/4, low product bits kept),
+  `pmuludq` (its own widening operation over the even 32-bit lanes),
+  `pcmpeqb`/`pcmpeqw`/`pcmpeqd` (an all-ones mask lane per equal lane),
+  and `pand`/`por`/`pxor` with a 128-bit memory source through the
+  existing per-half logical lowering (their register forms lift there
+  too); all Complete, checked lane for lane against a native intrinsics
+  program on the Windows GCC host, re-derived independently from the
+  Intel rules (`Ir.PackedSaturatingArithmeticMatchesNativeLanes`,
+  `Ir.PackedMultiplyFormsMatchNativeLanes`,
+  `Ir.PackedCompareEqualMasksMatchNativeLanes`,
+  `Ir.PackedLogicalMemoryFormsMatchNativeBytes`, and sixteen more
+  `simd_*` corpus functions, 42 packed corpus functions in all;
+  `pmulld` is proved hand-encoded only, the corpus building at `-msse2`).
+  The G08-T2 shifts slice lifts, on x86-64 at widths 16 and 32 as whole
+  values (legacy and VEX forms): the packed shifts `psrlw`/`psllw`/`psraw`,
+  `psrld`/`pslld`/`psrad`, `psrlq`/`psllq` (immediate counts and variable
+  counts from the low 64 bits of a 128-bit XMM register or memory operand;
+  their own packed-shift IR operations at lane widths 2/4/8, arithmetic
+  right at 2/4 only since no `psraq` exists), the byte shifts
+  `psrldq`/`pslldq` (immediate byte counts at lane width 16, each 128-bit
+  lane of a 256-bit value shifting within itself), and `pshufb`
+  (`PackedShuffleBytes` at lane width 1: bytes from the same 128-bit lane,
+  zero when the index high bit is set). Counts are never masked to the
+  lane width: at or past it a logical or left lane shifts to zero and an
+  arithmetic lane to its sign fill (checked against a native intrinsics
+  program on counts 0, 1, 15, 16, 31, 32, 63, 64, 255, 2^63 and 2^64-1);
+  all Complete (`Ir.PackedShiftImmediateFormsMatchNativeLanes`,
+  `Ir.PackedShiftVariableCountFormsMatchNativeLanes`,
+  `Ir.PackedShuffleBytesMatchNativeLanes`,
+  `Ir.PackedShiftVexFormsMatchNativeLanes`, and thirteen more `simd_*`
+  shift corpus functions, 55 packed corpus functions in all; `pshufb` is
+  proved hand-encoded only, the corpus building at `-msse2`). Re-counted
+  on this host, the -O3 integer corpus (3,340 instructions, unchanged)
+  still contains its 19 packed shifts (`psrldq` 13, `psrlq` 5, `psrld` 1)
+  and now all of them lift; its five vectorised loops have no Unsupported
+  instruction left and stay Partial only for their undetermined return
+  register.
   being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).  Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, the VEX forms
-  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated
-  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
+  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
   `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (a
