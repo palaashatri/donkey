@@ -4,7 +4,7 @@ R1 is the set of real, permissively licensed programs on which the decompiler is
 (`docs/IDA_GAP_LEDGER.md`, G20 and its T0 plan). This directory holds the manifest and the tools.
 Nothing fetched or built here is committed.
 
-- `r1.json` is the manifest. It lists the toolchains, the pinned sources (URL, SHA-256 and licence) and
+- `r1.json` is the manifest. A source may list `mirrors`: other URLs for the same archive, tried in turn after the primary one and checked against the same pinned SHA-256 (zlib.net served the CI runners bytes that were not the pinned archive on 2026-12-12, which failed every R1 job). It lists the toolchains, the pinned sources (URL, SHA-256 and licence) and
   the builds (files, flags, levels and toolchains).
 - `build.cmake` fetches, checks, unpacks and builds R1. It needs CMake 3.25 or later. No Python is
   needed.
@@ -83,7 +83,11 @@ when the output was cut by `--max-functions`, or when the analysis stopped at a 
 (`analysis.instruction_limit` and the like), since functions may then be missing. Other analysis
 diagnostics are recorded with the binary. Each one except `analysis.no_return_unverified` also marks the binary
 `starts_may_be_missing`, and the table says so. Each function's `unresolved_calls` (the calls left without
-arguments and a result, with the kind of their target) are counted too: the call census of G21. A Partial
+arguments and a result, with the kind of their target) are counted too: the call census of G21. A call through
+a register or memory also has an operand class (G21-T6-S1: `import_slot`, `bounded_table`, `vtable_slot`,
+`data_slot`, `register`, `other`), and a bounded table lists the targets the analysis proved; the table gives
+each class's sites, targets and upper bound (the +666 method: how many functions could become Complete if that
+class resolved, with a fixpoint over the callees that would then be Complete). A Partial
 function counts as Partial only because of calls when every specific reason it gives comes from an unresolved
 call: the call note, a tail call's note, or the clobber check's read of a register after a call that does not
 define it. The exit status is 2 when any binary has no usable output.

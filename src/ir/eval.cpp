@@ -11,9 +11,12 @@
 #include <bit>
 #include <cfenv>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace donkey {
 namespace {
@@ -579,6 +582,166 @@ Slot aarch64_slot(const std::string& name) {
   return Slot{name, 0, false};
 }
 
+/// The number `text[begin..]` reads as, when it is all decimal digits.
+bool decimal_suffix(const std::string& text, std::size_t begin, unsigned& value) {
+  if (begin >= text.size()) {
+    return false;
+  }
+  // `r08` or `x01` would be a second name for `r8` or `x1`: a preset writes the
+  // name it was given, so a leading zero is refused, not canonicalised.
+  if (text.size() - begin > 1 && text[begin] == '0') {
+    return false;
+  }
+  value = 0;
+  for (std::size_t i = begin; i < text.size(); ++i) {
+    if (text[i] < '0' || text[i] > '9') {
+      return false;
+    }
+    value = value * 10U + static_cast<unsigned>(text[i] - '0');
+  }
+  return true;
+}
+
+/// The canonical register a preset names on x86 (`eax` -> `rax`, `r8d` ->
+/// `r8`, `xmm3` -> `xmm3`), or false when the name is no data register of the
+/// machine: temporaries, `rip` and unknown names cannot be preset (a start
+/// position is G27-T4, not a register input).
+bool x86_preset_canonical(const std::string& name, std::string& canonical) {
+  static const std::unordered_map<std::string, bool> kNames = [] {
+    std::unordered_map<std::string, bool> names;
+    const char* all[] = {"rax", "eax", "ax",  "al",  "ah",  "rbx", "ebx", "bx",  "bl",
+                         "bh",  "rcx", "ecx", "cx",  "cl",  "ch",  "rdx", "edx", "dx",
+                         "dl",  "dh",  "rsi", "esi", "si",  "sil", "rdi", "edi", "di",
+                         "dil", "rbp", "ebp", "bp",  "bpl", "rsp", "esp", "sp",  "spl"};
+    for (const char* alias : all) {
+      names[alias] = true;
+    }
+    return names;
+  }();
+  if (kNames.count(name) != 0) {
+    canonical = x86_slot(name).canonical;
+    return true;
+  }
+  if (name.size() >= 2 && name[0] == 'r') {
+    unsigned index = 0;
+    if (decimal_suffix(name, 1, index) && index >= 8 && index <= 15) {
+      canonical = "r" + std::to_string(index);
+      return true;
+    }
+    // r8d, r8w, r8b: a digit run followed by one width suffix.
+    std::size_t digits = 1;
+    while (digits < name.size() && name[digits] >= '0' && name[digits] <= '9') {
+      ++digits;
+    }
+    if (digits > 1 && digits == name.size() - 1 &&
+        (name.back() == 'd' || name.back() == 'w' || name.back() == 'b') &&
+        decimal_suffix(name.substr(0, digits), 1, index) && index >= 8 && index <= 15) {
+      canonical = "r" + std::to_string(index);
+      return true;
+    }
+    return false;
+  }
+  if (name.rfind("xmm", 0) == 0) {
+    unsigned index = 0;
+    if (decimal_suffix(name, 3, index) && index <= 15) {
+      canonical = name;
+      return true;
+    }
+  }
+  return false;
+}
+
+/// The canonical register a preset names on AArch64 (`w3` -> `x3`, `s3` and
+/// `d3` -> `v3`, `fp` -> `x29`, `lr` -> `x30`). `zero_register` is set for
+/// `xzr`/`wzr`, which are known but always read zero, so a preset of one
+/// would silently change nothing.
+bool aarch64_preset_canonical(const std::string& name, std::string& canonical,
+                              bool& zero_register) {
+  zero_register = false;
+  if (name == "xzr" || name == "wzr") {
+    canonical = "xzr";
+    zero_register = true;
+    return true;
+  }
+  if (name == "sp" || name == "wsp") {
+    canonical = "sp";
+    return true;
+  }
+  if (name == "fp") {
+    canonical = "x29";
+    return true;
+  }
+  if (name == "lr") {
+    canonical = "x30";
+    return true;
+  }
+  unsigned index = 0;
+  if (name.size() >= 2 && (name[0] == 'x' || name[0] == 'w') && decimal_suffix(name, 1, index) &&
+      index <= 30) {
+    canonical = "x" + std::to_string(index);
+    return true;
+  }
+  if (name.size() >= 2 && (name[0] == 's' || name[0] == 'd' || name[0] == 'v') &&
+      decimal_suffix(name, 1, index) && index <= 31) {
+    canonical = "v" + std::to_string(index);
+    return true;
+  }
+  return false;
+}
+
+/// Validate register presets before anything runs (G27-T1, M1): the width, the
+/// name for this architecture, the zero register and the canary are refused,
+/// as are two presets of one canonical register. On success `canonicals`
+/// holds the canonical name of each preset, in order.
+std::optional<Diagnostic> validate_presets(std::span<const IrRegisterValue> presets,
+                                           Architecture architecture,
+                                           std::vector<std::string>& canonicals) {
+  canonicals.clear();
+  std::unordered_map<std::string, std::string> seen;
+  for (const IrRegisterValue& preset : presets) {
+    if (preset.name == "__stack_chk_guard") {
+      return Diagnostic::make(Status::InvalidInput, "emulation.invalid_register",
+                              "the stack-protector canary cannot be preset; it is given as the "
+                              "thread canary instead");
+    }
+    if (preset.width != 1 && preset.width != 2 && preset.width != 4 && preset.width != 8) {
+      return Diagnostic::make(Status::InvalidInput, "emulation.invalid_register_width",
+                              "'" + preset.name + "' has width " + std::to_string(preset.width) +
+                                  " (expected 1, 2, 4 or 8)");
+    }
+    std::string canonical;
+    bool zero_register = false;
+    bool known = false;
+    if (architecture == Architecture::AArch64) {
+      known = aarch64_preset_canonical(preset.name, canonical, zero_register);
+    } else if (architecture == Architecture::X86_64 || architecture == Architecture::X86) {
+      known = x86_preset_canonical(preset.name, canonical);
+    }
+    if (!known) {
+      return Diagnostic::make(Status::InvalidInput, "emulation.invalid_register",
+                              "'" + preset.name + "' is not a register of this architecture");
+    }
+    if (zero_register) {
+      return Diagnostic::make(Status::InvalidInput, "emulation.invalid_register",
+                              "'" + preset.name + "' always reads zero and cannot be preset");
+    }
+    if (const auto previous = seen.find(canonical); previous != seen.end()) {
+      return Diagnostic::make(Status::InvalidInput, "emulation.invalid_register",
+                              "register presets '" + previous->second + "' and '" + preset.name +
+                                  "' name the same canonical register '" + canonical + "'");
+    }
+    seen[canonical] = preset.name;
+    canonicals.push_back(canonical);
+  }
+  return std::nullopt;
+}
+
+Result<IrEmulationOutcome> run_emulation(
+    const IrFunction& function, std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
+    const IrEvalOptions& options, std::span<const IrRegisterValue> presets,
+    bool caller_provided_stack, bool report_writes, std::optional<IrFlagBits> initial_flags,
+    std::optional<std::uint64_t> start_source_address, std::optional<std::size_t> start_block);
+
 class Machine {
  public:
   Machine(const IrFunction& function, IrEvalMemory& memory, const IrEvalOptions& options)
@@ -588,6 +751,9 @@ class Machine {
 
   std::optional<std::string> error_code;
   std::string error_message;
+  /// The outcome of a callee that stopped, so the caller's outcome reports the
+  /// stop where it happened (its registers, block and statement) and all steps.
+  std::optional<IrEmulationOutcome> nested_stop_;
 
   Slot slot(const std::string& name) const {
     return aarch64_ ? aarch64_slot(name) : x86_slot(name);
@@ -642,6 +808,23 @@ class Machine {
       const std::uint64_t field = mask(width) << s.shift;
       half = (half & ~field) | ((value << s.shift) & field);
     }
+  }
+
+  /// The canonical register file at this moment: sorted by name, `var_*`
+  /// temporaries excluded, every value at full width. Registers read but
+  /// never written are present with 0, as the machine reads them.
+  std::vector<IrRegisterValue> register_snapshot() const {
+    std::vector<IrRegisterValue> out;
+    for (const auto& entry : registers_) {
+      if (entry.first.rfind("var_", 0) == 0) {
+        continue;
+      }
+      // The snapshot is the 8-byte view (G27-T1): a wide cell's low half.
+      out.push_back(IrRegisterValue{entry.first, entry.second.low, 8});
+    }
+    std::sort(out.begin(), out.end(),
+              [](const IrRegisterValue& a, const IrRegisterValue& b) { return a.name < b.name; });
+    return out;
   }
 
   std::optional<std::uint64_t> address_of(const IrOperand& operand) {
@@ -885,7 +1068,148 @@ class Machine {
     return false;
   }
 
+  /// Conditions over the preset flag bits (G27-T4): a run that starts
+  /// mid-function reads the live target's flags until its first flag-setting
+  /// statement. The unsigned conditions follow the architecture, as the
+  /// compare path below does: x86 `jb` is CF set, AArch64 `lo` is C clear.
+  bool preset_condition_holds(IrCondition condition) const {
+    const bool n = preset_.sf;
+    const bool z = preset_.zf;
+    const bool c = preset_.cf;
+    const bool v = preset_.of;
+    switch (condition) {
+      case IrCondition::Equal:
+      case IrCondition::Zero:
+        return z;
+      case IrCondition::NotEqual:
+      case IrCondition::NonZero:
+        return !z;
+      case IrCondition::UnsignedLess:
+        return aarch64_ ? !c : c;
+      case IrCondition::UnsignedGreaterEqual:
+        return aarch64_ ? c : !c;
+      case IrCondition::UnsignedGreater:
+        return aarch64_ ? (c && !z) : (!c && !z);
+      case IrCondition::UnsignedLessEqual:
+        return aarch64_ ? (!c || z) : (c || z);
+      case IrCondition::SignedLess:
+        return n != v;
+      case IrCondition::SignedGreaterEqual:
+        return n == v;
+      case IrCondition::SignedGreater:
+        return !z && n == v;
+      case IrCondition::SignedLessEqual:
+        return z || n != v;
+      case IrCondition::Negative:
+        return n;
+      case IrCondition::Positive:
+        return !n;
+      case IrCondition::Overflow:
+        return v;
+      case IrCondition::NoOverflow:
+        return !v;
+      case IrCondition::Carry:
+        return c;
+      case IrCondition::NoCarry:
+        return !c;
+      case IrCondition::Parity:
+        return !aarch64_ && preset_.pf;
+      case IrCondition::NoParity:
+        return !aarch64_ && !preset_.pf;
+      case IrCondition::None:
+        return false;
+    }
+    return false;
+  }
+
+  /// The flag bits the machine currently holds (G27-T4): the preset until a
+  /// flag-setting statement replaces it, then that statement's bits in both
+  /// representations (`cf` is x86 CF on x86 and the C bit of `nzcv` on
+  /// AArch64, as each architecture's own compare sets it).
+  IrFlagBits flag_bits() const {
+    if (preset_flags_) {
+      return preset_;
+    }
+    IrFlagBits out;
+    if (fp_flags_) {
+      out.cf = fp_cf_;
+      out.zf = fp_zf_;
+      out.pf = fp_pf_;
+    } else if (explicit_flags_) {
+      out.sf = (nzcv_ & 8U) != 0;
+      out.zf = (nzcv_ & 4U) != 0;
+      out.cf = (nzcv_ & 2U) != 0;
+      out.of = (nzcv_ & 1U) != 0;
+    } else {
+      const std::uint8_t w = flags_width_ == 0 ? 8 : flags_width_;
+      const std::uint64_t a = flags_a_ & mask(w);
+      const std::uint64_t b = flags_b_ & mask(w);
+      if (flags_test_) {
+        const std::uint64_t r = a & b;
+        out.zf = r == 0;
+        out.sf = sign_extend(r, w) < 0;
+        out.cf = false;
+        out.of = false;
+        out.pf = !aarch64_ && std::popcount(static_cast<unsigned>(r & 0xFFU)) % 2 == 0;
+      } else {
+        const std::uint64_t diff = (a - b) & mask(w);
+        const std::int64_t sa = sign_extend(a, w);
+        const std::int64_t sb = sign_extend(b, w);
+        out.zf = a == b;
+        out.sf = sign_extend(diff, w) < 0;
+        out.of = ((sa < 0) != (sb < 0)) && ((sign_extend(diff, w) < 0) != (sa < 0));
+        out.cf = aarch64_ ? a >= b : a < b;
+        out.pf = !aarch64_ && std::popcount(static_cast<unsigned>(diff & 0xFFU)) % 2 == 0;
+      }
+    }
+    out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                         (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+    return out;
+  }
+
+  /// Preset the flag bits a mid-function start consults (G27-T4), deriving
+  /// the representation the caller did not supply: on AArch64 a supplied
+  /// `nzcv` wins, on x86 the named bits do.
+  void set_preset_flags(const IrFlagBits& preset) {
+    preset_ = preset;
+    if (aarch64_) {
+      if (preset_.nzcv == 0) {
+        preset_.nzcv = static_cast<std::uint8_t>((preset_.sf ? 8U : 0U) | (preset_.zf ? 4U : 0U) |
+                                                 (preset_.cf ? 2U : 0U) | (preset_.of ? 1U : 0U));
+      }
+      preset_.sf = (preset_.nzcv & 8U) != 0;
+      preset_.zf = (preset_.nzcv & 4U) != 0;
+      preset_.cf = (preset_.nzcv & 2U) != 0;
+      preset_.of = (preset_.nzcv & 1U) != 0;
+    } else {
+      const bool any_bits = preset_.cf || preset_.zf || preset_.sf || preset_.of || preset_.pf;
+      if (!any_bits && preset_.nzcv != 0) {
+        preset_.sf = (preset_.nzcv & 8U) != 0;
+        preset_.zf = (preset_.nzcv & 4U) != 0;
+        preset_.cf = (preset_.nzcv & 2U) != 0;
+        preset_.of = (preset_.nzcv & 1U) != 0;
+      }
+      preset_.nzcv = static_cast<std::uint8_t>((preset_.sf ? 8U : 0U) | (preset_.zf ? 4U : 0U) |
+                                               (preset_.cf ? 2U : 0U) | (preset_.of ? 1U : 0U));
+    }
+    preset_flags_ = true;
+  }
+
+  /// Start execution at a resolved statement boundary (G27-T4), not block 0.
+  void set_start(std::size_t block, std::size_t statement) {
+    start_block_ = block;
+    start_statement_ = statement;
+    current_block_ = block;
+    current_statement_ = statement;
+    if (block < f_.blocks.size() && statement < f_.blocks[block].statements.size()) {
+      current_source_address_ = f_.blocks[block].statements[statement].source_address;
+    }
+  }
+
   bool condition_holds(IrCondition condition) const {
+    if (preset_flags_) {
+      return preset_condition_holds(condition);
+    }
     if (fp_flags_) {
       return fp_condition_holds(condition);
     }
@@ -998,15 +1322,114 @@ class Machine {
     return false;
   }
 
+  /// Offer one unresolved call to the import hook (G27-T2, M5), in the order
+  /// no-return, library model, callee IR, hook. Returns false when there is
+  /// no hook (or an earlier error already stands), so the caller stops with
+  /// `ir.eval_call` as it did before hooks existed. Returns true when the
+  /// hook answered or the attempt itself stopped the run; `error_code` then
+  /// says which. A declined hook (nullopt) returns false and has changed no
+  /// register: its memory writes, if any, stand in the shared memory exactly
+  /// as a library model's would, and are reported in the outcome diff.
+  bool run_import_hook(const IrStatement& s, std::uint8_t w,
+                       const std::optional<std::uint64_t>& target_value, std::size_t& steps) {
+    if (options_.import_hook == nullptr || !*options_.import_hook || error_code) {
+      return false;
+    }
+    std::uint64_t target = 0;
+    if (s.a.kind == IrOperandKind::Constant) {
+      target = s.a.constant;
+    } else if (s.a.kind == IrOperandKind::Memory && s.a.reg.empty() && s.a.index.empty()) {
+      target = s.a.constant;  // the slot a `call *slot` reads
+    } else if (target_value) {
+      target = *target_value;
+    }
+    std::string name;
+    if (const auto named = f_.call_names.find(target); named != f_.call_names.end()) {
+      name = named->second;
+    } else if (const auto named_slot = f_.call_names.find(s.a.constant);
+               named_slot != f_.call_names.end()) {
+      name = named_slot->second;
+    }
+    std::vector<std::uint64_t> arguments;
+    for (const IrOperand& argument : s.call_arguments) {
+      const auto v = value_of(argument);
+      if (!v) {
+        fail("ir.eval_call", "a call argument has no value");
+        return true;
+      }
+      arguments.push_back(*v);
+    }
+    bool heap_exhausted = false;
+    IrImportHookContext context(memory_);
+    context.target = target;
+    context.name = std::move(name);
+    context.arguments = std::move(arguments);
+    context.registers = register_snapshot();
+    context.steps = steps;
+    context.max_steps = options_.max_steps;
+    context.allocate = [&heap_exhausted, this](std::size_t size, std::size_t alignment) {
+      const bool valid_alignment = alignment != 0 && (alignment & (alignment - 1)) == 0;
+      std::optional<std::uint64_t> allocated = memory_.allocate_heap(size, alignment);
+      if (!allocated && valid_alignment) {
+        heap_exhausted = true;
+      }
+      return allocated;
+    };
+    std::optional<IrImportHookResult> result = (*options_.import_hook)(context);
+    if (heap_exhausted) {
+      fail("emulation.heap_exhausted",
+           "the import hook allocated past the end of the emulation heap");
+      return true;
+    }
+    if (!result) {
+      return false;
+    }
+    if (result->steps_used > options_.max_steps - steps) {
+      steps_ = options_.max_steps;
+      fail("ir.eval_step_limit", "step limit reached");
+      return true;
+    }
+    steps += result->steps_used;
+    steps_ = steps;
+    // The return value goes to the call's destination, or — for an
+    // unresolved call, whose lifter modelled no result register — to the
+    // ABI return register the compiled caller reads next (rax on x86-64,
+    // eax on x86-32, x0 on AArch64). The hook's explicit register writes
+    // apply after it, so they win where they name the same register.
+    bool assigned = true;
+    if (s.dest.kind == IrOperandKind::None) {
+      if (aarch64_) {
+        write_register("x0", 8, result->return_value);
+      } else if (options_.architecture == Architecture::X86) {
+        write_register("eax", 4, result->return_value);
+      } else {
+        write_register("rax", 8, result->return_value);
+      }
+    } else {
+      assigned = assign(s.dest, w, result->return_value);
+    }
+    if (!assigned) {
+      return true;
+    }
+    for (const IrRegisterValue& reg : result->registers) {
+      write_register(reg.name, reg.width == 0 ? 8 : reg.width, reg.value);
+    }
+    return true;
+  }
+
   std::optional<std::uint64_t> run() {
-    std::size_t block = 0;
+    std::size_t block = start_block_;
     std::size_t steps = 0;
+    bool at_start = true;  // the first block entered begins at start_statement_
     while (block < f_.blocks.size()) {
       const IrBlock& b = f_.blocks[block];
       std::optional<std::size_t> next_block = block + 1;  // fallthrough
-      for (std::size_t statement_index = 0; statement_index < b.statements.size();
-           ++statement_index) {
+      for (std::size_t statement_index = at_start ? start_statement_ : 0;
+           statement_index < b.statements.size(); ++statement_index) {
         const IrStatement& s = b.statements[statement_index];
+        current_block_ = block;
+        current_statement_ = statement_index;
+        current_source_address_ = s.source_address;
         if (++steps > options_.max_steps) {
           fail("ir.eval_step_limit", "step limit reached");
           return std::nullopt;
@@ -1149,6 +1572,7 @@ class Machine {
               flags_test_ = s.op == IrOp::Test;
               explicit_flags_ = false;
               fp_flags_ = false;
+              preset_flags_ = false;
             }
             break;
           }
@@ -1166,6 +1590,7 @@ class Machine {
                             : static_cast<std::uint8_t>(s.c.constant & 0xFU);
               explicit_flags_ = true;
               fp_flags_ = false;
+              preset_flags_ = false;
             }
             break;
           }
@@ -1237,19 +1662,40 @@ class Machine {
             // call's stack, and its result is the destination. Without a callee the call fails.
             constexpr unsigned kMaxCallDepth = 8;
             const auto target = value_of(s.a);
+            // A proven indirect target set (G21-T6-S4): the runtime target must be one of the
+            // targets the analysis proved. A missing value or an unlisted target fails: the
+            // evaluator never picks a target from the static list instead.
+            if (!s.indirect_targets.empty() &&
+                (!target || std::find(s.indirect_targets.begin(), s.indirect_targets.end(),
+                                      *target) == s.indirect_targets.end())) {
+              fail("ir.eval_indirect_target",
+                   "the indirect call's runtime target is not one of its proven targets");
+              return std::nullopt;
+            }
             const IrFunction* callee = nullptr;
             if (target && options_.callees != nullptr && *options_.callees &&
                 options_.call_depth < kMaxCallDepth) {
               callee = (*options_.callees)(*target);
             }
-            if (callee == nullptr) {
-              fail("ir.eval_call", "the call has no callee IR to run");
-              return std::nullopt;
-            }
-            if (!s.signature_inferred) {
-              // Without a modelled signature the call has no argument or result mapping: running
-              // the callee would pass it no arguments and drop its result.
-              fail("ir.eval_call", "the call has no modelled signature");
+            if (callee == nullptr || !s.signature_inferred) {
+              // No callee IR to run, or (without a modelled signature) no
+              // argument or result mapping to run it with: the import hook
+              // (G27-T2) is the last mechanism before the stop that always
+              // stood. A hook that declines changes no register, and the
+              // original diagnostic below is preserved byte for byte.
+              const char* unavailable = callee == nullptr ? "the call has no callee IR to run"
+                                                          : "the call has no modelled signature";
+              if (run_import_hook(s, w, target, steps)) {
+                if (error_code) {
+                  return std::nullopt;
+                }
+                ok = true;
+                break;
+              }
+              if (error_code) {
+                return std::nullopt;
+              }
+              fail("ir.eval_call", unavailable);
               return std::nullopt;
             }
             std::vector<std::uint64_t> args;
@@ -1283,15 +1729,22 @@ class Machine {
             // The callee runs on what is left of this evaluation's step budget, and its steps
             // count as this evaluation's.
             nested.max_steps = options_.max_steps - steps;
-            auto result = evaluate_ir(*callee, args, memory_, nested);
+            // The callee's stop is kept whole, and its steps count even when it stops.
+            auto result = run_emulation(*callee, args, memory_, nested, {}, false, false,
+                                        std::nullopt, std::nullopt, std::nullopt);
             if (!result) {
               fail(result.diagnostic().code, result.diagnostic().message);
               return std::nullopt;
             }
-            steps += result.value().steps;
+            const IrEmulationOutcome& inner = result.value();
+            steps += inner.steps;
             steps_ = steps;
-            ok = s.dest.kind != IrOperandKind::Register ||
-                 assign(s.dest, w, result.value().return_value);
+            if (!inner.return_value) {
+              nested_stop_ = inner;
+              fail(inner.code.empty() ? "ir.eval_failed" : inner.code, inner.message);
+              return std::nullopt;
+            }
+            ok = s.dest.kind != IrOperandKind::Register || assign(s.dest, w, *inner.return_value);
             break;
           }
           case IrOp::Unsupported:
@@ -1342,6 +1795,7 @@ class Machine {
               nzcv_ = sum.nzcv;
               explicit_flags_ = true;
               fp_flags_ = false;
+              preset_flags_ = false;
               ok = assign(s.dest, w, sum.result);
             }
             break;
@@ -1396,6 +1850,7 @@ class Machine {
             ok = x.has_value() && y.has_value();
             if (ok) {
               const FpOrder order = fp_order(*x, *y, w);
+              preset_flags_ = false;
               if (s.float_model == IrFloatModel::X86) {
                 fp_flags_ = true;
                 explicit_flags_ = false;
@@ -1489,6 +1944,7 @@ class Machine {
           break;
         }
       }
+      at_start = false;
       if (!next_block || *next_block >= f_.blocks.size()) {
         fail("ir.eval_fell_off", "control left the function without a return");
         return std::nullopt;
@@ -1504,6 +1960,11 @@ class Machine {
   /// register. General registers use only the low half; `xmmN`/`vN` cells use
   /// both, through their low and `_hi` views.
   std::unordered_map<std::string, IrWideValue> registers_;
+  /// The statement being executed (or the one a stop stopped at), for the
+  /// emulation outcome. Meaningless before the first statement.
+  std::size_t current_block_ = 0;
+  std::size_t current_statement_ = 0;
+  std::uint64_t current_source_address_ = 0;
 
  private:
   const IrFunction& f_;
@@ -1523,11 +1984,425 @@ class Machine {
   bool fp_pf_ = false;
   bool fp_cf_ = false;
   std::uint8_t nzcv_ = 0;
+  // The preset flag bits (G27-T4) consulted until the first flag-setting
+  // statement executes, and the resolved start boundary (block, statement).
+  bool preset_flags_ = false;
+  IrFlagBits preset_;
+  std::size_t start_block_ = 0;
+  std::size_t start_statement_ = 0;
 };
+
+/// At most this many changed bytes are reported for one run (G27-T1 bounds);
+/// more are cut off and the outcome says so.
+constexpr std::size_t kMaxReportedWriteBytes = 64 * 1024;
+
+/// A copy of every writable region, in address order: the before-image the
+/// run's writes are diffed against.
+struct WritableSnapshot {
+  std::uint64_t base = 0;
+  std::vector<std::uint8_t> bytes;
+};
+
+std::vector<WritableSnapshot> snapshot_writable(const IrEvalMemory& memory) {
+  std::vector<WritableSnapshot> out;
+  for (const IrEvalMemory::RegionInfo& info : memory.regions()) {
+    if (!info.writable) {
+      continue;
+    }
+    const std::vector<std::uint8_t>* bytes = memory.region(info.base);
+    if (bytes != nullptr) {
+      out.push_back(WritableSnapshot{info.base, *bytes});
+    }
+  }
+  std::sort(out.begin(), out.end(),
+            [](const WritableSnapshot& a, const WritableSnapshot& b) { return a.base < b.base; });
+  return out;
+}
+
+/// The changed bytes of the snapshot regions, as contiguous runs in address
+/// order, capped at `kMaxReportedWriteBytes` in total.
+std::vector<IrMemoryWrite> diff_writable(const std::vector<WritableSnapshot>& before,
+                                         const IrEvalMemory& memory, bool& truncated) {
+  std::vector<IrMemoryWrite> out;
+  truncated = false;
+  std::size_t reported = 0;
+  for (const WritableSnapshot& region : before) {
+    const std::vector<std::uint8_t>* current = memory.region(region.base);
+    if (current == nullptr || current->size() != region.bytes.size()) {
+      continue;
+    }
+    std::size_t i = 0;
+    while (i < current->size()) {
+      if ((*current)[i] == region.bytes[i]) {
+        ++i;
+        continue;
+      }
+      std::size_t j = i + 1;
+      while (j < current->size() && (*current)[j] != region.bytes[j]) {
+        ++j;
+      }
+      const std::size_t run = j - i;
+      if (reported + run > kMaxReportedWriteBytes) {
+        const std::size_t allowed = kMaxReportedWriteBytes - reported;
+        if (allowed > 0) {
+          out.push_back(IrMemoryWrite{
+              region.base + i, std::vector<std::uint8_t>(
+                                   current->begin() + static_cast<std::ptrdiff_t>(i),
+                                   current->begin() + static_cast<std::ptrdiff_t>(i + allowed))});
+        }
+        truncated = true;
+        return out;
+      }
+      out.push_back(IrMemoryWrite{
+          region.base + i,
+          std::vector<std::uint8_t>(current->begin() + static_cast<std::ptrdiff_t>(i),
+                                    current->begin() + static_cast<std::ptrdiff_t>(j))});
+      reported += run;
+      i = j;
+    }
+  }
+  return out;
+}
+
+IrEmulationStop stop_for_code(const std::string& code) {
+  if (code == "ir.eval_step_limit") {
+    return IrEmulationStop::StepLimit;
+  }
+  if (code == "ir.eval_unsupported") {
+    return IrEmulationStop::Unsupported;
+  }
+  if (code == "ir.eval_memory") {
+    return IrEmulationStop::Memory;
+  }
+  if (code == "ir.eval_fault") {
+    return IrEmulationStop::Fault;
+  }
+  if (code == "ir.eval_call") {
+    return IrEmulationStop::Call;
+  }
+  if (code == "ir.eval_no_return") {
+    return IrEmulationStop::NoReturn;
+  }
+  if (code == "ir.eval_fell_off") {
+    return IrEmulationStop::FellOff;
+  }
+  if (code == "ir.eval_stack") {
+    return IrEmulationStop::Stack;
+  }
+  if (code == "ir.eval_operand") {
+    return IrEmulationStop::Operand;
+  }
+  if (code == "emulation.heap_exhausted") {
+    return IrEmulationStop::HeapExhausted;
+  }
+  return IrEmulationStop::Other;
+}
+
+/// The IR's floating-point operations round to nearest, and the host arithmetic in this
+/// file uses the host's current rounding mode. The mode is set to nearest for one
+/// evaluation and the caller's mode is restored afterwards.
+class NearestRounding {
+ public:
+  NearestRounding() : saved_(std::fegetround()) {
+    if (saved_ != FE_TONEAREST) {
+      std::fesetround(FE_TONEAREST);
+    }
+  }
+  ~NearestRounding() {
+    if (saved_ != FE_TONEAREST) {
+      std::fesetround(saved_);
+    }
+  }
+  NearestRounding(const NearestRounding&) = delete;
+  NearestRounding& operator=(const NearestRounding&) = delete;
+
+ private:
+  int saved_;
+};
+
+std::string hex_address(std::uint64_t value) {
+  char buffer[32];
+  std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
+  return buffer;
+}
+
+/// Resolve a mid-function start (G27-T4, M3) to its (block, statement):
+/// accepted only at a statement boundary. An address no statement starts at
+/// is `emulation.start_not_at_statement_boundary`; one several statements
+/// share is `emulation.ambiguous_start`, unless `start_block` names the one
+/// block holding the start. `start_block` alone is its block's first
+/// statement. Neither given is the function's entry, as before.
+Result<std::pair<std::size_t, std::size_t>> resolve_start(
+    const IrFunction& function, std::optional<std::uint64_t> source_address,
+    std::optional<std::size_t> start_block) {
+  using Located = std::pair<std::size_t, std::size_t>;
+  const auto not_boundary = [](const std::string& message) {
+    return make_error<Located>(Status::InvalidInput, "emulation.start_not_at_statement_boundary",
+                               message);
+  };
+  if (source_address.has_value() && start_block.has_value()) {
+    if (*start_block >= function.blocks.size()) {
+      return not_boundary("block " + std::to_string(*start_block) + " is not in the function");
+    }
+    std::vector<std::size_t> in_block;
+    const IrBlock& block = function.blocks[*start_block];
+    for (std::size_t i = 0; i < block.statements.size(); ++i) {
+      if (block.statements[i].source_address == *source_address && *source_address != 0) {
+        in_block.push_back(i);
+      }
+    }
+    if (in_block.size() == 1) {
+      return Located{*start_block, in_block.front()};
+    }
+    if (in_block.size() > 1) {
+      return make_error<Located>(Status::InvalidInput, "emulation.ambiguous_start",
+                                 "address " + hex_address(*source_address) + " starts " +
+                                     std::to_string(in_block.size()) + " statements in block " +
+                                     std::to_string(*start_block));
+    }
+    return not_boundary("no statement in block " + std::to_string(*start_block) + " starts at " +
+                        hex_address(*source_address));
+  }
+  if (source_address.has_value()) {
+    std::vector<Located> matches;
+    for (std::size_t b = 0; b < function.blocks.size(); ++b) {
+      for (std::size_t s = 0; s < function.blocks[b].statements.size(); ++s) {
+        if (*source_address != 0 &&
+            function.blocks[b].statements[s].source_address == *source_address) {
+          matches.emplace_back(b, s);
+        }
+      }
+    }
+    if (matches.empty()) {
+      return not_boundary("no statement starts at " + hex_address(*source_address) +
+                          "; a mid-function start must be at a statement boundary");
+    }
+    if (matches.size() > 1) {
+      return make_error<Located>(Status::InvalidInput, "emulation.ambiguous_start",
+                                 "address " + hex_address(*source_address) + " starts " +
+                                     std::to_string(matches.size()) +
+                                     " statements; name the block to start in one of them");
+    }
+    return matches.front();
+  }
+  if (start_block.has_value()) {
+    if (*start_block >= function.blocks.size() ||
+        function.blocks[*start_block].statements.empty()) {
+      return not_boundary("block " + std::to_string(*start_block) +
+                          " has no first statement to start at");
+    }
+    return Located{*start_block, 0};
+  }
+  return Located{0, 0};
+}
+
+/// The one machine both entry points share (G27-T1, M1): `evaluate_ir` is
+/// this core with no presets and an evaluator-owned stack, mapping every stop
+/// other than `Returned` back to its original error code, so the corpus
+/// oracle cannot drift from the user-facing emulation.
+Result<IrEmulationOutcome> run_emulation(
+    const IrFunction& function, std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
+    const IrEvalOptions& options, std::span<const IrRegisterValue> presets,
+    bool caller_provided_stack, bool report_writes, std::optional<IrFlagBits> initial_flags,
+    std::optional<std::uint64_t> start_source_address, std::optional<std::size_t> start_block) {
+  std::vector<std::string> canonicals;
+  if (const auto invalid = validate_presets(presets, options.architecture, canonicals)) {
+    return Result<IrEmulationOutcome>(*invalid);
+  }
+  const auto start = resolve_start(function, start_source_address, start_block);
+  if (!start) {
+    return Result<IrEmulationOutcome>(start.diagnostic());
+  }
+  const bool caller_stack = caller_provided_stack && options.call_depth == 0;
+  const NearestRounding nearest;
+  const std::uint64_t stack_base = options.stack_top - options.stack_size;
+  // A nested call (call_depth > 0) runs on the stack of its caller, whose region already exists.
+  // With a caller-provided stack no region is created either: the caller mapped that memory.
+  if (!caller_stack && options.call_depth == 0 &&
+      !memory.add_region(stack_base, std::vector<std::uint8_t>(options.stack_size, 0xCC))) {
+    return make_error<IrEmulationOutcome>(Status::InvalidInput, "ir.eval_stack",
+                                          "the stack region overlaps another region");
+  }
+  // The stub heap (G27-T2, M4): added once, by the top-level run, before the
+  // snapshot the outcome diffs against. A heap the caller already added is
+  // kept as it is; nested calls share it through the one memory.
+  if (options.call_depth == 0) {
+    if (options.heap_size > kMaxEmulationHeapBytes) {
+      return make_error<IrEmulationOutcome>(Status::ResourceLimit, "emulation.heap_too_large",
+                                            "the emulation heap is " +
+                                                std::to_string(options.heap_size) +
+                                                " bytes, over the 64 MiB emulation cap");
+    }
+    if (options.heap_size > 0 && !memory.has_heap()) {
+      std::uint64_t heap_base = 0;
+      if (!memory.add_heap_region(options.heap_size, heap_base)) {
+        return make_error<IrEmulationOutcome>(Status::ResourceLimit, "emulation.no_heap_space",
+                                              "no placement fits a " +
+                                                  std::to_string(options.heap_size) +
+                                                  "-byte emulation heap above the mapped regions");
+      }
+    }
+  }
+  // How many arguments the argument registers hold (the placement below).
+  const bool named_parameters =
+      std::any_of(function.parameters.begin(), function.parameters.end(), [](const IrParameter& p) {
+        return p.abi_register.rfind("xmm", 0) == 0 ||
+               internal::scalar_fp_width(p.abi_register) != 0 ||
+               internal::is_simd_register(p.abi_register);
+      });
+  const bool register_convention = options.convention == IrCallingConvention::SysV64 ||
+                                   options.convention == IrCallingConvention::Win64 ||
+                                   options.convention == IrCallingConvention::Aapcs64;
+  std::size_t register_capacity = 0;
+  if (named_parameters && register_convention) {
+    register_capacity = function.parameters.size();
+  } else
+    switch (options.convention) {
+      case IrCallingConvention::SysV64:
+        register_capacity = 6;
+        break;
+      case IrCallingConvention::Win64:
+        register_capacity = 4;
+        break;
+      case IrCallingConvention::Aapcs64:
+        register_capacity = 8;
+        break;
+      case IrCallingConvention::Cdecl32:
+        register_capacity = 0;
+        break;
+    }
+  if (caller_stack && arguments.size() > register_capacity) {
+    return make_error<IrEmulationOutcome>(
+        Status::InvalidInput, "emulation.too_many_arguments",
+        std::to_string(arguments.size()) + " arguments were given but only " +
+            std::to_string(register_capacity) +
+            " argument registers exist; with a caller-provided stack no stack argument is placed");
+  }
+  Machine machine(function, memory, options);
+  // Leave room above the entry stack pointer for stack arguments. With a
+  // caller-provided stack the pointer is the caller's preset (or reads 0).
+  std::uint64_t sp = caller_stack ? 0
+                                  : (options.call_depth == 0 ? options.stack_top - 1024
+                                                             : options.call_stack_pointer);
+  const char* const sysv[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  const char* const win64[] = {"rcx", "rdx", "r8", "r9"};
+  std::size_t in_registers = 0;
+  std::uint64_t stack_args = 0;  // address of the first stack argument
+  const std::uint8_t pointer = options.architecture == Architecture::X86 ? 4 : 8;
+  // Integer arguments go to the argument registers in order. A function with a
+  // floating-point parameter takes each argument in the register that parameter was
+  // read from: an XMM or SIMD&FP register is not a positional integer register.
+  if (named_parameters && register_convention) {
+    in_registers = std::min<std::size_t>(arguments.size(), function.parameters.size());
+    for (std::size_t i = 0; i < in_registers; ++i) {
+      const IrParameter& parameter = function.parameters[i];
+      machine.write_register(parameter.abi_register, parameter.width == 0 ? 8 : parameter.width,
+                             arguments[i]);
+    }
+    switch (options.convention) {
+      case IrCallingConvention::SysV64:
+        stack_args = sp + 8;
+        break;
+      case IrCallingConvention::Win64:
+        stack_args = sp + 8 + 32;
+        break;
+      default:
+        stack_args = sp;  // AAPCS64: no return address on the stack
+        break;
+    }
+  } else
+    switch (options.convention) {
+      case IrCallingConvention::SysV64:
+        in_registers = std::min<std::size_t>(arguments.size(), 6);
+        for (std::size_t i = 0; i < in_registers; ++i) {
+          machine.write_register(sysv[i], 8, arguments[i]);
+        }
+        stack_args = sp + 8;  // above the return address
+        break;
+      case IrCallingConvention::Win64:
+        in_registers = std::min<std::size_t>(arguments.size(), 4);
+        for (std::size_t i = 0; i < in_registers; ++i) {
+          machine.write_register(win64[i], 8, arguments[i]);
+        }
+        stack_args = sp + 8 + 32;  // return address + shadow space
+        break;
+      case IrCallingConvention::Aapcs64:
+        in_registers = std::min<std::size_t>(arguments.size(), 8);
+        for (std::size_t i = 0; i < in_registers; ++i) {
+          machine.write_register("x" + std::to_string(i), 8, arguments[i]);
+        }
+        stack_args = sp;  // no return address on the stack
+        break;
+      case IrCallingConvention::Cdecl32:
+        stack_args = sp + 4;
+        break;
+    }
+  for (std::size_t i = in_registers; i < arguments.size(); ++i) {
+    const std::uint64_t slot = stack_args + (i - in_registers) * (pointer == 4 ? 4 : 8);
+    if (!memory.write(slot, pointer, arguments[i])) {
+      return make_error<IrEmulationOutcome>(Status::InternalError, "ir.eval_stack",
+                                            "stack arguments do not fit");
+    }
+  }
+  if (!caller_stack) {
+    if (options.architecture == Architecture::AArch64) {
+      machine.write_register("sp", 8, sp);
+      machine.write_register("x30", 8, 0xdead0000ULL);
+    } else {
+      // The caller's return address.
+      (void)memory.write(sp, pointer, 0xdead0000ULL);
+      machine.write_register(options.architecture == Architecture::X86 ? "esp" : "rsp", pointer,
+                             sp);
+    }
+  }
+  // An explicit register preset wins over the argument placement above.
+  for (const IrRegisterValue& preset : presets) {
+    machine.write_register(preset.name, preset.width, preset.value);
+  }
+  machine.set_start(start.value().first, start.value().second);
+  if (initial_flags.has_value()) {
+    machine.set_preset_flags(*initial_flags);
+  }
+  // Only the top-level run of emulate_ir reports writes: one baseline, one diff.
+  const std::vector<WritableSnapshot> before =
+      report_writes ? snapshot_writable(memory) : std::vector<WritableSnapshot>{};
+  const auto value = machine.run();
+  IrEmulationOutcome outcome;
+  outcome.steps = machine.steps_;
+  outcome.registers = machine.register_snapshot();
+  outcome.block = machine.current_block_;
+  outcome.statement = machine.current_statement_;
+  outcome.source_address = machine.current_source_address_;
+  if (report_writes) {
+    outcome.memory_writes = diff_writable(before, memory, outcome.memory_writes_truncated);
+  }
+  outcome.flags = machine.flag_bits();
+  outcome.heap_base = memory.heap_base();
+  outcome.heap_size = memory.heap_size();
+  outcome.heap_used = memory.heap_used();
+  if (!value || machine.error_code) {
+    if (machine.nested_stop_) {
+      // The stop happened in a callee: its registers and location are the run's.
+      const IrEmulationOutcome& inner = *machine.nested_stop_;
+      outcome.registers = inner.registers;
+      outcome.block = inner.block;
+      outcome.statement = inner.statement;
+      outcome.source_address = inner.source_address;
+    }
+    outcome.code = machine.error_code.value_or("ir.eval_failed");
+    outcome.message = machine.error_message;
+    outcome.stop = stop_for_code(outcome.code);
+    return outcome;
+  }
+  outcome.stop = IrEmulationStop::Returned;
+  outcome.return_value = *value;
+  return outcome;
+}
 
 }  // namespace
 
-IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file) {
+IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> file,
+                           bool writable_image) {
   for (const Section& section : image.sections) {
     if (section.virtual_size == 0 || section.virtual_size > 256ULL * 1024ULL * 1024ULL) {
       continue;
@@ -1539,14 +2414,20 @@ IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> 
       std::memcpy(bytes.data(), file.data() + section.file_offset,
                   static_cast<std::size_t>(available));
     }
-    // Images are read-only for the oracle: a store to .data is reported, so
-    // tests of functions with global side effects say so instead of
-    // silently diverging from the real process.
-    add_region(section.address, std::move(bytes), false);
+    // Images are read-only for the oracle by default: a store to .data is
+    // reported, so tests of functions with global side effects say so instead
+    // of silently diverging from the real process. The opt-in writable image
+    // (G27-T2) makes this same flat copy writable; `file` is a const span and
+    // its bytes are copied above, never written either way.
+    add_region(section.address, std::move(bytes), writable_image);
   }
 }
 
 bool IrEvalMemory::add_region(std::uint64_t base, std::vector<std::uint8_t> bytes, bool writable) {
+  // A range that runs past the top of the address space has no end to compare: refuse it.
+  if (bytes.size() > std::numeric_limits<std::uint64_t>::max() - base) {
+    return false;
+  }
   const std::uint64_t end = base + bytes.size();
   for (const Region& r : regions_) {
     if (base < r.base + r.bytes.size() && r.base < end) {
@@ -1555,6 +2436,112 @@ bool IrEvalMemory::add_region(std::uint64_t base, std::vector<std::uint8_t> byte
   }
   regions_.push_back(Region{base, std::move(bytes), writable});
   return true;
+}
+
+bool IrEvalMemory::add_heap_region(std::size_t size, std::uint64_t& base) {
+  if (size == 0 || has_heap_) {
+    return false;
+  }
+  constexpr std::uint64_t kAlignment = 4096;
+  const auto saturating_end = [](std::uint64_t region_base, std::size_t region_size) {
+    return region_size > std::numeric_limits<std::uint64_t>::max() - region_base
+               ? std::numeric_limits<std::uint64_t>::max()
+               : region_base + region_size;
+  };
+  const auto align_up = [](std::uint64_t value) -> std::optional<std::uint64_t> {
+    if (value > std::numeric_limits<std::uint64_t>::max() - (kAlignment - 1)) {
+      return std::nullopt;
+    }
+    return (value + (kAlignment - 1)) & ~(kAlignment - 1);
+  };
+  // Lowest fit at or after the end of the highest existing region: every
+  // existing end is at or below `candidate`, so the search walks upward past
+  // any region that still overlaps the candidate range.
+  std::uint64_t highest = 0;
+  for (const Region& r : regions_) {
+    highest = std::max(highest, saturating_end(r.base, r.bytes.size()));
+  }
+  std::optional<std::uint64_t> candidate = align_up(highest);
+  while (candidate.has_value()) {
+    if (*candidate > std::numeric_limits<std::uint64_t>::max() - size) {
+      return false;
+    }
+    const std::uint64_t candidate_end = *candidate + size;
+    const Region* overlap = nullptr;
+    for (const Region& r : regions_) {
+      if (*candidate < saturating_end(r.base, r.bytes.size()) && r.base < candidate_end) {
+        overlap = &r;
+        break;
+      }
+    }
+    if (overlap == nullptr) {
+      if (!add_region(*candidate, std::vector<std::uint8_t>(size, 0), true)) {
+        return false;
+      }
+      heap_base_ = *candidate;
+      heap_size_ = size;
+      heap_used_ = 0;
+      heap_exhausted_ = false;
+      has_heap_ = true;
+      base = *candidate;
+      return true;
+    }
+    candidate = align_up(saturating_end(overlap->base, overlap->bytes.size()));
+  }
+  return false;
+}
+
+std::optional<std::uint64_t> IrEvalMemory::allocate_heap(std::size_t size, std::size_t alignment) {
+  if (!has_heap_) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
+    return std::nullopt;
+  }
+  std::uint64_t address = heap_base_ + heap_used_;
+  if (alignment > 1) {
+    const std::uint64_t rem = address % alignment;
+    if (rem != 0) {
+      const std::uint64_t padding = alignment - rem;
+      if (address > std::numeric_limits<std::uint64_t>::max() - padding) {
+        heap_exhausted_ = true;
+        return std::nullopt;
+      }
+      address += padding;
+    }
+  }
+  if (address < heap_base_) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  const std::uint64_t offset = address - heap_base_;
+  if (offset > heap_size_ || size > heap_size_ - static_cast<std::size_t>(offset)) {
+    heap_exhausted_ = true;
+    return std::nullopt;
+  }
+  heap_used_ = static_cast<std::size_t>(offset) + size;
+  return address;
+}
+
+bool IrEvalMemory::has_heap() const {
+  return has_heap_;
+}
+
+std::uint64_t IrEvalMemory::heap_base() const {
+  return heap_base_;
+}
+
+std::size_t IrEvalMemory::heap_size() const {
+  return heap_size_;
+}
+
+std::size_t IrEvalMemory::heap_used() const {
+  return heap_used_;
+}
+
+bool IrEvalMemory::heap_exhausted() const {
+  return heap_exhausted_;
 }
 
 const IrEvalMemory::Region* IrEvalMemory::find(std::uint64_t address, std::size_t size) const {
@@ -1630,126 +2617,134 @@ const std::vector<std::uint8_t>* IrEvalMemory::region(std::uint64_t base) const 
   return nullptr;
 }
 
-/// The IR's floating-point operations round to nearest, and the host arithmetic in this
-/// file uses the host's current rounding mode. The mode is set to nearest for one
-/// evaluation and the caller's mode is restored afterwards.
-class NearestRounding {
- public:
-  NearestRounding() : saved_(std::fegetround()) {
-    if (saved_ != FE_TONEAREST) {
-      std::fesetround(FE_TONEAREST);
-    }
+std::vector<IrEvalMemory::RegionInfo> IrEvalMemory::regions() const {
+  std::vector<RegionInfo> out;
+  out.reserve(regions_.size());
+  for (const Region& r : regions_) {
+    out.push_back(RegionInfo{r.base, r.bytes.size(), r.writable});
   }
-  ~NearestRounding() {
-    if (saved_ != FE_TONEAREST) {
-      std::fesetround(saved_);
-    }
-  }
-  NearestRounding(const NearestRounding&) = delete;
-  NearestRounding& operator=(const NearestRounding&) = delete;
+  return out;
+}
 
- private:
-  int saved_;
-};
+std::size_t IrEvalMemory::mapped_bytes() const {
+  std::size_t total = 0;
+  for (const Region& r : regions_) {
+    total += r.bytes.size();
+  }
+  return total;
+}
 
 Result<IrEvalResult> evaluate_ir(const IrFunction& function,
                                  std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
                                  const IrEvalOptions& options) {
-  const NearestRounding nearest;
-  const std::uint64_t stack_base = options.stack_top - options.stack_size;
-  // A nested call (call_depth > 0) runs on the stack of its caller, whose region already exists.
-  if (options.call_depth == 0 &&
-      !memory.add_region(stack_base, std::vector<std::uint8_t>(options.stack_size, 0xCC))) {
-    return make_error<IrEvalResult>(Status::InvalidInput, "ir.eval_stack",
-                                    "the stack region overlaps another region");
+  auto outcome = run_emulation(function, arguments, memory, options, {}, false, false, std::nullopt,
+                               std::nullopt, std::nullopt);
+  if (!outcome) {
+    const Diagnostic& diagnostic = outcome.diagnostic();
+    return make_error<IrEvalResult>(diagnostic.status, diagnostic.code, diagnostic.message,
+                                    diagnostic.offset);
   }
-  Machine machine(function, memory, options);
-  // Leave room above the entry stack pointer for stack arguments.
-  std::uint64_t sp =
-      options.call_depth == 0 ? options.stack_top - 1024 : options.call_stack_pointer;
-  const char* const sysv[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
-  const char* const win64[] = {"rcx", "rdx", "r8", "r9"};
-  std::size_t in_registers = 0;
-  std::uint64_t stack_args = 0;  // address of the first stack argument
-  const std::uint8_t pointer = options.architecture == Architecture::X86 ? 4 : 8;
-  // Integer arguments go to the argument registers in order. A function with a
-  // floating-point parameter takes each argument in the register that parameter was
-  // read from: an XMM or SIMD&FP register is not a positional integer register.
-  const bool named_parameters =
-      std::any_of(function.parameters.begin(), function.parameters.end(), [](const IrParameter& p) {
-        return p.abi_register.rfind("xmm", 0) == 0 ||
-               internal::scalar_fp_width(p.abi_register) != 0 ||
-               internal::is_simd_register(p.abi_register);
-      });
-  const bool register_convention = options.convention == IrCallingConvention::SysV64 ||
-                                   options.convention == IrCallingConvention::Win64 ||
-                                   options.convention == IrCallingConvention::Aapcs64;
-  if (named_parameters && register_convention) {
-    in_registers = std::min<std::size_t>(arguments.size(), function.parameters.size());
-    for (std::size_t i = 0; i < in_registers; ++i) {
-      const IrParameter& parameter = function.parameters[i];
-      machine.write_register(parameter.abi_register, parameter.width == 0 ? 8 : parameter.width,
-                             arguments[i]);
-    }
-    switch (options.convention) {
-      case IrCallingConvention::SysV64:
-        stack_args = sp + 8;
-        break;
-      case IrCallingConvention::Win64:
-        stack_args = sp + 8 + 32;
-        break;
-      default:
-        stack_args = sp;  // AAPCS64: no return address on the stack
-        break;
-    }
-  } else
-    switch (options.convention) {
-      case IrCallingConvention::SysV64:
-        in_registers = std::min<std::size_t>(arguments.size(), 6);
-        for (std::size_t i = 0; i < in_registers; ++i) {
-          machine.write_register(sysv[i], 8, arguments[i]);
-        }
-        stack_args = sp + 8;  // above the return address
-        break;
-      case IrCallingConvention::Win64:
-        in_registers = std::min<std::size_t>(arguments.size(), 4);
-        for (std::size_t i = 0; i < in_registers; ++i) {
-          machine.write_register(win64[i], 8, arguments[i]);
-        }
-        stack_args = sp + 8 + 32;  // return address + shadow space
-        break;
-      case IrCallingConvention::Aapcs64:
-        in_registers = std::min<std::size_t>(arguments.size(), 8);
-        for (std::size_t i = 0; i < in_registers; ++i) {
-          machine.write_register("x" + std::to_string(i), 8, arguments[i]);
-        }
-        stack_args = sp;  // no return address on the stack
-        break;
-      case IrCallingConvention::Cdecl32:
-        stack_args = sp + 4;
-        break;
-    }
-  for (std::size_t i = in_registers; i < arguments.size(); ++i) {
-    const std::uint64_t slot = stack_args + (i - in_registers) * (pointer == 4 ? 4 : 8);
-    if (!memory.write(slot, pointer, arguments[i])) {
-      return make_error<IrEvalResult>(Status::InternalError, "ir.eval_stack",
-                                      "stack arguments do not fit");
-    }
-  }
-  if (options.architecture == Architecture::AArch64) {
-    machine.write_register("sp", 8, sp);
-    machine.write_register("x30", 8, 0xdead0000ULL);
-  } else {
-    // The caller's return address.
-    (void)memory.write(sp, pointer, 0xdead0000ULL);
-    machine.write_register(options.architecture == Architecture::X86 ? "esp" : "rsp", pointer, sp);
-  }
-  const auto value = machine.run();
-  if (!value || machine.error_code) {
+  const IrEmulationOutcome& result = outcome.value();
+  if (!result.return_value) {
     return make_error<IrEvalResult>(
-        Status::Unsupported, machine.error_code.value_or("ir.eval_failed"), machine.error_message);
+        Status::Unsupported, result.code.empty() ? "ir.eval_failed" : result.code, result.message);
   }
-  return IrEvalResult{*value, machine.steps_};
+  return IrEvalResult{*result.return_value, result.steps};
+}
+
+Result<IrEmulationOutcome> emulate_ir(const IrFunction& function,
+                                      std::span<const std::uint64_t> arguments,
+                                      IrEvalMemory& memory, const IrEmulationOptions& options) {
+  return run_emulation(function, arguments, memory, options.eval, options.initial_registers,
+                       options.caller_provided_stack, true, options.initial_flags,
+                       options.start_source_address, options.start_block);
+}
+
+std::optional<std::string> canonical_emulation_register(Architecture architecture,
+                                                        std::string_view name) {
+  const std::string text(name);
+  std::string canonical;
+  bool zero_register = false;
+  bool known = false;
+  if (architecture == Architecture::AArch64) {
+    known = aarch64_preset_canonical(text, canonical, zero_register);
+  } else if (architecture == Architecture::X86_64 || architecture == Architecture::X86) {
+    known = x86_preset_canonical(text, canonical);
+  }
+  if (!known || zero_register) {
+    return std::nullopt;
+  }
+  return canonical;
+}
+
+VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_size,
+                                   std::size_t mapped_inputs, std::size_t heap_size) {
+  constexpr std::uint64_t kMaxSectionBytes = 256ULL * 1024ULL * 1024ULL;
+  constexpr std::uint64_t kMaxMappedBytes = 512ULL * 1024ULL * 1024ULL;
+  if (heap_size > kMaxEmulationHeapBytes) {
+    return make_void_error(Status::ResourceLimit, "emulation.heap_too_large",
+                           "the emulation heap is " + std::to_string(heap_size) +
+                               " bytes, over the 64 MiB emulation cap");
+  }
+  // The stack and the mapped inputs are checked against the cap before they are added, so
+  // neither sum can wrap, with or without image sections.
+  const auto over_cap = [] {
+    return make_void_error(Status::ResourceLimit, "emulation.memory_too_large",
+                           "the mapped total exceeds the 512 MiB emulation cap");
+  };
+  if (static_cast<std::uint64_t>(stack_size) > kMaxMappedBytes ||
+      static_cast<std::uint64_t>(mapped_inputs) >
+          kMaxMappedBytes - static_cast<std::uint64_t>(stack_size)) {
+    return over_cap();
+  }
+  std::uint64_t total = static_cast<std::uint64_t>(stack_size) + mapped_inputs;
+  if (heap_size > kMaxMappedBytes - total) {
+    return over_cap();
+  }
+  total += heap_size;
+  for (const Section& section : image.sections) {
+    if (section.virtual_size > kMaxSectionBytes) {
+      return make_void_error(Status::ResourceLimit, "emulation.section_too_large",
+                             "section '" + section.name + "' is " +
+                                 std::to_string(section.virtual_size) +
+                                 " bytes, over the 256 MiB emulation cap");
+    }
+    if (section.virtual_size > kMaxMappedBytes - total) {
+      return over_cap();
+    }
+    total += section.virtual_size;
+  }
+  return VoidResult{};
+}
+
+const char* ir_emulation_stop_name(IrEmulationStop stop) noexcept {
+  switch (stop) {
+    case IrEmulationStop::Returned:
+      return "returned";
+    case IrEmulationStop::StepLimit:
+      return "step_limit";
+    case IrEmulationStop::Unsupported:
+      return "unsupported";
+    case IrEmulationStop::Memory:
+      return "memory";
+    case IrEmulationStop::Fault:
+      return "fault";
+    case IrEmulationStop::Call:
+      return "call";
+    case IrEmulationStop::NoReturn:
+      return "no_return";
+    case IrEmulationStop::FellOff:
+      return "fell_off";
+    case IrEmulationStop::Stack:
+      return "stack";
+    case IrEmulationStop::Operand:
+      return "operand";
+    case IrEmulationStop::HeapExhausted:
+      return "heap_exhausted";
+    case IrEmulationStop::Other:
+      return "other";
+  }
+  return "other";
 }
 
 }  // namespace donkey
