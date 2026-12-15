@@ -1,12 +1,30 @@
-// Native Windows debugger: Win32 debug API execution control for x64.
+// Native Windows debugger: Win32 debug API execution control for x64 and
+// Windows on Arm (ARM64), behind the same DebugAdapter contract.
 //
 // Model: the debugger owns the debug event loop. While the target is stopped
 // the triggering debug event is held (not continued), which freezes every
-// thread of the process. Software breakpoints are int3; single-step uses the
-// trap flag; pause uses DebugBreakProcess. Stack walks use DbgHelp's unwinder
-// because x64 Windows code does not keep an RBP frame chain.
+// thread of the process. Software breakpoints are int3 on x64 and BRK #0 on
+// ARM64 (a fixed 4-byte instruction, so breakpoint addresses must be 4-byte
+// aligned; an unaligned address is refused rather than patched over part of
+// an instruction). Single-step uses the trap flag on x64 (EFlags.TF) and
+// PSTATE.SS, the AArch64 software single-step enable bit (Cpsr bit 21), on
+// ARM64; Windows surfaces both as EXCEPTION_SINGLE_STEP. Pause uses
+// DebugBreakProcess. Stack walks use DbgHelp's unwinder because x64 Windows
+// code does not keep an RBP frame chain and ARM64 Windows unwinds through
+// .pdata/.xdata. Register names follow the Linux and macOS AArch64 backends
+// (x0-x30, sp, pc, pstate); the 128-bit V registers are not exposed, as the
+// x64 backend does not expose XMM/YMM (RegisterValue holds one 64-bit word).
+//
+// Only a native image for this host architecture is debugged: launch refuses
+// a mismatched PE. In particular an emulated x86/x64 process under Windows
+// on Arm is not debugged here: its guest registers are not the host ARM64
+// CONTEXT that GetThreadContext returns, and reporting those instead would
+// be wrong. Hardware breakpoints/watchpoints are not programmed (the ARM64
+// CONTEXT debug registers Bvr/Bcr/Wvr/Wcr exist, but capabilities() keeps
+// reporting false, as on x64 Windows; the base class refuses watches).
 
-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+#if defined(_WIN32) && \
+    (defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__))
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -38,8 +56,21 @@ namespace {
 
 using native::SoftwareBreakpoint;
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+// BRK #0, little endian.
+constexpr std::array<std::byte, 4> kTrap{std::byte{0x00}, std::byte{0x00}, std::byte{0x20},
+                                         std::byte{0xd4}};
+constexpr Architecture kHostArch = Architecture::AArch64;
+// PSTATE.SS (bit 21) in CONTEXT.Cpsr.
+constexpr DWORD kSingleStepFlag = 0x00200000;
+constexpr DWORD kMachineType = IMAGE_FILE_MACHINE_ARM64;
+#else
 constexpr std::array<std::byte, 1> kTrap{std::byte{0xcc}};
-constexpr DWORD kTrapFlag = 0x100;
+constexpr Architecture kHostArch = Architecture::X86_64;
+// EFlags.TF (bit 8).
+constexpr DWORD kSingleStepFlag = 0x100;
+constexpr DWORD kMachineType = IMAGE_FILE_MACHINE_AMD64;
+#endif
 constexpr int kStepTimeoutMs = 2000;
 constexpr int kEntryTimeoutMs = 10000;
 constexpr std::size_t kMaxFrames = 64;
@@ -122,6 +153,35 @@ struct RegisterSlot {
   DWORD64 CONTEXT::* field;
 };
 
+#if defined(_M_ARM64) || defined(__aarch64__)
+// CONTEXT_X18 exists separately from CONTEXT_INTEGER/CONTEXT_FULL in the
+// Windows headers; this backend requests CONTEXT_FULL only (as on x64), so
+// whether a given Windows build returns and accepts X18 in that context is
+// part of the CI evidence still pending (see the ledger's G14-T4 note).
+constexpr RegisterSlot kRegisterSlots[] = {
+    {"x0", &CONTEXT::X0},   {"x1", &CONTEXT::X1},   {"x2", &CONTEXT::X2},   {"x3", &CONTEXT::X3},
+    {"x4", &CONTEXT::X4},   {"x5", &CONTEXT::X5},   {"x6", &CONTEXT::X6},   {"x7", &CONTEXT::X7},
+    {"x8", &CONTEXT::X8},   {"x9", &CONTEXT::X9},   {"x10", &CONTEXT::X10}, {"x11", &CONTEXT::X11},
+    {"x12", &CONTEXT::X12}, {"x13", &CONTEXT::X13}, {"x14", &CONTEXT::X14}, {"x15", &CONTEXT::X15},
+    {"x16", &CONTEXT::X16}, {"x17", &CONTEXT::X17}, {"x18", &CONTEXT::X18}, {"x19", &CONTEXT::X19},
+    {"x20", &CONTEXT::X20}, {"x21", &CONTEXT::X21}, {"x22", &CONTEXT::X22}, {"x23", &CONTEXT::X23},
+    {"x24", &CONTEXT::X24}, {"x25", &CONTEXT::X25}, {"x26", &CONTEXT::X26}, {"x27", &CONTEXT::X27},
+    {"x28", &CONTEXT::X28}, {"x29", &CONTEXT::Fp},  {"x30", &CONTEXT::Lr},  {"sp", &CONTEXT::Sp},
+    {"pc", &CONTEXT::Pc},
+};
+std::uint64_t& reg_pc(CONTEXT& context) {
+  return context.Pc;
+}
+std::uint64_t reg_sp(const CONTEXT& context) {
+  return context.Sp;
+}
+std::uint64_t reg_fp(const CONTEXT& context) {
+  return context.Fp;
+}
+void enable_single_step(CONTEXT& context) {
+  context.Cpsr |= kSingleStepFlag;
+}
+#else
 constexpr RegisterSlot kRegisterSlots[] = {
     {"rax", &CONTEXT::Rax}, {"rbx", &CONTEXT::Rbx}, {"rcx", &CONTEXT::Rcx}, {"rdx", &CONTEXT::Rdx},
     {"rsi", &CONTEXT::Rsi}, {"rdi", &CONTEXT::Rdi}, {"rbp", &CONTEXT::Rbp}, {"rsp", &CONTEXT::Rsp},
@@ -129,6 +189,19 @@ constexpr RegisterSlot kRegisterSlots[] = {
     {"r12", &CONTEXT::R12}, {"r13", &CONTEXT::R13}, {"r14", &CONTEXT::R14}, {"r15", &CONTEXT::R15},
     {"rip", &CONTEXT::Rip},
 };
+std::uint64_t& reg_pc(CONTEXT& context) {
+  return context.Rip;
+}
+std::uint64_t reg_sp(const CONTEXT& context) {
+  return context.Rsp;
+}
+std::uint64_t reg_fp(const CONTEXT& context) {
+  return context.Rbp;
+}
+void enable_single_step(CONTEXT& context) {
+  context.EFlags |= kSingleStepFlag;
+}
+#endif
 
 }  // namespace
 
@@ -202,7 +275,7 @@ struct LocalDebugAdapter::Impl {
     if (!get_context(context)) {
       return std::nullopt;
     }
-    return context.Rip;
+    return reg_pc(context);
   }
 
   bool raw_read(std::uint64_t address, void* out, std::size_t size) const {
@@ -503,7 +576,10 @@ struct LocalDebugAdapter::Impl {
         current_thread = tid;
         CONTEXT context;
         if (get_context(context)) {
-          context.Rip = address;
+          // Name the trap instruction: on x64 an int3 has advanced RIP past
+          // it, so this rewinds; on ARM64 a BRK leaves PC on it, so this
+          // names the same address.
+          reg_pc(context) = address;
           set_context(context);
         }
         bool user_hit = false;
@@ -557,11 +633,11 @@ struct LocalDebugAdapter::Impl {
     if (!get_context(context)) {
       return false;
     }
-    SoftwareBreakpoint* bp = breakpoint_at(context.Rip);
+    SoftwareBreakpoint* bp = breakpoint_at(reg_pc(context));
     if (bp != nullptr) {
       uninsert(*bp);
     }
-    context.EFlags |= kTrapFlag;
+    enable_single_step(context);
     if (!set_context(context)) {
       return false;
     }
@@ -696,10 +772,10 @@ Result<bool> LocalDebugAdapter::launch(const LaunchConfig& config) {
                             "binary file not found: " + config.binary_path);
   }
   d.image.load(config.binary_path, 0x1000);
-  if (d.image.image && d.image.image->architecture != Architecture::X86_64) {
+  if (d.image.image && d.image.image->architecture != kHostArch) {
     d.state = SessionState::Error;
     return make_error<bool>(Status::Unsupported, "debug.architecture_mismatch",
-                            "only x64 programs can be debugged on this host");
+                            "the binary's architecture does not match this host");
   }
 
   std::wstring command = quote_argument(widen(config.binary_path));
@@ -900,7 +976,7 @@ Result<bool> LocalDebugAdapter::step_over() {
     return step_into();
   }
   native::hide_breakpoints(d.breakpoints, *here, bytes);
-  auto decoder = Decoder::create(Architecture::X86_64, Endian::Little);
+  auto decoder = Decoder::create(kHostArch, Endian::Little);
   if (!decoder) {
     return step_into();
   }
@@ -935,6 +1011,15 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
     return make_error<Breakpoint>(Status::InvalidInput, "debug.invalid_state",
                                   "no target is running; launch or attach first");
   }
+#if defined(_M_ARM64) || defined(__aarch64__)
+  // AArch64 instructions are fixed 4-byte and 4-byte aligned: a BRK patched
+  // in at an unaligned address would split an instruction and never be the
+  // trap the CPU reports for that address. Refuse it instead.
+  if ((address & 0x3) != 0) {
+    return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_not_aligned",
+                                  "AArch64 breakpoint addresses must be 4-byte aligned");
+  }
+#endif
   SoftwareBreakpoint bp;
   bp.info.id = d.next_breakpoint_id++;
   bp.info.address = address;
@@ -1025,9 +1110,15 @@ Result<std::vector<RegisterValue>> LocalDebugAdapter::read_registers() {
   for (const RegisterSlot& slot : kRegisterSlots) {
     out.push_back(RegisterValue{slot.name, context.*slot.field, 8});
   }
+#if defined(_M_ARM64) || defined(__aarch64__)
+  // Windows calls this field Cpsr; the Linux and macOS backends report the
+  // same register as pstate, at the same width.
+  out.push_back(RegisterValue{"pstate", context.Cpsr, 8});
+#else
   out.push_back(RegisterValue{"rflags", context.EFlags, 4});
   out.push_back(RegisterValue{"cs", context.SegCs, 2});
   out.push_back(RegisterValue{"ss", context.SegSs, 2});
+#endif
   return out;
 }
 
@@ -1047,10 +1138,17 @@ Result<bool> LocalDebugAdapter::write_register(const std::string& name, std::uin
       found = true;
     }
   }
+#if defined(_M_ARM64) || defined(__aarch64__)
+  if (name == "pstate") {
+    context.Cpsr = static_cast<DWORD>(value);
+    found = true;
+  }
+#else
   if (name == "rflags") {
     context.EFlags = static_cast<DWORD>(value);
     found = true;
   }
+#endif
   if (!found) {
     return make_error<bool>(Status::InvalidInput, "debug.unknown_register",
                             "unknown register '" + name + "'");
@@ -1107,16 +1205,16 @@ Result<std::vector<StackFrame>> LocalDebugAdapter::call_stack() {
 
   std::vector<StackFrame> frames;
   STACKFRAME64 frame{};
-  frame.AddrPC.Offset = context.Rip;
+  frame.AddrPC.Offset = reg_pc(context);
   frame.AddrPC.Mode = AddrModeFlat;
-  frame.AddrStack.Offset = context.Rsp;
+  frame.AddrStack.Offset = reg_sp(context);
   frame.AddrStack.Mode = AddrModeFlat;
-  frame.AddrFrame.Offset = context.Rbp;
+  frame.AddrFrame.Offset = reg_fp(context);
   frame.AddrFrame.Mode = AddrModeFlat;
   CONTEXT walk = context;
   while (frames.size() < kMaxFrames) {
     if (!d.symbols_ready ||
-        !StackWalk64(IMAGE_FILE_MACHINE_AMD64, d.process, d.thread(), &frame, &walk, nullptr,
+        !StackWalk64(kMachineType, d.process, d.thread(), &frame, &walk, nullptr,
                      SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) {
       break;
     }
@@ -1135,12 +1233,12 @@ Result<std::vector<StackFrame>> LocalDebugAdapter::call_stack() {
   }
   if (frames.empty()) {
     StackFrame out;
-    out.instruction_pointer = context.Rip;
-    out.stack_pointer = context.Rsp;
-    out.frame_pointer = context.Rbp;
-    out.module_name = module_of(context.Rip);
-    out.static_address = d.translator.runtime_to_static(context.Rip);
-    out.function_name = name_of(context.Rip, out.static_address);
+    out.instruction_pointer = reg_pc(context);
+    out.stack_pointer = reg_sp(context);
+    out.frame_pointer = reg_fp(context);
+    out.module_name = module_of(reg_pc(context));
+    out.static_address = d.translator.runtime_to_static(reg_pc(context));
+    out.function_name = name_of(reg_pc(context), out.static_address);
     frames.push_back(out);
   }
   return frames;
