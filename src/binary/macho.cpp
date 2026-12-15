@@ -424,12 +424,18 @@ Result<void> parse_thin(ByteReader reader, BinaryImage& image, const MachoContai
         return macho_error(Status::InternalError, "macho.chained_fixups_read",
                            "failed to read a validated LC_DYLD_CHAINED_FIXUPS", command_offset);
       }
-      if (!checked::in_range(data_offset.value(), data_size.value(), reader.size())) {
+      if (!checked::in_range(data_offset.value(), data_size.value(), declared_limit)) {
         return macho_error(Status::InvalidInput, "macho.bad_chained_fixups",
                            "the LC_DYLD_CHAINED_FIXUPS table lies outside the file",
                            command_offset);
       }
-      image.chained_fixups_offset = base + data_offset.value();
+      const auto chained_fixups_stored = stored(data_offset.value());
+      if (!chained_fixups_stored.has_value()) {
+        return macho_error(Status::InvalidInput, "macho.bad_chained_fixups",
+                           "the LC_DYLD_CHAINED_FIXUPS offset overflows the container",
+                           command_offset);
+      }
+      image.chained_fixups_offset = chained_fixups_stored.value();
       image.chained_fixups_size = data_size.value();
     } else if (command.value() == kLcSymtab) {
       if (size.value() < 24) {
