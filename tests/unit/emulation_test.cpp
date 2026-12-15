@@ -445,8 +445,8 @@ TEST(Emulation, RefusesNonCanonicalSpellingsWrappingRangesAndOverCapStacks) {
 
   // The stack alone over the 512 MiB cap is refused, with or without sections.
   const BinaryImage empty = synthetic_image(0, Architecture::X86_64);
-  EXPECT_FALSE(static_cast<bool>(
-      donkey::emulation_memory_bounds(empty, 512ULL * 1024ULL * 1024ULL + 1, 0)));
+  EXPECT_FALSE(
+      static_cast<bool>(donkey::emulation_memory_bounds(empty, 512ULL * 1024ULL * 1024ULL + 1, 0)));
   EXPECT_TRUE(static_cast<bool>(donkey::emulation_memory_bounds(empty, 64 * 1024, 0)));
 }
 

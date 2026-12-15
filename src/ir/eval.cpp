@@ -1388,8 +1388,7 @@ class Machine {
               fail(inner.code.empty() ? "ir.eval_failed" : inner.code, inner.message);
               return std::nullopt;
             }
-            ok = s.dest.kind != IrOperandKind::Register ||
-                 assign(s.dest, w, *inner.return_value);
+            ok = s.dest.kind != IrOperandKind::Register || assign(s.dest, w, *inner.return_value);
             break;
           }
           case IrOp::Unsupported:

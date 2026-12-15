@@ -127,7 +127,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   (`Cfg.BlockBoundFollowsTheDecodedInstructionCount`). An indirect tail jump (`jmp rax`) is a call
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
-  `IndirectCallTargets` record per indirect call site (x86 and x86-64), sorted by site, joined
+  `IndirectCallTargets` record per indirect call site (x86, x86-64 and AArch64), sorted by site, joined
   over the bounded paths from the owning function's entry: a register set by a full-width
   immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
   a constant and whose entries are read from a non-writable section. Only a complete record
@@ -138,8 +138,12 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `read_only_after_relocation` flag records the segment only). Not proved: a value carried
   across blocks or calls, stack slots, arithmetic results, partial-register definitions,
   vtable-slot shapes beyond a bounded table in a non-writable section, x86-32 beyond the
-  same straight-line shapes, and AArch64 indirect calls. `donkey-cli cfg --json` prints every
-  record.
+  same straight-line shapes, and AArch64 indirect calls outside the bounded form (G24-T7): a
+  `blr` of a register loaded by `ldr`/`ldrsw` from a table indexed by the register that a
+  `cmp`/`b.cond` pair bounds, with the base formed by `adrp`/`add`, `adr` or `mov` after that
+  compare. A base formed before the compare, an index wider than the compared register, or an
+  index rewritten before the call gives no edge (the call's record is incomplete, so the
+  function is estimated). `donkey-cli cfg --json` prints every record.
 - Jump tables and literal pools are data (G24-T5): when a table is recovered, the entries its
   dispatch read must be one contiguous block of equal-sized entries (`JumpTable::table_address`,
   `entry_size`), and that range is excluded from decoding like declared data: no instruction is
@@ -313,6 +317,7 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 |---|---|---|---|
 | Import binding (ELF and PE) | Each import is bound to the first linked image, in link order, that exports its name and is a library the importer names: on ELF DT_NEEDED against DT_SONAME or file name, on PE the import descriptor's DLL name against the provider's file name. Unbound imports are counted and listed | Mach-O bindings; ordinal imports; forwarded exports | `Link.*`, `cli.link_binds_imports_to_needed_libraries`, `cli.link_binds_pe_imports_by_dll`, `cli.project_link_*` |
 | Calls across images (ELF and PE) | Calls and jumps through a PLT stub (x86-64 and AArch64, including BTI stubs), on x86-64 a call that reads a GOT slot directly (`call *slot(%rip)`, as `-fno-plt` code makes), and on PE a call that reads an IAT slot or calls a MinGW import thunk are bound to the export. A function the image defines itself is never listed as an import | Calls through a register loaded from a GOT slot first; imports used as data pointers; AArch64 GOT calls; Mach-O stub calls | `LinkCalls.*`, `PltStubs*`, `GotSlots.*`, `cli.link_reports_calls_through_plt_stubs`, `cli.link_reports_calls_through_got_slots`, `cli.link_reports_calls_through_iat_slots`, `cli.link_reports_calls_through_import_thunks` |
+| Function matching between two images (`donkey-cli diff <old> <new> [--json]`, `diff_images`, G28-T1) | Masked byte hash first (x86 address forms proven from the encoded bytes: direct branch/call rel8/rel32, RIP-relative disp32 with no following immediate, trailing `mov`/`movabs` immediates in mapped range; an empty mask on other architectures, so AArch64 matches exact bytes here; the hash key is verified by a full masked-byte comparison and the in-extent targets must agree as offsets from the function start, while external targets stay masked, so functions differing only in an external callee report `identical` by `masked_hash`), then a canonical instruction fingerprint (structured operands, address positions tokenised as `addr` outside the extent and `addr@<offset>` inside it), then call-graph/CFG structure iterated to a fixpoint on a dirty-group worklist under a total candidate-evaluation budget (mutual unique candidates pair as `changed`; exhausting the budget leaves the rest unpaired and marks the result partial); thunks follow their paired targets. Import stubs are never paired, ambiguity is terminal at every stage, and architectures, bit widths and endianness must match (`diff.architecture`). On the Windows/MinGW corpus pair: 40 identical, 4 matched, 1 changed, the identical twins ambiguous, 1 added, 1 removed | No carrying of names/comments/types into a project (G28-T2) and no desktop view (G28-T3); the fingerprint needs structured operand detail; function extents are estimates and are reported as such (`extent_estimated`) | `Diff.*`, `cli.diff_corpus_pair_json`, `cli.diff_corpus_pair_added`, `cli.diff_corpus_pair_added_removed`, `cli.diff_refuses_an_architecture_mismatch` |
 
 The project does not store the cross-image results: `project link` recomputes them from the saved
 files, and refuses a file whose SHA-256 has changed.
@@ -323,8 +328,9 @@ files, and refuses a file whose SHA-256 has changed.
 |---|---|---|---|
 | Itanium (`_Z`) | `demangle_itanium` (G10-T1, partial) | 502 of 512 `c++filt` corpus names match; 10 are Unsupported | expression template arguments, generic lambdas |
 | MSVC (`?`, x64 `__cdecl`) | `demangle_msvc` (G10-T2, partial) | 87 of 95 `llvm-undname` corpus names match exactly; 8 are Unsupported | templates, arrays, string literals, vftables, dynamic initialisers, function and member pointers, 32-bit forms and other calling conventions |
+| Rust legacy (`_ZN...E` with hash element) and v0 (`_R`, RFC 2603) | `demangle_rust` (G25-T2, partial) | 218 of 218 `rustfilt` corpus names match exactly (109 legacy, 109 v0, no recorded residual; `tests/fixtures/rust/PROVENANCE.md`) | versioned v0 names, `$` vendor suffixes, const arguments of float/unit/never or non-basic types, legacy names without the strict 17-byte hash form; a legacy name whose last element is a 16-hex-digit `h` element is read as Rust, so an Itanium name spelled that way would be too |
 
-`donkey-cli info` shows the demangled form of Itanium and MSVC exports (the `demangled` JSON field, and the name in brackets in the human output); the raw name is always kept. The desktop app shows the readable form of a function's symbol in the Functions list, the call graph, the disassembly call-target column, the decompiler header and the debugger's stack frames, with the raw symbol as a tooltip (`ui.script_readable_names`, on the hierarchy fixture). The decompiler's pseudocode body keeps the symbols as C identifiers (a virtual call's proven vtable slot is a comment, not an identifier: `/* vtable slot: Square::area() const */`). Its Classes window lists the classes of the image's C++ RTTI with their direct bases, vtable address and slot count (`ui.script_classes`, on the ELF hierarchy fixture: Itanium; the MSVC display has no UI test).
+`donkey-cli info` shows the demangled form of Rust, Itanium and MSVC exports (the `demangled` JSON field, and the name in brackets in the human output); the raw name is always kept. Rust is tried before Itanium, because a legacy Rust name is also `_Z`-prefixed. The desktop app shows the readable form of a function's symbol in the Functions list, the call graph, the disassembly call-target column, the decompiler header and the debugger's stack frames, with the raw symbol as a tooltip (`ui.script_readable_names`, on the hierarchy fixture). The decompiler's pseudocode body keeps the symbols as C identifiers (a virtual call's proven vtable slot is a comment, not an identifier: `/* vtable slot: Square::area() const */`). Its Classes window lists the classes of the image's C++ RTTI with their direct bases, vtable address and slot count (`ui.script_classes`, on the ELF hierarchy fixture: Itanium; the MSVC display has no UI test).
 
 | MSVC RTTI and vtables (x86 and x64 PE) | `read_msvc_rtti` (G10-T3, partial) | The x64 fixture `tests/fixtures/rtti/msvc/hierarchy.exe` (clang 18 for the MSVC target, linked with LLD; see its PROVENANCE.md). The class names, the direct bases (a three-level chain, so an indirect base is not listed), the vtable groups and the slot counts are checked against the source (`RttiMsvc.*`). The COL-to-vtable reference is checked against the file bytes. `find_rtti_slot` finds a slot by address (`RttiSlot.FindsAnMsvcSlotThatHasNoSymbol`). Virtual bases are marked apart from plain bases on `hierarchy_virtual.exe` (`RttiMsvc.VirtualBasesComeFromTheVirtualBaseTable`, from the source's `Diamond : Left, Right` sharing a virtual `Base`). The x86 build `hierarchy_x86.exe` reads the same graph with 4-byte pointers (`RttiMsvc.ReadsTheClassesOfAnX86PeImage`). The decompiler names a virtual call through a proven slot, keeping it indirect, on `virtual_call.exe` (`VtableCall.NamesAnMsvcVirtualCallWhoseVptrIsWrittenInTheFunction`, `cli.decompile_names_vtable_call`); x86-32 names none (`VtableCall.DoesNotNameCallsOnX86`, `cli.decompile_no_vtable_names_on_x86`) | class names that are templates or use special characters (reported, not shown); the names of the slots (no PDB symbols; they print as `Class::vtable[N]`); the virtual base table's offsets (a virtual base is marked, its runtime offset is not computed); a call site through a vtable whose vptr is written by a constructor call that is not inlined (the constructor is not summarised, so nothing is named) |
 
@@ -611,6 +617,21 @@ A function the decompiler reports **Complete** that computes anything
 different fails the test. **Partial** results are run too and recorded. The
 full outcome table is `tests/decompiler-corpus-report.json` in the build
 tree.
+
+The call section also has four indirect dispatches (G21-T6-S6):
+`c_call_table` (a read-only three-entry table with a masked, then bounded
+index), `c_call_choice` (a conditional function pointer), `c_call_unbounded`
+(a masked index with no bound) and `c_call_mixed` (targets whose signatures
+disagree). `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` requires
+that a target set the analysis proves is the set the lifted call claims, that
+the function is then Complete, that the target the IR resolves at runtime is
+the one the compiled code called (identified by the targets' distinct
+results) on every vector, and that every proven target is executed by some
+vector; a dispatch whose set is not proven must stay Partial. Measured on
+Windows x86-64 with MinGW GCC 16.2.0: `c_call_table` is Complete and verified
+at -O2, -O3 and -O3-x86-64-v2 with its three targets all executed, and Partial
+at -O0 (the pointer comes from a stack slot); `c_call_choice`,
+`c_call_unbounded` and `c_call_mixed` are Partial at every level.
 
 `tests/corpus/jump_table.c` is a separate library, so the counts above stay as
 they are. It has one function, `jt_dispatch16`, a 16-case switch built at -O2
