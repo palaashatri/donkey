@@ -84,6 +84,14 @@ if(NOT MSVC)
   add_library(donkey_ranges_fixture SHARED fixtures/dwarf/ranges.c)
   target_compile_options(donkey_ranges_fixture PRIVATE -O2 -g)
 endif()
+# DWARF types for the G05-T1 attach test: two compilation units describe the same types, and one
+# struct has a _Atomic member that GCC describes with a DIE the reader does not record.
+if(NOT MSVC)
+  add_library(donkey_dwarf_types_fixture SHARED fixtures/dwarf/types_a.c fixtures/dwarf/types_b.c)
+  target_include_directories(donkey_dwarf_types_fixture
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dwarf)
+  target_compile_options(donkey_dwarf_types_fixture PRIVATE -O0 -g)
+endif()
 
 # Decompiler differential corpus (M8): the same source at three
 # optimisation levels, built with the host C compiler.
@@ -183,6 +191,7 @@ add_executable(donkey_unit_tests
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
+  unit/demangle_rust_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/diff_test.cpp
@@ -292,6 +301,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_HIERARCHY_NOPIE_PATH="$<TARGET_FILE:donkey_test_hierarchy_nopie>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_LOCALS_PATH="$<TARGET_FILE:donkey_test_locals>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_RANGES_FIXTURE_PATH="$<TARGET_FILE:donkey_ranges_fixture>">
+  $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_TEST_DWARF_TYPES_PATH="$<TARGET_FILE:donkey_dwarf_types_fixture>">
   $<$<NOT:$<BOOL:${MSVC}>>:DONKEY_R1_PURE_FIXTURE_PATH="$<TARGET_FILE:donkey_r1_pure_fixture>">
   DONKEY_CORPUS_O0_PATH="$<TARGET_FILE:donkey_corpus_O0>"
   DONKEY_CORPUS_O2_PATH="$<TARGET_FILE:donkey_corpus_O2>"
@@ -310,7 +320,7 @@ target_compile_definitions(donkey_unit_tests PRIVATE
   DONKEY_R1_PURE_MANIFEST="${PROJECT_SOURCE_DIR}/tools/r1/pure.json"
 )
 if(NOT MSVC)
-  add_dependencies(donkey_unit_tests donkey_ranges_fixture)
+  add_dependencies(donkey_unit_tests donkey_ranges_fixture donkey_dwarf_types_fixture)
 endif()
 if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_hierarchy donkey_test_hierarchy_nopie)
@@ -490,6 +500,16 @@ add_test(NAME cli.info_demangles_itanium_exports_json
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/cpp-exports-x86_64.so --json)
 set_tests_properties(cli.info_demangles_itanium_exports_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6shapes4areaERKNS_3BoxEi\", \"demangled\": \"shapes::area\\(shapes::Box const&, int\\)\"")
+
+# Rust exports keep their raw name and gain the Rust demangling, not an Itanium one (G25-T2).
+add_test(NAME cli.info_demangles_rust_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-exports-x86_64.o)
+set_tests_properties(cli.info_demangles_rust_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "export +_RNvCs6OfmMC9Gti3_6sample5plain +0x[0-9a-f]+ +\\[sample::plain\\]")
+add_test(NAME cli.info_demangles_rust_legacy_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/rust/rust-legacy-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
 
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.

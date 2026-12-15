@@ -292,9 +292,16 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
   return false;
 }
 
-/// The demangling of `name` (Itanium `_Z` or MSVC `?`), or an empty string when `name` is not a
-/// mangled name or the demangler does not read it. The raw name is always printed too.
+/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z` or MSVC `?`), or an empty string
+/// when `name` is not a mangled name or the demangler does not read it. The raw name is
+/// always printed too. Rust is tried before Itanium because a legacy Rust name is also
+/// `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather than
+/// an Itanium one.
 std::string demangled_name(const std::string& name) {
+  if (is_rust_name(name)) {
+    const auto demangled = demangle_rust(name);
+    return demangled.has_value() ? demangled.value() : std::string();
+  }
   if (is_msvc_name(name)) {
     const auto demangled = demangle_msvc(name);
     return demangled.has_value() ? demangled.value() : std::string();
@@ -3843,13 +3850,34 @@ int command_project(const std::vector<std::string_view>& arguments) {
     if (!project) {
       return fail(project.diagnostic());
     }
-    auto image_id = project.value().import(loaded, analysis.value());
+    // The image's DWARF types (G05-T1) are attached to the project's type store with the image.
+    // A binary without debug information imports as before; a type that cannot be represented
+    // is skipped and reported, never guessed.
+    ImportOptions import_options;
+    DebugTypeAttach attached_types;
+    std::vector<Diagnostic> type_diagnostics;
+    std::optional<DebugInfo> debug_info;
+    auto read = read_debug_info(loaded.image, loaded.data);
+    if (read.has_value()) {
+      debug_info = std::move(read.value());
+      import_options.debug_info = &*debug_info;
+      import_options.types = &attached_types;
+      import_options.type_diagnostics = &type_diagnostics;
+    } else if (read.diagnostic().code != "dwarf.not_present") {
+      std::fprintf(stderr, "donkey-cli: no DWARF types attached: %s [%s]\n",
+                   read.diagnostic().message.c_str(), read.diagnostic().code.c_str());
+    }
+    auto image_id = project.value().import(loaded, analysis.value(), import_options);
     if (!image_id) {
       return fail(image_id.diagnostic());
     }
     auto integrity = project.value().check_integrity();
     if (!integrity) {
       return fail(integrity.diagnostic());
+    }
+    for (const Diagnostic& diagnostic : type_diagnostics) {
+      std::fprintf(stderr, "donkey-cli: %s: %s\n", diagnostic.code.c_str(),
+                   diagnostic.message.c_str());
     }
     if (json) {
       std::string out;
@@ -3859,6 +3887,9 @@ int command_project(const std::vector<std::string_view>& arguments) {
       out += "  \"database\": " + quote(database) + ",\n";
       out += "  \"schema\": " + std::to_string(project.value().schema_version()) + ",\n";
       out += "  \"image_id\": " + std::to_string(image_id.value()) + ",\n";
+      out += "  \"types_added\": " + std::to_string(attached_types.added) + ",\n";
+      out += "  \"types_reused\": " + std::to_string(attached_types.reused) + ",\n";
+      out += "  \"types_skipped\": " + std::to_string(attached_types.skipped) + ",\n";
       out += "  \"integrity\": " + std::string(integrity.value() ? "true" : "false") + ",\n";
       out += "  \"sha256\": " + quote(loaded.image.sha256) + "\n";
       out += "}\n";
@@ -3867,6 +3898,10 @@ int command_project(const std::vector<std::string_view>& arguments) {
       std::printf("Database:  %s\n", database.c_str());
       std::printf("Schema:    %d\n", project.value().schema_version());
       std::printf("Image ID:  %lld\n", static_cast<long long>(image_id.value()));
+      if (debug_info) {
+        std::printf("Types:     %zu added, %zu already present, %zu skipped\n",
+                    attached_types.added, attached_types.reused, attached_types.skipped);
+      }
       std::printf("Integrity: %s\n", integrity.value() ? "ok" : "failed");
       std::printf("SHA-256:   %s\n", loaded.image.sha256.c_str());
     }

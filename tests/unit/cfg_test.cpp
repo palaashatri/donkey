@@ -1142,17 +1142,31 @@ TEST(Cfg, AArch64IndirectCallWithoutABoundGetsNoTargets) {
                            0x100c),
       (std::vector<std::uint64_t>{}));
   // cmp w0, #3; b.hi 0x101c; adrp x2, 0x2000; add x2, x2, #0x10;
-  // ldr x1, [x2, w0, uxtw #3]; mov w0, #1; blr x1: the index is rewritten before the call.
-  EXPECT_EQ(
-      aarch64_call_targets(aarch64_call_image({0x71000c1fU, 0x540000c8U, 0xb0000002U, 0x91004042U,
-                                               0xf8605841U, 0x52800020U, 0xd63f0020U},
-                                              {0x1020, 0x1030}),
-                           0x1018),
-      (std::vector<std::uint64_t>{}));
+  // ldr x1, [x2, w0, uxtw #3]; mov w0, #1; blr x1: the index is rewritten before the call. The
+  // table has all four bounded entries, valid code, so only the rewrite guard keeps edges out.
+  const AArch64DispatchImage rewritten = aarch64_call_image(
+      {0x71000c1fU, 0x540000c8U, 0xb0000002U, 0x91004042U, 0xf8605841U, 0x52800020U, 0xd63f0020U},
+      {0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_TRUE(aarch64_call_targets(rewritten, 0x1018).empty());
+  auto result = donkey::analyze(rewritten.image, rewritten.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1018);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_TRUE(record->targets.empty());
 }
 
 // A `br` that is not a table dispatch stays unresolved: the block keeps its Indirect edge with
 // no target, and no jump table is invented.
+// The compare bounds w0 only, so an x0 index (all 64 bits, which the compare does not bound)
+// must not be read as the bounded table index.
+TEST(Cfg, AArch64IndirectCallIndexWiderThanTheComparedRegisterGetsNoTargets) {
+  // cmp w0, #3; b.hi 0x1018; adrp x2, 0x2000; add x2, x2, #0x10; ldr x1, [x2, x0, lsl #3]; blr x1
+  const AArch64DispatchImage dispatch = aarch64_call_image(
+      {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U, 0xf8607841U, 0xd63f0020U},
+      {0x1020, 0x1030, 0x1040, 0x1040});
+  EXPECT_TRUE(aarch64_call_targets(dispatch, 0x1014).empty());
+}
+
 TEST(Cfg, AArch64IndirectJumpThroughANonTableStaysUnresolved) {
   // adrp x2, 0x2000; add x2, x2, #0x10; cmp w0, #3; b.hi 0x1010; br x2; ret
   const AArch64DispatchImage dispatch =

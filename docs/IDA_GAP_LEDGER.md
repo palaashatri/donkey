@@ -187,7 +187,7 @@ P0 is the most important, P3 the least.
 | G02 | x86 integer gaps | Full integer semantics | Complete for the x86 integer gaps: adc/sbb, double-width mul/div, bit operations, bsf/bsr, flags across blocks (G02-T1 to T4) | P0 | DONE (G02-T1 to T4) |
 | G03 | AArch64 integer gaps | Full | Complete for the AArch64 integer gaps (G03-T1 to T4). The Partial corpus functions left are FP and SIMD, owned by G01 and G08 | P0 | DONE (G03-T1 to T4) |
 | G04 | Decompiler readability | Clean C with merged variables, `for` loops, simplified conditions | Register aliases merged (T1); copy propagation and dead-register removal (T2); one-block loops as do-while, break, continue and integer negation (T3, partial); a while loop whose counter is set just before it and stepped by a constant at the end of its latch prints as `for` (T3, unit-tested; O0 counted loops with counters in memory print as `for` (`c_sum_array`); O2 and O3 rotate loops into guarded do-while forms, which do not); parameters and frame slots take their DWARF names at -O0 (T4) | P0 | IN PROGRESS (T0, T1, T2, T4 DONE; T3 PARTIAL; T5 DONE (goto reduction W1b decided 2026-11-17 and done: small-block copies and compound conditions): no function of the 1,986 list is printed as labelled blocks, 913 are printed with gotos (13,758 gotos since the library scope of G24-T3 (#76); 13,713 at `e49d58f`, CI run 44264049339, and 15,712 on `main` before W1b), see G04-T5. Structuring (goal 8, merged): loops are natural loops, a reverse-postorder copy is structured when the layout fails, and `if (c) break;` prints. Dominator-tree fallback structurer, bounded copies of return blocks, and node splitting of irreducible functions are in. Measured labelled share on the fixed 1,986-function sample before T5: 49.6% (985; bar 52%, met); with T5, 0. 106 irreducible functions remain (measured before the loop copies of the split fallback); a split function is now structured when a loop it leaves with two entries is small: the fallback on a split prints a second entry to a loop as a copy of it (at most 16 statements per loop, 64 per function, follow a return block), unit-tested (`Ir.IrreducibleControlFlowIsStructuredByACopiedSecondEntryLoop`, `Ir.SplitsAnIrreducibleFunctionIntoAReducibleOne`, `Ir.ASecondEntryLoopCopiesUpToTheCopyBound`), and the fixed 1,986 list was not re-measured for it on a Windows host. Not done: switch terminators in the splitter, and the remaining region shapes; see docs/AUDIT.md) |
-| G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1, partial); a bounded C declaration parser (T2); applying a prototype to recovered code (T3: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads, nested pointer members and frame slots across blocks on x86-64 and AArch64; project type add, list and apply in the CLI, and a desktop Types panel that lists the store, shows a type's declaration and ABI size/alignment, and sets a type on a local with undo (T4, CLI and local-type UI; the store is not edited from the UI, and the decompiler does not read the applied types) | P0 | IN PROGRESS (T1 PARTIAL; T2 DONE; T3 DONE (the AArch64 spilled parameter covered by a unit test; its corpus leg has not run); T4 PARTIAL: CLI, Types panel and local-type undo/redo done, type-store editing from the UI TODO) |
+| G05 | Type system and user types | Type libraries, struct/enum editing, propagation | The type store with validation and ABI sizes (T1: DWARF types are attached to a project on import, deduplicated across compilation units and with unrepresentable types skipped and reported); a bounded C declaration parser (T2); applying a prototype to recovered code (T3: `apply_prototype` and its tests; no CLI or decompiler path calls it), with types flowing through copies, loads, nested pointer members and frame slots across blocks on x86-64 and AArch64; project type add, list and apply in the CLI, and a desktop Types panel that lists the store, shows a type's declaration and ABI size/alignment, and sets a type on a local with undo (T4, CLI and local-type UI; the store is not edited from the UI, and the decompiler does not read the applied types) | P0 | IN PROGRESS (T1 DONE; T2 DONE; T3 DONE (the AArch64 spilled parameter covered by a unit test; its corpus leg has not run); T4 PARTIAL: CLI, Types panel and local-type undo/redo done, type-store editing from the UI TODO) |
 | G06 | PDB (Windows debug info) | Full | PDB 7.00 read: the MSF container, PDB info, modules, procedures, globals, the struct, class, union and enum types with their instance fields, base classes, vfptrs and vftable shapes, member functions, pointers, arrays, modifiers and procedures; mapped into the type store with provenance Pdb (`types_from_pdb`). Enumerators are read with their values (LF_ENUMERATE). A class with a virtual base class is reported and left out (its offset is not fixed); `LF_DERIVED` lists are read but no fixture contains one | P1 | IN PROGRESS (T1 to T3 DONE for C structs, enums and C++ classes with non-virtual bases, from the MSVC fixture; virtual-base layouts are left out and `LF_DERIVED` is untested) |
 | G07 | Separate debug files (.dSYM, debuglink, build-id, compressed DWARF) | Full | Separate debug files by build-id and debuglink (CRC-32 checked); a `.dSYM` bundle found by LC_UUID; `debuginfo --debug-file` checks a named file; zlib and zstd compressed DWARF | P1 | DONE (T1 and T2; the .dSYM lookup is checked with Apple's dsymutil output on macOS CI, `cli.debuginfo_json`) |
 | G08 | SIMD (SSE/AVX, NEON) | Decompiles to intrinsics | Packed single/double SSE arithmetic and moves lift lane-wise on x86-64 (G08-T1, Partial for the MXCSR reason, as scalar FP is); packed integer moves and wrap-around add/subtract lift lane-wise and are Complete (G08-T2, partial); saturating/widening/shuffle forms, AVX, NEON and vectorised loops stay Partial | P1 | IN PROGRESS (T1 DONE for packed FP on x86-64, Windows GCC host; T2 PARTIAL: moves and wrap add/sub done, rest open; T3 to T5 TODO) |
@@ -207,7 +207,7 @@ P0 is the most important, P3 the least.
 | G22 | Type libraries | Type libraries (Ghidra: data type archives) for the major platforms | One bundled library, musl 1.2.4 for x86-64 Linux (1,563 declarations), made by `donkey-cli typelib make` (G22-T2) in the library file format, with its bounded reader (G22-T1, `docs/TYPELIBS.md`). A library loads into a project, and `project type library apply` gives an import stub the library's prototype as a `library` application when the import is shown to bind to a file the library provides (musl's loader for the musl library) and the library fits the image's ABI, shown by the CLI and noted on the stub in `decompile --project` (G22-T3). A direct call through such a stub prints the prototype's integer and pointer arguments and result on x86-64 System V, labelled with the library, and its caller stays Partial, since the import is not executed (T4). The type store, the C declaration parser and the CLI's type applications are G05 | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 DONE: format, reader, fuzz target and install rule; T2 DONE: generator and the musl 1.2.4 library; T3 DONE for ELF x86-64 and PE import stubs whose imports bind to a file the library provides: 727 of 2,428 stubs of six Alpine 3.18 (musl 1.2.4) programs get a prototype, none of the glibc audit binaries'; T4 PARTIAL: x86-64 System V calls through those stubs, integer and pointer arguments; 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs print them) |
 | G23 | Unwind tables and exception handling | Reads `.eh_frame`, `.pdata`, LSDA and MSVC exception data | `.eh_frame` FDE ranges (ELF), PE x64 `.pdata` RUNTIME_FUNCTION entries the Mach-O `LC_FUNCTION_STARTS` table and the Mach-O compact unwind entries (`__unwind_info`) are read and seed function starts; a table that cannot be read in full makes the analysis Partial. CFI programs, the LSDA's action and type tables, compact unwind encodings and ARM64 unwind data are not interpreted; x64 `.xdata` and its SEH and C++ handler data are (T5) | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-17; T1 DONE for ELF .eh_frame, fuzzed (fuzz_eh_frame); T2 PARTIAL: PE x64 .pdata RUNTIME_FUNCTION entries, chained entries skipped (not tested with a fixture); ARM64 TODO; T3 DONE: `LC_FUNCTION_STARTS` and `__unwind_info` read and fuzzed (fuzz_function_starts, fuzz_unwind_info); T4 PARTIAL: each FDE's LSDA pointer and the call-site table of `.gcc_except_table` are read (`read_lsda`, fuzzed by fuzz_lsda), landing pads are seeded as functions (`from_exception_handler`) with CFG `landing_pad` edges from the calls they protect, and the decompiler marks the protected calls and range and stays Partial; not done: handler code inside its protecting function, catch types (action and type tables), the owner decision on Complete; T5 PARTIAL: x64 UNWIND_INFO (codes, chains, handler flags), SEH scope tables and __CxxFrameHandler3 FuncInfo read, handler funclets linked as CFG edges; __CxxFrameHandler4 recognised but not decoded, and a FuncInfo known only by the shared magic 0x19930522 likewise) |
 | G24 | Analysis of stripped binaries | Function discovery from several sources, no-return, thunks, stack analysis | Function seeds are the entry point, exported symbols, call targets and unwind-table entries (`.eh_frame`, PE x64 `.pdata`), the Mach-O `LC_FUNCTION_STARTS` table and compact unwind entries, and the ELF initialisation and termination functions (`DT_INIT`, `DT_FINI`, the init, fini and preinit arrays, `.init` and `.fini`); a walk stops at a jump or fall-through into another function's start and at an import stub. Import stubs (ELF `.plt`, `.plt.sec`, `.plt.got`; MinGW `jmp *slot` thunks) are named by their import, and one-jump thunks are found and named `j_<target>` (T4). A binary without unwind tables or a Mach-O `LC_FUNCTION_STARTS` table gets no seeds beyond the first three and, for ELF, its initialisation and termination functions; calls to no-return functions end their block, found by name, symbol version and propagation (T3); prologue discovery is not done | P0 | IN PROGRESS (T0 DONE: task-level plan written 2026-11-15; T1 measured in docs/AUDIT.md; T2 PARTIAL: unwind seeds (ELF and PE x64); code addresses stored in data seed functions too (a relocation of a data section that names one: ELF `.rela.dyn`/`.rel.dyn` RELATIVE, IRELATIVE, absolute and GLOB_DAT entries, PE `.reloc` DIR64 and HIGHLOW base relocations; or a pointer-aligned word of an allocated data section that lands on a decoded instruction boundary outside every known function and unwind range: `Function::from_data_pointer` with its evidence, capped at 4,096 starts with a diagnostic, Mach-O chained fixups not read, Thumb pointers with the low bit set not seeded); a pointer into a known function does not split it; tail-call targets seed too (a direct jump out of its function into code no known function starts at, laid out like a start: `Function::from_tail_call` with the jump site, capped at 1,024 starts with a diagnostic; x86, x86-64 and AArch64); prologue patterns remain; seeds stop at jumps and fall-through into another function start, and at import stubs; T3 DONE: no-return calls bound by symbol version, DT_NEEDED or PE DLL, with propagation; a shared library's calls bound in the scope of the program that loads it (`--program`), else unmarked; T4 DONE for ELF (x86-64, AArch64) and PE: stubs, GOT and IAT calls and thunks named; T5 PARTIAL: jump tables and literal pools in executable code are data (their bytes are not decoded and no function starts inside them; pools from x86-64 rip-relative and AArch64 literal/adr/adrp-relative reads of reached code, `Cfg.*Literal*`, `Cfg.X86RipRelativeConstantIsDataNotCode`); T6 DONE (2026-12-08, measured 2026-12-12): the per-statement stack pointer and frame pointer dataflow (`stack_delta.h`, a constant `lea` off either pointer included), used by the DWARF frame-slot naming and by `recover_stack_variables`; 260,357 of 263,675 statements of the 1,986-function sample are fully known (98.7%) and 1,640,491 of 1,642,429 on R1 (99.9%), and 1,792 sample stack slots are reached while the frame pointer is unknown (T6); T7 PARTIAL (2026-12-08; AArch64 call form 2026-12-11): an indirect call through a bounded table (x86/x86-64: `cmp`/`ja`, base from `lea`, immediate or GOT slot; AArch64: `cmp`/`b.cond`, `blr`, base from `adrp`/`add`, `adr` or `mov`, entry from `ldr`/`ldrsw`) gets a Call edge per proven target when its joined record is complete (G21-T6-S2); an entry that is unreadable or not code leaves the record a lower bound with no edge and the function marked estimated) |
-| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | None | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan); build information is parsed from the named sections only (`.go.buildinfo` on ELF, `__go_buildinfo` on Mach-O, at offset 0, never searched for) in both the 1.18+ inline and pre-1.18 pointer forms (pointers resolved only inside file-backed sections) — Go version, main-package path, main module path/version/sum and build settings, `dep`/`=>` lines not surfaced — and is shown by `donkey-cli info` as `go_buildinfo` (null when absent, a `gobuildinfo.*` diagnostic and Partial status when a named section refuses; a non-Go image yields empty with no diagnostic; `GoBuildInfo.*`, `cli.info_go_buildinfo*`); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` and `fuzz_gobuildinfo` added. T2 to T4 TODO) |
+| G25 | Language runtimes (Go, Rust, Objective-C, Swift) | Runtime metadata and demangling for each | Go function starts and names from the pclntab, build information (ELF and Mach-O, partial); Rust demangling, legacy and v0 (partial, G25-T2); no Objective-C or Swift | P1 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09, see G25-T0 below; T1 PARTIAL: Go pclntab function starts and names for ELF `.gopclntab` and Mach-O `__gopclntab` in the 1.2/1.16/1.18/1.20 layouts, seeded marked `from_gopclntab` (symbol name wins over the table name); hand-built synthetic tables per layout plus stripped Go 1.23.0 fixtures (linux/amd64: 1272 functions, darwin/arm64: 1301) matching `go tool nm` on the unstripped builds start for start (`GoPcLnTab.*`, `Analysis.Go*`, `cli.functions_go_json`, `tests/fixtures/go`); unknown magic and truncated tables refuse the whole read with `analysis.gopclntab_incomplete` Partial, malformed entries skip and count; PE yields nothing (no named section, no magic scan); build information is parsed from the named sections only (`.go.buildinfo` on ELF, `__go_buildinfo` on Mach-O, at offset 0, never searched for) in both the 1.18+ inline and pre-1.18 pointer forms (pointers resolved only inside file-backed sections) — Go version, main-package path, main module path/version/sum and build settings, `dep`/`=>` lines not surfaced — and is shown by `donkey-cli info` as `go_buildinfo` (null when absent, a `gobuildinfo.*` diagnostic and Partial status when a named section refuses; a non-Go image yields empty with no diagnostic; `GoBuildInfo.*`, `cli.info_go_buildinfo*`); Mach-O segment corrected from the plan's `__TEXT` to a section-component match (`__DATA_CONST` on Go 1.23); one non-ASCII name per fixture loses its name (start kept) under the printable-ASCII rule; plain-signature deviation from the plan sketch: `section_address` dropped (all offsets are section-relative), `pointer_size` kept; `fuzz_gopclntab` and `fuzz_gobuildinfo` added. T2 PARTIAL 2026-12-09: Rust legacy and v0 demangling, 218 of 218 `rustfilt` pairs match (109 legacy, 109 v0), no recorded residual; T3, T4 TODO) |
 | G26 | Processor strategy | Dozens of processors (Ghidra: through SLEIGH) | Three lifted instruction sets, four more decoded only (G13) | P1 | BLOCKED [owner decision] after the T0 spike |
 | G27 | Emulation | Appcall, emulator plug-ins (Ghidra: p-code emulator) | The IR interpreter runs in tests only | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 to T4 TODO) |
 | G28 | Diffing and version tracking | Lumina, BinDiff, Diaphora (Ghidra: Version Tracking, BSim) | `donkey-cli diff <old> <new> [--json]` matches two images' functions (masked byte hash, then instruction fingerprint, then call-graph/CFG structure; thunks follow paired targets), reporting identical/matched/changed/ambiguous/added/removed; import stubs are excluded and ambiguity is terminal at every stage. No project carry or desktop view yet | P2 | IN PROGRESS (T0 DONE: task-level plan written 2026-12-09; T1 PARTIAL: measured on Windows x86-64 (MinGW GCC 16.2) over the designed corpus pair (`tests/corpus/diff_v1.c`/`diff_v2.c`, -O0): 62/62 functions in each image, 40 identical, 4 matched (thunks by target), 1 changed (the designed change, `call_graph_cfg`), 1 ambiguous group (the identical twins, never paired), 1 added, 1 removed, 28 excluded stubs counted across both images, and no pairing contradicting a symbol name (`Diff.CorpusPairMatchesTheKnownChanges`, `cli.diff_*`); Linux/macOS/AArch64 corpus runs are CI's and not measured here. T2, T3 TODO) |
@@ -1038,24 +1038,41 @@ for Partial functions.
   - `Types.SizeAndAlignmentFollowTheAbi`
 - **Done when:** the tests pass; old projects open; the size and alignment of
   every DWARF struct in the debuggee match DWARF's `DW_AT_byte_size`.
-- **Status:** PARTIAL. Done: the type model and the store. `TypeTable` (in
-  `include/donkey/project/types.h`) holds kinds (void, integer, float, pointer, array,
-  struct, union, enum, typedef, function) with provenance; `validate` checks every
-  reference, rejects a type that contains itself by value (`type.contains_itself`), checks
-  ABI sizes, aligned member offsets and the padded struct or union size, and
-  `size_of`/`alignment_of` follow the same rules. The project stores the table in schema
-  v5 (`types`, `type_fields`, `type_enumerators`, `type_applications`), with a migration
-  from v4 and the older schemas (`replace_types`, `types`, `set_type_application`,
-  `type_applications`). `types_from_debug_info` maps the DWARF types of a debuggee; it
-  needs `DW_AT_encoding` for base types, which the reader now records. Evidence:
-  `Types.RoundTripThroughTheProject`, `Types.MigratesFromSchemaV4`,
-  `Types.RejectsCyclesWithoutPointer`, `Types.SizeAndAlignmentFollowTheAbi`, and
-  `Types.DwarfStructsMatchTheirByteSize`, which checks every struct and union of the
-  debuggee against its `DW_AT_byte_size`. Not done: step 4's automatic attachment (the
-  DWARF types are not written to the project on import; the caller passes them to
-  `replace_types`). The `C` declaration parser is G05-T2. Bit-fields are not
-  recovered from DWARF (the reader does not record their bit offsets), and enumerator
-  values are not recorded either. Those are DWARF reader gaps, not type-store gaps.
+- **Status:** DONE. `TypeTable` (in `include/donkey/project/types.h`) holds kinds (void,
+  integer, float, pointer, array, struct, union, enum, typedef, function) with provenance;
+  `validate` checks every reference, rejects a type that contains itself by value
+  (`type.contains_itself`), checks ABI sizes, aligned member offsets and the padded struct or
+  union size, and `size_of`/`alignment_of` follow the same rules. The project stores the table
+  in schema v5 (`types`, `type_fields`, `type_enumerators`, `type_applications`), with a
+  migration from v4 and the older schemas (`replace_types`, `types`, `set_type_application`,
+  `type_applications`). `types_from_debug_info` maps the DWARF types of a debuggee; it needs
+  `DW_AT_encoding` for base types, which the reader now records. `attach_debug_types` merges
+  them into an existing table: a type is matched only within its (name, size, kind) bucket and
+  only when it is structurally equal to the candidate (fields with their offsets, enumerators,
+  typedef target, alignment and the rest, with recursive types compared coinductively), so two
+  local `struct S` with different members stay apart while the same struct from two compilation
+  units keeps one entry; an unnamed type is never merged, since it has no identity. A type that
+  refers to a DIE the reader did not record, or whose layout the ABI rules refuse, is dropped
+  with everything that depends on it and reported as `type.dwarf_skipped`, never guessed, and a
+  merge that would not validate attaches nothing and reports it. `Project::import` attaches
+  them with the image in one transaction when the caller passes `ImportOptions::debug_info`;
+  `donkey-cli project save` reads the DWARF first and prints the counts (the JSON has
+  `types_added`, `types_reused` and `types_skipped`), and the desktop's Save passes the loaded
+  document's debug information.
+  Evidence: `Types.RoundTripThroughTheProject`, `Types.MigratesFromSchemaV4`,
+  `Types.RejectsCyclesWithoutPointer`, `Types.SizeAndAlignmentFollowTheAbi`,
+  `Types.DwarfStructsMatchTheirByteSize` (every struct and union of the debuggee against its
+  `DW_AT_byte_size`), `Types.AttachSkipsTypesThatCannotBeRepresented`,
+  `Types.AttachMergesOnlyStructurallyEqualTypes` (same name and size with different members,
+  enumerators or typedef targets are kept apart; a recursive struct compares equal to its copy),
+  and `Types.ImportAttachesDwarfTypesDeduplicatedAcrossUnits` (the fixture
+  `tests/fixtures/dwarf/types_a.c` and `types_b.c`: two compilation units with a struct with
+  members, a nested struct, a union, an enum, a typedef and duplicate types, plus a struct
+  whose `_Atomic` member the reader does not record), all passing on Windows x64, Debug and
+  Release; the Linux and macOS legs have not run this change. Bit-fields
+  are not recovered from DWARF (the reader does not record their bit offsets), and enumerator
+  values are not recorded either: those are DWARF reader gaps, not type-store gaps. The `C`
+  declaration parser is G05-T2.
 
 **G05-T2 C declaration parser**
 
@@ -3788,6 +3805,30 @@ display, and only a value the analysis computed is evidence.
   that selects each target, and the test fails if a target of a Complete case never ran. Test:
   `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` plus the Partial assertions in
   `DecompilerCorpus.CompleteResultsAgreeWithTheCompiledCode`.
+  Status (2026-12-11): **PARTIAL**. Done: `corpus.c` has the four indirect cases.
+  `c_call_table` dispatches through a read-only three-entry table with a 64-bit index that is
+  masked and then bounded, so the x86-64 code is `and; cmp; ja; call *table(,index,8)`; its
+  targets take no argument (a callee summary requires the ABI's first argument registers in
+  order, which is known for System V and AAPCS64 only, so a call with arguments stays
+  unresolved on Win64). `c_call_choice` is a conditional function pointer, `c_call_unbounded`
+  a masked index with no bound, `c_call_mixed` a table whose targets disagree (no argument
+  against two); the last two tables are not `const`, so no compiler folds the dispatch into
+  direct calls. `DecompilerCorpus.IndirectCallsAgreeWithTheCompiledCode` reads each function's
+  complete records, requires the IR's claimed set to be the record's, requires Complete when it
+  claims one, runs all 48 vectors plus one forced vector per in-range selector, runs the real
+  function pointer natively and the same target at runtime in the IR, identifies the executed
+  target from the targets' distinct results, requires the IR's target to equal the native one
+  and to be in the proven set, and requires every proven target to be executed. The unbounded
+  and mixed variants are asserted Partial at every level in both tests, and the four cases are
+  excluded from the AArch64 "every `c_call_*` is Complete" assertion until T6-S7.
+  Measured on Windows x86-64 with MinGW GCC 16.2.0 (the only host run): `c_call_table` is
+  Complete and verified at -O2, -O3 and -O3-x86-64-v2, with the three targets proven, claimed
+  and each executed; Partial at -O0 (the pointer is loaded from a stack slot, which S2 does not
+  track). `c_call_choice`, `c_call_unbounded` and `c_call_mixed` are Partial at every level.
+  Not done: `c_call_choice` is not Complete, though the plan expected it "where the convention
+  resolves": S2's conservative join rule keeps paths that prove different constants incomplete,
+  and at -O2 GCC selects the pointer with `cmov`, which S2 does not model. `c_call_table` is not
+  proven at -O0 either. No AArch64 record exists (T6-S7), and no Complete count moved.
 - **T6-S7 AArch64.** Files: `src/ir/lift_aarch64.cpp`, `src/ir/lift.cpp` (the shared merge) and
   `tests/unit/decompiler_corpus_test.cpp`. `blr xN` and `br xN` (a tail call) use the same
   agreement rule; the caller-saved set at a call is AAPCS64. The resolver's AArch64 bound shape
@@ -5244,7 +5285,7 @@ not estimated), `Cfg.AArch64IndirectCallThroughASignedOffsetTableGetsItsTargets`
 `Cfg.AArch64IndirectCallWithoutABoundGetsNoTargets` (no bounds check; index rewritten between
 the compare and the call) and `Cfg.AArch64IndirectJumpThroughANonTableStaysUnresolved` (a `br`
 that is not a recovered jump table keeps its `Indirect` edge with no target).
-Remaining: indirect jumps beyond the recognised jump tables, a general value set (a register
+Not done for the AArch64 call form: a table base formed before the bounds check (the resolver steps only the instructions after the compare, so the base is unknown and the function is estimated; the x86 form reads its base from anywhere in the run), and an index wider than the compared register (rejected, not guessed). Remaining: indirect jumps beyond the recognised jump tables, a general value set (a register
 holding several values, ABI clobbers at calls), and the measurement, the count of indirect call
 sites resolved on the 1,986-function sample (the sample has 1 call through a GOT slot in the
 form the audit script matches), which was not run on Windows.
@@ -5290,7 +5331,7 @@ weakening `Complete`.
 tables. Objective-C binaries describe every class. Both reference tools use
 this; Donkey ignores it.
 
-**Donkey today.** None of the four.
+**Donkey today.** Go function starts, names and build information (G25-T1, partial) and Rust legacy and v0 demangling (G25-T2, partial); no Objective-C or Swift support.
 
 **Tasks.**
 
@@ -5537,6 +5578,32 @@ Rules shared by T1 to T4:
   matches or is in the recorded unsupported residual, and `fuzz_demangle` runs
   clean locally for 60 s with Rust seeds added under
   `tests/fuzz/corpus/demangle/`.
+- **Status:** PARTIAL (2026-12-09). Done: `demangle_rust`
+  (`src/binary/demangle_rust.cpp`) for both schemes — legacy elements with
+  `$...$` escapes, `..` and the dropped hash element, and the v0 grammar
+  (crate/inherent/trait/impl-paths, generic and const arguments, basic and
+  composite types, function-pointer and `dyn` types with binders, lifetimes,
+  associated bindings, back references and Punycode identifiers) — tried
+  before Itanium in both display paths (`readable_name` in
+  `src/ui/names.cpp`, `demangled_name` in `apps/donkey-cli/commands.cpp`), so
+  a legacy `_ZN` name no longer takes the Itanium path. Evidence:
+  `RustDemangle.LegacyPairsMatchRustfilt` and
+  `RustDemangle.V0PairsMatchRustfilt` over `tests/fixtures/rust/rust-pairs.txt`
+  (own crate `sample.rs` built with rustc 1.100.1 in both manglings;
+  `rustfilt` 0.2.2 output recorded once, see that directory's
+  `PROVENANCE.md`): 109 of 109 legacy pairs and 109 of 109 v0 pairs match
+  exactly, with no recorded unsupported residual. Malformed names (bad
+  length, bad Punycode, a back reference at or after itself, a malformed
+  legacy hash element) are `demangle.syntax`/`demangle.unsupported` and keep
+  the raw name. The CLI tests `cli.info_demangles_rust_exports` (v0) and
+  `cli.info_demangles_rust_legacy_exports` (legacy) run on checked-in ELF
+  objects from `exports.rs` instead of the cdylib sketched above: a cdylib
+  exports only its `extern "C"` names, while the objects carry the same
+  mangled globals a linked image would. Not done (refused, never guessed):
+  versioned v0 names, `$` vendor suffixes, const arguments of float, unit or
+  never types or of non-basic types, and legacy names without the strict
+  hash form; `fuzz_demangle` dispatches Rust names to the new entry point
+  with seeds under `tests/fuzz/corpus/demangle/`.
 
 **T4 — Swift: demangling. Type metadata stays out.**
 
