@@ -33,6 +33,8 @@
 
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
+#include "donkey/binary/debug_info.h"
+#include "donkey/project/types.h"
 #include "donkey/project/cdecl.h"
 #include "donkey/project/project.h"
 #include "test_io.h"
@@ -2661,8 +2663,8 @@ TEST(Types, AttachMergesOnlyStructurallyEqualTypes) {
 
 // G05-T1: importing an image with DWARF attaches its struct, union, enum, typedef and base types
 // to the project's type store. The fixture (tests/fixtures/dwarf/types_*.c) has two compilation
-// units describing the same types, one entry each, and a struct whose _Atomic member the reader
-// does not record: it is skipped with a diagnostic while the import still succeeds.
+// units describing the same types, one entry each, and a struct with a bit-field, whose bit
+// placement the reader does not record: it is skipped with a diagnostic while the import succeeds.
 #if defined(DONKEY_TEST_DWARF_TYPES_PATH)
 TEST(Types, ImportAttachesDwarfTypesDeduplicatedAcrossUnits) {
   auto loaded = donkey::load_binary(DONKEY_TEST_DWARF_TYPES_PATH);
@@ -2692,6 +2694,14 @@ TEST(Types, ImportAttachesDwarfTypesDeduplicatedAcrossUnits) {
     EXPECT_GT(attached.reused, 0U);
     EXPECT_GT(attached.skipped, 0U);
     EXPECT_FALSE(diagnostics.empty());
+    // A reused options struct whose image has no types reports zero, not the earlier counts.
+    donkey::DebugInfo no_types;
+    options.debug_info = &no_types;
+    auto second = project.value().import(loaded.value(), analysis.value(), options);
+    ASSERT_TRUE(second.has_value()) << second.diagnostic().message;
+    EXPECT_EQ(attached.added, 0U);
+    EXPECT_EQ(attached.reused, 0U);
+    EXPECT_EQ(attached.skipped, 0U);
   }
 
   auto reopened = Project::open(path.str());
@@ -2748,7 +2758,7 @@ TEST(Types, ImportAttachesDwarfTypesDeduplicatedAcrossUnits) {
   EXPECT_EQ(named_count("fixture_color", donkey::TypeKind::Enum), 1U);
   EXPECT_EQ(named_count("fixture_word", donkey::TypeKind::Typedef), 1U);
 
-  // The struct with the _Atomic member is skipped, and the diagnostic says which one.
+  // The struct with the bit-field is skipped, and the diagnostic says which one.
   EXPECT_EQ(named("fixture_malformed", donkey::TypeKind::Struct), nullptr);
   bool reported = false;
   for (const donkey::Diagnostic& diagnostic : diagnostics) {
@@ -2760,6 +2770,179 @@ TEST(Types, ImportAttachesDwarfTypesDeduplicatedAcrossUnits) {
   EXPECT_TRUE(reported);
 }
 #endif
+
+// G05-T1 review findings. Each rule runs on a DWARF graph built by hand, so it is exercised on
+// every host without a compiler. Keys of DebugInfo::types are DIE offsets and must be non-zero.
+namespace {
+
+donkey::DebugType debug_type(donkey::DebugTypeKind kind, const char* name, std::uint64_t size) {
+  donkey::DebugType type;
+  type.kind = kind;
+  type.name = name;
+  type.byte_size = size;
+  return type;
+}
+
+donkey::DebugType debug_int(const char* name, std::uint64_t size) {
+  donkey::DebugType type = debug_type(donkey::DebugTypeKind::Base, name, size);
+  type.encoding = 5;  // DW_ATE_signed
+  return type;
+}
+
+donkey::DebugType debug_record(donkey::DebugTypeKind kind, const char* name, std::uint64_t size,
+                               std::vector<donkey::DebugMember> members) {
+  donkey::DebugType type = debug_type(kind, name, size);
+  type.members = std::move(members);
+  return type;
+}
+
+bool table_has(const donkey::TypeTable& table, const char* name, donkey::TypeKind kind) {
+  for (const donkey::TypeDefinition& type : table.list()) {
+    if (type.kind == kind && type.name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(Types, DwarfBitFieldTypeIsSkippedWithItsDependentsAndNothingElse) {
+  donkey::DebugInfo info;
+  info.types[1] = debug_int("int", 4);
+  info.types[2] = debug_record(donkey::DebugTypeKind::Struct, "flagged", 4,
+                               {donkey::DebugMember{"flag", 1, 0, true}});
+  donkey::DebugType alias = debug_type(donkey::DebugTypeKind::Typedef, "flagged_t", 0);
+  alias.target = 2;
+  info.types[3] = alias;
+  info.types[4] = debug_record(donkey::DebugTypeKind::Struct, "plain", 4,
+                               {donkey::DebugMember{"value", 1, 0, false}});
+
+  donkey::DebugTypeAttach summary;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable table =
+      donkey::attach_debug_types(donkey::TypeTable{}, info, &summary, &diagnostics);
+  EXPECT_EQ(summary.skipped, 2U);  // the struct, and the typedef that names it
+  EXPECT_TRUE(table.validate().has_value());
+  EXPECT_FALSE(table_has(table, "flagged", donkey::TypeKind::Struct));
+  EXPECT_TRUE(table_has(table, "plain", donkey::TypeKind::Struct));
+  EXPECT_FALSE(diagnostics.empty());
+}
+
+TEST(Types, DwarfFunctionWithAnUnknownParameterDoesNotHideItsNeighbours) {
+  donkey::DebugInfo info;
+  info.types[1] = debug_int("int", 4);
+  donkey::DebugType function = debug_type(donkey::DebugTypeKind::Function, "", 0);
+  function.target = 1;
+  // The first parameter's type was not recorded: key 0 means unknown.
+  function.members = {donkey::DebugMember{"x", 0, 0, false},
+                      donkey::DebugMember{"y", 1, 0, false}};
+  info.types[2] = function;
+  info.types[3] = debug_record(donkey::DebugTypeKind::Struct, "point", 8,
+                               {donkey::DebugMember{"x", 1, 0, false},
+                                donkey::DebugMember{"y", 1, 4, false}});
+
+  donkey::DebugTypeAttach summary;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable table =
+      donkey::attach_debug_types(donkey::TypeTable{}, info, &summary, &diagnostics);
+  EXPECT_EQ(summary.skipped, 1U);
+  EXPECT_TRUE(table.validate().has_value());
+  EXPECT_TRUE(table_has(table, "point", donkey::TypeKind::Struct));
+}
+
+TEST(Types, DwarfArrayCountThatStorageCannotHoldIsSkippedAlone) {
+  donkey::DebugInfo info;
+  info.types[1] = debug_int("char", 1);
+  donkey::DebugType huge = debug_type(donkey::DebugTypeKind::Array, "", 0);
+  huge.target = 1;
+  huge.element_count = std::uint64_t{1} << 63;  // fits 64 bits of layout, not the storage integer
+  info.types[2] = huge;
+  donkey::DebugType small = debug_type(donkey::DebugTypeKind::Array, "", 0);
+  small.target = 1;
+  small.element_count = 3;
+  info.types[3] = small;
+
+  donkey::DebugTypeAttach summary;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable table =
+      donkey::attach_debug_types(donkey::TypeTable{}, info, &summary, &diagnostics);
+  EXPECT_EQ(summary.skipped, 1U);
+  EXPECT_TRUE(table.validate().has_value());
+  bool kept_small = false;
+  for (const donkey::TypeDefinition& type : table.list()) {
+    EXPECT_FALSE(type.kind == donkey::TypeKind::Array && type.count == (std::uint64_t{1} << 63));
+    kept_small = kept_small || (type.kind == donkey::TypeKind::Array && type.count == 3);
+  }
+  EXPECT_TRUE(kept_small);
+}
+
+TEST(Types, DwarfSharedNestedLayoutsAreLaidOutOnce) {
+  // U0 is a union of one int. Each Ui is a union of two members of U(i-1), all four bytes, so a
+  // layout that expands both members again visits 2^32 leaves. Each type is laid out once, so
+  // this finishes at once and every union is attached.
+  donkey::DebugInfo info;
+  info.types[1] = debug_int("int", 4);
+  info.types[100] = debug_record(donkey::DebugTypeKind::Union, "U0", 4,
+                                 {donkey::DebugMember{"x", 1, 0, false}});
+  constexpr std::uint64_t kLevels = 32;
+  for (std::uint64_t level = 1; level <= kLevels; ++level) {
+    const std::uint64_t below = 100 + level - 1;
+    donkey::DebugType union_type = debug_record(
+        donkey::DebugTypeKind::Union, "", 4,
+        {donkey::DebugMember{"a", below, 0, false}, donkey::DebugMember{"b", below, 0, false}});
+    union_type.name = "U" + std::to_string(level);
+    info.types[100 + level] = union_type;
+  }
+
+  donkey::DebugTypeAttach summary;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable table =
+      donkey::attach_debug_types(donkey::TypeTable{}, info, &summary, &diagnostics);
+  EXPECT_EQ(summary.skipped, 0U);
+  EXPECT_TRUE(table.validate().has_value());
+  EXPECT_TRUE(table_has(table, "U32", donkey::TypeKind::Union));
+}
+
+TEST(Types, DwarfTypedefWithAnotherTargetIsNotMergedIntoAnExistingOne) {
+  // The stored typedef T names an int; the image's T names a long. The name, size and kind
+  // agree, so only the target tells them apart: both must stay, and the holder must see a long.
+  donkey::TypeTable existing;
+  existing.put(scalar(donkey::TypeId(1), donkey::TypeKind::Integer, "int", 4, true));
+  donkey::TypeDefinition stored_alias =
+      scalar(donkey::TypeId(2), donkey::TypeKind::Typedef, "T", 0);
+  stored_alias.target = donkey::TypeId(1);
+  existing.put(stored_alias);
+
+  donkey::DebugInfo info;
+  info.types[1] = debug_int("int", 4);
+  donkey::DebugType alias = debug_type(donkey::DebugTypeKind::Typedef, "T", 0);
+  alias.target = 3;
+  info.types[2] = alias;
+  info.types[3] = debug_int("long", 8);
+  info.types[4] = debug_record(donkey::DebugTypeKind::Struct, "holder", 8,
+                               {donkey::DebugMember{"v", 2, 0, false}});
+
+  donkey::DebugTypeAttach summary;
+  std::vector<donkey::Diagnostic> diagnostics;
+  const donkey::TypeTable merged =
+      donkey::attach_debug_types(existing, info, &summary, &diagnostics);
+  EXPECT_TRUE(merged.validate().has_value());
+  EXPECT_EQ(summary.skipped, 0U);
+  EXPECT_EQ(summary.reused, 1U);  // only the int is the same type on both sides
+  std::size_t typedefs_named_t = 0;
+  for (const donkey::TypeDefinition& type : merged.list()) {
+    if (type.kind == donkey::TypeKind::Typedef && type.name == "T") {
+      ++typedefs_named_t;
+    }
+    if (type.kind == donkey::TypeKind::Struct && type.name == "holder") {
+      auto size = merged.size_of(type.id);
+      ASSERT_TRUE(size.has_value()) << size.diagnostic().message;
+      EXPECT_EQ(size.value(), 8U);
+    }
+  }
+  EXPECT_EQ(typedefs_named_t, 2U);
+}
 
 // The v5 fixture was saved by the v5 build (tests/fixtures/projects/PROVENANCE.md): one image with
 // a rename, a comment and a bookmark at 0x400109. Opening it must migrate to v6, keep all three,

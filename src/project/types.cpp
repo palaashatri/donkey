@@ -124,7 +124,51 @@ bool integer_container(const std::map<TypeId, TypeDefinition>& types, TypeId id)
   return false;
 }
 
-Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId id, int depth) {
+/// The layouts one computation has settled (G05-T1). A type shared by several members is laid out
+/// once per computation, not once per path to it, so the work follows the size of the type graph
+/// rather than the number of paths through it. `height` is how many levels a settled layout
+/// reaches below its type, so it still obeys the nesting limit from every depth it is reused at.
+/// Only successes are kept: a failure ends the computation that found it.
+struct LayoutMemo {
+  struct Entry {
+    Layout layout;
+    int height = 0;
+  };
+  std::map<TypeId, Entry> settled;
+  int deepest = 0;  ///< the deepest level the computation in progress has reached
+};
+
+Result<Layout> layout_compute(const std::map<TypeId, TypeDefinition>& types, TypeId id, int depth,
+                              LayoutMemo& memo);
+
+Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId id, int depth,
+                         LayoutMemo& memo) {
+  if (!id.valid()) {
+    return Layout{};
+  }
+  if (depth > kMaxNesting) {
+    return fail<Layout>("type.nesting_too_deep", "types nest deeper than 64 levels");
+  }
+  if (const auto settled = memo.settled.find(id); settled != memo.settled.end()) {
+    if (depth + settled->second.height > kMaxNesting) {
+      return fail<Layout>("type.nesting_too_deep", "types nest deeper than 64 levels");
+    }
+    memo.deepest = std::max(memo.deepest, depth + settled->second.height);
+    return settled->second.layout;
+  }
+  const int outer = memo.deepest;
+  memo.deepest = depth;
+  auto result = layout_compute(types, id, depth, memo);
+  const int reached = memo.deepest;
+  memo.deepest = std::max(outer, reached);
+  if (result) {
+    memo.settled.emplace(id, LayoutMemo::Entry{result.value(), reached - depth});
+  }
+  return result;
+}
+
+Result<Layout> layout_compute(const std::map<TypeId, TypeDefinition>& types, TypeId id, int depth,
+                              LayoutMemo& memo) {
   if (!id.valid()) {
     return Layout{};
   }
@@ -173,7 +217,7 @@ Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId i
       }
       return scalar_layout(definition, name);
     case TypeKind::Typedef:
-      return layout_of(types, definition.target, depth + 1);
+      return layout_of(types, definition.target, depth + 1, memo);
     case TypeKind::Array: {
       if (!definition.target.valid()) {
         return fail<Layout>("type.array_without_element", name + " has no element type");
@@ -182,7 +226,7 @@ Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId i
         return fail<Layout>("type.incomplete_array",
                             name + " is an array of unknown bound and has no size");
       }
-      auto element = layout_of(types, definition.target, depth + 1);
+      auto element = layout_of(types, definition.target, depth + 1, memo);
       if (!element) {
         return element;
       }
@@ -246,7 +290,7 @@ Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId i
             return fail<Layout>("type.bad_bit_field",
                                 name + " has an unnamed bit-field whose type is not an integer");
           }
-          auto container = layout_of(types, field.type, depth + 1);
+          auto container = layout_of(types, field.type, depth + 1, memo);
           if (!container) {
             return container;
           }
@@ -279,7 +323,7 @@ Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId i
                 name + " has an array member '" + field.name +
                     "' of unknown bound; only the last member of a struct may be one");
           }
-          auto element = layout_of(types, unbounded->target, depth + 1);
+          auto element = layout_of(types, unbounded->target, depth + 1, memo);
           if (!element) {
             return element;
           }
@@ -294,7 +338,7 @@ Result<Layout> layout_of(const std::map<TypeId, TypeDefinition>& types, TypeId i
           end = std::max(end, field.offset);
           continue;
         }
-        auto member = layout_of(types, field.type, depth + 1);
+        auto member = layout_of(types, field.type, depth + 1, memo);
         if (!member) {
           return member;
         }
@@ -693,6 +737,8 @@ Result<void> TypeTable::validate() const {
     }
   }
 
+  // One memo for the whole pass: each type is laid out once however many types use it.
+  LayoutMemo memo;
   for (const auto& [id, definition] : types_) {
     // A function has no size, an array of unknown bound has none of its own, and neither has a
     // record that is only declared: each is checked where a complete type uses it by value.
@@ -700,7 +746,7 @@ Result<void> TypeTable::validate() const {
         names_incomplete_record(types_, id)) {
       continue;
     }
-    auto layout = layout_of(types_, id, 0);
+    auto layout = layout_of(types_, id, 0, memo);
     if (!layout) {
       return make_error<void>(layout.diagnostic().status, layout.diagnostic().code,
                               layout.diagnostic().message);
@@ -710,7 +756,8 @@ Result<void> TypeTable::validate() const {
 }
 
 Result<std::uint64_t> TypeTable::size_of(TypeId id) const {
-  auto layout = layout_of(types_, id, 0);
+  LayoutMemo memo;
+  auto layout = layout_of(types_, id, 0, memo);
   if (!layout) {
     return make_error<std::uint64_t>(layout.diagnostic().status, layout.diagnostic().code,
                                      layout.diagnostic().message);
@@ -719,7 +766,8 @@ Result<std::uint64_t> TypeTable::size_of(TypeId id) const {
 }
 
 Result<std::uint64_t> TypeTable::alignment_of(TypeId id) const {
-  auto layout = layout_of(types_, id, 0);
+  LayoutMemo memo;
+  auto layout = layout_of(types_, id, 0, memo);
   if (!layout) {
     return make_error<std::uint64_t>(layout.diagnostic().status, layout.diagnostic().code,
                                      layout.diagnostic().message);
@@ -962,6 +1010,24 @@ class ShapeComparer {
   std::size_t budget_ = kMaxShapePairs;
 };
 
+/// Whether the values a type row stores fit the storage integer range (see write_type_rows in
+/// project.cpp, which refuses the whole transaction when one does not). The layout can fit
+/// 64 bits while a stored count does not, so the storage bound is checked here, per type.
+bool storable(const TypeDefinition& type) {
+  constexpr std::uint64_t kMaxStored =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  if (type.id.value() > kMaxStored || type.size > kMaxStored || type.count > kMaxStored ||
+      type.alignment > kMaxStored) {
+    return false;
+  }
+  for (const TypeField& field : type.fields) {
+    if (field.offset > kMaxStored) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// A name short enough for a diagnostic line.
 std::string bounded_name(const std::string& name) {
   constexpr std::size_t kMaxName = 120;
@@ -988,6 +1054,9 @@ std::string describe_definition(const TypeDefinition& type) {
 TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
                              DebugTypeAttach* summary, std::vector<Diagnostic>* diagnostics) {
   DebugTypeAttach counts;
+  if (summary != nullptr) {
+    *summary = counts;  // a caller's summary never keeps the counts of an earlier attachment
+  }
   TypeTable dwarf = types_from_debug_info(info);
 
   // Which types refer to each type, so that dropping one re-checks only what depends on it.
@@ -1024,6 +1093,19 @@ TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
       }
     }
   };
+  // The reader records a bit-field's byte offset but not its bit placement, so a type with one
+  // would be attached as ordinary members of the wrong size. Such a type is skipped instead, with
+  // everything that depends on it.
+  for (const auto& [key, source] : info.types) {
+    for (const DebugMember& member : source.members) {
+      if (member.bit_field) {
+        drop(dwarf_reference(info, key),
+             "a bit-field member's bit placement is not recorded by the DWARF reader");
+        break;
+      }
+    }
+  }
+
   while (!queue.empty()) {
     const TypeId id = queue.front();
     queue.pop_front();
@@ -1033,6 +1115,17 @@ TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
       continue;  // dropped with the type it depended on
     }
     std::string missing;
+    // A parameter whose type the reader did not record cannot be checked against the ABI, and it
+    // must not hide behind the function's exemption from layout checks.
+    if (type->kind == TypeKind::Function) {
+      for (const TypeField& parameter : type->fields) {
+        if (!parameter.type.valid()) {
+          missing = "parameter '" + bounded_name(parameter.name) +
+                    "' has a type the DWARF reader did not record";
+          break;
+        }
+      }
+    }
     if (type->target.valid() && dwarf.find(type->target) == nullptr) {
       missing = "its target type is at " + reference_text(type->target) +
                 ", which the DWARF reader did not record";
@@ -1042,6 +1135,9 @@ TypeTable attach_debug_types(const TypeTable& existing, const DebugInfo& info,
         missing = "member '" + bounded_name(field.name) + "' has a type at " +
                   reference_text(field.type) + ", which the DWARF reader did not record";
       }
+    }
+    if (missing.empty() && !storable(*type)) {
+      missing = "a size, count, alignment or offset does not fit the storage integer range";
     }
     if (!missing.empty()) {
       drop(id, std::move(missing));

@@ -801,6 +801,18 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_type_rows_min") {
+    // assert_type_rows_min N: the Types panel lists at least N types under its filter. A project
+    // saved from a debuggee also holds the DWARF types attached on save (G05-T1), so a script
+    // that checks what a header added names the type it expects instead of an exact count.
+    const auto want = static_cast<std::size_t>(number(0, 1.0));
+    const std::size_t got = workspace.type_row_count();
+    if (got < want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted at least " +
+                  std::to_string(want));
+    }
+    return true;
+  }
   if (c.name == "assert_type_selected") {
     // assert_type_selected NAME|-: the selected type of the Types panel (G05-T4).
     const std::string got = workspace.selected_type_name();

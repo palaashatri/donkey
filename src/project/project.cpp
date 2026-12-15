@@ -1204,6 +1204,11 @@ Result<std::int64_t> Project::import(const LoadedBinary& loaded, const AnalysisR
   // The image's DWARF types join the project's type store in the same transaction (G05-T1). A
   // type that cannot be represented is skipped and reported by attach_debug_types; only a
   // storage failure fails the import.
+  // The caller's counts describe this import only: a reused ImportOptions starts at zero, whether
+  // or not this image has any types to attach.
+  if (options.types != nullptr) {
+    *options.types = DebugTypeAttach{};
+  }
   if (options.debug_info != nullptr && !options.debug_info->types.empty()) {
     auto stored = types();
     if (!stored) {

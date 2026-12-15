@@ -2,9 +2,10 @@
    members, a nested (anonymous) struct, an enum and a typedef, a type the reader
    cannot represent, and the shared header's types (also in types_b.c).
 
-   _Atomic int is described by GCC as DW_TAG_atomic_type, which the DWARF reader
-   does not record: the member's type is unknown, so the importer must skip the
-   struct with a diagnostic instead of guessing. */
+   A bit-field's bit placement is not recorded by the DWARF reader, so the importer must skip
+   the struct with a diagnostic instead of attaching it with ordinary members. A bit-field is
+   standard C and every compiler describes it the same way, unlike _Atomic, which GCC and clang
+   describe differently. */
 #include "types_shared.h"
 
 struct fixture_nested {
@@ -29,11 +30,7 @@ union fixture_numbers {
 
 struct fixture_malformed {
   int before;
-#if defined(_MSC_VER)
-  int atomic_value; /* MSVC writes PDB, not DWARF: the fixture is skipped there anyway. */
-#else
-  _Atomic int atomic_value;
-#endif
+  unsigned flag : 1;
   int after;
 };
 

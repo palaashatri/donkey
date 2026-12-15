@@ -59,6 +59,9 @@ constexpr std::uint16_t kAtUpperBound = 0x2f;
 constexpr std::uint16_t kAtAbstractOrigin = 0x31;
 constexpr std::uint16_t kAtCount = 0x37;
 constexpr std::uint16_t kAtDataMemberLocation = 0x38;
+constexpr std::uint16_t kAtBitOffset = 0x0c;
+constexpr std::uint16_t kAtBitSize = 0x0d;
+constexpr std::uint16_t kAtDataBitOffset = 0x6b;
 constexpr std::uint16_t kAtDeclFile = 0x3a;
 constexpr std::uint16_t kAtEncoding = 0x3e;
 constexpr std::uint16_t kAtDeclLine = 0x3b;
@@ -728,6 +731,7 @@ class Reader {
     bool has_count = false;  ///< DW_AT_count was given (it may be zero)
     std::optional<std::int64_t> upper_bound;
     std::uint64_t member_offset = 0;
+    bool bit_field = false;  ///< DW_AT_bit_size or a bit offset was given
     std::optional<std::uint64_t> location;
     /// DW_OP_fbreg: the offset from the frame base, for a variable kept in the frame.
     std::optional<std::int64_t> frame_offset;
@@ -975,6 +979,11 @@ class Reader {
                               : static_cast<std::int64_t>(v.u);
         }
         break;
+      case kAtBitOffset:
+      case kAtBitSize:
+      case kAtDataBitOffset:
+        e.bit_field = true;
+        break;
       case kAtDataMemberLocation:
         if (is_constant_form(v.form)) {
           e.member_offset = v.u;
@@ -1140,7 +1149,7 @@ class Reader {
         return;
       case kTagMember:
         if (auto it = out_.types.find(parent); it != out_.types.end()) {
-          it->second.members.push_back(DebugMember{e.name, e.type, e.member_offset});
+          it->second.members.push_back(DebugMember{e.name, e.type, e.member_offset, e.bit_field});
         }
         return;
       case kTagSubrangeType:
