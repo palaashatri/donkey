@@ -23,3 +23,24 @@ hash is unchanged; the check script `cmake/checks/check_emulate_writable.cmake`
 verifies the hash before and after) and by
 `cli.emulate_readonly_image_stops` (without the flag the same store stops
 with `ir.eval_memory`).
+
+## `debug-stop-x86_64.elf`
+
+A hand-built 4320-byte ELF64 x86-64 executable written for this repository
+(G27-T4). One `PT_LOAD` maps the file at `0x100000000`; the `.text` section
+at `0x100001000` holds the entry function, whose bytes at file offset
+`0x1000` are:
+
+    48 8b 04 24   mov rax, [rsp]
+    48 01 f8      add rax, rdi
+    c3            ret
+
+The entry address is the mock debug adapter's entry stop
+(`MockDebugAdapter`: static base `0x100000000`, entry at +`0x1000`), so
+`donkey-cli debug launch <fixture> --mock --emulate-at-stop --json` starts
+the emulation at a real (simulated) stop whose registers (`rdi` = 0) and
+stack bytes (`00 01 02 ...` at `rsp`) are deterministic, and returns
+`0x0706050403020100` -- the same value a direct `emulate` with `rsp` preset
+and that stack quad mapped returns. The fixture SHA-256 is
+`497146d59e809d67cde2d6c995bdd9ee48f84128c65e247be0d12dd1a0d022ba`. Used by
+`cli.debug_launch_emulate_mock_json`.
