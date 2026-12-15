@@ -283,7 +283,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 |---|---|---|---|---|
 | Linux x86_64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
 | Linux arm64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
-| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — the `NativeDebug` suite runs on macos-15 in CI under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root; evidence pending that run) |
+| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — the `NativeDebug` suite runs on macos-15 in CI under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root; evidence pending that run). **Known gap:** a breakpoint hit on a worker thread is not reported on macOS (no ptrace stop arrives); the test `NativeDebug.BreakpointInACreatedThreadStopsTheProcessOnThatThread` and the CLI `--break` JSON test are skipped there and this is not fixed. Main-thread breakpoints are the supported path. |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
 | Windows arm64 | setup .exe, .zip | yes | yes | no |
 
