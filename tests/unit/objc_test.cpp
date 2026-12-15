@@ -82,11 +82,21 @@ void put32(std::vector<std::byte>& data, std::uint64_t at, std::uint32_t value) 
 }
 
 std::vector<std::byte> file_bytes(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-  std::vector<std::byte> bytes(text.size());
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    bytes[i] = static_cast<std::byte>(static_cast<unsigned char>(text[i]));
+  // Read through a sized buffer rather than istreambuf_iterator: GCC 14 at -O3
+  // warns about a null stream buffer for the iterator form (a false positive
+  // when the file failed to open), and the size is known anyway.
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) {
+    return {};
+  }
+  const std::streamsize size = in.tellg();
+  if (size < 0) {
+    return {};
+  }
+  in.seekg(0);
+  std::vector<std::byte> bytes(static_cast<std::size_t>(size));
+  if (size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), size)) {
+    return {};
   }
   return bytes;
 }

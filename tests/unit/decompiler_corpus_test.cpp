@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <set>
 #include <span>
 #include <sstream>
@@ -813,6 +814,13 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
       if (std::string_view(o.function).rfind("c_call_", 0) != 0) {
         continue;
       }
+      // Indirect call sites (G21-T6) follow a different rule: the function is Complete
+      // only when the joined target record is, so they are not asserted here (the S6/S7
+      // corpus tests govern them).
+      if (o.function == "c_call_table" || o.function == "c_call_choice" ||
+          o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
+        continue;
+      }
       ++seen;
       EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
       EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
@@ -1087,15 +1095,11 @@ TEST(DecompilerCorpus, CLibraryCallsNeedTheProgramThatLoadsTheLibrary) {
   EXPECT_TRUE(modelled);
 }
 
-// A17: the dense switch compiled without optimisation dispatches through a
-// jump table on x86-64. The analysis recovers all eight targets from the
-// bounds check and the table bytes, and the decompiler shows a switch, not a
-// tail call.
-//
-// AArch64 (G03-T3): neither GCC nor Clang gives c_switch_dense a code jump
-// table there (-O0 is a compare chain, -O2 a lookup of constants), so the
-// recogniser is measured on the jump-table fixture instead: a 16-case switch
-// whose cases depend on the second argument, built at -O2.
+// A17 and G03-T3: the recogniser is measured on the dedicated jump-table
+// fixture, a 16-case switch whose cases depend on the second argument, built
+// at -O2. The corpus' c_switch_dense is not a code jump table on every host
+// toolchain (MinGW-w64 GCC: a compare chain at -O0, a table of 32-bit offsets
+// at -O2; AArch64: a compare chain or a constant lookup), so it is not used.
 TEST(DecompilerCorpus, JumpTableIsRecoveredWithEvidence) {
   auto corpus = donkey::load_binary(DONKEY_CORPUS_O0_PATH);
   ASSERT_TRUE(corpus.has_value());
@@ -1104,9 +1108,8 @@ TEST(DecompilerCorpus, JumpTableIsRecoveredWithEvidence) {
       architecture != donkey::Architecture::AArch64) {
     GTEST_SKIP() << "jump-table recovery is implemented for x86-64 and AArch64 only";
   }
-  const bool aarch64 = architecture == donkey::Architecture::AArch64;
-  const char* name = aarch64 ? "jt_dispatch16" : "c_switch_dense";
-  auto loaded = donkey::load_binary(aarch64 ? DONKEY_JUMP_TABLE_O2_PATH : DONKEY_CORPUS_O0_PATH);
+  const char* name = "jt_dispatch16";
+  auto loaded = donkey::load_binary(DONKEY_JUMP_TABLE_O2_PATH);
   ASSERT_TRUE(loaded.has_value());
   auto analysis =
       donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
@@ -1144,7 +1147,7 @@ TEST(DecompilerCorpus, JumpTableIsRecoveredWithEvidence) {
     }
     FAIL() << "no jump table recovered in " << name << "; function bytes " << dump;
   }
-  EXPECT_EQ(table->targets.size(), aarch64 ? 16U : 8U);
+  EXPECT_EQ(table->targets.size(), 16U);
   for (const std::uint64_t target : table->targets) {
     EXPECT_GE(target, function->address);
     EXPECT_LT(target, function->end_address);
@@ -2387,7 +2390,9 @@ TEST(DecompilerCorpus, ParameterNamesComeFromTheDebugInformation) {
   // The width spelling (u32) is the decompiler's; the name is the debug information's.
   EXPECT_NE(text.value().find("donkey_module_answer(u32 value)"), std::string::npos)
       << text.value();
-  EXPECT_EQ(text.value().find("a0"), std::string::npos) << text.value();
+  // "a0" as an identifier, not the tail of a hex address such as 0x34e5a80a0.
+  const std::regex bare_a0(R"((^|[^0-9a-fA-F])a0([^0-9a-fA-F]|$))");
+  EXPECT_FALSE(std::regex_search(text.value(), bare_a0)) << text.value();
 
   // A debug function that does not match the code (one parameter too many) is refused,
   // and the function keeps its inferred names.

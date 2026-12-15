@@ -113,8 +113,8 @@ TEST(R1, CountsADecompileOutput) {
 
 // Output from a CLI built before the notes array counts the same statuses and no reasons.
 TEST(R1, AcceptsOutputWithoutNotes) {
-  auto measured = donkey::r1::measure_decompile(
-      "b", R"({"functions": [{"address": "0x10", "status": "Partial"},
+  auto measured =
+      donkey::r1::measure_decompile("b", R"({"functions": [{"address": "0x10", "status": "Partial"},
                              {"address": "0x20", "status": "Complete"}]})");
   ASSERT_TRUE(measured.has_value()) << measured.diagnostic().message;
   EXPECT_FALSE(measured.value().has_notes);
