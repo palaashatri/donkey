@@ -896,9 +896,6 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
     starts_at.emplace(instructions[index].address, index);
   }
   const auto own_frame_is_balanced = [&](std::uint64_t target) -> bool {
-    if (image.architecture == Architecture::AArch64) {
-      return true;
-    }
     // The height, in bytes, of rsp above the entry rsp at each instruction reached (0 is the
     // entry).
     std::unordered_map<std::size_t, std::int64_t> seen;
@@ -957,26 +954,67 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
                                       instruction.structured_operands.end(), is_stack_register);
       }
       std::int64_t next_height = height;
-      // Stack pushes and pops by name; popcnt is a bit count.
-      if (m.rfind("push", 0) == 0) {
-        next_height -= 8;
-      } else if (m.rfind("pop", 0) == 0 && m != "popcnt") {
-        if (height + 8 > 0) {
-          return false;  // pops the frame of the code that jumped here
+      if (image.architecture == Architecture::AArch64) {
+        // AArch64 moves sp in two ways: an sp-based access with writeback (`stp x29, x30,
+        // [sp, #-16]!`, `ldp x29, x30, [sp], #16`) by its displacement, and `sub`/`add sp, sp,
+        // #n` by the immediate. Any other write to sp is not modelled. Like x86, sp above the
+        // entry is a pop of the code that jumped here.
+        const bool writes_sp = !instruction.structured_operands.empty() &&
+                               is_stack_register(instruction.structured_operands.front()) &&
+                               m != "cmp" && m != "tst";
+        bool memory_writeback = false;
+        for (const Operand& operand : instruction.structured_operands) {
+          if (operand.kind == OperandKind::Memory && operand.memory.writeback &&
+              operand.memory.base == "sp") {
+            // A post-index offset is the instruction's last immediate (`ldp x29, x30, [sp], #16`);
+            // a pre-index one is the displacement (`[sp, #-16]!`).
+            std::int64_t offset = operand.memory.displacement;
+            if (operand.memory.post_index) {
+              offset = 0;
+              for (const Operand& other : instruction.structured_operands) {
+                if (other.kind == OperandKind::Immediate) {
+                  offset = other.immediate;
+                }
+              }
+            }
+            next_height += offset;
+            memory_writeback = true;
+          }
         }
-        next_height += 8;
-      } else if (m == "leave" || m == "enter") {
-        return false;
-      } else if (writes_rsp) {
-        const bool constant = instruction.structured_operands.size() == 2 &&
-                              instruction.structured_operands[1].kind == OperandKind::Immediate;
-        if (!constant || (m != "sub" && m != "add")) {
-          return false;  // rsp is set in a way this walk does not model
+        if (writes_sp) {
+          const auto& ops = instruction.structured_operands;
+          const bool plain = ops.size() == 3 && is_stack_register(ops[1]) &&
+                             ops[2].kind == OperandKind::Immediate && (m == "sub" || m == "add");
+          if (!plain || memory_writeback) {
+            return false;
+          }
+          next_height = m == "sub" ? height - ops[2].immediate : height + ops[2].immediate;
         }
-        const std::int64_t amount = instruction.structured_operands[1].immediate;
-        next_height = m == "sub" ? height - amount : height + amount;
         if (next_height > 0) {
           return false;
+        }
+      } else {
+        // Stack pushes and pops by name; popcnt is a bit count.
+        if (m.rfind("push", 0) == 0) {
+          next_height -= 8;
+        } else if (m.rfind("pop", 0) == 0 && m != "popcnt") {
+          if (height + 8 > 0) {
+            return false;  // pops the frame of the code that jumped here
+          }
+          next_height += 8;
+        } else if (m == "leave" || m == "enter") {
+          return false;
+        } else if (writes_rsp) {
+          const bool constant = instruction.structured_operands.size() == 2 &&
+                                instruction.structured_operands[1].kind == OperandKind::Immediate;
+          if (!constant || (m != "sub" && m != "add")) {
+            return false;  // rsp is set in a way this walk does not model
+          }
+          const std::int64_t amount = instruction.structured_operands[1].immediate;
+          next_height = m == "sub" ? height - amount : height + amount;
+          if (next_height > 0) {
+            return false;
+          }
         }
       }
       const std::uint64_t after = instruction.address + instruction.length;

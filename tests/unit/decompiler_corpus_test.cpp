@@ -1584,37 +1584,6 @@ TEST(DecompilerCorpus, FloatResultsAgreeWithTheCompiledCode) {
       for (const std::string& note : lifted.value().notes) {
         std::printf("  note: %s\n", note.c_str());
       }
-#if defined(__APPLE__)
-      // TEMPORARY DIAGNOSTIC (macOS only, removed before the final push): layout around
-      // fp_eq_select.
-      if (std::string(name) == "fp_eq_select") {
-        const std::uint64_t base = function->address;
-        for (const donkey::Function& f : analysis.value().functions) {
-          if (f.address + 0x80 >= base && f.address <= base + 0x80) {
-            std::printf("  diag fn %s at %llx end %llx tail=%d site=%llx\n", f.name.c_str(),
-                        static_cast<unsigned long long>(f.address),
-                        static_cast<unsigned long long>(f.end_address),
-                        static_cast<int>(f.from_tail_call),
-                        static_cast<unsigned long long>(f.tail_call_site));
-          }
-        }
-        for (const donkey::BasicBlock& b : analysis.value().cfg.blocks) {
-          if (b.address + 0x80 >= base && b.address <= base + 0x80) {
-            std::printf("  diag block [%llx,%llx) fn=%u\n",
-                        static_cast<unsigned long long>(b.address),
-                        static_cast<unsigned long long>(b.end_address),
-                        static_cast<unsigned>(b.function.value()));
-          }
-        }
-        for (const donkey::CfgEdge& e : analysis.value().cfg.edges) {
-          if (e.from + 0x80 >= base && e.from <= base + 0x80) {
-            std::printf("  diag edge %llx -> %llx kind=%d\n",
-                        static_cast<unsigned long long>(e.from),
-                        static_cast<unsigned long long>(e.to), static_cast<int>(e.kind));
-          }
-        }
-      }
-#endif
       continue;  // Partial is reported, not compared: only Complete results are claims.
     }
     ++complete;

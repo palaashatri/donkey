@@ -2334,6 +2334,39 @@ TEST(Analysis, ASharedEpilogueOfTheJumperIsNotAFunction) {
   EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
 }
 
+// AArch64 (the epilogue case of the x86 test above): stp x29, x30; b to 0x1010; padding; 0x1010:
+// ldp x29, x30; ret. The target restores the jumper's own frame, so it is not a function.
+TEST(Analysis, AnAArch64SharedEpilogueOfTheJumperIsNotAFunction) {
+  const auto built = aarch64_dispatch_image({0xa9bf7bfdU,   // 0x1000: stp x29, x30, [sp, #-16]!
+                                             0x14000003U,   // 0x1004: b 0x1010
+                                             0xd503201fU,   // 0x1008: nop
+                                             0xd503201fU,   // 0x100c: nop
+                                             0xa8c17bfdU,   // 0x1010: ldp x29, x30, [sp], #16
+                                             0xd65f03c0U},  // 0x1014: ret
+                                            {});
+  auto result = donkey::analyze(built.image, built.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// The converse: a tail target that sets up and tears down its own frame is balanced, so it is still
+// a function (the AArch64 frame walk does not reject every tail call).
+TEST(Analysis, AnAArch64TailCalleeWithItsOwnFrameIsAFunction) {
+  const auto built = aarch64_dispatch_image({0x14000004U,   // 0x1000: b 0x1010
+                                             0xd503201fU,   // 0x1004: nop
+                                             0xd503201fU,   // 0x1008: nop
+                                             0xd503201fU,   // 0x100c: nop
+                                             0xa9bf7bfdU,   // 0x1010: stp x29, x30, [sp, #-16]!
+                                             0xa8c17bfdU,   // 0x1014: ldp x29, x30, [sp], #16
+                                             0xd65f03c0U},  // 0x1018: ret
+                                            {});
+  auto result = donkey::analyze(built.image, built.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+}
+
 // An indirect tail jump at zero height is balanced whatever it reaches, so the target that ends in
 // it is still a function.
 TEST(Analysis, ATailTargetEndingInAnIndirectJumpIsAFunction) {
