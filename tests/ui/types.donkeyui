@@ -26,7 +26,10 @@ text show types
 key enter
 assert_command_palette 0
 assert_focus Types
-assert_type_rows 2
+# The store holds the header's ui_point and the debuggee's DWARF types, which the save attached
+# (G05-T1): the panel lists at least the two header types (ui_point and int), and ui_point is
+# selectable by name whatever else the debuggee contributes.
+assert_type_rows_min 2
 select_type ui_point
 assert_type_selected ui_point
 assert_type_detail size 8, alignment 4
