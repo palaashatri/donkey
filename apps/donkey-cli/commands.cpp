@@ -634,23 +634,27 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols,
 
   std::size_t imports = 0;
   std::size_t exports = 0;
+  std::size_t labels = 0;
   for (const auto& symbol : image.symbols) {
     imports += symbol.imported ? 1U : 0U;
     exports += symbol.exported ? 1U : 0U;
+    labels += is_label_symbol(image, symbol) ? 1U : 0U;
   }
   out += "  \"symbols\": {\"total\": " + std::to_string(image.symbols.size()) +
          ", \"imports\": " + std::to_string(imports) + ", \"exports\": " + std::to_string(exports) +
          ", \"items\": [";
   std::size_t written = 0;
   for (const auto& symbol : image.symbols) {
-    if (!symbol.imported && !symbol.exported) {
+    const bool label = is_label_symbol(image, symbol);
+    if (!symbol.imported && !symbol.exported && !label) {
       continue;
     }
     if (written >= max_symbols) {
       break;
     }
     out += written == 0 ? "\n" : ",\n";
-    out += "    {\"kind\": " + quote(symbol.imported ? "import" : "export") +
+    out += "    {\"kind\": " +
+           quote(label ? symbol_kind_name(symbol.kind) : (symbol.imported ? "import" : "export")) +
            ", \"name\": " + quote(symbol.name) +
            ", \"demangled\": " + quote(demangled_name(symbol.name)) +
            ", \"module\": " + quote(symbol.module) +
@@ -663,7 +667,7 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols,
     out += "], \"truncated\": false},\n";
   } else {
     out += "\n  ], \"truncated\": ";
-    out += written < imports + exports ? "true" : "false";
+    out += written < imports + exports + labels ? "true" : "false";
     out += "},\n";
   }
 
@@ -1472,7 +1476,7 @@ int command_info(const std::vector<std::string_view>& arguments) {
       options.max_symbols = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for info");
@@ -1542,7 +1546,7 @@ int command_disasm(const std::vector<std::string_view>& arguments) {
       options.section = std::string(value);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for disasm");
@@ -1597,7 +1601,7 @@ int command_strings(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for strings");
@@ -1639,7 +1643,7 @@ int command_functions(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for functions");
@@ -1681,7 +1685,7 @@ int command_callgraph(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for callgraph");
@@ -1768,7 +1772,7 @@ int command_core(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for core");
@@ -1857,7 +1861,7 @@ int command_debuginfo(const std::vector<std::string_view>& arguments) {
       debug_file = std::string(value);
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for debuginfo");
@@ -2028,7 +2032,7 @@ int command_xrefs(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for xrefs");
@@ -2063,7 +2067,7 @@ int command_analyze(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for analyze");
@@ -2108,7 +2112,7 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for cfg");
@@ -2384,7 +2388,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       request.no_pseudocode = true;
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for decompile");
@@ -2855,7 +2859,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for emulate");
@@ -4251,7 +4255,7 @@ int command_link(const std::vector<std::string_view>& arguments) {
       const char* flag_error = nullptr;
       try_parse_load_flag(arguments, i, unused, flag_error);
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for link");
@@ -4289,7 +4293,7 @@ int command_diff(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for diff");
@@ -4466,7 +4470,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
       apply = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for project");
