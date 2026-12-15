@@ -211,6 +211,32 @@ class Renderer {
     return text;
   }
 
+  /// A value read as a signed integer of its width, for a signed condition: `(i32)rsi`.
+  /// Printing it unsigned would give the opposite answer for a negative value.
+  std::string signed_operand(const IrOperand& value) const {
+    const char* type = "i64";
+    switch (value.width) {
+      case 1:
+        type = "i8";
+        break;
+      case 2:
+        type = "i16";
+        break;
+      case 4:
+        type = "i32";
+        break;
+      default:
+        break;
+    }
+    if (value.kind == IrOperandKind::Constant) {
+      const unsigned bits = (value.width >= 1 && value.width < 8) ? value.width * 8U : 64U;
+      if ((value.constant >> (bits - 1)) == 0) {
+        return operand_text(value);  // non-negative as a signed value: no cast needed
+      }
+    }
+    return std::string("(") + type + ")" + operand_text(value);
+  }
+
   std::string operand_text(const IrOperand& value) const {
     switch (value.kind) {
       case IrOperandKind::None:
@@ -222,7 +248,9 @@ class Renderer {
         return buffer;
       }
       case IrOperandKind::Register:
-        return value.reg;
+        // A register the user renamed (G12-T3) prints its user name; the register itself is
+        // unchanged, as for a named frame slot.
+        return value.name.empty() ? value.reg : value.name;
       case IrOperandKind::Block: {
         char buffer[32];
         const std::uint64_t address =
@@ -294,7 +322,19 @@ class Renderer {
       }
     }
     std::string text;
-    if (previous != nullptr && previous->op == IrOp::Compare) {
+    const bool is_signed = condition_kind == IrCondition::SignedLess ||
+                           condition_kind == IrCondition::SignedGreaterEqual ||
+                           condition_kind == IrCondition::SignedGreater ||
+                           condition_kind == IrCondition::SignedLessEqual ||
+                           condition_kind == IrCondition::Negative ||
+                           condition_kind == IrCondition::Positive;
+    if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
+      text = signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
+             signed_operand(previous->b);
+    } else if (previous != nullptr && previous->op == IrOp::Test && is_signed) {
+      text = signed_operand(previous->a) + " & " + signed_operand(previous->b);
+      text = "(" + text + ") " + ir_condition_operator(condition_kind) + " 0";
+    } else if (previous != nullptr && previous->op == IrOp::Compare) {
       text = operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
              operand(previous->b);
     } else if (previous != nullptr && previous->op == IrOp::Test) {
@@ -411,7 +451,28 @@ class Renderer {
             (statement.dest.kind == IrOperandKind::Register ? destination(statement.dest) + " = "
                                                             : std::string()) +
             target + "(" + arguments + ");";
-        if (statement.signature_inferred && !statement.call_arguments.empty()) {
+        if (!statement.indirect_targets.empty()) {
+          // A proven indirect target set (G21-T6-S3), bounded to four names. The target above
+          // stays the indirect operand, so the call never reads as a direct call.
+          constexpr std::size_t kMaxNames = 4;
+          line +=
+              " /* " + std::to_string(statement.indirect_targets.size()) +
+              (statement.indirect_targets.size() == 1 ? " proven target: " : " proven targets: ");
+          for (std::size_t i = 0; i < statement.indirect_targets.size() && i < kMaxNames; ++i) {
+            if (i != 0) {
+              line += " | ";
+            }
+            const std::uint64_t address = statement.indirect_targets[i];
+            const auto known_name = function_.call_names.find(address);
+            line += known_name != function_.call_names.end() ? known_name->second
+                                                             : "sub_" + hex(address);
+          }
+          if (statement.indirect_targets.size() > kMaxNames) {
+            line +=
+                " and " + std::to_string(statement.indirect_targets.size() - kMaxNames) + " more";
+          }
+          line += "; signature agreed */";
+        } else if (statement.signature_inferred && !statement.call_arguments.empty()) {
           line += " /* arguments inferred from callee */";
         } else if (!statement.signature_source.empty() &&
                    !(statement.signature_source == kNoReturnPrototypeSource &&
@@ -684,6 +745,26 @@ const char* unresolved_call_kind_name(IrUnresolvedCall::Kind kind) noexcept {
   return "indirect";
 }
 
+const char* unresolved_call_class_name(IrUnresolvedCall::OperandClass operand_class) noexcept {
+  switch (operand_class) {
+    case IrUnresolvedCall::OperandClass::None:
+      return "";
+    case IrUnresolvedCall::OperandClass::ImportSlot:
+      return "import_slot";
+    case IrUnresolvedCall::OperandClass::BoundedTable:
+      return "bounded_table";
+    case IrUnresolvedCall::OperandClass::VtableSlot:
+      return "vtable_slot";
+    case IrUnresolvedCall::OperandClass::DataSlot:
+      return "data_slot";
+    case IrUnresolvedCall::OperandClass::Register:
+      return "register";
+    case IrUnresolvedCall::OperandClass::Other:
+      return "other";
+  }
+  return "";
+}
+
 const char* ir_op_name(IrOp op) noexcept {
   switch (op) {
     case IrOp::Nop:
@@ -912,6 +993,17 @@ IrOperand IrOperand::block_ref(std::uint32_t index) {
 }
 
 Result<bool> verify_ir(const IrFunction& function) {
+  return verify_ir(function, IrVerifyContext{});
+}
+
+Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& context) {
+  if (context.function_starts != nullptr &&
+      !std::is_sorted(context.function_starts->begin(), context.function_starts->end())) {
+    // The lookup is a binary search: an unsorted list would make it lie about a target.
+    return make_error<bool>(Status::InternalError, "ir.bad_function_starts",
+                            "the function starts given to the verifier are not sorted",
+                            function.address);
+  }
   for (const IrParameter& parameter : function.parameters) {
     if (parameter.name.empty()) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
@@ -982,6 +1074,11 @@ Result<bool> verify_ir(const IrFunction& function) {
       }
       if (statement.op != IrOp::Return && statement.unreachable) {
         return fail("ir.unreachable_on_non_return", "only a return can be marked unreachable");
+      }
+      // G21-T6-S5: proven indirect targets belong to a call and nothing else.
+      if (statement.op != IrOp::Call && !statement.indirect_targets.empty()) {
+        return fail("ir.indirect_targets_on_non_call",
+                    "only a call can carry proven indirect targets");
       }
       auto check_operand = [&](const IrOperand& operand,
                                const char* role) -> std::optional<Diagnostic> {
@@ -1371,6 +1468,42 @@ Result<bool> verify_ir(const IrFunction& function) {
               return fail("ir.call_signature", "a call argument must be 1 to 8 bytes");
             }
           }
+          // G21-T6-S5: the proven target set is the evidence the evaluator's membership check
+          // (G21-T6-S4) relies on. It is sorted, unique, non-zero, exclusive with a named
+          // signature, and the operand stays indirect; an indirect call with an inferred
+          // signature must carry it, or the evaluator would run a target nothing proved.
+          if (!statement.indirect_targets.empty()) {
+            if (!statement.signature_inferred) {
+              return fail("ir.indirect_targets_without_signature",
+                          "proven indirect targets need an inferred signature");
+            }
+            if (!statement.call_model.empty() || !statement.signature_source.empty()) {
+              return fail("ir.indirect_targets_with_a_named_signature",
+                          "proven indirect targets are exclusive with a modelled or library "
+                          "signature");
+            }
+            if (statement.a.kind == IrOperandKind::Constant) {
+              return fail("ir.indirect_targets_on_direct_call",
+                          "a call with proven indirect targets keeps its indirect operand");
+            }
+            for (std::size_t i = 0; i < statement.indirect_targets.size(); ++i) {
+              const std::uint64_t target = statement.indirect_targets[i];
+              if (target == 0 || (i != 0 && target <= statement.indirect_targets[i - 1])) {
+                return fail("ir.bad_indirect_target",
+                            "proven indirect targets must be non-zero, sorted and unique");
+              }
+              if (context.function_starts != nullptr &&
+                  !std::binary_search(context.function_starts->begin(),
+                                      context.function_starts->end(), target)) {
+                return fail("ir.indirect_target_is_not_a_function",
+                            "a proven indirect target is not a decoded function start");
+              }
+            }
+          } else if (statement.signature_inferred && statement.a.kind != IrOperandKind::Constant) {
+            return fail("ir.indirect_signature_without_targets",
+                        "an indirect call with an inferred signature needs its proven target "
+                        "set");
+          }
           break;
         case IrOp::Return:
           break;
@@ -1616,7 +1749,9 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function) {
 
 Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
                                            const PseudocodeOptions& options) {
-  auto verified = verify_ir(function);
+  IrVerifyContext context;
+  context.function_starts = options.function_starts;
+  auto verified = verify_ir(function, context);
   if (!verified) {
     return make_error<Pseudocode>(verified.diagnostic().status, verified.diagnostic().code,
                                   verified.diagnostic().message, verified.diagnostic().offset);

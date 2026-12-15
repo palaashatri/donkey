@@ -564,6 +564,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "select_type") {
+    // select_type NAME|-: select a type of the Types panel by exact name ("-" clears it), as a
+    // click on its row does (G05-T4).
+    if (!workspace.select_type(arg(0))) {
+      fail(c, "the type store has no type named '" + arg(0) + "'");
+    }
+    return true;
+  }
   if (c.name == "select_in_view") {
     // select_in_view VIEW ADDRESS-OR-NAME: select as a click in that view does (G17-T5). The
     // shared selection reaches the other views on the next frames.
@@ -663,12 +671,14 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     return true;
   }
   if (c.name == "assert_local_kind") {
-    // assert_local_kind ROW arg|frame: the local at that row is a parameter or a stack slot.
+    // assert_local_kind ROW arg|frame|reg: the local at that row is a parameter, a stack slot
+    // or a register-resident local.
     const std::size_t row = static_cast<std::size_t>(number(0, -1.0));
     const std::string got = workspace.local_key_at(row);
     const std::string want = arg(1);
     const bool matches = want == "arg"     ? got.rfind("arg:", 0) == 0
                          : want == "frame" ? got.rfind("frame:", 0) == 0
+                         : want == "reg"   ? got.rfind("reg:", 0) == 0
                                            : false;
     if (!matches) {
       fail(c, "the local at row " + arg(0) + " is '" + got + "', wanted a " + want);
@@ -778,6 +788,35 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     const std::string expected = want == "-" ? std::string() : want;
     if (row >= locals.size() || got != expected) {
       fail(c, "row " + arg(0) + " is typed '" + got + "', wanted '" + expected + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_rows") {
+    // assert_type_rows N: the Types panel lists N types under its filter (G05-T4).
+    const std::size_t want = static_cast<std::size_t>(number(0, static_cast<double>(-1)));
+    const std::size_t got = workspace.type_row_count();
+    if (got != want) {
+      fail(c, "the Types panel lists " + std::to_string(got) + " types, wanted " +
+                  std::to_string(want));
+    }
+    return true;
+  }
+  if (c.name == "assert_type_selected") {
+    // assert_type_selected NAME|-: the selected type of the Types panel (G05-T4).
+    const std::string got = workspace.selected_type_name();
+    const std::string want = arg(0);
+    if (want == "-" ? !got.empty() : got != want) {
+      fail(c, "the selected type is '" + (got.empty() ? std::string("<none>") : got) +
+                  "', wanted '" + want + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_detail") {
+    // assert_type_detail TEXT...: the summary the Types panel shows for the selected type
+    // (kind, provenance, declaration, ABI size and alignment) contains TEXT.
+    const std::string summary = workspace.selected_type_summary();
+    if (summary.find(c.rest) == std::string::npos) {
+      fail(c, "the type summary '" + summary + "' does not contain '" + c.rest + "'");
     }
     return true;
   }

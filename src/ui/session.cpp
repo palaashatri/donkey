@@ -1232,6 +1232,11 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
     error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
     return false;
   }
+  if (!type.empty() && variable.rfind("reg:", 0) == 0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a register local (reg:<register>) can be named but not typed yet";
+    return false;
+  }
   if (type.empty()) {
     std::lock_guard<std::mutex> lock(mutex_);
     apply_local_type_edit_locked(function_address, variable, "", true);
@@ -1260,6 +1265,34 @@ bool Session::set_local_type(std::uint64_t function_address, const std::string& 
   return true;
 }
 
+bool Session::set_local_type_id(std::uint64_t function_address, const std::string& variable,
+                                TypeId type_id) {
+  if (!local_variable_key_valid(variable)) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "a local type's key must be arg:<index> or frame:<base register>:<offset>";
+    return false;
+  }
+  if (!type_id.valid()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    apply_local_type_edit_locked(function_address, variable, "", true);
+    return true;
+  }
+  // Resolve against the document's type-store snapshot outside the lock, as set_local_type does.
+  const auto document_snapshot = document();
+  const TypeTable known = document_snapshot != nullptr && document_snapshot->types != nullptr
+                              ? *document_snapshot->types
+                              : TypeTable{};
+  auto resolved = resolve_local_type_id(type_id, known);
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!resolved) {
+    error_ = resolved.diagnostic().message + " [" + resolved.diagnostic().code + "]";
+    return false;
+  }
+  apply_local_type_edit_locked(function_address, variable, resolved.value().declaration_template,
+                               true);
+  return true;
+}
+
 void Session::set_local_name(std::uint64_t function_address, const std::string& variable,
                              const std::string& name) {
   const bool key_ok = local_variable_key_valid(variable);
@@ -1268,7 +1301,7 @@ void Session::set_local_name(std::uint64_t function_address, const std::string& 
   if (!key_ok || !name_ok) {
     error_ =
         "a local name must be a C identifier that is not a keyword, at most 128 bytes, and "
-        "its key must be arg:<index> or frame:<base register>:<offset>";
+        "its key must be arg:<index>, frame:<base register>:<offset> or reg:<register>";
     return;
   }
   apply_local_name_edit_locked(function_address, variable, name, true);
