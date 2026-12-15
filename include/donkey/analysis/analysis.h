@@ -107,6 +107,10 @@ struct AnalysisOptions {
   /// on an instruction boundary outside every known function. Bounded by a fixed cap; a start
   /// found this way is marked Function::from_data_pointer.
   bool data_pointer_function_starts = true;
+  /// Seed function starts from tail-call targets (G24-T2): a direct jump whose target lies
+  /// outside every known function and reads as a start seeds that target, marked
+  /// Function::from_tail_call. Bounded by a fixed cap.
+  bool tail_call_function_starts = true;
   /// Where the libraries of an ELF image are found, to prove which library an import binds to
   /// (G24-T3). The default is a model of glibc's search rooted at this host's `/` (its
   /// /etc/ld.so.cache and default directories, read as files): it does not run the host's loader
