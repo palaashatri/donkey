@@ -877,9 +877,9 @@ compare, because GCC's table code overwrites `x0`.
   `Ir.Wide32FrameCheckFollowsTheLowHalfConservatively`), nor are vector
   arguments past the ABI model's eight System V vector registers
   (`xmm0`-`xmm7`/`ymm0`-`ymm7`) or the four Win64 position registers.
-  The G08-T2 remainder slice lifts, on x86-64 at width 16 as whole values
-  (legacy forms only; the IR operations also verify and execute at width
-  32, but no lifter emits the VEX forms): saturating
+  The G08-T2 remainder slice lifts, on x86-64 at widths 16 and 32 as whole
+  values (legacy forms at width 16 and VEX forms at both since the VEX
+  remainder slice): saturating
   `paddsb`/`paddsw`/`paddusb`/`paddusw` and `psubsb`/`psubsw`/`psubusb`/`psubusw`
   (their own saturating IR operations, clamped per lane), `pmullw` and
   `pmulld` (the scalar `Mul` at lane widths 2/4, low product bits kept),
@@ -895,6 +895,28 @@ compare, because GCC's table code overwrites `x0`.
   `Ir.PackedLogicalMemoryFormsMatchNativeBytes`, and sixteen more
   `simd_*` corpus functions, 42 packed corpus functions in all;
   `pmulld` is proved hand-encoded only, the corpus building at `-msse2`).
+  The VEX forms of the same instructions (three-operand `vpaddsb` and the
+  other saturating forms, `vpmullw`/`vpmulld`/`vpmuludq`,
+  `vpcmpeqb`/`vpcmpeqw`/`vpcmpeqd` and `vpand`/`vpor`/`vpxor`) lift at
+  width 16 (XMM) and 32 (YMM, two 128-bit lanes), the integer logicals as a
+  wide bitwise `And`/`Or`/`Xor`; a VEX.128 write zeroes bits 255:128.
+  Checked against a native AVX2 intrinsics program on the Windows GCC host,
+  re-derived independently from the Intel per-lane rules, and the exact
+  hand-encoded bytes executed natively
+  (`Ir.PackedVexRemainderFormsMatchNativeLanes`).
+  The high-multiply slice lifts the remaining integer forms: the high
+  multiplies `pmulhw`/`pmulhuw` (signed and unsigned high halves of each
+  16-bit product), the paired multiply-add `pmaddwd` (adjacent signed
+  products summed into 32-bit lanes, wrapping), the 64-bit compare
+  `pcmpeqq` (compare-to-mask at lane width 8), the and-not
+  `pandn`/`vpandn` (a wide and-not statement) and the horizontal
+  add/subtract `phaddw`/`phaddd`/`phsubw`/`phsubd` (adjacent lanes paired
+  within each operand's 128-bit lane), legacy and VEX forms, all Complete,
+  checked against a native AVX2 intrinsics program, re-derived from the
+  Intel rules, and the exact hand-encoded bytes executed natively
+  (`Ir.PackedRemainingIntegerFormsMatchNativeLanes`; four more `simd_*`
+  corpus functions, 52 packed corpus functions in all; `pcmpeqq` and the
+  horizontal forms are proved hand-encoded only, being SSE4.1/SSSE3).
   The G08-T2 shifts slice lifts, on x86-64 at widths 16 and 32 as whole
   values (legacy and VEX forms): the packed shifts `psrlw`/`psllw`/`psraw`,
   `psrld`/`pslld`/`psrad`, `psrlq`/`psllq` (immediate counts and variable
@@ -921,8 +943,7 @@ compare, because GCC's table code overwrites `x0`.
   register.
   being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).  Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, the VEX forms
-  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and
-  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
+  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (a
   width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument  by value is not seeded above its low lane by the evaluator, so a packed store of an  unwritten high lane is Partial. The scalar view of a  SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against

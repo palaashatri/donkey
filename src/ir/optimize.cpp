@@ -95,6 +95,15 @@ bool is_pure(IrOp op) {
     case IrOp::PackedByteShiftLeft:
     case IrOp::PackedByteShiftRightLogical:
     case IrOp::PackedShuffleBytes:
+    // The high-multiply slice's forms (G08-T2 remainder): the high
+    // multiplies, pmaddwd, the horizontal add/subtract pairs and the
+    // and-not logical, all pure destination-only computations.
+    case IrOp::AndNot:
+    case IrOp::MultiplyHighSigned:
+    case IrOp::MultiplyHighUnsigned:
+    case IrOp::MultiplyAddAdjacent:
+    case IrOp::PackedHorizontalAdd:
+    case IrOp::PackedHorizontalSub:
       return true;
     default:
       return false;
