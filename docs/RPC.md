@@ -73,8 +73,9 @@ write addresses as hexadecimal strings.
 | `xrefs` | `address` (optional), `limit` | `count` (matching xrefs, not capped by `limit`) and `xrefs` (from, to, kind). With `address`, only xrefs to that address |
 | `disasm` | `address` (required), `count` (1 to 4096, default 64) | `address` and `instructions` (address, bytes, length, mnemonic, operands, class, target or null), starting at the decoded instruction at `address` |
 | `callgraph` | `limit` | `edge_count`, `edges` (caller, callee, site), `unresolved` and `orphan_sites` |
-| `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (why the result is Partial, if it is), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names |
+| `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (why the result is Partial, if it is), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names, then project local types after the names (G12-T3), as in `donkey-cli decompile --project` |
 | `annotations.list` | none; needs `--project` | `count` and `annotations` (kind, address, text) the project holds for the open binary |
+| `local_types.list` | none; needs `--project` | `count` and `local_types` (function, variable, type) the project holds for the open binary; `type` is the stored declaration template (see `local_type`) |
 | `rename` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
 | `comment` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
 | `type.apply` | `address` (required), `type_id` (required, a whole number; 0 clears the application), `kind` (`prototype` by default, or `data`) | `method`, `address`, `type_id`, `kind`. The type must be in the project; a prototype must name a function type. Needs `--project` and `--allow-write` |
@@ -95,6 +96,7 @@ write addresses as hexadecimal strings.
 | `search.text` | `pattern` (required regular expression over "mnemonic operands"), `limit` | `count`, `truncated`, `addresses`. A bad pattern is `rpc.invalid_params` carrying `search.regex` |
 | `types.list` | `limit` (1 to 100000, default 1000); needs `--project` (no binary need be open) | `count` and `types` (id, name, kind, provenance, size, signed, count, target, variadic, library, declaration) in the project's type store |
 | `type.applications` | `address` (optional filter), `limit`; needs `--project` | `count` and `applications` (address, kind, type_id, source) for the open binary. This is the read-back of `type.apply` |
+| `local_type` | `address` (required, the start of a function), `variable` (required local key: `arg:<index>` or `frame:<base>:<offset>`), `type` (required; a type-store name or a declaration snippet such as `char *`, empty clears it) | `method`, `address`, `variable`, `type` (the stored declaration template, or null when cleared). The type is resolved against the project's type store through the bounded C declaration parser, as `donkey-cli project local-type` resolves it; an unknown or unusable type is refused. Needs `--project` and `--allow-write` |
 | `analyze` | none | `status` (`Complete` or `Partial`), `partial`, `functions`, `instructions`, `diagnostics`. Forces a re-analysis with the project's annotations |
 
 Methods that need an open binary return `rpc.no_image` until `open` succeeds. `disasm` returns
@@ -110,7 +112,8 @@ with `--allow-write`. The refusal says which of the two is missing. Writes are p
 project database at once through the project API, with its validation;
 `donkey-cli project annotations <database> <image-id>` reads them back. The write methods are
 `rename`, `comment`, `bookmark`, `type.apply`, `make_code`, `make_data`, `define_string`,
-`define_string16`, `undefine`, `function_edit`, `local_rename`, `patch.stage` and `patch.export`.
+`define_string16`, `undefine`, `function_edit`, `local_rename`, `local_type`, `patch.stage`
+and `patch.export`.
 Except for the patch methods, each one changes the project; `patch.stage`/`patch.list`/
 `patch.export` keep their state in this session's patch manager, and `patch.export` writes only
 its destination file.
