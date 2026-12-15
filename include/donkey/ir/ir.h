@@ -141,6 +141,8 @@ struct IrOperand {
   std::uint32_t block = 0;
   /// Access/operation width in bytes. Width 16 exists only for assign, load
   /// and store moves (G08-T3 stage 1; `verify_ir` rejects every other use).
+  /// The interpreter's register file holds a 16-byte register whole (stage 2):
+  /// its 8-byte views are its two halves.
   std::uint8_t width = 0;
   /// Display name for a memory operand that is a named frame slot (G04-T4), or for a register
   /// operand whose register the user renamed (G12-T3, `reg:<register>`). The access is
