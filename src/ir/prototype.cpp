@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -73,15 +74,66 @@ struct TypeFact {
   }
 };
 
-/// The facts of one point, keyed by register family (register_family).
-using TypeFacts = std::map<std::string, TypeFact>;
+/// A frame slot a memory operand names exactly: the base register family, the displacement and
+/// the width.
+struct SlotKey {
+  std::string base;
+  std::uint64_t offset = 0;
+  std::uint8_t width = 0;
+
+  bool operator<(const SlotKey& other) const {
+    if (base != other.base) {
+      return base < other.base;
+    }
+    if (offset != other.offset) {
+      return offset < other.offset;
+    }
+    return width < other.width;
+  }
+  bool operator==(const SlotKey& other) const {
+    return base == other.base && offset == other.offset && width == other.width;
+  }
+};
+
+/// The slot a memory operand names, when it is a plain frame access.
+std::optional<SlotKey> slot_of(const IrOperand& operand) {
+  if (operand.kind != IrOperandKind::Memory || operand.reg.empty() || !operand.index.empty() ||
+      operand.width == 0) {
+    return std::nullopt;
+  }
+  return SlotKey{internal::register_family(operand.reg), operand.constant, operand.width};
+}
+
+/// The facts of one point: what each register family holds, and what each frame slot holds. A
+/// slot is a copy, so a later write to the register a value was stored from does not change it.
+struct TypeFacts {
+  std::map<std::string, TypeFact> registers;
+  std::map<SlotKey, TypeFact> slots;
+
+  bool operator==(const TypeFacts& other) const {
+    return registers == other.registers && slots == other.slots;
+  }
+};
 
 const TypeFact* fact_of(const TypeFacts& facts, const std::string& register_name) {
   if (register_name.empty()) {
     return nullptr;
   }
-  const auto found = facts.find(internal::register_family(register_name));
-  return found == facts.end() ? nullptr : &found->second;
+  const auto found = facts.registers.find(internal::register_family(register_name));
+  return found == facts.registers.end() ? nullptr : &found->second;
+}
+
+/// Whether a write to `written` may change any byte of `slot`. The write is known not to overlap
+/// only when both name the same base with no index, and their byte ranges are apart.
+bool may_overlap(const IrOperand& written, const SlotKey& slot) {
+  if (!written.index.empty() || written.reg.empty() || written.width == 0 ||
+      internal::register_family(written.reg) != slot.base) {
+    return true;
+  }
+  const auto start_written = static_cast<std::int64_t>(written.constant);
+  const auto start_slot = static_cast<std::int64_t>(slot.offset);
+  return start_written < start_slot + static_cast<std::int64_t>(slot.width) &&
+         start_slot < start_written + static_cast<std::int64_t>(written.width);
 }
 
 /// The member a memory operand accesses through `fact`, or null when the operand is no plain
@@ -138,6 +190,17 @@ TypeFacts transfer(const IrStatement& statement, TypeFacts facts) {
         produced = TypeFact{member->pointee.get(), base->name + "->" + member_text(*member)};
       }
     }
+    if (!produced) {
+      // A full-width reload of a slot that holds a typed value is that value. The slot keeps a
+      // copy, so this holds even when the register the value came from has been written since:
+      // an unoptimised AArch64 build reloads a spilled parameter into x0 and then overwrites x0
+      // with each member it reads (G05-T3).
+      if (const std::optional<SlotKey> slot = slot_of(statement.a)) {
+        if (const auto found = facts.slots.find(*slot); found != facts.slots.end()) {
+          produced = found->second;
+        }
+      }
+    }
   } else if (statement.op == IrOp::Assign && statement.dest.kind == IrOperandKind::Register &&
              statement.dest.width == 8 && statement.a.kind == IrOperandKind::Register &&
              statement.a.width == 8) {
@@ -146,14 +209,44 @@ TypeFacts transfer(const IrStatement& statement, TypeFacts facts) {
     }
   }
   if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
-    facts.clear();  // the callee or the unknown statement may write any register
-    return facts;
+    return TypeFacts{};  // the callee or the unknown statement may write any register or slot
+  }
+  // The memory a statement writes and the value it writes there: a store's operands, or the
+  // destination and source of a memory assignment.
+  const IrOperand* written = nullptr;
+  const IrOperand* stored = nullptr;
+  if (statement.op == IrOp::Store) {
+    written = &statement.a;
+    stored = &statement.b;
+  } else if (statement.op == IrOp::Assign && statement.dest.kind == IrOperandKind::Memory) {
+    written = &statement.dest;
+    stored = &statement.a;
+  }
+  // A write to memory may change any slot it overlaps.
+  if (written != nullptr) {
+    for (auto it = facts.slots.begin(); it != facts.slots.end();) {
+      it = may_overlap(*written, it->first) ? facts.slots.erase(it) : std::next(it);
+    }
   }
   if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty()) {
-    facts.erase(internal::register_family(statement.dest.reg));
+    const std::string written_register = internal::register_family(statement.dest.reg);
+    facts.registers.erase(written_register);
+    // A slot's address is computed from its base register: a write to it ends those slots.
+    for (auto it = facts.slots.begin(); it != facts.slots.end();) {
+      it = it->first.base == written_register ? facts.slots.erase(it) : std::next(it);
+    }
   }
   if (produced) {
-    facts[internal::register_family(statement.dest.reg)] = *produced;
+    facts.registers[internal::register_family(statement.dest.reg)] = *produced;
+  }
+  // A store of a typed 8-byte register gives the slot a copy of that value.
+  if (written != nullptr && written->kind == IrOperandKind::Memory && written->width == 8 &&
+      stored->kind == IrOperandKind::Register && stored->width == 8 && !stored->reg.empty()) {
+    if (const TypeFact* value = fact_of(facts, stored->reg)) {
+      if (const std::optional<SlotKey> slot = slot_of(*written)) {
+        facts.slots[*slot] = *value;
+      }
+    }
   }
   return facts;
 }
@@ -169,10 +262,16 @@ std::optional<TypeFacts> meet(const std::optional<TypeFacts>& a,
     return a;
   }
   TypeFacts out;
-  for (const auto& [key, fact] : *a) {
-    const auto found = b->find(key);
-    if (found != b->end() && found->second == fact) {
-      out.emplace(key, fact);
+  for (const auto& [key, fact] : a->registers) {
+    const auto found = b->registers.find(key);
+    if (found != b->registers.end() && found->second == fact) {
+      out.registers.emplace(key, fact);
+    }
+  }
+  for (const auto& [key, fact] : a->slots) {
+    const auto found = b->slots.find(key);
+    if (found != b->slots.end() && found->second == fact) {
+      out.slots.emplace(key, fact);
     }
   }
   return out;
@@ -187,7 +286,7 @@ TypeFacts entry_facts(const IrFunction& function, const std::vector<std::string>
     if (!declared.pointee || function.parameters[i].abi_register.empty()) {
       continue;
     }
-    facts[internal::register_family(function.parameters[i].abi_register)] =
+    facts.registers[internal::register_family(function.parameters[i].abi_register)] =
         TypeFact{&*declared.pointee, names[i]};
   }
   return facts;

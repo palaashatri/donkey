@@ -510,6 +510,11 @@ bool decimal_suffix(const std::string& text, std::size_t begin, unsigned& value)
   if (begin >= text.size()) {
     return false;
   }
+  // `r08` or `x01` would be a second name for `r8` or `x1`: a preset writes the
+  // name it was given, so a leading zero is refused, not canonicalised.
+  if (text.size() - begin > 1 && text[begin] == '0') {
+    return false;
+  }
   value = 0;
   for (std::size_t i = begin; i < text.size(); ++i) {
     if (text[i] < '0' || text[i] > '9') {
@@ -654,6 +659,12 @@ std::optional<Diagnostic> validate_presets(std::span<const IrRegisterValue> pres
   return std::nullopt;
 }
 
+Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
+                                         std::span<const std::uint64_t> arguments,
+                                         IrEvalMemory& memory, const IrEvalOptions& options,
+                                         std::span<const IrRegisterValue> presets,
+                                         bool caller_provided_stack, bool report_writes);
+
 class Machine {
  public:
   Machine(const IrFunction& function, IrEvalMemory& memory, const IrEvalOptions& options)
@@ -663,12 +674,20 @@ class Machine {
 
   std::optional<std::string> error_code;
   std::string error_message;
+  /// The outcome of a callee that stopped, so the caller's outcome reports the
+  /// stop where it happened (its registers, block and statement) and all steps.
+  std::optional<IrEmulationOutcome> nested_stop_;
 
   Slot slot(const std::string& name) const {
     return aarch64_ ? aarch64_slot(name) : x86_slot(name);
   }
 
   std::uint64_t read_register(const std::string& name, std::uint8_t width) {
+    if (width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte register read is only modelled by a wide load, assign or store");
+      return 0;
+    }
     if (name == "__stack_chk_guard") {
       // The stack-protector canary (G21-T8): the value the compiled code reads from its thread
       // block, given by the caller. With none, the read has no value; zero is never invented.
@@ -687,6 +706,11 @@ class Machine {
   }
 
   void write_register(const std::string& name, std::uint8_t width, std::uint64_t value) {
+    if (width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte register write is only modelled by a wide load, assign or store");
+      return;
+    }
     const Slot s = slot(name);
     if (s.zero) {
       return;
@@ -736,7 +760,81 @@ class Machine {
     return address;
   }
 
+  /// The 16-byte value a wide move reads or writes (G08-T3 stage 1), held as
+  /// two halves. A register's halves are its canonical slot and the sibling
+  /// slot named `<canonical>_hi` -- the slots the packed lifter already uses
+  /// for an XMM register's low and high lanes (`xmm0` and `xmm0_hi`) -- so an
+  /// 8-byte read of either name sees the matching half. A memory operand is
+  /// one 16-byte access. Anything else (a constant, a width other than 16)
+  /// has no 16-byte value here.
+  IrWideValue read_wide_register(const std::string& name) {
+    const Slot s = slot(name);
+    if (s.zero) {
+      return {};
+    }
+    return IrWideValue{registers_[s.canonical], registers_[s.canonical + "_hi"]};
+  }
+
+  void write_wide_register(const std::string& name, IrWideValue value) {
+    const Slot s = slot(name);
+    if (s.zero) {
+      return;
+    }
+    registers_[s.canonical] = value.low;
+    registers_[s.canonical + "_hi"] = value.high;
+  }
+
+  std::optional<IrWideValue> value_of_wide(const IrOperand& operand) {
+    if (operand.width != 16) {
+      fail("ir.eval_unsupported", "a wide move reads a 16-byte operand");
+      return std::nullopt;
+    }
+    if (operand.kind == IrOperandKind::Register) {
+      if (operand.reg == "__stack_chk_guard") {
+        fail("ir.eval_unsupported", "the stack-protector canary has no 16-byte value");
+        return std::nullopt;
+      }
+      return read_wide_register(operand.reg);
+    }
+    if (operand.kind == IrOperandKind::Memory) {
+      const auto address = address_of(operand);
+      IrWideValue value;
+      if (!address || !memory_.read_wide(*address, value)) {
+        fail("ir.eval_memory", "read outside mapped memory");
+        return std::nullopt;
+      }
+      return value;
+    }
+    fail("ir.eval_operand", "operand has no 16-byte value");
+    return std::nullopt;
+  }
+
+  bool assign_wide(const IrOperand& dest, IrWideValue value) {
+    if (dest.width != 16) {
+      fail("ir.eval_unsupported", "a wide move writes a 16-byte operand");
+      return false;
+    }
+    if (dest.kind == IrOperandKind::Register) {
+      write_wide_register(dest.reg, value);
+      return true;
+    }
+    if (dest.kind == IrOperandKind::Memory) {
+      const auto address = address_of(dest);
+      if (!address || !memory_.write_wide(*address, value)) {
+        fail("ir.eval_memory", "write outside writable memory");
+        return false;
+      }
+      return true;
+    }
+    fail("ir.eval_operand", "assignment to a non-location");
+    return false;
+  }
+
   std::optional<std::uint64_t> value_of(const IrOperand& operand) {
+    if (operand.width > 8) {
+      fail("ir.eval_unsupported", "a 16-byte operand is only read by a wide load, assign or store");
+      return std::nullopt;
+    }
     switch (operand.kind) {
       case IrOperandKind::Constant:
         return operand.constant & mask(operand.width == 0 ? 8 : operand.width);
@@ -765,6 +863,11 @@ class Machine {
   }
 
   bool assign(const IrOperand& dest, std::uint8_t width, std::uint64_t value) {
+    if (width > 8 || dest.width > 8) {
+      fail("ir.eval_unsupported",
+           "a 16-byte assignment is only modelled by a wide load, assign or store");
+      return false;
+    }
     if (dest.kind == IrOperandKind::Register) {
       write_register(dest.reg, dest.width == 0 ? width : dest.width, value);
       return true;
@@ -1251,6 +1354,14 @@ class Machine {
         }
         steps_ = steps;
         const std::uint8_t w = s.width == 0 ? 8 : s.width;
+        // G08-T3 stage 1: a 16-byte statement other than a move has no
+        // interpreter semantics yet, and computing it at 64 bits would be a
+        // wrong result rather than an honest failure.
+        if (w == 16 && s.op != IrOp::Assign && s.op != IrOp::Load && s.op != IrOp::Store) {
+          fail("ir.eval_unsupported",
+               "a 16-byte statement other than assign, load or store is not modelled");
+          return std::nullopt;
+        }
         auto binary = [&](auto op) -> bool {
           const auto x = value_of(s.a);
           const auto y = value_of(s.b);
@@ -1266,16 +1377,31 @@ class Machine {
           case IrOp::Nop:
             break;
           case IrOp::Assign: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.a);
+              ok = v.has_value() && assign_wide(s.dest, *v);
+              break;
+            }
             const auto v = value_of(s.a);
             ok = v.has_value() && assign(s.dest, w, *v);
             break;
           }
           case IrOp::Load: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.a);
+              ok = v.has_value() && assign_wide(s.dest, *v);
+              break;
+            }
             const auto v = value_of(s.a);
             ok = v.has_value() && assign(s.dest, w, *v);
             break;
           }
           case IrOp::Store: {
+            if (w == 16) {
+              const auto v = value_of_wide(s.b);
+              ok = v.has_value() && assign_wide(s.a, *v);
+              break;
+            }
             const auto v = value_of(s.b);
             ok = v.has_value() && assign(s.a, w, *v);
             break;
@@ -1433,6 +1559,16 @@ class Machine {
             // call's stack, and its result is the destination. Without a callee the call fails.
             constexpr unsigned kMaxCallDepth = 8;
             const auto target = value_of(s.a);
+            // A proven indirect target set (G21-T6-S4): the runtime target must be one of the
+            // targets the analysis proved. A missing value or an unlisted target fails: the
+            // evaluator never picks a target from the static list instead.
+            if (!s.indirect_targets.empty() &&
+                (!target || std::find(s.indirect_targets.begin(), s.indirect_targets.end(),
+                                      *target) == s.indirect_targets.end())) {
+              fail("ir.eval_indirect_target",
+                   "the indirect call's runtime target is not one of its proven targets");
+              return std::nullopt;
+            }
             const IrFunction* callee = nullptr;
             if (target && options_.callees != nullptr && *options_.callees &&
                 options_.call_depth < kMaxCallDepth) {
@@ -1490,15 +1626,21 @@ class Machine {
             // The callee runs on what is left of this evaluation's step budget, and its steps
             // count as this evaluation's.
             nested.max_steps = options_.max_steps - steps;
-            auto result = evaluate_ir(*callee, args, memory_, nested);
+            // The callee's stop is kept whole, and its steps count even when it stops.
+            auto result = run_emulation(*callee, args, memory_, nested, {}, false, false);
             if (!result) {
               fail(result.diagnostic().code, result.diagnostic().message);
               return std::nullopt;
             }
-            steps += result.value().steps;
+            const IrEmulationOutcome& inner = result.value();
+            steps += inner.steps;
             steps_ = steps;
-            ok = s.dest.kind != IrOperandKind::Register ||
-                 assign(s.dest, w, result.value().return_value);
+            if (!inner.return_value) {
+              nested_stop_ = inner;
+              fail(inner.code.empty() ? "ir.eval_failed" : inner.code, inner.message);
+              return std::nullopt;
+            }
+            ok = s.dest.kind != IrOperandKind::Register || assign(s.dest, w, *inner.return_value);
             break;
           }
           case IrOp::Unsupported:
@@ -1944,7 +2086,7 @@ Result<std::pair<std::size_t, std::size_t>> resolve_start(
 Result<IrEmulationOutcome> run_emulation(
     const IrFunction& function, std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
     const IrEvalOptions& options, std::span<const IrRegisterValue> presets,
-    bool caller_provided_stack, std::optional<IrFlagBits> initial_flags,
+    bool caller_provided_stack, bool report_writes, std::optional<IrFlagBits> initial_flags,
     std::optional<std::uint64_t> start_source_address, std::optional<std::size_t> start_block) {
   std::vector<std::string> canonicals;
   if (const auto invalid = validate_presets(presets, options.architecture, canonicals)) {
@@ -2104,7 +2246,9 @@ Result<IrEmulationOutcome> run_emulation(
   if (initial_flags.has_value()) {
     machine.set_preset_flags(*initial_flags);
   }
-  const std::vector<WritableSnapshot> before = snapshot_writable(memory);
+  // Only the top-level run of emulate_ir reports writes: one baseline, one diff.
+  const std::vector<WritableSnapshot> before =
+      report_writes ? snapshot_writable(memory) : std::vector<WritableSnapshot>{};
   const auto value = machine.run();
   IrEmulationOutcome outcome;
   outcome.steps = machine.steps_;
@@ -2112,12 +2256,22 @@ Result<IrEmulationOutcome> run_emulation(
   outcome.block = machine.current_block_;
   outcome.statement = machine.current_statement_;
   outcome.source_address = machine.current_source_address_;
-  outcome.memory_writes = diff_writable(before, memory, outcome.memory_writes_truncated);
+  if (report_writes) {
+    outcome.memory_writes = diff_writable(before, memory, outcome.memory_writes_truncated);
+  }
   outcome.flags = machine.flag_bits();
   outcome.heap_base = memory.heap_base();
   outcome.heap_size = memory.heap_size();
   outcome.heap_used = memory.heap_used();
   if (!value || machine.error_code) {
+    if (machine.nested_stop_) {
+      // The stop happened in a callee: its registers and location are the run's.
+      const IrEmulationOutcome& inner = *machine.nested_stop_;
+      outcome.registers = inner.registers;
+      outcome.block = inner.block;
+      outcome.statement = inner.statement;
+      outcome.source_address = inner.source_address;
+    }
     outcome.code = machine.error_code.value_or("ir.eval_failed");
     outcome.message = machine.error_message;
     outcome.stop = stop_for_code(outcome.code);
@@ -2153,6 +2307,10 @@ IrEvalMemory::IrEvalMemory(const BinaryImage& image, std::span<const std::byte> 
 }
 
 bool IrEvalMemory::add_region(std::uint64_t base, std::vector<std::uint8_t> bytes, bool writable) {
+  // A range that runs past the top of the address space has no end to compare: refuse it.
+  if (bytes.size() > std::numeric_limits<std::uint64_t>::max() - base) {
+    return false;
+  }
   const std::uint64_t end = base + bytes.size();
   for (const Region& r : regions_) {
     if (base < r.base + r.bytes.size() && r.base < end) {
@@ -2303,6 +2461,36 @@ bool IrEvalMemory::write(std::uint64_t address, std::size_t size, std::uint64_t 
   return true;
 }
 
+bool IrEvalMemory::read_wide(std::uint64_t address, IrWideValue& value) const {
+  const Region* r = find(address, 16);
+  if (r == nullptr) {
+    return false;
+  }
+  value = {};
+  for (std::size_t i = 0; i < 16; ++i) {
+    const std::uint64_t byte = r->bytes[static_cast<std::size_t>(address - r->base) + i];
+    if (i < 8) {
+      value.low |= byte << (8U * i);
+    } else {
+      value.high |= byte << (8U * (i - 8));
+    }
+  }
+  return true;
+}
+
+bool IrEvalMemory::write_wide(std::uint64_t address, IrWideValue value) {
+  Region* r = const_cast<Region*>(find(address, 16));
+  if (r == nullptr || !r->writable) {
+    return false;
+  }
+  for (std::size_t i = 0; i < 16; ++i) {
+    const std::uint64_t half = i < 8 ? value.low : value.high;
+    r->bytes[static_cast<std::size_t>(address - r->base) + i] =
+        static_cast<std::uint8_t>(half >> (8U * (i % 8)));
+  }
+  return true;
+}
+
 const std::vector<std::uint8_t>* IrEvalMemory::region(std::uint64_t base) const {
   for (const Region& r : regions_) {
     if (r.base == base) {
@@ -2332,8 +2520,8 @@ std::size_t IrEvalMemory::mapped_bytes() const {
 Result<IrEvalResult> evaluate_ir(const IrFunction& function,
                                  std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
                                  const IrEvalOptions& options) {
-  auto outcome = run_emulation(function, arguments, memory, options, {}, false, std::nullopt,
-                               std::nullopt, std::nullopt);
+  auto outcome = run_emulation(function, arguments, memory, options, {}, false, false,
+                               std::nullopt, std::nullopt, std::nullopt);
   if (!outcome) {
     const Diagnostic& diagnostic = outcome.diagnostic();
     return make_error<IrEvalResult>(diagnostic.status, diagnostic.code, diagnostic.message,
@@ -2351,7 +2539,7 @@ Result<IrEmulationOutcome> emulate_ir(const IrFunction& function,
                                       std::span<const std::uint64_t> arguments,
                                       IrEvalMemory& memory, const IrEmulationOptions& options) {
   return run_emulation(function, arguments, memory, options.eval, options.initial_registers,
-                       options.caller_provided_stack, options.initial_flags,
+                       options.caller_provided_stack, true, options.initial_flags,
                        options.start_source_address, options.start_block);
 }
 
@@ -2381,13 +2569,22 @@ VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_s
                            "the emulation heap is " + std::to_string(heap_size) +
                                " bytes, over the 64 MiB emulation cap");
   }
-  const auto saturating_add = [](std::uint64_t a, std::uint64_t b) {
-    return b > std::numeric_limits<std::uint64_t>::max() - a
-               ? std::numeric_limits<std::uint64_t>::max()
-               : a + b;
+  // The stack and the mapped inputs are checked against the cap before they are added, so
+  // neither sum can wrap, with or without image sections.
+  const auto over_cap = [] {
+    return make_void_error(Status::ResourceLimit, "emulation.memory_too_large",
+                           "the mapped total exceeds the 512 MiB emulation cap");
   };
-  std::uint64_t total = saturating_add(
-      saturating_add(static_cast<std::uint64_t>(stack_size), mapped_inputs), heap_size);
+  if (static_cast<std::uint64_t>(stack_size) > kMaxMappedBytes ||
+      static_cast<std::uint64_t>(mapped_inputs) >
+          kMaxMappedBytes - static_cast<std::uint64_t>(stack_size)) {
+    return over_cap();
+  }
+  std::uint64_t total = static_cast<std::uint64_t>(stack_size) + mapped_inputs;
+  if (heap_size > kMaxMappedBytes - total) {
+    return over_cap();
+  }
+  total += heap_size;
   for (const Section& section : image.sections) {
     if (section.virtual_size > kMaxSectionBytes) {
       return make_void_error(Status::ResourceLimit, "emulation.section_too_large",
@@ -2395,11 +2592,10 @@ VoidResult emulation_memory_bounds(const BinaryImage& image, std::size_t stack_s
                                  std::to_string(section.virtual_size) +
                                  " bytes, over the 256 MiB emulation cap");
     }
-    total = saturating_add(total, section.virtual_size);
-    if (total > kMaxMappedBytes) {
-      return make_void_error(Status::ResourceLimit, "emulation.memory_too_large",
-                             "the mapped total exceeds the 512 MiB emulation cap");
+    if (section.virtual_size > kMaxMappedBytes - total) {
+      return over_cap();
     }
+    total += section.virtual_size;
   }
   return VoidResult{};
 }
