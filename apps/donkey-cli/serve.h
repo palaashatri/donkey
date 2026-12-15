@@ -60,8 +60,8 @@ class CliBackend final : public rpc::Backend {
                                                     TypeId type_id) override;
   std::optional<rpc::RpcError> local_types(std::vector<LocalType>& out) const override;
   std::optional<rpc::RpcError> set_local_type(std::uint64_t function_address,
-                                             const std::string& variable,
-                                             const std::string& type) override;
+                                              const std::string& variable, const std::string& type,
+                                              std::string& stored_type) override;
 
  private:
   [[nodiscard]] std::optional<rpc::RpcError> project_image_id(std::int64_t& image_id) const;

@@ -1113,9 +1113,9 @@ Reply local_types_list_method(Backend& backend) {
   }
   std::vector<std::string> items;
   for (const LocalType& row : rows) {
-    items.push_back("{\"function\": " + quote(hex(row.function_address)) + ", \"variable\": " +
-                    json_quote_utf8(row.variable) + ", \"type\": " + json_quote_utf8(row.type) +
-                    "}");
+    items.push_back("{\"function\": " + quote(hex(row.function_address)) +
+                    ", \"variable\": " + json_quote_utf8(row.variable) +
+                    ", \"type\": " + json_quote_utf8(row.type) + "}");
   }
   return success("{\"count\": " + std::to_string(items.size()) +
                  ", \"local_types\": " + join(items, "[", "]") + "}");

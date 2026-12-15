@@ -42,10 +42,10 @@ IrFunction golden_function() {
   IrFunction function;
   function.address = 0x400100;
   function.name = "_start";
-  function.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, ""});
+  function.parameters.push_back(donkey::IrParameter{"a0", 8, "rdi", false, "", ""});
   function.return_width = 8;
   function.signature_inferred = true;
-  function.local_variables.push_back(donkey::IrLocalVariable{"v0", 4, -4, "rbp", false});
+  function.local_variables.push_back(donkey::IrLocalVariable{"v0", 4, -4, "rbp", false, ""});
   donkey::IrPointerStruct pointer_struct;
   pointer_struct.parameter = "a0";
   pointer_struct.base_register = "rdi";
@@ -54,7 +54,13 @@ IrFunction golden_function() {
   function.pointer_structs.push_back(std::move(pointer_struct));
   function.call_names[0x400109] = "helper";
   function.unresolved_calls.push_back(
-      donkey::IrUnresolvedCall{0x400100, 0, donkey::IrUnresolvedCall::Kind::Indirect, ""});
+      donkey::IrUnresolvedCall{0x400100,
+                               0,
+                               donkey::IrUnresolvedCall::Kind::Indirect,
+                               donkey::IrUnresolvedCall::OperandClass::None,
+                               {},
+                               0,
+                               ""});
 
   IrOperand slot = IrOperand::memory_reference("rbp", "", 1, -8, 8);
   slot.name = "v0";

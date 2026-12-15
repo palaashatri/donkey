@@ -487,8 +487,7 @@ std::optional<rpc::RpcError> CliBackend::ensure_analysis(const CancellationToken
     return error;
   }
   options.cancellation_token = token;
-  if (auto diagnostic =
-          analysis_cache_.ensure(loaded_.image, loaded_.data.span(), options)) {
+  if (auto diagnostic = analysis_cache_.ensure(loaded_.image, loaded_.data.span(), options)) {
     return rpc::RpcError{rpc::kAnalysisFailed, "rpc.analysis_failed",
                          diagnostic->code + ": " + diagnostic->message};
   }
