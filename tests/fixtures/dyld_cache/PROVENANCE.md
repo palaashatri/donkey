@@ -20,7 +20,15 @@ and writes, next to itself:
   generator's docstring and mirrored by `tests/unit/dyld_cache_test.cpp`.
 - `libalpha.dylib`, `libbeta.dylib` — the two embedded Mach-O images,
   standalone, with the same virtual addresses, so a test can compare an
-  image opened from the cache with the standalone file.
+  image opened from the cache with the standalone file. The standalone files
+  declare image-relative offsets (`__TEXT` fileoff 0); the copies inside
+  `dyld_shared_cache` declare cache-absolute offsets (`__TEXT` fileoff ==
+  the header's cache offset, the mapping translation of its vmaddr), as
+  Apple's cache builder writes them (`cache_builder/
+  NewSharedCacheBuilder.cpp` in apple-oss-distributions/dyld:
+  `segment.fileOffset = dylibSegment.subCacheFileOffset`). The image-info
+  entries carry fixed modTime/inode words (`dyld_cache_image_info` is
+  `{address, modTime, inode, pathFileOffset, pad}` in the same header).
 - `kernelcache` — one standalone arm64 `MH_EXECUTE` Mach-O with `LC_MAIN`,
   standing in for a Mach-O kernel collection opened as one kernel image
   (per-kext extraction from a prelink dictionary is not part of G30-T2).

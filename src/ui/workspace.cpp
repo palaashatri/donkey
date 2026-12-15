@@ -28,6 +28,7 @@ constexpr const char* kDebuggerWindow = "Debugger";
 constexpr const char* kOverviewWindow = "Overview";
 constexpr const char* kDiagnosticsWindow = "Diagnostics";
 constexpr const char* kClassesWindow = "Classes";
+constexpr const char* kTypesWindow = "Types";
 constexpr const char* kSearchWindow = "Search";
 constexpr const char* kSymbolsWindow = "Symbols";
 constexpr const char* kXrefGraphWindow = "Xref Graph";
@@ -423,6 +424,58 @@ void Workspace::draw(bool& quit) {
     ImGui::EndPopup();
   }
 
+  if (state_.local_type_modal_requested) {
+    ImGui::OpenPopup("Type local");
+    state_.local_type_modal_requested = false;
+  }
+  if (ImGui::BeginPopupModal("Type local", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::Text("Local %s of %s", state_.local_type_variable.c_str(),
+                components::format_address(state_.local_type_function).c_str());
+    ImGui::TextDisabled("A type-store name or a snippet such as char *; empty removes the type.");
+    ImGui::SetNextItemWidth(420.0f);
+    if (ImGui::IsWindowAppearing()) {
+      ImGui::SetKeyboardFocusHere();
+    }
+    const bool submitted =
+        ImGui::InputText("##localtype", state_.local_type_buffer, sizeof(state_.local_type_buffer),
+                         ImGuiInputTextFlags_EnterReturnsTrue);
+    if (!state_.local_type_error.empty()) {
+      ImGui::TextColored(components::status_color("Unsupported"), "%s",
+                         state_.local_type_error.c_str());
+    }
+    // The session resolves the text against the type store; a refusal keeps the modal open
+    // with its message, so a mistyped type is corrected rather than silently dropped. When the
+    // Types panel chose the type and the field was not edited, the exact type (by id) is
+    // applied, so duplicate names cannot pick another one.
+    const auto submit = [this] {
+      const bool exact = state_.local_type_id.valid() &&
+                         std::string(state_.local_type_buffer) == state_.local_type_initial;
+      const bool saved =
+          exact ? session_.set_local_type_id(state_.local_type_function, state_.local_type_variable,
+                                             state_.local_type_id)
+                : session_.set_local_type(state_.local_type_function, state_.local_type_variable,
+                                          state_.local_type_buffer);
+      if (saved) {
+        ImGui::CloseCurrentPopup();
+      } else if (auto error = session_.take_error(); error.has_value()) {
+        state_.local_type_error = *error;
+      }
+    };
+    if (submitted || ImGui::Button("Save")) {
+      submit();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove")) {
+      session_.set_local_type(state_.local_type_function, state_.local_type_variable, "");
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  }
+
   draw_component_gallery(gallery_);
   draw_theme_editor(theme_editor_, [this](const theme::Theme& candidate, bool persist) {
     commit_theme(candidate, persist);
@@ -544,7 +597,17 @@ void Workspace::set_theme_font_scale_for_testing(float scale) {
   commit_theme(tokens, true);
 }
 
+void Workspace::sync_selected_type() {
+  const auto document = session_.document();
+  const void* store = document && document->types ? document->types.get() : nullptr;
+  if (store != state_.selected_type_store) {
+    state_.selected_type = TypeId{};
+    state_.selected_type_store = store;
+  }
+}
+
 std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
+  sync_selected_type();
   // The commands the menus run, with the same enabling rules, so a command the menus disable is
   // not runnable from the palette either. The views are shown and focused rather than toggled.
   const bool document = session_.document() != nullptr;
@@ -562,6 +625,46 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
         if (target != nullptr) {
           state_.request_local_rename(state_.pseudocode_address, target->variable, target->name);
         }
+      }});
+  entries.push_back(PaletteEntry{
+      "Type Local…", "", selected && document && state_.local_to_rename() != nullptr, [this] {
+        const LocalEntry* target = state_.local_to_rename();
+        if (target != nullptr) {
+          std::string snippet;
+          if (const std::string* stored = state_.annotations != nullptr
+                                              ? state_.annotations->local_type_at(
+                                                    state_.pseudocode_address, target->variable)
+                                              : nullptr) {
+            snippet = *stored;
+            const std::string declarator(kLocalTypeDeclarator);
+            if (const std::size_t at = snippet.find(declarator); at != std::string::npos) {
+              snippet.replace(at, declarator.size(), "");
+            }
+            while (!snippet.empty() && snippet.back() == ' ') {
+              snippet.pop_back();
+            }
+          }
+          state_.request_local_type(state_.pseudocode_address, target->variable, snippet);
+        }
+      }});
+  entries.push_back(PaletteEntry{
+      "Set Type…", "",
+      selected && document && state_.local_to_rename() != nullptr && state_.selected_type.valid(),
+      [this] {
+        // The Types panel's action (G05-T4): type the selected local with the selected
+        // type-store type, by id.
+        const LocalEntry* target = state_.local_to_rename();
+        const auto doc = session_.document();
+        if (target == nullptr || !doc || !doc->types) {
+          return;
+        }
+        const TypeDefinition* type = doc->types->find(state_.selected_type);
+        if (type == nullptr) {
+          return;
+        }
+        const std::string text =
+            type->name.empty() ? c_declaration(*doc->types, type->id, "") : type->name;
+        state_.request_local_type(state_.pseudocode_address, target->variable, text, type->id);
       }});
   entries.push_back(PaletteEntry{"Comment…", ";", selected && document, [this] {
                                    open_annotation_editor(AnnotationKind::Comment,
@@ -609,6 +712,7 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
   show(kDebuggerWindow, &show_debugger_);
   show(kDiagnosticsWindow, &show_diagnostics_);
   show(kClassesWindow, &show_classes_);
+  show(kTypesWindow, &show_types_);
   show(kSearchWindow, &show_search_);
   show(kSymbolsWindow, &show_symbols_);
   show(kXrefGraphWindow, &show_xref_graph_);
@@ -808,6 +912,7 @@ void Workspace::draw_menu_bar(bool& quit) {
     ImGui::MenuItem(kDebuggerWindow, nullptr, &show_debugger_);
     ImGui::MenuItem(kDiagnosticsWindow, nullptr, &show_diagnostics_);
     ImGui::MenuItem(kClassesWindow, nullptr, &show_classes_);
+    ImGui::MenuItem(kTypesWindow, nullptr, &show_types_);
     ImGui::MenuItem(kSearchWindow, nullptr, &show_search_);
     ImGui::MenuItem(kSymbolsWindow, nullptr, &show_symbols_);
     ImGui::MenuItem(kXrefGraphWindow, nullptr, &show_xref_graph_);
@@ -965,6 +1070,51 @@ bool Workspace::select_local(const std::string& selector) {
     }
   }
   return false;
+}
+
+std::size_t Workspace::type_row_count() const {
+  const auto document = session_.document();
+  if (!document || !document->types) {
+    return 0;
+  }
+  return views::type_listing(*document->types, state_.type_filter).size();
+}
+
+bool Workspace::select_type(const std::string& selector) {
+  sync_selected_type();
+  const auto document = session_.document();
+  if (!document || !document->types) {
+    return false;
+  }
+  if (selector.empty() || selector == "-") {
+    state_.selected_type = TypeId{};
+    return true;
+  }
+  for (const TypeDefinition& type : document->types->list()) {
+    if (type.name == selector) {
+      state_.selected_type = type.id;
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string Workspace::selected_type_name() const {
+  const auto document = session_.document();
+  if (!document || !document->types) {
+    return std::string();
+  }
+  const TypeDefinition* type = document->types->find(state_.selected_type);
+  return type != nullptr ? type->name : std::string();
+}
+
+std::string Workspace::selected_type_summary() const {
+  const auto document = session_.document();
+  if (!document || !document->types) {
+    return std::string();
+  }
+  const TypeDefinition* type = document->types->find(state_.selected_type);
+  return type != nullptr ? views::type_summary(*document->types, *type) : std::string();
 }
 
 bool Workspace::symbol_shown(const std::string& raw, std::string& shown) {
@@ -1163,6 +1313,7 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
 }
 
 void Workspace::draw_panels() {
+  sync_selected_type();
   const auto document = session_.document();
   state_.pseudocode_document_owner = document;
   // Keep the annotation snapshot alive for the whole frame; views only keep
@@ -1349,6 +1500,15 @@ void Workspace::draw_panels() {
     ImGui::Begin(kClassesWindow, &show_classes_, panel_flags());
     if (document) {
       views::classes(*document, state_);
+    } else {
+      ImGui::TextDisabled("No document.");
+    }
+    ImGui::End();
+  }
+  if (show_types_) {
+    ImGui::Begin(kTypesWindow, &show_types_, panel_flags());
+    if (document) {
+      views::types(*document, state_);
     } else {
       ImGui::TextDisabled("No document.");
     }

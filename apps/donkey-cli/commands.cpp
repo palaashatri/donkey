@@ -31,6 +31,7 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
@@ -40,6 +41,7 @@
 #include "donkey/binary/demangle.h"
 #include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/firmware.h"
+#include "donkey/binary/gobuildinfo.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/link.h"
 #include "donkey/binary/minidump.h"
@@ -58,6 +60,7 @@
 #include "donkey/patch/patch.h"
 #include "donkey/plugin/plugin.h"
 #include "donkey/project/cdecl.h"
+#include "donkey/project/local_types.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
 #include "donkey/project/typelib.h"
@@ -403,9 +406,16 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
   return false;
 }
 
-/// The demangling of `name` (Itanium `_Z` or MSVC `?`), or an empty string when `name` is not a
-/// mangled name or the demangler does not read it. The raw name is always printed too.
+/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z` or MSVC `?`), or an empty string
+/// when `name` is not a mangled name or the demangler does not read it. The raw name is
+/// always printed too. Rust is tried before Itanium because a legacy Rust name is also
+/// `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather than
+/// an Itanium one.
 std::string demangled_name(const std::string& name) {
+  if (is_rust_name(name)) {
+    const auto demangled = demangle_rust(name);
+    return demangled.has_value() ? demangled.value() : std::string();
+  }
   if (is_msvc_name(name)) {
     const auto demangled = demangle_msvc(name);
     return demangled.has_value() ? demangled.value() : std::string();
@@ -431,7 +441,8 @@ bool is_label_symbol(const BinaryImage& image, const Symbol& symbol) noexcept {
   return symbol.kind == SymbolKind::Function && image.format == BinaryFormat::Raw;
 }
 
-void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
+void print_human_info(const BinaryImage& image, std::size_t max_symbols,
+                      const GoBuildInfo* go_buildinfo) {
   std::printf("File:      %s\n", image.path.c_str());
   std::printf("Size:      %" PRIu64 " bytes\n", image.file_size);
   std::printf("SHA-256:   %s\n", image.sha256.c_str());
@@ -444,6 +455,19 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
       std::printf("%s%s", i == 0 ? "" : ", ", architecture_name(image.fat_architectures[i]));
     }
     std::printf("\n");
+  }
+  if (go_buildinfo != nullptr && go_buildinfo->present) {
+    std::printf("Go:        %s\n", go_buildinfo->go_version.c_str());
+    if (!go_buildinfo->path.empty()) {
+      std::printf("Go path:   %s\n", go_buildinfo->path.c_str());
+    }
+    if (!go_buildinfo->main_module_path.empty()) {
+      std::printf("Go module: %s", go_buildinfo->main_module_path.c_str());
+      if (!go_buildinfo->main_module_version.empty()) {
+        std::printf(" %s", go_buildinfo->main_module_version.c_str());
+      }
+      std::printf("\n");
+    }
   }
   std::printf("Base:      %s\n", hex(image.image_base).c_str());
   if (image.has_entry_point()) {
@@ -526,7 +550,8 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols) {
   }
 }
 
-std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
+std::string json_info(const BinaryImage& image, std::size_t max_symbols,
+                      const GoBuildInfo* go_buildinfo) {
   std::string out;
   out.reserve(4096);
   out += "{\n";
@@ -557,6 +582,27 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
          (image.has_entry_point() ? quote(hex(image.entry_point)) : std::string("null")) + "\n";
   out += "  },\n";
 
+  // G25-T1 step 5: the Go build information parsed from the image's named
+  // build-info section, or null when the image has none (a refused read adds a
+  // gobuildinfo.* diagnostic below and leaves the status Partial).
+  if (go_buildinfo == nullptr || !go_buildinfo->present) {
+    out += "  \"go_buildinfo\": null,\n";
+  } else {
+    out += "  \"go_buildinfo\": {\"go_version\": " + quote(go_buildinfo->go_version) +
+           ", \"path\": " + quote(go_buildinfo->path) +
+           ", \"main_module_path\": " + quote(go_buildinfo->main_module_path) +
+           ", \"main_module_version\": " + quote(go_buildinfo->main_module_version) +
+           ", \"main_module_sum\": " + quote(go_buildinfo->main_module_sum) + ", \"settings\": [";
+    for (std::size_t i = 0; i < go_buildinfo->settings.size(); ++i) {
+      const GoBuildSetting& setting = go_buildinfo->settings[i];
+      out +=
+          i == 0
+              ? "{\"key\": " + quote(setting.key) + ", \"value\": " + quote(setting.value) + "}"
+              : ", {\"key\": " + quote(setting.key) + ", \"value\": " + quote(setting.value) + "}";
+    }
+    out += "]},\n";
+  }
+
   out += "  \"segments\": [";
   for (std::size_t i = 0; i < image.segments.size(); ++i) {
     const auto& segment = image.segments[i];
@@ -586,27 +632,23 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
 
   std::size_t imports = 0;
   std::size_t exports = 0;
-  std::size_t labels = 0;
   for (const auto& symbol : image.symbols) {
     imports += symbol.imported ? 1U : 0U;
     exports += symbol.exported ? 1U : 0U;
-    labels += is_label_symbol(image, symbol) ? 1U : 0U;
   }
   out += "  \"symbols\": {\"total\": " + std::to_string(image.symbols.size()) +
          ", \"imports\": " + std::to_string(imports) + ", \"exports\": " + std::to_string(exports) +
          ", \"items\": [";
   std::size_t written = 0;
   for (const auto& symbol : image.symbols) {
-    const bool label = is_label_symbol(image, symbol);
-    if (!symbol.imported && !symbol.exported && !label) {
+    if (!symbol.imported && !symbol.exported) {
       continue;
     }
     if (written >= max_symbols) {
       break;
     }
     out += written == 0 ? "\n" : ",\n";
-    out += "    {\"kind\": " +
-           quote(label ? symbol_kind_name(symbol.kind) : (symbol.imported ? "import" : "export")) +
+    out += "    {\"kind\": " + quote(symbol.imported ? "import" : "export") +
            ", \"name\": " + quote(symbol.name) +
            ", \"demangled\": " + quote(demangled_name(symbol.name)) +
            ", \"module\": " + quote(symbol.module) +
@@ -619,7 +661,7 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols) {
     out += "], \"truncated\": false},\n";
   } else {
     out += "\n  ], \"truncated\": ";
-    out += written < imports + exports + labels ? "true" : "false";
+    out += written < imports + exports ? "true" : "false";
     out += "},\n";
   }
 
@@ -916,6 +958,37 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
   }
 
   if (mode == "functions") {
+    // The indirect call records of each function (G21-T6-S5): a function whose indirect call
+    // was resolved says so, instead of reading like one that has no indirect call at all. An
+    // incomplete record is a lower bound and stays marked [estimated] on the function.
+    std::map<std::uint64_t, std::vector<const IndirectCallTargets*>> indirect_of_function;
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      for (const BasicBlock& block : analysis.cfg.blocks) {
+        if (record.site >= block.address && record.site < block.end_address) {
+          indirect_of_function[block.function.value()].push_back(&record);
+          break;
+        }
+      }
+    }
+    const auto indirect_json = [&](const Function& function) {
+      std::string out = "[";
+      const auto found = indirect_of_function.find(function.id.value());
+      if (found != indirect_of_function.end()) {
+        for (std::size_t i = 0; i < found->second.size(); ++i) {
+          const IndirectCallTargets& record = *found->second[i];
+          out += i == 0 ? "" : ", ";
+          out += "{\"site\": " + quote(hex(record.site)) +
+                 ", \"state\": " + quote(indirect_call_targets_state_name(record.state)) +
+                 ", \"complete\": " + (record.complete() ? "true" : "false") + ", \"targets\": [";
+          for (std::size_t t = 0; t < record.targets.size(); ++t) {
+            out += (t == 0 ? "" : ", ") + quote(hex(record.targets[t]));
+          }
+          out += "]}";
+        }
+      }
+      out += "]";
+      return out;
+    };
     if (request.json) {
       std::string out;
       out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
@@ -938,14 +1011,23 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                ", \"exported\": " + (function.exported ? "true" : "false") +
                ", \"from_symbol\": " + (function.from_symbol ? "true" : "false") +
                ", \"from_unwind\": " + (function.from_unwind ? "true" : "false") +
+               ", \"from_exception_handler\": " +
+               (function.from_exception_handler ? "true" : "false") +
                ", \"from_function_starts\": " + (function.from_function_starts ? "true" : "false") +
+               ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
                ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
-               ", \"from_gap\": " + (function.from_gap ? "true" : "false") + ", \"import\": " +
+               ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
+               ", \"from_data_pointer\": " + (function.from_data_pointer ? "true" : "false") +
+               ", \"data_pointer_evidence\": " +
+               (function.data_pointer_evidence.empty() ? std::string("null")
+                                                       : quote(function.data_pointer_evidence)) +
+               ", \"import\": " +
                (function.import_name.empty() ? std::string("null") : quote(function.import_name)) +
                ", \"thunk\": " + (function.thunk ? "true" : "false") +
                ", \"no_return\": " + (function.no_return ? "true" : "false") +
                ", \"no_return_reason\": " +
-               (function.no_return ? quote(function.no_return_reason) : std::string("null")) + "}";
+               (function.no_return ? quote(function.no_return_reason) : std::string("null")) +
+               ", \"indirect_calls\": " + indirect_json(function) + "}";
       }
       out += analysis.functions.empty() ? "]\n" : "\n  ]\n";
       out += "}\n";
@@ -961,6 +1043,19 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
                     function.thunk ? " [thunk]" : "");
         if (function.no_return) {
           std::printf("%-18s   no return: %s\n", "", function.no_return_reason.c_str());
+        }
+        if (const auto found = indirect_of_function.find(function.id.value());
+            found != indirect_of_function.end()) {
+          for (const IndirectCallTargets* record : found->second) {
+            if (!record->complete()) {
+              continue;  // a lower bound: the function already shows [estimated]
+            }
+            std::printf("%-18s   indirect call %s resolved:", "", hex(record->site).c_str());
+            for (const std::uint64_t target : record->targets) {
+              std::printf(" %s", hex(target).c_str());
+            }
+            std::printf("\n");
+          }
         }
       }
       std::printf("(%zu functions)\n", analysis.functions.size());
@@ -1111,6 +1206,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli typelib show <library.dtl>\n"
       "  donkey-cli link <executable> <library>... [--sysroot <dir>] [--library-path <dir>]... "
       "[--program <path>] [--json]\n"
+      "  donkey-cli diff <old> <new> [--json]\n"
       "  donkey-cli project link <database> [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
@@ -1122,6 +1218,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project annotations <database> <image-id> [--json]\n"
       "  donkey-cli project local-name <database> <image-id> <function> <variable> <name>|--clear\n"
       "  donkey-cli project local-names <database> <image-id> [--json]\n"
+      "  donkey-cli project local-type <database> <image-id> <function> <variable> <type>|--clear\n"
+      "  donkey-cli project local-types <database> <image-id> [--json]\n"
       "  donkey-cli project backup <database> <backup> [--force] [--json]\n"
       "  donkey-cli project restore <database> <backup> [--json]\n"
       "  donkey-cli project type library add <database> <library.dtl> [--json]\n"
@@ -1151,12 +1249,6 @@ void print_usage(std::FILE* out) {
       "Open one image out of a dyld shared cache with --dyld-image <path|#index> on any load\n"
       "command (`dyld list` names them); a cache given without it is refused, never read raw.\n"
       "\n"
-      "Place a raw firmware file with --memory-map <file> (alias --fwmap) on any load command:\n"
-      "the map names regions, file slices and an optional Cortex-M vector table, which is\n"
-      "validated when declared (Thumb code itself is not decoded or lifted). --svd <file>\n"
-      "attaches peripheral/register/interrupt names from a user-supplied CMSIS-SVD file as\n"
-      "labels; no SVD file is bundled.\n"
-      "\n"
       "Every command except `debug launch` only reads files and never executes them.\n"
       "`debug launch` runs the program under the native debugger (it stops at the\n"
       "entry point; --run continues through breakpoints and terminates the target\n"
@@ -1183,7 +1275,7 @@ int command_info(const std::vector<std::string_view>& arguments) {
       options.max_symbols = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for info");
@@ -1200,11 +1292,20 @@ int command_info(const std::vector<std::string_view>& arguments) {
   if (!load(options.path, loaded, options.load_options)) {
     return kExitFailure;
   }
+  GoBuildInfo go_buildinfo;
+  if (auto info = read_gobuildinfo_of_image(loaded.image, loaded.data); info) {
+    go_buildinfo = std::move(info.value());
+  } else {
+    // A named build-info section that does not parse is reported, never
+    // guessed at; the rest of the image still describes the file.
+    loaded.image.diagnostics.push_back(info.diagnostic());
+    loaded.image.partial = true;
+  }
   if (options.json) {
-    const std::string output = json_info(loaded.image, options.max_symbols);
+    const std::string output = json_info(loaded.image, options.max_symbols, &go_buildinfo);
     std::fwrite(output.data(), 1, output.size(), stdout);
   } else {
-    print_human_info(loaded.image, options.max_symbols);
+    print_human_info(loaded.image, options.max_symbols, &go_buildinfo);
   }
   return kExitOk;
 }
@@ -1244,7 +1345,7 @@ int command_disasm(const std::vector<std::string_view>& arguments) {
       options.section = std::string(value);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for disasm");
@@ -1299,7 +1400,7 @@ int command_strings(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for strings");
@@ -1341,7 +1442,7 @@ int command_functions(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for functions");
@@ -1383,7 +1484,7 @@ int command_callgraph(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for callgraph");
@@ -1470,7 +1571,7 @@ int command_core(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for core");
@@ -1559,7 +1660,7 @@ int command_debuginfo(const std::vector<std::string_view>& arguments) {
       debug_file = std::string(value);
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for debuginfo");
@@ -1730,7 +1831,7 @@ int command_xrefs(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for xrefs");
@@ -1765,7 +1866,7 @@ int command_analyze(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for analyze");
@@ -1810,7 +1911,7 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for cfg");
@@ -1860,6 +1961,19 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
     return nullptr;
   };
 
+  // Whether any block of `function_id` contains `address`. A shared tail block can belong
+  // to two functions, so ownership is tested within the selected function's blocks, not
+  // by the first block in the graph that holds the address.
+  auto function_contains = [&](FunctionId function_id, std::uint64_t address) {
+    for (const BasicBlock& block : analysis.cfg.blocks) {
+      if (block.function == function_id && address >= block.address &&
+          address < block.end_address) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   if (request.json) {
     std::string out;
     out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
@@ -1902,6 +2016,25 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
              ", \"kind\": " + quote(cfg_edge_kind_name(edge.kind)) + "}";
       ++written;
     }
+    out += written == 0 ? "],\n" : "\n  ],\n";
+    // The joined target record of each indirect call (G21-T6-S2): its state says whether the
+    // targets are the whole set, and only a complete record resolved edges.
+    out += "  \"indirect_calls\": [";
+    written = 0;
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      if (function != nullptr && !function_contains(function->id, record.site)) {
+        continue;
+      }
+      out += written == 0 ? "\n" : ",\n";
+      out += "    {\"site\": " + quote(hex(record.site)) +
+             ", \"state\": " + quote(indirect_call_targets_state_name(record.state)) +
+             ", \"complete\": " + (record.complete() ? "true" : "false") + ", \"targets\": [";
+      for (std::size_t i = 0; i < record.targets.size(); ++i) {
+        out += (i == 0 ? "" : ", ") + quote(hex(record.targets[i]));
+      }
+      out += "]}";
+      ++written;
+    }
     out += written == 0 ? "]\n" : "\n  ]\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
@@ -1938,6 +2071,18 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
                   edge.to == 0 ? "<indirect>" : hex(edge.to).c_str(),
                   cfg_edge_kind_name(edge.kind));
     }
+    for (const IndirectCallTargets& record : analysis.cfg.indirect_calls) {
+      if (!function_contains(candidate.id, record.site)) {
+        continue;
+      }
+      std::printf("  indirect %s  %s  %s", hex(record.site).c_str(),
+                  indirect_call_targets_state_name(record.state),
+                  record.complete() ? "complete" : "incomplete");
+      for (const std::uint64_t target : record.targets) {
+        std::printf(" %s", hex(target).c_str());
+      }
+      std::printf("\n");
+    }
   }
   return kExitOk;
 }
@@ -1953,6 +2098,32 @@ std::string structure_json(const IrFunction& function) {
          ", \"gotos\": " + std::to_string(verdict.gotos) +
          ", \"oracle_rejections\": " + std::to_string(verdict.oracle_rejections) +
          ", \"oracle_detail\": " + quote(verdict.oracle_detail) + "}";
+}
+
+/// The calls of a lifted function that carry a proven indirect target set (G21-T6-S5), as JSON:
+/// the call's address, its sorted targets and that its signature was inferred from their
+/// agreement. A call the analysis did not resolve is not listed: it keeps its indirect operand
+/// and no signature, exactly as before.
+std::string indirect_calls_json(const IrFunction& function) {
+  std::string out = "[";
+  bool first = true;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op != IrOp::Call || statement.indirect_targets.empty()) {
+        continue;
+      }
+      out += first ? "" : ", ";
+      first = false;
+      out += "{\"address\": " + quote(hex(statement.source_address)) + ", \"targets\": [";
+      for (std::size_t i = 0; i < statement.indirect_targets.size(); ++i) {
+        out += (i == 0 ? "" : ", ") + quote(hex(statement.indirect_targets[i]));
+      }
+      out += "], \"signature_inferred\": " +
+             std::string(statement.signature_inferred ? "true" : "false") + "}";
+    }
+  }
+  out += "]";
+  return out;
 }
 
 /// A library prototype as the lifter takes it (G22-T4), or nothing when a parameter or the result
@@ -2016,7 +2187,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       request.no_pseudocode = true;
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for decompile");
@@ -2066,10 +2237,24 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
   // The local names the project saved for this binary (G12-T3). They are applied after the debug
   // names, so a user name wins.
   std::map<std::uint64_t, std::vector<UserLocalName>> user_names;
+  // The local types saved with them (G12-T3), applied after the names so the printed declaration
+  // carries the final name. Display only: no statement or width changes.
+  std::map<std::uint64_t, std::vector<UserLocalType>> user_types;
   std::map<std::uint64_t, std::string> library_prototype_notes;
   std::map<std::uint64_t, donkey::CallPrototype> call_prototypes;
   // The strings the project defines, as the literals the pseudocode prints (G12-T2).
   PseudocodeOptions pseudo_options;
+  // The function starts of the image, for the verifier that guards the printer (G21-T6-S5): a
+  // proven indirect call target must be one of them. Sorted and unique for its binary search.
+  std::vector<std::uint64_t> function_starts;
+  function_starts.reserve(analysis.value().functions.size());
+  for (const Function& function : analysis.value().functions) {
+    function_starts.push_back(function.address);
+  }
+  std::sort(function_starts.begin(), function_starts.end());
+  function_starts.erase(std::unique(function_starts.begin(), function_starts.end()),
+                        function_starts.end());
+  pseudo_options.function_starts = &function_starts;
   if (!request.project_path.empty()) {
     auto project = Project::open(request.project_path);
     if (!project) {
@@ -2097,6 +2282,13 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
     }
     for (const LocalName& entry : names.value()) {
       user_names[entry.function_address].push_back(UserLocalName{entry.variable, entry.name});
+    }
+    auto types = project.value().local_types(*image_id);
+    if (!types) {
+      return fail(types.diagnostic());
+    }
+    for (const LocalType& entry : types.value()) {
+      user_types[entry.function_address].push_back(UserLocalType{entry.variable, entry.type});
     }
     auto rows = project.value().annotations(*image_id);
     if (!rows) {
@@ -2180,13 +2372,20 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
                                         applied.diagnostic().message);
         }
       }
+      if (const auto found = user_types.find(function.address); found != user_types.end()) {
+        auto applied = apply_user_local_types(lifted.value(), found->second);
+        if (!applied) {
+          return make_error<IrFunction>(applied.diagnostic().status, applied.diagnostic().code,
+                                        applied.diagnostic().message);
+        }
+      }
     }
     return lifted;
   };
-  // A name the decompiler refuses fails the command before any output, instead of showing up as
-  // an unsupported function.
+  // A name or type the decompiler refuses fails the command before any output, instead of
+  // showing up as an unsupported function.
   for (const Function* function : selected) {
-    if (user_names.count(function->address) == 0) {
+    if (user_names.count(function->address) == 0 && user_types.count(function->address) == 0) {
       continue;
     }
     auto checked = lift_named(*function);
@@ -2268,22 +2467,43 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       }
       unsupported += "]";
       // Each call left without arguments and a result, and what kind of target it has (G21 call
-      // census): the measurement counts which kind keeps how many functions Partial.
+      // census): the measurement counts which kind keeps how many functions Partial. A call
+      // through a register or memory also has its operand class (G21-T6-S1), and the targets the
+      // analysis proved for a bounded table.
       std::string unresolved = "[";
       for (std::size_t n = 0; n < lifted.value().unresolved_calls.size(); ++n) {
         const IrUnresolvedCall& call = lifted.value().unresolved_calls[n];
+        const std::string operand_class =
+            call.operand_class == IrUnresolvedCall::OperandClass::None
+                ? std::string()
+                : ", \"class\": " + quote(unresolved_call_class_name(call.operand_class));
         const std::string target =
             call.target == 0 ? std::string() : ", \"target\": " + quote(hex(call.target));
+        std::string targets;
+        if (!call.targets.empty()) {
+          targets = ", \"targets\": [";
+          for (std::size_t t = 0; t < call.targets.size(); ++t) {
+            targets += (t == 0 ? "" : ", ") + quote(hex(call.targets[t]));
+          }
+          targets += "]";
+        }
+        const std::string dropped =
+            call.dropped_targets == 0
+                ? std::string()
+                : ", \"dropped_targets\": " + std::to_string(call.dropped_targets);
         const std::string name =
             call.name.empty() ? std::string() : ", \"name\": " + quote(call.name);
-        unresolved +=
-            (n == 0 ? "" : ", ") + std::string("{\"address\": ") + quote(hex(call.address)) +
-            ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) + target + name + "}";
+        unresolved += (n == 0 ? "" : ", ") + std::string("{\"address\": ") +
+                      quote(hex(call.address)) +
+                      ", \"kind\": " + quote(unresolved_call_kind_name(call.kind)) + operand_class +
+                      target + targets + dropped + name + "}";
       }
       unresolved += "]";
       out += "    {\"address\": " + quote(hex(function->address)) +
              ", \"name\": " + quote(display_name(function->name)) +
              ", \"status\": " + quote(lifted.value().partial ? "Partial" : "Complete") +
+             ", \"signature_inferred\": " + (lifted.value().signature_inferred ? "true" : "false") +
+             ", \"indirect_calls\": " + indirect_calls_json(lifted.value()) +
              ", \"blocks\": " + std::to_string(lifted.value().blocks.size()) +
              ", \"structure\": " + structure_json(lifted.value()) + ", \"notes\": " + notes +
              ", \"unsupported\": " + unsupported + ", \"unresolved_calls\": " + unresolved;
@@ -2604,26 +2824,8 @@ int command_project_type(const std::vector<std::string_view>& positional, bool j
     if (!images) {
       return fail(images.diagnostic());
     }
-    donkey::CDeclarationOptions parse_options;
-    std::optional<donkey::ImageAbi> project_abi;
-    bool one_abi = !images.value().empty();
-    for (const ProjectImage& image : images.value()) {
-      const donkey::ImageAbi abi = donkey::image_abi(image.format, image.architecture, image.bits);
-      if (abi.abi.empty() ||
-          (project_abi && (project_abi->abi != abi.abi || project_abi->platform != abi.platform))) {
-        one_abi = false;
-        break;
-      }
-      project_abi = abi;
-    }
-    if (one_abi && project_abi) {
-      // ELF names no platform; Linux and FreeBSD share these layouts. Plain char is unsigned only
-      // on AArch64 outside Apple's platforms.
-      const std::string platform = project_abi->platform.empty() ? "linux" : project_abi->platform;
-      parse_options = donkey::declaration_options(
-          project_abi->abi, platform,
-          project_abi->architecture != "aarch64" || platform == "macos");
-    }
+    const donkey::CDeclarationOptions parse_options =
+        donkey::cdecl_options_for_images(images.value());
     // Parsed against the types as they are under the write lock, and stored in the same
     // transaction, so a library loaded meanwhile is neither lost nor overwritten.
     std::size_t added = 0;
@@ -3550,7 +3752,7 @@ int command_link(const std::vector<std::string_view>& arguments) {
       const char* flag_error = nullptr;
       try_parse_load_flag(arguments, i, unused, flag_error);
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for link");
@@ -3577,6 +3779,170 @@ int command_link(const std::vector<std::string_view>& arguments) {
   return report_link(labels, loaded, json);
 }
 
+int command_diff(const std::vector<std::string_view>& arguments) {
+  bool json = false;
+  LoadOptions load_options;
+  std::vector<std::string_view> positional;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      json = true;
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return usage_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for diff");
+    } else {
+      positional.push_back(argument);
+    }
+  }
+  if (positional.size() != 2) {
+    return usage_error("diff needs an old and a new binary");
+  }
+  std::vector<donkey::LoadedBinary> loaded;
+  loaded.reserve(2);
+  for (const std::string_view path : positional) {
+    auto result = donkey::load_binary(std::string(path), load_options);
+    if (!result) {
+      return fail(result.diagnostic());
+    }
+    loaded.push_back(std::move(result.value()));
+  }
+  std::vector<donkey::AnalysisResult> analyses;
+  analyses.reserve(2);
+  for (const donkey::LoadedBinary& item : loaded) {
+    auto analysis = donkey::analyze(item.image, item.data, analysis_options());
+    if (!analysis) {
+      return fail(analysis.diagnostic());
+    }
+    analyses.push_back(std::move(analysis.value()));
+  }
+  auto diff = donkey::diff_images(loaded[0].image, loaded[0].data, analyses[0], loaded[1].image,
+                                  loaded[1].data, analyses[1]);
+  if (!diff) {
+    return fail(diff.diagnostic());
+  }
+  const donkey::DiffResult& outcome = diff.value();
+  const auto image_object = [&analyses](const std::string_view path, std::size_t index,
+                                        const donkey::LoadedBinary& item) {
+    const donkey::BinaryImage& image = item.image;
+    const bool partial = image.partial || analyses[index].partial;
+    std::string out =
+        "{\"path\": " + quote(std::string(path)) + ", \"sha256\": " + quote(image.sha256) +
+        ", \"format\": " + quote(donkey::format_name(image.format)) +
+        ", \"architecture\": " + quote(donkey::architecture_name(image.architecture)) +
+        ", \"bits\": " + std::to_string(image.bits) + ", \"entry_point\": " +
+        (image.has_entry_point() ? quote(hex(image.entry_point)) : std::string("null")) +
+        ", \"functions\": " + std::to_string(analyses[index].functions.size()) +
+        ", \"partial\": " + (partial ? "true" : "false") + "}";
+    return out;
+  };
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += "  \"old\": " + image_object(positional[0], 0, loaded[0]) + ",\n";
+    out += "  \"new\": " + image_object(positional[1], 1, loaded[1]) + ",\n";
+    out += "  \"partial\": " + std::string(outcome.partial ? "true" : "false") + ",\n";
+    out += "  \"summary\": {\"old_functions\": " + std::to_string(outcome.old_functions) +
+           ", \"new_functions\": " + std::to_string(outcome.new_functions) +
+           ", \"identical\": " + std::to_string(outcome.count(donkey::DiffStatus::Identical)) +
+           ", \"matched\": " + std::to_string(outcome.count(donkey::DiffStatus::Matched)) +
+           ", \"changed\": " + std::to_string(outcome.count(donkey::DiffStatus::Changed)) +
+           ", \"ambiguous\": " + std::to_string(outcome.ambiguous_count()) +
+           ", \"added\": " + std::to_string(outcome.added.size()) +
+           ", \"removed\": " + std::to_string(outcome.removed.size()) +
+           ", \"excluded_stubs\": " + std::to_string(outcome.excluded_stubs) +
+           ", \"excluded_no_extent\": " + std::to_string(outcome.excluded_no_extent) + "},\n";
+    out += "  \"matches\": [";
+    for (std::size_t i = 0; i < outcome.matches.size(); ++i) {
+      const donkey::DiffPair& pair = outcome.matches[i];
+      out += i == 0 ? "\n" : ",\n";
+      out += "    {\"old_address\": " + quote(hex(pair.old_address)) +
+             ", \"new_address\": " + quote(hex(pair.new_address)) +
+             ", \"status\": " + quote(donkey::diff_status_name(pair.status)) +
+             ", \"evidence\": " + quote(pair.evidence) + ", \"old_name\": " + quote(pair.old_name) +
+             ", \"new_name\": " + quote(pair.new_name) +
+             ", \"old_size\": " + std::to_string(pair.old_size) +
+             ", \"new_size\": " + std::to_string(pair.new_size) +
+             ", \"masked_equal\": " + (pair.masked_equal ? "true" : "false") +
+             ", \"extent_estimated\": " + (pair.extent_estimated ? "true" : "false") + "}";
+    }
+    out += outcome.matches.empty() ? "],\n" : "\n  ],\n";
+    out += "  \"ambiguous\": [";
+    for (std::size_t i = 0; i < outcome.ambiguous.size(); ++i) {
+      const donkey::DiffAmbiguous& group = outcome.ambiguous[i];
+      out += i == 0 ? "\n" : ",\n";
+      const auto addresses = [](const std::vector<std::uint64_t>& values) {
+        std::string list = "[";
+        for (std::size_t j = 0; j < values.size(); ++j) {
+          list += (j == 0 ? "" : ", ") + quote(hex(values[j]));
+        }
+        list += "]";
+        return list;
+      };
+      out += "    {\"stage\": " + quote(group.stage) +
+             ", \"old_candidates\": " + addresses(group.old_candidates) +
+             ", \"new_candidates\": " + addresses(group.new_candidates) + "}";
+    }
+    out += outcome.ambiguous.empty() ? "],\n" : "\n  ],\n";
+    const auto append_refs = [&out](const char* field,
+                                    const std::vector<donkey::DiffFunctionRef>& refs, bool last) {
+      out += "  \"";
+      out += field;
+      out += "\": [";
+      for (std::size_t i = 0; i < refs.size(); ++i) {
+        out += i == 0 ? "\n" : ",\n";
+        out += "    {\"address\": " + quote(hex(refs[i].address)) +
+               ", \"name\": " + quote(refs[i].name) +
+               ", \"size\": " + std::to_string(refs[i].size) + "}";
+      }
+      out += refs.empty() ? (last ? "]\n" : "],\n") : (last ? "\n  ]\n" : "\n  ],\n");
+    };
+    append_refs("added", outcome.added, false);
+    append_refs("removed", outcome.removed, true);
+    out += "}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  } else {
+    std::printf(
+        "%zu old functions, %zu new functions: %zu identical, %zu matched, %zu changed, "
+        "%zu ambiguous, %zu added, %zu removed\n",
+        outcome.old_functions, outcome.new_functions, outcome.count(donkey::DiffStatus::Identical),
+        outcome.count(donkey::DiffStatus::Matched), outcome.count(donkey::DiffStatus::Changed),
+        outcome.ambiguous_count(), outcome.added.size(), outcome.removed.size());
+    for (const donkey::DiffPair& pair : outcome.matches) {
+      std::printf("  %s %s -> %s %s %s (%s)\n", hex(pair.old_address).c_str(),
+                  display_name(pair.old_name).c_str(), hex(pair.new_address).c_str(),
+                  display_name(pair.new_name).c_str(), donkey::diff_status_name(pair.status),
+                  pair.evidence.c_str());
+    }
+    for (const donkey::DiffAmbiguous& group : outcome.ambiguous) {
+      std::printf("  ambiguous at %s:", group.stage.c_str());
+      for (const std::uint64_t address : group.old_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf(" ->");
+      for (const std::uint64_t address : group.new_candidates) {
+        std::printf(" %s", hex(address).c_str());
+      }
+      std::printf("\n");
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.added) {
+      std::printf("  added %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    for (const donkey::DiffFunctionRef& ref : outcome.removed) {
+      std::printf("  removed %s %s\n", hex(ref.address).c_str(), display_name(ref.name).c_str());
+    }
+    if (outcome.partial) {
+      std::printf("note: an image was only partly analysed, so extents are lower bounds\n");
+    }
+  }
+  return kExitOk;
+}
+
 int command_project(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
     return usage_error("project needs a subcommand: save, info, link, string or type");
@@ -3598,7 +3964,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
       force = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return report_flag_error(flag_error);
+        return usage_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for project");
@@ -3629,13 +3995,34 @@ int command_project(const std::vector<std::string_view>& arguments) {
     if (!project) {
       return fail(project.diagnostic());
     }
-    auto image_id = project.value().import(loaded, analysis.value());
+    // The image's DWARF types (G05-T1) are attached to the project's type store with the image.
+    // A binary without debug information imports as before; a type that cannot be represented
+    // is skipped and reported, never guessed.
+    ImportOptions import_options;
+    DebugTypeAttach attached_types;
+    std::vector<Diagnostic> type_diagnostics;
+    std::optional<DebugInfo> debug_info;
+    auto read = read_debug_info(loaded.image, loaded.data);
+    if (read.has_value()) {
+      debug_info = std::move(read.value());
+      import_options.debug_info = &*debug_info;
+      import_options.types = &attached_types;
+      import_options.type_diagnostics = &type_diagnostics;
+    } else if (read.diagnostic().code != "dwarf.not_present") {
+      std::fprintf(stderr, "donkey-cli: no DWARF types attached: %s [%s]\n",
+                   read.diagnostic().message.c_str(), read.diagnostic().code.c_str());
+    }
+    auto image_id = project.value().import(loaded, analysis.value(), import_options);
     if (!image_id) {
       return fail(image_id.diagnostic());
     }
     auto integrity = project.value().check_integrity();
     if (!integrity) {
       return fail(integrity.diagnostic());
+    }
+    for (const Diagnostic& diagnostic : type_diagnostics) {
+      std::fprintf(stderr, "donkey-cli: %s: %s\n", diagnostic.code.c_str(),
+                   diagnostic.message.c_str());
     }
     if (json) {
       std::string out;
@@ -3645,6 +4032,9 @@ int command_project(const std::vector<std::string_view>& arguments) {
       out += "  \"database\": " + quote(database) + ",\n";
       out += "  \"schema\": " + std::to_string(project.value().schema_version()) + ",\n";
       out += "  \"image_id\": " + std::to_string(image_id.value()) + ",\n";
+      out += "  \"types_added\": " + std::to_string(attached_types.added) + ",\n";
+      out += "  \"types_reused\": " + std::to_string(attached_types.reused) + ",\n";
+      out += "  \"types_skipped\": " + std::to_string(attached_types.skipped) + ",\n";
       out += "  \"integrity\": " + std::string(integrity.value() ? "true" : "false") + ",\n";
       out += "  \"sha256\": " + quote(loaded.image.sha256) + "\n";
       out += "}\n";
@@ -3653,6 +4043,10 @@ int command_project(const std::vector<std::string_view>& arguments) {
       std::printf("Database:  %s\n", database.c_str());
       std::printf("Schema:    %d\n", project.value().schema_version());
       std::printf("Image ID:  %lld\n", static_cast<long long>(image_id.value()));
+      if (debug_info) {
+        std::printf("Types:     %zu added, %zu already present, %zu skipped\n",
+                    attached_types.added, attached_types.reused, attached_types.skipped);
+      }
       std::printf("Integrity: %s\n", integrity.value() ? "ok" : "failed");
       std::printf("SHA-256:   %s\n", loaded.image.sha256.c_str());
     }
@@ -4008,6 +4402,148 @@ int command_project(const std::vector<std::string_view>& arguments) {
       for (const LocalName& entry : found.value()) {
         std::printf("  %-18s %-24s %s\n", hex(entry.function_address).c_str(),
                     entry.variable.c_str(), entry.name.c_str());
+      }
+    }
+    return kExitOk;
+  }
+
+  if (subcommand == "local-type") {
+    // project local-type <db> <image-id> <function> <variable> <type>, or ... --clear.
+    // <type> is a type-store name or a quoted declaration snippet, as resolve_local_type
+    // accepts; it is resolved against the project's types and stored as a declaration
+    // template, so the decompiler prints it once the local's name is known.
+    if (clear ? positional.size() != 4 : positional.size() != 5) {
+      return usage_error(
+          "project local-type needs a database, image id, function address, variable key and a "
+          "type (a type-store name or a quoted snippet such as 'char *'), or --clear without "
+          "the type");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    std::uint64_t function_address = 0;
+    if (!parse_u64(positional[2], function_address)) {
+      return usage_error("invalid function address");
+    }
+    const std::string variable(positional[3]);
+    const std::string type_text = clear ? std::string() : std::string(positional[4]);
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    std::string stored_type;
+    if (!clear) {
+      auto images = project.value().images();
+      if (!images) {
+        return fail(images.diagnostic());
+      }
+      const bool image_known = std::any_of(
+          images.value().begin(), images.value().end(), [parsed_id](const ProjectImage& image) {
+            return image.id == static_cast<std::int64_t>(parsed_id);
+          });
+      if (!image_known) {
+        return fail(Diagnostic::make(Status::InvalidInput, "project.image_not_found",
+                                     "no image with id " + std::to_string(parsed_id)));
+      }
+      const donkey::CDeclarationOptions parse_options =
+          donkey::cdecl_options_for_images(images.value());
+      // Resolved and stored against the types as they are under the write lock, so a type a
+      // snippet declares (a struct definition) is kept with the annotation that uses it.
+      auto saved = project.value().update_types(
+          [&](const donkey::TypeTable& known) -> Result<donkey::TypeTable> {
+            auto resolved = donkey::resolve_local_type(type_text, known, parse_options);
+            if (!resolved) {
+              return resolved.diagnostic();
+            }
+            stored_type = resolved.value().declaration_template;
+            donkey::TypeTable table = known;
+            for (const donkey::TypeDefinition& definition : resolved.value().added) {
+              table.put(definition);
+            }
+            auto valid = table.validate();
+            if (!valid) {
+              return valid.diagnostic();
+            }
+            return table;
+          });
+      if (!saved) {
+        return fail(saved.diagnostic());
+      }
+    }
+    auto written = project.value().set_local_type(static_cast<std::int64_t>(parsed_id),
+                                                  function_address, variable, stored_type);
+    if (!written) {
+      return fail(written.diagnostic());
+    }
+    if (json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"function\": " + quote(hex(function_address)) + ",\n";
+      out += "  \"variable\": " + quote(variable) + ",\n";
+      out +=
+          std::string("  \"type\": ") + (clear ? std::string("null") : quote(stored_type)) + ",\n";
+      out += std::string("  \"given\": ") + (clear ? std::string("null") : quote(type_text)) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else if (clear) {
+      std::printf("Cleared the local type of %s in %s\n", variable.c_str(),
+                  hex(function_address).c_str());
+    } else {
+      std::printf("Typed %s in %s as %s\n", variable.c_str(), hex(function_address).c_str(),
+                  type_text.c_str());
+    }
+    return kExitOk;
+  }
+
+  if (subcommand == "local-types") {
+    if (positional.size() != 2) {
+      return usage_error("project local-types needs a database and an image id");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    auto found = project.value().local_types(static_cast<std::int64_t>(parsed_id));
+    if (!found) {
+      return fail(found.diagnostic());
+    }
+    if (json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"local_types\": [";
+      for (std::size_t i = 0; i < found.value().size(); ++i) {
+        const LocalType& entry = found.value()[i];
+        out += i == 0 ? "\n" : ",\n";
+        out += "    {\"function\": " + quote(hex(entry.function_address)) +
+               ", \"variable\": " + quote(entry.variable) + ", \"type\": " + quote(entry.type) +
+               "}";
+      }
+      out += found.value().empty() ? "]\n" : "\n  ]\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("Image %llu: %zu local types\n", static_cast<unsigned long long>(parsed_id),
+                  found.value().size());
+      for (const LocalType& entry : found.value()) {
+        std::printf("  %-18s %-24s %s\n", hex(entry.function_address).c_str(),
+                    entry.variable.c_str(), entry.type.c_str());
       }
     }
     return kExitOk;

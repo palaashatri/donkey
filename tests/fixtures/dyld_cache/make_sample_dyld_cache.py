@@ -30,10 +30,24 @@ Cache layout (offsets the unit tests mirror; keep them in sync):
 Mappings: [0x100000000, +0x20000) -> file 0x1000 (r-x), containing both
 images; [0x100020000, +0x8000) -> file 0x21000 (rw-), no image segment.
 
-Each embedded Mach-O has __TEXT (fileoff 0), __DATA (fileoff 0x1000) and
-__LINKEDIT (fileoff 0x1100) segments whose vmaddr - image base equals their
-fileoff, one section per __TEXT/__DATA segment, an LC_UUID and an LC_SYMTAB
-with one function symbol.
+Each embedded Mach-O has __TEXT, __DATA (image-relative offset 0x1000) and
+__LINKEDIT (image-relative offset 0x1100) segments whose vmaddr - image base
+equals their image-relative fileoff, one section per __TEXT/__DATA segment,
+an LC_UUID and an LC_SYMTAB with one function symbol.
+
+Declared file offsets differ between the standalone files and the copies
+embedded in the cache, as they do in a real cache: a standalone Mach-O
+declares image-relative offsets (__TEXT fileoff 0), while the cache builder
+rewrites every segment/section/linkedit offset of a cached image to its
+region in the cache file (Apple dyld cache_builder,
+NewSharedCacheBuilder.cpp: ``segment.fileOffset =
+dylibSegment.subCacheFileOffset.rawValue()``; section offsets likewise take
+cache-file offsets). So the embedded libAlpha declares __TEXT fileoff
+0x2000 (its header's cache offset, the mapping translation of its vmaddr
+0x100001000 under mapping 1), __DATA fileoff 0x3000 and __LINKEDIT/symtab
+offsets shifted by the same 0x2000. The image-info entries carry
+modTime/inode words (``dyld_cache_image_info`` is {address, modTime, inode,
+pathFileOffset, pad} in Apple's dyld_cache_format.h), fixed values below.
 """
 
 import struct
@@ -110,26 +124,32 @@ def segment64(name, vmaddr, vmsize, fileoff, filesize, maxprot, initprot, sectio
     return out
 
 
-def build_macho(base, cputype, cpusubtype, filetype, uuid_bytes, code, symbol_name, with_main):
-    """One minimal Mach-O 64 image of IMAGE_SIZE bytes; vmaddr-base == fileoff."""
+def build_macho(base, cputype, cpusubtype, filetype, uuid_bytes, code, symbol_name,
+                with_main, file_base=0):
+    """One minimal Mach-O 64 image of IMAGE_SIZE bytes; vmaddr-base == the
+    image-relative file offset. Declared offsets are image-relative plus
+    `file_base`: 0 for a standalone file, the image's cache offset for the
+    copy embedded in the cache (cache-absolute, as a real cache builder
+    writes them; see the module docstring). Byte positions inside the blob
+    do not move."""
     strings = b"\0" + symbol_name.encode() + b"\0"
-    symoff = 0x1100
+    symoff = file_base + 0x1100
     stroff = symoff + 16
 
     text = segment64(
-        "__TEXT", base, 0x1000, 0, 0x1000, 7, 5,
-        [("__text", "__TEXT", base + CODE_OFF, len(code), CODE_OFF, 4, 0x80000400)],
+        "__TEXT", base, 0x1000, file_base, 0x1000, 7, 5,
+        [("__text", "__TEXT", base + CODE_OFF, len(code), file_base + CODE_OFF, 4, 0x80000400)],
     )
     data = segment64(
-        "__DATA", base + 0x1000, 0x1000, 0x1000, 0x100, 3, 3,
-        [("__data", "__DATA", base + 0x1000, 0x100, 0x1000, 3, 0)],
+        "__DATA", base + 0x1000, 0x1000, file_base + 0x1000, 0x100, 3, 3,
+        [("__data", "__DATA", base + 0x1000, 0x100, file_base + 0x1000, 3, 0)],
     )
-    linkedit = segment64("__LINKEDIT", base + 0x1100, 0x1000, 0x1100, 0x200, 1, 1, [])
+    linkedit = segment64("__LINKEDIT", base + 0x1100, 0x1000, file_base + 0x1100, 0x200, 1, 1, [])
     uuid_cmd = struct.pack("<II", LC_UUID, 24) + uuid_bytes
     symtab_cmd = struct.pack("<IIIIII", LC_SYMTAB, 24, symoff, 1, stroff, len(strings))
     commands = [text, data, linkedit, uuid_cmd, symtab_cmd]
     if with_main:
-        commands.append(struct.pack("<IIQQ", LC_MAIN, 24, CODE_OFF, 0))
+        commands.append(struct.pack("<IIQQ", LC_MAIN, 24, file_base + CODE_OFF, 0))
     commands = b"".join(commands)
 
     ncmds = 5 + (1 if with_main else 0)
@@ -151,9 +171,11 @@ def build_macho(base, cputype, cpusubtype, filetype, uuid_bytes, code, symbol_na
     image[32:32 + len(commands)] = commands
     image[CODE_OFF:CODE_OFF + len(code)] = code
     image[0x1000:0x1010] = struct.pack("<QQ", 0x1122334455667788, 0x99)
-    # nlist_64: n_strx, n_type (N_SECT|N_EXT), n_sect, n_desc, n_value.
-    image[symoff:symoff + 16] = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, base + CODE_OFF)
-    image[stroff:stroff + len(strings)] = strings
+    # nlist_64: n_strx, n_type (N_SECT|N_EXT), n_sect, n_desc, n_value. Blob
+    # positions stay image-relative; only the declared offsets carry file_base.
+    blob_symoff = 0x1100
+    image[blob_symoff:blob_symoff + 16] = struct.pack("<IBBHQ", 1, 0x0F, 1, 0, base + CODE_OFF)
+    image[blob_symoff + 16:blob_symoff + 16 + len(strings)] = strings
     return bytes(image)
 
 
@@ -185,8 +207,10 @@ def build_cache(alpha, beta):
 
     path1_off = STRINGS_OFF
     path2_off = STRINGS_OFF + len(PATH_ALPHA) + 1
-    struct.pack_into("<QQQII", cache, IMAGES_OFF, IMG1_BASE, 0, 0, path1_off, 0)
-    struct.pack_into("<QQQII", cache, IMAGES_OFF + 32, IMG2_BASE, 0, 0, path2_off, 0)
+    # dyld_cache_image_info {address, modTime, inode, pathFileOffset, pad}:
+    # fixed modTime/inode words (recorded, not bounds).
+    struct.pack_into("<QQQII", cache, IMAGES_OFF, IMG1_BASE, 1700000000, 111, path1_off, 0)
+    struct.pack_into("<QQQII", cache, IMAGES_OFF + 32, IMG2_BASE, 1700000100, 222, path2_off, 0)
 
     cache[SUBCACHE_OFF:SUBCACHE_OFF + 16] = bytes(0xA0 + i for i in range(16))
     struct.pack_into("<Q", cache, SUBCACHE_OFF + 16, 0x20000)     # cacheVMOffset
@@ -211,10 +235,17 @@ def main():
                         bytes(range(0x10, 0x20)), alpha_code, "_alpha_func", False)
     beta = build_macho(IMG2_BASE, CPU_TYPE_ARM64, 0, MH_DYLIB,
                        bytes(range(0x20, 0x30)), beta_code, "_beta_func", False)
+    # The copies embedded in the cache declare cache-absolute offsets.
+    alpha_cached = build_macho(IMG1_BASE, CPU_TYPE_X86_64, 3, MH_DYLIB,
+                               bytes(range(0x10, 0x20)), alpha_code, "_alpha_func", False,
+                               file_base=IMG1_OFF)
+    beta_cached = build_macho(IMG2_BASE, CPU_TYPE_ARM64, 0, MH_DYLIB,
+                              bytes(range(0x20, 0x30)), beta_code, "_beta_func", False,
+                              file_base=IMG2_OFF)
     kernel_base = 0xFFFFFE0000804000
     kernel = build_macho(kernel_base, CPU_TYPE_ARM64, 0, MH_EXECUTE,
                          bytes(range(0x30, 0x40)), beta_code, "_km_start", True)
-    cache = build_cache(alpha, beta)
+    cache = build_cache(alpha_cached, beta_cached)
 
     outputs = {
         "dyld_shared_cache": cache,

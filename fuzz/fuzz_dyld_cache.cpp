@@ -60,9 +60,14 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       std::abort();  // a mapping must lie inside the cache
     }
   }
+  std::uint64_t total_path_bytes = 0;
   for (const donkey::DyldCacheImageInfo& image : index.value().images) {
     if (image.file_offset >= size) {
       std::abort();  // an image header offset must lie inside the cache
+    }
+    total_path_bytes += image.path.size();
+    if (total_path_bytes > options.max_total_path_bytes) {
+      std::abort();  // retained path bytes stay within the total cap
     }
   }
   if (!index.value().images.empty()) {

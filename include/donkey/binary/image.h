@@ -97,6 +97,10 @@ struct Section {
   bool writable = false;
   bool executable = false;
   bool has_file_data = true;
+  /// ELF (G21-T6-S2): the section lies in PT_GNU_RELRO, so the loader makes it read-only after
+  /// applying relocations. The flag records the segment only: the file bytes are still the
+  /// pre-relocation values, so they prove nothing about a runtime table entry.
+  bool read_only_after_relocation = false;
   /// ELF SHF_COMPRESSED: the bytes are a compression header plus zlib/zstd
   /// data, not the section contents.
   bool compressed = false;
@@ -162,6 +166,11 @@ struct BinaryImage {
   [[nodiscard]] const Section* section_for_va(std::uint64_t va) const noexcept;
   [[nodiscard]] const Segment* segment_for_va(std::uint64_t va) const noexcept;
   [[nodiscard]] const Symbol* symbol_at(std::uint64_t va) const noexcept;
+
+  /// True when `address` lies in executable code: an executable section, or, for an image
+  /// without sections, an executable segment. An address in an executable segment but in no
+  /// section is not code when the image has sections: it is a header or padding.
+  [[nodiscard]] bool is_executable_address(std::uint64_t address) const noexcept;
 
   void add_diagnostic(Status status, std::string code, std::string message,
                       std::optional<std::uint64_t> offset = std::nullopt);

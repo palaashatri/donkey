@@ -1,0 +1,69 @@
+# G12-T3: typing a local in the Decompiler (palette gesture, one undo step) stores the
+# resolved type template, the Locals list and the pseudocode show the declaration, undo and
+# redo take it back and reapply it, and an unknown type is refused in the modal.
+wait_idle
+frames 5
+assert_no_error
+
+key g
+assert_focus Go to
+text main
+key enter
+assert_selected main
+wait_idle
+frames 10
+
+assert_local_rows_min 3
+assert_local_key 0 arg:0
+assert_local_type_shown 0 -
+
+# The palette's Type Local command types the selected parameter; Enter saves the snippet.
+select_local 0
+key shortcut+shift+p
+assert_command_palette 1
+text type local
+key enter
+assert_command_palette 0
+assert_focus Type local
+text char *
+key enter
+assert_local_type main 0 char *__donkey_local_type__
+frames 10
+assert_local_type_shown 0 char *a0
+assert_pseudocode char *a0
+
+# Undo takes the type back, redo puts it back, undo removes it again.
+key shortcut+z
+assert_local_type main 0 -
+frames 10
+assert_local_type_shown 0 -
+assert_pseudocode_absent char *a0
+key shortcut+shift+z
+assert_local_type main 0 char *__donkey_local_type__
+key shortcut+z
+assert_local_type main 0 -
+
+# A frame slot is typed the same way, selected by the start of its key.
+select_local frame
+key shortcut+shift+p
+text type local
+key enter
+assert_focus Type local
+text int
+key enter
+assert_local_type_selected main int __donkey_local_type__
+key shortcut+z
+assert_local_type_selected main -
+
+# An unknown type is refused in the modal, which stays open; Escape cancels it.
+select_local 0
+key shortcut+shift+p
+text type local
+key enter
+assert_focus Type local
+text nosuchtype *
+key enter
+assert_focus Type local
+key escape
+assert_local_type main 0 -
+assert_no_error
