@@ -66,9 +66,13 @@ class Walker {
   Walker(const BinaryImage& image, std::span<const std::byte> file, ObjcReadLimits limits)
       : image_(image), file_(file), reader_(file), limits_(limits) {}
 
-  ObjcMetadata run(const Section* classlist, const Section* selrefs) {
+  ObjcMetadata run(const Section* classlist, const Section* catlist, const Section* selrefs) {
     if (classlist != nullptr) {
       walk_classes(*classlist);
+    }
+    // After the class walk: a category's class is resolved against the classes just read.
+    if (catlist != nullptr) {
+      walk_categories(*catlist);
     }
     if (selrefs != nullptr) {
       walk_selrefs(*selrefs);
@@ -333,6 +337,7 @@ class Walker {
       ObjcClass cls;
       cls.name = ro.name;
       cls.address = class_va;
+      class_index_.emplace(class_va, out_.classes.size());
       read_method_list(ro.base_methods, false, cls.methods);
       // Class methods live on the metaclass, reached through isa (walked once: a crafted
       // isa cycle or a shared metaclass is bounded by the visited set, never chased).
@@ -348,6 +353,66 @@ class Walker {
         }
       }
       out_.classes.push_back(std::move(cls));
+    }
+  }
+
+  /// A `category_t` {name, cls, instanceMethods, classMethods, protocols} named by a
+  /// `__objc_catlist` pointer. The class is resolved against the class list just walked: a
+  /// category on a class the image does not list is skipped and counted (an orphan), never
+  /// attached by guess. Both method lists are read in either form, exactly like a class's;
+  /// the protocol pointer is not walked, as a class's is not.
+  void walk_categories(const Section& section) {
+    const ByteReader slots(file_.subspan(static_cast<std::size_t>(section.file_offset),
+                                         static_cast<std::size_t>(section.file_size)));
+    const std::uint64_t count = section.file_size / ptrsize();
+    if (section.file_size % ptrsize() != 0) {
+      ++out_.malformed;
+    }
+    std::set<std::uint64_t> visited;
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint64_t category_va = 0;
+      if (!read_pointer_in(slots, i * ptrsize(), category_va) || category_va == 0 ||
+          category_va % ptrsize() != 0 || !visited.insert(category_va).second) {
+        ++out_.malformed;
+        continue;
+      }
+      std::uint64_t name_field = 0;
+      std::uint64_t name_ptr = 0;
+      std::string name;
+      if (!field_va(category_va, 0, name_field) || !read_pointer_at(name_field, name_ptr) ||
+          !name_at(name_ptr, name)) {
+        ++out_.malformed;
+        continue;
+      }
+      std::uint64_t cls_field = 0;
+      std::uint64_t cls_ptr = 0;
+      if (!field_va(category_va, ptrsize(), cls_field) || !read_pointer_at(cls_field, cls_ptr)) {
+        ++out_.malformed;
+        continue;
+      }
+      const auto listed = class_index_.find(cls_ptr);
+      if (listed == class_index_.end()) {
+        ++out_.malformed;  // orphan: the class this category extends is not in the class list
+        continue;
+      }
+      std::uint64_t instance_field = 0;
+      std::uint64_t instance_list = 0;
+      std::uint64_t class_field = 0;
+      std::uint64_t class_list = 0;
+      if (!field_va(category_va, 2 * ptrsize(), instance_field) ||
+          !read_pointer_at(instance_field, instance_list) ||
+          !field_va(category_va, 3 * ptrsize(), class_field) ||
+          !read_pointer_at(class_field, class_list)) {
+        ++out_.malformed;
+        continue;
+      }
+      ObjcCategory category;
+      category.name = std::move(name);
+      category.class_name = out_.classes[listed->second].name;
+      category.class_address = cls_ptr;
+      read_method_list(instance_list, false, category.methods);
+      read_method_list(class_list, true, category.methods);
+      out_.categories.push_back(std::move(category));
     }
   }
 
@@ -380,6 +445,9 @@ class Walker {
   std::size_t total_methods_ = 0;
   std::set<std::uint64_t> visited_classes_;
   std::set<std::uint64_t> visited_meta_;
+  /// class_t address to the index of the class in `out_.classes`, from the class-list walk;
+  /// a category resolves its class through it.
+  std::map<std::uint64_t, std::size_t> class_index_;
 };
 
 bool section_present(const Section* section) {
@@ -394,10 +462,12 @@ Result<ObjcMetadata> read_objc_of_image(const BinaryImage& image, std::span<cons
     return ObjcMetadata{};
   }
   const Section* classlist = find_objc_section(image, "__objc_classlist");
+  const Section* catlist = find_objc_section(image, "__objc_catlist");
   const Section* selrefs = find_objc_section(image, "__objc_selrefs");
   const bool has_classes = section_present(classlist);
+  const bool has_categories = section_present(catlist);
   const bool has_selrefs = section_present(selrefs);
-  if (!has_classes && !has_selrefs) {
+  if (!has_classes && !has_categories && !has_selrefs) {
     return ObjcMetadata{};
   }
   // Pointer encoding first: below this gate every pointer is a plain virtual address.
@@ -405,7 +475,8 @@ Result<ObjcMetadata> read_objc_of_image(const BinaryImage& image, std::span<cons
     return objc_error(Status::Unsupported, "objc.object_file",
                       "Objective-C metadata in a Mach-O object file needs its relocations, "
                       "which are not applied; the metadata is not read",
-                      has_classes ? classlist->file_offset : selrefs->file_offset);
+                      has_classes ? classlist->file_offset
+                                  : (has_categories ? catlist->file_offset : selrefs->file_offset));
   }
   if (image.chained_fixups_size != 0) {
     return objc_error(Status::Unsupported, "objc.chained_fixups",
@@ -419,7 +490,8 @@ Result<ObjcMetadata> read_objc_of_image(const BinaryImage& image, std::span<cons
                       "the image is neither 32-bit nor 64-bit", 0);
   }
   for (const Section* section :
-       {has_classes ? classlist : nullptr, has_selrefs ? selrefs : nullptr}) {
+       {has_classes ? classlist : nullptr, has_categories ? catlist : nullptr,
+        has_selrefs ? selrefs : nullptr}) {
     if (section != nullptr &&
         !checked::in_range(section->file_offset, section->file_size, file.size())) {
       return objc_error(Status::InvalidInput, "objc.outside_file",
@@ -432,13 +504,20 @@ Result<ObjcMetadata> read_objc_of_image(const BinaryImage& image, std::span<cons
         Status::ResourceLimit, "objc.too_many_classes",
         "the Objective-C class list lists more classes than the limit", classlist->file_offset));
   }
+  if (has_categories && catlist->file_size / ptrsize > limits.max_categories) {
+    return Result<ObjcMetadata>(
+        Diagnostic::make(Status::ResourceLimit, "objc.too_many_categories",
+                         "the Objective-C category list lists more categories than the limit",
+                         catlist->file_offset));
+  }
   if (has_selrefs && selrefs->file_size / ptrsize > limits.max_selector_refs) {
     return Result<ObjcMetadata>(Diagnostic::make(
         Status::ResourceLimit, "objc.too_many_selector_refs",
         "the selector-reference section lists more slots than the limit", selrefs->file_offset));
   }
   Walker walker(image, file, limits);
-  return walker.run(has_classes ? classlist : nullptr, has_selrefs ? selrefs : nullptr);
+  return walker.run(has_classes ? classlist : nullptr, has_categories ? catlist : nullptr,
+                    has_selrefs ? selrefs : nullptr);
 }
 
 }  // namespace donkey

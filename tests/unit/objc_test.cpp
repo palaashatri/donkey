@@ -28,9 +28,13 @@ constexpr std::uint64_t kImpBar = kBase + 0x400;
 constexpr std::uint64_t kImpName = kBase + 0x410;
 constexpr std::uint64_t kImpMake = kBase + 0x420;
 constexpr std::uint64_t kImpBaz = kBase + 0x430;
+constexpr std::uint64_t kImpExtraOne = kBase + 0x450;
+constexpr std::uint64_t kImpExtraTwo = kBase + 0x460;
+constexpr std::uint64_t kImpExtraMake = kBase + 0x470;
+constexpr std::uint64_t kImpGhost = kBase + 0x480;
 // The msgsend fixtures (make_sample_objc.py): a stub named by an LC_SYMTAB symbol at
-// __text+0x50, then five send cases at +0x60 -- proven, copy, wrongreg, clobbered, nonselref.
-constexpr std::uint64_t kMsgSendStub = kBase + 0x450;
+// __text+0x90, then five send cases at +0xa0 -- proven, copy, wrongreg, clobbered, nonselref.
+constexpr std::uint64_t kMsgSendStub = kBase + 0x490;
 
 bool has_xref(const donkey::AnalysisResult& analysis, std::uint64_t from, std::uint64_t to,
               donkey::XrefKind kind) {
@@ -104,13 +108,20 @@ std::vector<ExpectedMethod> expected_bar() {
   return {{"baz", kImpBaz, "v16@0:8", false}, {"alias", kImpBar, "v16@0:8", false}};
 }
 
-void expect_methods(const donkey::ObjcClass& cls, const std::vector<ExpectedMethod>& want) {
-  ASSERT_EQ(cls.methods.size(), want.size()) << cls.name;
+std::vector<ExpectedMethod> expected_extras() {
+  return {{"extraOne", kImpExtraOne, "v16@0:8", false},
+          {"extraTwo", kImpExtraTwo, "@16@0:8", false},
+          {"extraMake", kImpExtraMake, "@16@0:8", true}};
+}
+
+void expect_methods(const std::vector<donkey::ObjcMethod>& methods, const std::string& owner,
+                    const std::vector<ExpectedMethod>& want) {
+  ASSERT_EQ(methods.size(), want.size()) << owner;
   for (std::size_t i = 0; i < want.size(); ++i) {
-    EXPECT_EQ(cls.methods[i].selector, want[i].selector) << cls.name << " " << i;
-    EXPECT_EQ(cls.methods[i].imp, want[i].imp) << cls.name << " " << i;
-    EXPECT_EQ(cls.methods[i].types, want[i].types) << cls.name << " " << i;
-    EXPECT_EQ(cls.methods[i].is_class_method, want[i].is_class_method) << cls.name << " " << i;
+    EXPECT_EQ(methods[i].selector, want[i].selector) << owner << " " << i;
+    EXPECT_EQ(methods[i].imp, want[i].imp) << owner << " " << i;
+    EXPECT_EQ(methods[i].types, want[i].types) << owner << " " << i;
+    EXPECT_EQ(methods[i].is_class_method, want[i].is_class_method) << owner << " " << i;
   }
 }
 
@@ -122,7 +133,9 @@ TEST(Objc, ReadsClassesAndMethodsOfTheFixtures) {
     ASSERT_TRUE(loaded.has_value()) << name << ": " << loaded.diagnostic().message;
     auto read = donkey::read_objc_of_image(loaded.value().image, loaded.value().data);
     ASSERT_TRUE(read.has_value()) << name << ": " << read.diagnostic().message;
-    EXPECT_EQ(read.value().malformed, 0U) << name;
+    // One entry is unreadable by design: the Orphan category's class (Ghost) is not in
+    // __objc_classlist, so the category is skipped and counted, never attached by guess.
+    EXPECT_EQ(read.value().malformed, 1U) << name;
     EXPECT_FALSE(read.value().truncated) << name;
     const auto& classes = read.value().classes;
     ASSERT_EQ(classes.size(), 2U) << name;
@@ -130,15 +143,23 @@ TEST(Objc, ReadsClassesAndMethodsOfTheFixtures) {
     ASSERT_NE(data, nullptr) << name;
     EXPECT_EQ(classes[0].name, "Foo") << name;
     EXPECT_EQ(classes[0].address, data->address) << name;
-    expect_methods(classes[0], expected_foo());
+    expect_methods(classes[0].methods, classes[0].name, expected_foo());
     EXPECT_EQ(classes[1].name, "Bar") << name;
     EXPECT_EQ(classes[1].address, data->address + 80) << name;
-    expect_methods(classes[1], expected_bar());
+    expect_methods(classes[1].methods, classes[1].name, expected_bar());
+    const auto& categories = read.value().categories;
+    ASSERT_EQ(categories.size(), 1U) << name;
+    EXPECT_EQ(categories[0].name, "Extras") << name;
+    EXPECT_EQ(categories[0].class_name, "Foo") << name;
+    EXPECT_EQ(categories[0].class_address, data->address) << name;
+    expect_methods(categories[0].methods, "Foo(Extras)", expected_extras());
   }
 }
 
 TEST(Objc, SelectorRefsResolveToStrings) {
-  const std::vector<const char*> want = {"bar:", "name", "baz", "make", "alias", "selOnly"};
+  const std::vector<const char*> want = {"bar:",      "name",       "baz",      "make",
+                                         "alias",     "selOnly",    "extraOne", "extraTwo",
+                                         "extraMake", "ghostMethod"};
   for (const std::string name : {"objc_x86_64", "objc_arm64"}) {
     auto loaded = donkey::load_binary(fixture(name));
     ASSERT_TRUE(loaded.has_value()) << name;
@@ -157,18 +178,23 @@ TEST(Objc, SelectorRefsResolveToStrings) {
 }
 
 TEST(Analysis, ObjcMethodsSeedAStrippedBinary) {
-  const std::vector<std::pair<std::uint64_t, const char*>> want = {{kImpBar, "-[Foo bar:]"},
-                                                                   {kImpName, "-[Foo name]"},
-                                                                   {kImpMake, "+[Foo make]"},
-                                                                   {kImpBaz, "-[Bar baz]"}};
+  const std::vector<std::pair<std::uint64_t, const char*>> want = {
+      {kImpBar, "-[Foo bar:]"},
+      {kImpName, "-[Foo name]"},
+      {kImpMake, "+[Foo make]"},
+      {kImpBaz, "-[Bar baz]"},
+      {kImpExtraOne, "-[Foo(Extras) extraOne]"},
+      {kImpExtraTwo, "-[Foo(Extras) extraTwo]"},
+      {kImpExtraMake, "+[Foo(Extras) extraMake]"}};
   for (const std::string name : {"objc_x86_64", "objc_arm64"}) {
     auto loaded = donkey::load_binary(fixture(name));
     ASSERT_TRUE(loaded.has_value()) << name;
     EXPECT_TRUE(loaded.value().image.symbols.empty()) << name;  // stripped: no LC_SYMTAB
     auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
     ASSERT_TRUE(analysis.has_value()) << name << ": " << analysis.diagnostic().message;
-    EXPECT_FALSE(analysis.value().partial) << name;
-    ASSERT_EQ(analysis.value().selector_refs.size(), 6U) << name;
+    // Partial because the fixture's Orphan category is skipped and counted.
+    EXPECT_TRUE(analysis.value().partial) << name;
+    ASSERT_EQ(analysis.value().selector_refs.size(), 10U) << name;
     for (const auto& [address, expected_name] : want) {
       const auto found =
           std::find_if(analysis.value().functions.begin(), analysis.value().functions.end(),
@@ -180,6 +206,42 @@ TEST(Analysis, ObjcMethodsSeedAStrippedBinary) {
     }
     // Bar's alias shares Foo's bar: imp; the first class in class-list order wins the name
     // (asserted by the -[Foo bar:] expectation above).
+  }
+}
+
+TEST(Analysis, ObjcCategoryMethodsSeedAStrippedBinary) {
+  for (const std::string name : {"objc_x86_64", "objc_arm64"}) {
+    auto loaded = donkey::load_binary(fixture(name));
+    ASSERT_TRUE(loaded.has_value()) << name;
+    auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+    ASSERT_TRUE(analysis.has_value()) << name << ": " << analysis.diagnostic().message;
+    const donkey::AnalysisResult& result = analysis.value();
+    // The Orphan category extends Ghost, which is not in __objc_classlist: the reader skips
+    // it, counts it, and the analysis says so -- its ghostMethod imp is never seeded.
+    EXPECT_TRUE(result.partial) << name;
+    EXPECT_NE(std::find_if(
+                  result.diagnostics.begin(), result.diagnostics.end(),
+                  [](const donkey::Diagnostic& d) { return d.code == "analysis.objc_incomplete"; }),
+              result.diagnostics.end())
+        << name;
+    EXPECT_EQ(std::find_if(result.functions.begin(), result.functions.end(),
+                           [](const donkey::Function& f) { return f.address == kImpGhost; }),
+              result.functions.end())
+        << name;
+    // Foo(Extras) is attached to the listed class Foo: its methods are named with the
+    // category in parentheses and seeded from the category.
+    const std::vector<std::pair<std::uint64_t, const char*>> want = {
+        {kImpExtraOne, "-[Foo(Extras) extraOne]"},
+        {kImpExtraTwo, "-[Foo(Extras) extraTwo]"},
+        {kImpExtraMake, "+[Foo(Extras) extraMake]"}};
+    for (const auto& [address, expected_name] : want) {
+      const auto found =
+          std::find_if(result.functions.begin(), result.functions.end(),
+                       [&](const donkey::Function& f) { return f.address == address; });
+      ASSERT_NE(found, result.functions.end()) << name << " " << std::hex << address;
+      EXPECT_EQ(found->name, expected_name) << name << " " << std::hex << address;
+      EXPECT_TRUE(found->from_objc) << name << " " << std::hex << address;
+    }
   }
 }
 
@@ -265,7 +327,7 @@ TEST(Objc, CorruptMetadataIsSkippedAndCounted) {
     const donkey::Section* objc_const =
         section_named(loaded.value().image, "__DATA_CONST,__objc_const");
     ASSERT_NE(objc_const, nullptr) << name;
-    const std::uint64_t first_list = objc_const->file_offset + 4 * 72;
+    const std::uint64_t first_list = objc_const->file_offset + 6 * 72;
 
     // A method count that runs past its section: Foo's instance list is skipped and counted,
     // its class method and Bar stand.
@@ -317,7 +379,7 @@ TEST(Objc, MethodWithImpOutsideCodeIsKeptButSeedsNothing) {
   ASSERT_NE(objc_const, nullptr);
   auto bytes = file_bytes(fixture("objc_x86_64"));
   // Foo's "name" is the second absolute entry: header 8, entry 24, imp field at +16.
-  const std::uint64_t imp_field = objc_const->file_offset + 4 * 72 + 8 + 24 + 16;
+  const std::uint64_t imp_field = objc_const->file_offset + 6 * 72 + 8 + 24 + 16;
   put64(bytes, imp_field, kBase + 0x1000);  // __objc_const: mapped, not executable
   auto image = donkey::parse_binary(bytes, "<corrupt>");
   ASSERT_TRUE(image.has_value()) << image.diagnostic().message;
@@ -358,6 +420,13 @@ TEST(Objc, LimitsAreEnforced) {
   EXPECT_EQ(refused.diagnostic().code, "objc.too_many_classes");
 
   limits = {};
+  limits.max_categories = 1;
+  auto refused_categories =
+      donkey::read_objc_of_image(loaded.value().image, loaded.value().data, limits);
+  ASSERT_FALSE(refused_categories.has_value());
+  EXPECT_EQ(refused_categories.diagnostic().code, "objc.too_many_categories");
+
+  limits = {};
   limits.max_total_methods = 1;
   auto truncated = donkey::read_objc_of_image(loaded.value().image, loaded.value().data, limits);
   ASSERT_TRUE(truncated.has_value()) << truncated.diagnostic().message;
@@ -366,7 +435,34 @@ TEST(Objc, LimitsAreEnforced) {
   for (const donkey::ObjcClass& cls : truncated.value().classes) {
     total += cls.methods.size();
   }
+  for (const donkey::ObjcCategory& category : truncated.value().categories) {
+    total += category.methods.size();
+  }
   EXPECT_LE(total, 1U);
+}
+
+TEST(Objc, TruncatedCatlistIsSkippedAndCounted) {
+  auto bytes = file_bytes(fixture("objc_x86_64"));
+  const std::string raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  const std::size_t header = raw.find("__objc_catlist");
+  ASSERT_NE(header, std::string::npos);
+  // section_64: sectname[16] segname[16] addr(8) size(8) ... -- cut the declared size from
+  // two pointers to one and a half, so the second slot is unreadable.
+  put64(bytes, header + 40, 12);
+  auto image = donkey::parse_binary(bytes, "<corrupt>");
+  ASSERT_TRUE(image.has_value()) << image.diagnostic().message;
+  auto read = donkey::read_objc_of_image(image.value(), bytes);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  ASSERT_EQ(read.value().categories.size(), 1U);
+  EXPECT_EQ(read.value().categories[0].name, "Extras");
+  EXPECT_GE(read.value().malformed, 1U);
+  auto analysis = donkey::analyze(image.value(), bytes);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  EXPECT_TRUE(analysis.value().partial);
+  EXPECT_NE(std::find_if(
+                analysis.value().diagnostics.begin(), analysis.value().diagnostics.end(),
+                [](const donkey::Diagnostic& d) { return d.code == "analysis.objc_incomplete"; }),
+            analysis.value().diagnostics.end());
 }
 
 TEST(Analysis, ObjcMsgSendCallsGetSelectorXrefs) {
@@ -379,17 +475,17 @@ TEST(Analysis, ObjcMsgSendCallsGetSelectorXrefs) {
   };
   const std::vector<Cases> fixtures = {
       {"objc_msgsend_x86_64",
-       {{kBase + 0x467, "name"},
-        {kBase + 0x477, "bar:"},
-        {kBase + 0x484, ""},
-        {kBase + 0x493, ""},
-        {kBase + 0x4a0, ""}}},
+       {{kBase + 0x4a7, "name"},
+        {kBase + 0x4b7, "bar:"},
+        {kBase + 0x4c4, ""},
+        {kBase + 0x4d3, ""},
+        {kBase + 0x4e0, ""}}},
       {"objc_msgsend_arm64",
-       {{kBase + 0x468, "name"},
-        {kBase + 0x47c, "bar:"},
-        {kBase + 0x48c, ""},
-        {kBase + 0x4a0, ""},
-        {kBase + 0x4b0, ""}}},
+       {{kBase + 0x4a8, "name"},
+        {kBase + 0x4bc, "bar:"},
+        {kBase + 0x4cc, ""},
+        {kBase + 0x4e0, ""},
+        {kBase + 0x4f0, ""}}},
   };
   for (const Cases& fixture : fixtures) {
     auto loaded = donkey::load_binary(::fixture(fixture.fixture));
@@ -397,7 +493,7 @@ TEST(Analysis, ObjcMsgSendCallsGetSelectorXrefs) {
     auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
     ASSERT_TRUE(analysis.has_value()) << fixture.fixture << ": " << analysis.diagnostic().message;
     const donkey::AnalysisResult& result = analysis.value();
-    ASSERT_EQ(result.selector_refs.size(), 6U) << fixture.fixture;
+    ASSERT_EQ(result.selector_refs.size(), 10U) << fixture.fixture;
     // The stub is named by its symbol, as a PLT stub or PE thunk would be by its import.
     const auto stub =
         std::find_if(result.functions.begin(), result.functions.end(),
@@ -465,6 +561,7 @@ TEST(Objc, NonMachOYieldsNothing) {
     auto read = donkey::read_objc_of_image(loaded.value().image, loaded.value().data);
     ASSERT_TRUE(read.has_value()) << path << ": " << read.diagnostic().message;
     EXPECT_TRUE(read.value().classes.empty()) << path;
+    EXPECT_TRUE(read.value().categories.empty()) << path;
     EXPECT_TRUE(read.value().selector_refs.empty()) << path;
     EXPECT_EQ(read.value().malformed, 0U) << path;
     EXPECT_FALSE(read.value().truncated) << path;
