@@ -3540,7 +3540,8 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
       if (new_options.cancellation_token.is_cancelled()) {
         return cancelled();
       }
-      const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph);
+      RecoveredData proven;
+      const int rc = rebuild(final_records, initial_targets, final_traverse, stage_graph, proven);
       if (rc == 1) {
         return fallback();
       }
