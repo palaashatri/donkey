@@ -30,6 +30,7 @@ constexpr const char* kDiagnosticsWindow = "Diagnostics";
 constexpr const char* kClassesWindow = "Classes";
 constexpr const char* kTypesWindow = "Types";
 constexpr const char* kSearchWindow = "Search";
+constexpr const char* kScriptConsoleWindow = "Script Console";
 constexpr const char* kSymbolsWindow = "Symbols";
 constexpr const char* kXrefGraphWindow = "Xref Graph";
 constexpr const char* kCommandPalette = "Command Palette";
@@ -60,7 +61,87 @@ bool synchronised_view_from_name(const std::string& name, SynchronisedView& view
 
 }  // namespace
 
-Workspace::Workspace(Session& session) : session_(session) {}
+Workspace::Workspace(Session& session)
+    : session_(session),
+      pending_ui_actions_(std::make_shared<rpc::PendingUiActions>()),
+      rpc_backend_(std::make_unique<LiveRpcBackend>(
+          session, pending_ui_actions_, [this]() { return state_.existing_debug_controller(); })) {
+  state_.script_runner = std::make_shared<ScriptRunner>(*rpc_backend_);
+}
+
+Workspace::~Workspace() {
+  // The runner is stopped and destroyed while the backend and session it
+  // references are still alive: ~ScriptRunner joins its worker before the
+  // backend goes away.
+  stop_script_runner();
+  state_.script_runner.reset();
+  rpc_backend_.reset();
+}
+
+void Workspace::stop_script_runner() {
+  if (state_.script_runner) {
+    state_.script_runner->stop();
+  }
+}
+
+void Workspace::drain_pending_ui_actions() {
+  if (!pending_ui_actions_) {
+    return;
+  }
+  for (const rpc::PendingUiAction& action : pending_ui_actions_->drain()) {
+    switch (action.kind) {
+      case rpc::PendingUiAction::Kind::Navigate:
+        state_.navigate_to(action.address, session_.document().get());
+        break;
+      case rpc::PendingUiAction::Kind::Back:
+        state_.nav_back(session_.document().get());
+        break;
+      case rpc::PendingUiAction::Kind::Forward:
+        state_.nav_forward(session_.document().get());
+        break;
+      case rpc::PendingUiAction::Kind::DebugLaunchConsent: {
+        // The one path to a launch: the modal the debugger panel already
+        // owns. Prefill its argument field, show the panel, raise the modal.
+        std::string joined;
+        for (const std::string& argument : action.arguments) {
+          if (!joined.empty()) {
+            joined += " ";
+          }
+          joined += argument;
+        }
+        std::snprintf(state_.debug_arguments, sizeof(state_.debug_arguments), "%s", joined.c_str());
+        show_debugger_ = true;
+        state_.debug_confirm_launch = true;
+        break;
+      }
+      case rpc::PendingUiAction::Kind::DebugCommand: {
+        // Enqueue-only controller calls, made here on the render thread;
+        // the controller's own worker runs the adapter work.
+        debug::DebugController& controller = state_.ensure_debug_controller();
+        if (action.debug_command == "continue") {
+          controller.resume();
+        } else if (action.debug_command == "step_into") {
+          controller.step_into();
+        } else if (action.debug_command == "step_over") {
+          controller.step_over();
+        } else if (action.debug_command == "step_out") {
+          controller.step_out();
+        } else if (action.debug_command == "pause") {
+          controller.pause();
+        } else if (action.debug_command == "terminate") {
+          controller.terminate();
+        } else if (action.debug_command == "detach") {
+          controller.detach();
+        } else if (action.debug_command == "breakpoint") {
+          controller.toggle_breakpoint(action.address);
+        } else if (action.debug_command == "read_memory") {
+          controller.read_memory(action.address, static_cast<std::size_t>(action.size));
+        }
+        break;
+      }
+    }
+  }
+}
 
 void Workspace::focus_address(std::uint64_t address, const std::string& section) {
   state_.selected_address = address;
@@ -85,6 +166,7 @@ void Workspace::select_in_view(const std::string& view, std::uint64_t address) {
 }
 
 void Workspace::draw(bool& quit) {
+  drain_pending_ui_actions();
   draw_menu_bar(quit);
 
   if (state_.function_edit_requested) {
@@ -743,6 +825,7 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
   show(kClassesWindow, &show_classes_);
   show(kTypesWindow, &show_types_);
   show(kSearchWindow, &show_search_);
+  show(kScriptConsoleWindow, &show_script_console_);
   show(kSymbolsWindow, &show_symbols_);
   show(kXrefGraphWindow, &show_xref_graph_);
   return entries;
@@ -962,6 +1045,7 @@ void Workspace::draw_menu_bar(bool& quit) {
     ImGui::MenuItem(kClassesWindow, nullptr, &show_classes_);
     ImGui::MenuItem(kTypesWindow, nullptr, &show_types_);
     ImGui::MenuItem(kSearchWindow, nullptr, &show_search_);
+    ImGui::MenuItem(kScriptConsoleWindow, nullptr, &show_script_console_);
     ImGui::MenuItem(kSymbolsWindow, nullptr, &show_symbols_);
     ImGui::MenuItem(kXrefGraphWindow, nullptr, &show_xref_graph_);
     ImGui::Separator();
@@ -1018,10 +1102,7 @@ void Workspace::draw_menu_bar(bool& quit) {
 }
 
 bool Workspace::debug_supported_for_testing() {
-  if (state_.debug_controller == nullptr) {
-    state_.debug_controller = std::make_shared<debug::DebugController>(false);
-  }
-  return state_.debug_controller->snapshot().capabilities.can_launch;
+  return state_.ensure_debug_controller().snapshot().capabilities.can_launch;
 }
 
 void Workspace::debug_launch_for_testing(std::uint64_t break_static_address) {
@@ -1030,28 +1111,29 @@ void Workspace::debug_launch_for_testing(std::uint64_t break_static_address) {
     return;
   }
   show_debugger_ = true;
-  state_.debug_controller->toggle_breakpoint(break_static_address);
+  debug::DebugController& controller = state_.ensure_debug_controller();
+  controller.toggle_breakpoint(break_static_address);
   debug::LaunchConfig config;
   config.binary_path = document->loaded.image.path;
   config.stop_at_entry = true;
-  state_.debug_controller->launch(std::move(config));
+  controller.launch(std::move(config));
 }
 
 void Workspace::debug_continue_for_testing() {
-  if (state_.debug_controller != nullptr) {
-    state_.debug_controller->resume();
+  if (const auto controller = state_.existing_debug_controller()) {
+    controller->resume();
   }
 }
 
 void Workspace::debug_terminate_for_testing() {
-  if (state_.debug_controller != nullptr) {
-    state_.debug_controller->terminate();
+  if (const auto controller = state_.existing_debug_controller()) {
+    controller->terminate();
   }
 }
 
 bool Workspace::debug_stopped_for_testing() const {
-  return state_.debug_controller != nullptr &&
-         state_.debug_controller->snapshot().state == debug::SessionState::Stopped;
+  const auto controller = state_.existing_debug_controller();
+  return controller != nullptr && controller->snapshot().state == debug::SessionState::Stopped;
 }
 
 void Workspace::run_search(SearchKind kind, const std::string& query) {
@@ -1317,16 +1399,14 @@ void Workspace::run_emulate_from_stop() {
   if (!state_.emulate) {
     state_.emulate = std::make_shared<AsyncEmulateState>();
   }
-  if (!state_.debug_controller) {
-    state_.debug_controller = std::make_shared<debug::DebugController>(state_.debug_simulation);
-  }
+  debug::DebugController& controller = state_.ensure_debug_controller();
   // The function containing the stop's static PC -- the CLI's containment
   // rule (`--emulate-at-stop`): the greatest function start at or below the
   // PC whose extent, when known, reaches it. None means the worker refuses
   // with `emulation.start_not_at_statement_boundary`; the gesture never
   // substitutes another function (a statement-boundary PC inside it is
   // T4a's to refuse or run, verbatim).
-  const debug::DebugSnapshot snap = state_.debug_controller->snapshot();
+  const debug::DebugSnapshot snap = controller.snapshot();
   Function target;
   if (snap.state == debug::SessionState::Stopped && snap.static_pc != 0) {
     const Function* containing = nullptr;
@@ -1352,7 +1432,7 @@ void Workspace::run_emulate_from_stop() {
   request.heap_size_text = state_.emulate_stub_heap ? state_.emulate_heap_size : "0";
   request.writable_image = state_.emulate_writable_image;
   request.from_stop = true;
-  request.debug_controller = state_.debug_controller;
+  request.debug_controller = state_.existing_debug_controller();
   state_.emulate->start(document, std::move(request));
 }
 
@@ -1598,6 +1678,7 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
   ImGui::DockBuilderDockWindow(kBookmarksWindow, bottom);
   ImGui::DockBuilderDockWindow(kDataWindow, bottom);
   ImGui::DockBuilderDockWindow(kDebuggerWindow, bottom);
+  ImGui::DockBuilderDockWindow(kScriptConsoleWindow, bottom);
   ImGui::DockBuilderDockWindow(kSectionsWindow, left);
   ImGui::DockBuilderDockWindow(kFunctionsWindow, left_bottom);
   ImGui::DockBuilderDockWindow(kOverviewWindow, right);
@@ -1805,6 +1886,13 @@ void Workspace::draw_panels() {
     } else {
       ImGui::TextDisabled("No document.");
     }
+    ImGui::End();
+  }
+  // The script console talks to the live session even with no document
+  // open (`hello`, `open` work there), so it is not gated on one.
+  if (show_script_console_) {
+    ImGui::Begin(kScriptConsoleWindow, &show_script_console_, panel_flags());
+    views::script_console(state_);
     ImGui::End();
   }
 }
