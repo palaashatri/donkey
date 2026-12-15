@@ -226,8 +226,9 @@ TEST(Analysis, ObjcCategoryMethodsSeedAStrippedBinary) {
         << name;
     // Another discovery source of main (a data pointer or a tail-call target) may
     // still start a function at the address; the Objective-C reader must not claim it.
-    const auto ghost = std::find_if(result.functions.begin(), result.functions.end(),
-                                    [](const donkey::Function& f) { return f.address == kImpGhost; });
+    const auto ghost =
+        std::find_if(result.functions.begin(), result.functions.end(),
+                     [](const donkey::Function& f) { return f.address == kImpGhost; });
     if (ghost != result.functions.end()) {
       EXPECT_FALSE(ghost->from_objc) << name;
     }
