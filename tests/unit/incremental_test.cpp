@@ -233,6 +233,8 @@ void expect_function_equal(const donkey::Function& left, const donkey::Function&
   EXPECT_EQ(left.from_gap, right.from_gap);
   EXPECT_EQ(left.from_data_pointer, right.from_data_pointer);
   EXPECT_EQ(left.data_pointer_evidence, right.data_pointer_evidence);
+  EXPECT_EQ(left.from_tail_call, right.from_tail_call);
+  EXPECT_EQ(left.tail_call_site, right.tail_call_site);
   EXPECT_EQ(left.estimated, right.estimated);
   EXPECT_EQ(left.import_name, right.import_name);
   EXPECT_EQ(left.stub_target, right.stub_target);
@@ -496,6 +498,9 @@ TEST(Incremental, NewDataPointerStartMatchesFull) {
   put(data, 0x15, {0xe9, 0x26, 0x00, 0x00, 0x00});
   put(data, 0x20, {0xc3});
   put(data, 0x40, {0x55, 0x5d, 0xc3});
+  // An ordinary instruction right before C: C is not laid out like a start, so the jump to it
+  // does not seed it as a tail-call target (G24-T2), and the pointer test keeps its premise.
+  put(data, 0x3b, {0xb8, 0x01, 0x00, 0x00, 0x00});
   for (std::size_t b = 0; b < 8; ++b) {
     data[0x1000 + b] = static_cast<std::byte>((std::uint64_t{0x1040} >> (8 * b)) & 0xffU);
   }
@@ -541,6 +546,101 @@ TEST(Incremental, NewDataPointerStartMatchesFull) {
       << "the fixture must produce the data pointer start in a full analysis";
   donkey::IncrementalAnalysis captured;
   expect_matches_full(image, data, previous, previous_options, options, &captured);
+}
+
+TEST(Incremental, NewTailCallStartMatchesFull) {
+  // 0x1000 entry: jmp J (0x1010). The bytes before J are non-padding code, so J does not read
+  // as a function start and the jump stays a branch. Declaring them data leaves no decoded
+  // instruction running into J: the full analysis seeds J as a tail-call target, and the
+  // incremental one must find the same seed.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0xe9, 0x0b, 0x00, 0x00, 0x00});
+  for (std::size_t at = 0x05; at < 0x10; ++at) {
+    data[at] = std::byte{0x50};  // push rax: an ordinary instruction, not padding
+  }
+  put(data, 0x10, {0x55, 0x5d, 0xc3});  // push rbp; pop rbp; ret
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = clean_previous(image, data, previous_options);
+  ASSERT_FALSE(has_function_at(previous, 0x1010))
+      << "the layout must not start a function in the previous result";
+
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1005, 0, 11});
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(std::any_of(full.functions.begin(), full.functions.end(),
+                          [](const donkey::Function& function) {
+                            return function.from_tail_call && function.address == 0x1010;
+                          }))
+      << "the fixture must produce the tail-call start in a full analysis";
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+// A tail-call start that a previous removal kept out (G24-T2) is found when the removal is
+// cleared, and a function that calls it through a constant register (which resolves only to a
+// function start) gets its call edge: the incremental result must match the full one.
+TEST(Incremental, ClearedRemovalOfATailTargetResolvesAnIndirectCallElsewhere) {
+  // 0x1000 entry: call 0x1020; jmp 0x1010 (the tail jump, padding before 0x1010).
+  // 0x1010: ret.  0x1020: mov rax, 0x1010; call rax; ret.
+  std::vector<std::byte> data(0x30, std::byte{0xcc});
+  put(data, 0x00, {0xe8, 0x1b, 0x00, 0x00, 0x00, 0xe9, 0x06, 0x00, 0x00, 0x00});
+  put(data, 0x10, {0xc3});
+  put(data, 0x20, {0x48, 0xc7, 0xc0, 0x10, 0x10, 0x00, 0x00, 0xff, 0xd0, 0xc3});
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.removed_function_starts.push_back(0x1010);
+  const auto previous = clean_previous(image, data, previous_options);
+  ASSERT_FALSE(has_function_at(previous, 0x1010))
+      << "the removal must keep the tail target out of the previous result";
+
+  const donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1010))
+      << "the fixture must seed the tail target once the removal is cleared";
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
+TEST(Incremental, PreviousTailCallNoEditMatchesFull) {
+  // 0x1000 entry: jmp J (0x1010), with padding before J, so the previous result carries J as a
+  // tail-call target. With no edit, the owner must be re-walked without J as a boundary (the
+  // full pass's pre-tail graph follows the jump), and J found again.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0xe9, 0x0b, 0x00, 0x00, 0x00});
+  put(data, 0x10, {0x55, 0x5d, 0xc3});
+  const auto image = text_image(data);
+  const donkey::AnalysisOptions previous_options;
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(std::any_of(previous.functions.begin(), previous.functions.end(),
+                          [](const donkey::Function& function) {
+                            return function.from_tail_call && function.address == 0x1010;
+                          }));
+  expect_matches_full(image, data, previous, previous_options, previous_options);
+}
+
+TEST(Incremental, RemovedTailCallStartMatchesFull) {
+  // Previous: the bytes before J (0x1010) are declared data, so nothing decoded runs into J and
+  // it is a tail-call target. The edit decodes them again (a mov ends at J), so the full pass
+  // drops the seed; the incremental one must drop it too.
+  std::vector<std::byte> data(0x60, std::byte{0x90});
+  put(data, 0x00, {0xe9, 0x0b, 0x00, 0x00, 0x00});
+  put(data, 0x0b, {0xb8, 0x01, 0x00, 0x00, 0x00});  // mov eax, 1: 0x100b to 0x1010
+  put(data, 0x10, {0x55, 0x5d, 0xc3});
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.user_data_ranges.push_back(donkey::UserDataRange{0x100b, 0, 5});
+  const auto previous = analyze_or_die(image, data, previous_options);
+  ASSERT_TRUE(std::any_of(previous.functions.begin(), previous.functions.end(),
+                          [](const donkey::Function& function) {
+                            return function.from_tail_call && function.address == 0x1010;
+                          }));
+
+  donkey::AnalysisOptions options;  // the data range undone
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_FALSE(std::any_of(full.functions.begin(), full.functions.end(),
+                           [](const donkey::Function& function) {
+                             return function.from_tail_call && function.address == 0x1010;
+                           }));
+  expect_matches_full(image, data, previous, previous_options, options);
 }
 
 TEST(Incremental, NewGapStartMatchesFull) {
@@ -662,7 +762,9 @@ TEST(Incremental, PreviousGapTurnedUserStartMatchesFull) {
   }
   donkey::IncrementalAnalysis captured;
   expect_matches_full(image, data, previous, previous_options, options, &captured);
-  EXPECT_EQ(captured.stats.functions_reanalysed, 1u);
+  // The old gap address is re-walked as a collected seed, and its jump to 0x1030 is a tail-call
+  // target (G24-T2), so 0x1030 is re-walked too.
+  EXPECT_EQ(captured.stats.functions_reanalysed, 2u);
 }
 
 TEST(Incremental, PreviousGapTargetBecomesStartMatchesFull) {
@@ -735,11 +837,14 @@ TEST(Incremental, PreviousGapTurnedCollectedStartIsRewalked) {
   // record — the only function re-walked.
   auto data = gap_layout();
   const auto image = text_image(data);
-  const donkey::AnalysisOptions previous_options;
+  // Tail-call starts are off: this test is about the gap record, and a tail-call seed would
+  // re-walk its own owner too (covered by the G24-T2 incremental tests).
+  donkey::AnalysisOptions previous_options;
+  previous_options.tail_call_function_starts = false;
   const auto previous = gap_previous(image, data, previous_options);
   ASSERT_TRUE(has_gap_at(previous, 0x1010));
 
-  donkey::AnalysisOptions options;
+  donkey::AnalysisOptions options = previous_options;
   options.user_function_starts.push_back(0x1010);
   const donkey::AnalysisResult full = analyze_or_die(image, data, options);
   ASSERT_TRUE(has_function_at(full, 0x1010));
@@ -1098,6 +1203,7 @@ TEST(Incremental, AssembledIndirectCallsAreSortedBySite) {
   options.user_function_starts = {0x1010};
   options.gap_function_starts = false;
   options.data_pointer_function_starts = false;
+  options.tail_call_function_starts = false;  // the entry's jmp would otherwise seed 0x1080
   const auto previous = clean_previous(image, data, options);
 
   donkey::IncrementalAnalysis incremental =
