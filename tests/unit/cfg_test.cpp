@@ -2194,6 +2194,33 @@ TEST(Analysis, AConditionalTailCallSeedsItsTarget) {
   EXPECT_EQ(target->tail_call_site, 0x1002U);
 }
 
+// A shared epilogue is no function (G24-T2): `jmp` to `pop rbx; ret` that pops the jumper's
+// `push rbx` runs on the jumper's frame, so the target is not seeded and the jumper keeps its body.
+TEST(Analysis, ASharedEpilogueOfTheJumperIsNotAFunction) {
+  // 0x1000 (the entry): push rbx; jmp 0x1010; padding; 0x1010: pop rbx; ret.
+  auto [data, image] = image_with_functions({{0x0,
+                                              {0x53, 0xe9, 0x0a, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc,
+                                               0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}},
+                                             {0x10, {0x5b, 0xc3}}},
+                                            0x12, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// An indirect tail jump at zero height is balanced whatever it reaches, so the target that ends in
+// it is still a function.
+TEST(Analysis, ATailTargetEndingInAnIndirectJumpIsAFunction) {
+  // 0x1000 (the entry): jmp 0x1010.  0x1010 (no seed): jmp rax.
+  auto [data, image] =
+      image_with_functions({{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0x10, {0xff, 0xe0}}}, 0x12, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+}
+
 // AArch64 uses the same scan: `b` to unknown code laid out like a start seeds it.
 TEST(Analysis, AArch64TailCallTargetSeedsAFunction) {
   // 0x1000 (the entry): b 0x1010.  0x1010 (no seed): ret.

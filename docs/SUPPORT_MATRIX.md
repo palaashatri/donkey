@@ -125,10 +125,18 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   known function, seeds the target marked `from_tail_call`, with the jump site
   (`Function::tail_call_site`). The target must be executable decoded code, entered only by
   direct jumps, laid out like a start (after a return, trap, padding or a 16-aligned jump), and
-  outside the rest of the jumping function's span; a jump into a known function, an unwind
-  range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
-  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*` and
-  `Incremental.*TailCall*`. Not measured on R1 (built on Linux).
+  outside the rest of the jumping function's span; on x86 and x86-64 its own code must keep the
+  stack balanced: followed from its entry, it never pops above its entry, writes `rsp` only by a
+  constant `add` or `sub`, returns at height zero, and an indirect jump is taken only at zero (a
+  shared epilogue that pops the jumper's frame is no function). A jump into a known function, an
+  unwind range, user data or a removed start never seeds, and the scan is capped at 1,024 starts
+  (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.*TailCall*`,
+  `Analysis.ASharedEpilogueOfTheJumperIsNotAFunction`, `Analysis.ATailTargetEndingInAnIndirectJumpIsAFunction`
+  and `Incremental.*TailCall*`. R1 (x86-64, GCC 13.3 on Ubuntu 24.04): the stripped musl-static
+  `lua` goes from 113 to 120 Complete and from 65 to 24 missed starts; the unstripped one stays at
+  125 Complete; the ratchet passes. The 24 includes `__fstatat`, which the walk refuses because it
+  follows the code after a call to `__stack_chk_fail` (a no-return call it cannot yet see on a
+  stripped binary).
 - Control flow: a function ends where its code jumps to, or falls through into, another function's
   start (not a call to the next instruction); jumps to named PLT import stubs are tail calls
   (`Cfg.*`), recorded as `TailCall` edges (`Cfg.JumpToAnotherFunctionIsATailCall`; a jump into

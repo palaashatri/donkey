@@ -576,6 +576,30 @@ TEST(Incremental, NewTailCallStartMatchesFull) {
   expect_matches_full(image, data, previous, previous_options, options);
 }
 
+// A tail-call start that a previous removal kept out (G24-T2) is found when the removal is
+// cleared, and a function that calls it through a constant register (which resolves only to a
+// function start) gets its call edge: the incremental result must match the full one.
+TEST(Incremental, ClearedRemovalOfATailTargetResolvesAnIndirectCallElsewhere) {
+  // 0x1000 entry: call 0x1020; jmp 0x1010 (the tail jump, padding before 0x1010).
+  // 0x1010: ret.  0x1020: mov rax, 0x1010; call rax; ret.
+  std::vector<std::byte> data(0x30, std::byte{0xcc});
+  put(data, 0x00, {0xe8, 0x1b, 0x00, 0x00, 0x00, 0xe9, 0x06, 0x00, 0x00, 0x00});
+  put(data, 0x10, {0xc3});
+  put(data, 0x20, {0x48, 0xc7, 0xc0, 0x10, 0x10, 0x00, 0x00, 0xff, 0xd0, 0xc3});
+  const auto image = text_image(data);
+  donkey::AnalysisOptions previous_options;
+  previous_options.removed_function_starts.push_back(0x1010);
+  const auto previous = clean_previous(image, data, previous_options);
+  ASSERT_FALSE(has_function_at(previous, 0x1010))
+      << "the removal must keep the tail target out of the previous result";
+
+  const donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  ASSERT_TRUE(has_function_at(full, 0x1010))
+      << "the fixture must seed the tail target once the removal is cleared";
+  expect_matches_full(image, data, previous, previous_options, options);
+}
+
 TEST(Incremental, PreviousTailCallNoEditMatchesFull) {
   // 0x1000 entry: jmp J (0x1010), with padding before J, so the previous result carries J as a
   // tail-call target. With no edit, the owner must be re-walked without J as a boundary (the

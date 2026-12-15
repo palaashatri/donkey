@@ -588,6 +588,10 @@ Function data_pointer_seed(const DataPointerStart& start) {
 /// not followed further: the analysis is Partial and says so.
 constexpr std::size_t kMaxTailCallStarts = 1024;
 
+/// Instructions one candidate's own-frame walk may visit (G24-T2). A larger walk is not followed,
+/// and its candidate is not a start.
+constexpr std::size_t kMaxTailCallFrameWalk = 4096;
+
 /// Blocks a target's region may have before the scan stops attributing it (G24-T2): a tail
 /// callee is a function's worth of code, and a larger region cannot be told apart from the
 /// jumping function's own body.
@@ -602,6 +606,8 @@ struct TailCallScan {
   std::vector<TailCallStart> starts;
   /// The start cap was reached: starts may be missing.
   bool capped = false;
+  /// The analysis was cancelled during the scan: starts are incomplete and must not be used.
+  bool cancelled = false;
 };
 
 /// Whether `address` begins something new by layout (G24-T2): no decoded instruction runs into
@@ -643,16 +649,20 @@ bool laid_out_like_a_start(std::span<const Instruction> instructions,
 /// it), not in an unwind range, user data or a removed start; only direct jumps enter it (no
 /// fall-through, conditional or call edge, but the jump itself); it is laid out like a start;
 /// and it lies outside the rest of the jumping function's span (its region, followed inside the
-/// function, does not run back over the function's entry). The target of a followed jump is by
-/// construction inside the jumping function's own blocks, so "outside every known function" is
-/// checked against every function but that one, and "leaves" is the span and region test.
+/// function, does not run back over the function's entry), and its own code keeps the stack
+/// balanced (the frame walk: no pop above its entry, rsp written only by a constant add or sub,
+/// return at zero), so a shared epilogue that pops the jumper's frame is no start. The target of a
+/// followed jump is by construction inside the jumping function's own blocks, so "outside every
+/// known function" is checked against every function but that one, and "leaves" is the span and
+/// region test.
 TailCallScan tail_call_function_starts(const BinaryImage& image,
                                        std::span<const Instruction> instructions,
                                        const ControlFlowGraph& cfg,
                                        const std::vector<Function>& seeds,
                                        const std::set<std::uint64_t>& known,
                                        const ByteRanges& unwind_ranges, const ByteRanges& user_data,
-                                       const std::vector<std::uint64_t>& removed) {
+                                       const std::vector<std::uint64_t>& removed,
+                                       const CancellationToken& cancellation) {
   TailCallScan out;
   // The layout rule reads x86-style terminator and padding runs; delay-slot instruction sets
   // have no such notion here.
@@ -681,6 +691,13 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
   for (auto& blocks : blocks_by_function) {
     std::sort(blocks.begin(), blocks.end(),
               [](const BasicBlock* a, const BasicBlock* b) { return a->address < b->address; });
+  }
+  // The same blocks, latest end first: the rest test reads the blocks that end after a target.
+  std::vector<std::vector<const BasicBlock*>> blocks_by_end = blocks_by_function;
+  for (auto& blocks : blocks_by_end) {
+    std::sort(blocks.begin(), blocks.end(), [](const BasicBlock* a, const BasicBlock* b) {
+      return a->end_address > b->end_address;
+    });
   }
   const auto block_containing = [](const std::vector<const BasicBlock*>& blocks,
                                    std::uint64_t address) -> const BasicBlock* {
@@ -796,18 +813,16 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
   // target inside the function, it neither reaches the function's entry (a loop) nor shares the
   // function's span with the rest (a target in the middle of the body is a branch).
   const auto leaves_the_rest = [&](std::size_t function_index, const BasicBlock* start,
-                                   std::uint64_t seed_address, std::uint64_t target) {
+                                   std::uint64_t seed_address, std::uint64_t jumper,
+                                   std::uint64_t target) {
     const std::vector<const BasicBlock*>& blocks = blocks_by_function[function_index];
     if (blocks.empty()) {
       return false;
     }
     if (start == nullptr) {
       // Not a block of the function (a previous graph's tail start): outside their span.
-      std::uint64_t max_end = 0;
-      for (const BasicBlock* block : blocks) {
-        max_end = std::max(max_end, block->end_address);
-      }
-      return target < blocks.front()->address || target >= max_end;
+      return target < blocks.front()->address ||
+             target >= blocks_by_end[function_index].front()->end_address;
     }
     std::unordered_set<std::uint64_t> region;
     std::vector<std::uint64_t> worklist{start->address};
@@ -829,22 +844,162 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
         }
       }
     }
-    if (region.contains(seed_address)) {
-      return false;  // the target runs back over the function's entry: a loop
+    // The target's region runs back over the function's entry (a loop), or into the jumping block
+    // (a loop through the jump under test): not a tail call.
+    if (region.contains(seed_address) || region.contains(jumper)) {
+      return false;
     }
-    std::uint64_t min_rest = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t max_rest = 0;
-    for (const BasicBlock* block : blocks) {
-      if (region.contains(block->address)) {
-        continue;
-      }
-      min_rest = std::min(min_rest, block->address);
-      max_rest = std::max(max_rest, block->end_address);
-    }
-    if (min_rest == std::numeric_limits<std::uint64_t>::max()) {
+    // The rest is the blocks outside the region. Its blocks are read from the sorted lists,
+    // stopping at the first one that is rest, so a candidate costs its region, not the function.
+    const auto is_rest = [&](const BasicBlock* block) { return !region.contains(block->address); };
+    if (std::find_if(blocks.begin(), blocks.end(), is_rest) == blocks.end()) {
       return false;  // the region is the whole function
     }
-    return target < min_rest || target >= max_rest;
+    // Leaves on the low side when no rest block starts at or before the target (min_rest > target).
+    const auto after = std::upper_bound(
+        blocks.begin(), blocks.end(), target,
+        [](std::uint64_t value, const BasicBlock* block) { return value < block->address; });
+    const bool rest_starts_at_or_before = std::any_of(
+        std::make_reverse_iterator(after), std::make_reverse_iterator(blocks.begin()), is_rest);
+    // Leaves on the high side when no rest block ends after the target (max_rest <= target).
+    bool rest_ends_after = false;
+    for (const BasicBlock* block : blocks_by_end[function_index]) {
+      if (block->end_address <= target) {
+        break;
+      }
+      if (is_rest(block)) {
+        rest_ends_after = true;
+        break;
+      }
+    }
+    return !rest_starts_at_or_before || !rest_ends_after;
+  };
+  // Whether the code at `target` runs on a frame of its own (G24-T2). Followed from its entry with
+  // the stack height known, every path it reaches (fall-through and direct jumps, wherever the
+  // code lies) never pops above its entry, writes rsp in no way but a constant sub or add, returns
+  // with the height at zero, and leaves by an indirect jump only at zero. Such a target never reads
+  // the frame of the code that jumps to it. A shared epilogue (`pop rbx; ret` entered with the
+  // jumper's `push rbx` still on the stack) is not a function: its summary can never resolve (the
+  // frame check), and seeding it would split the jumper's own body out. A call's fall-through is
+  // followed too, so a path past a call that never returns can refuse a real start (conservative,
+  // never a wrong one). AArch64 keeps no stack height here: its candidates are unchanged.
+  std::unordered_map<std::uint64_t, std::size_t> starts_at;
+  starts_at.reserve(instructions.size() * 2);
+  for (std::size_t index = 0; index < instructions.size(); ++index) {
+    starts_at.emplace(instructions[index].address, index);
+  }
+  const auto own_frame_is_balanced = [&](std::uint64_t target) -> bool {
+    if (image.architecture == Architecture::AArch64) {
+      return true;
+    }
+    // The height, in bytes, of rsp above the entry rsp at each instruction reached (0 is the
+    // entry).
+    std::unordered_map<std::size_t, std::int64_t> seen;
+    std::vector<std::pair<std::size_t, std::int64_t>> work{{starts_at.at(target), 0}};
+    // Enters `address` at `height`. Decoded code is walked whatever covers it: the walk checks the
+    // heights of the instructions it reaches, so it needs no notion of which function they belong
+    // to. Code the decoder does not show is left by a jump only, and only at height zero: a tail
+    // call the callee runs on this entry stack.
+    const auto enter = [&](std::uint64_t address, std::int64_t height, bool jump) -> bool {
+      const auto next = starts_at.find(address);
+      if (next == starts_at.end()) {
+        return jump && height == 0;
+      }
+      work.emplace_back(next->second, height);
+      return true;
+    };
+    while (!work.empty()) {
+      const auto [index, height] = work.back();
+      work.pop_back();
+      const auto [visited, fresh] = seen.emplace(index, height);
+      if (!fresh) {
+        if (visited->second != height) {
+          return false;  // two paths reach an instruction at different heights
+        }
+        continue;
+      }
+      if (seen.size() > kMaxTailCallFrameWalk) {
+        return false;
+      }
+      const Instruction& instruction = instructions[index];
+      const std::string& m = instruction.mnemonic;
+      if (is_trap_instruction(instruction)) {
+        continue;  // the path ends for good
+      }
+      if (instruction.classification == InstructionClass::Return) {
+        if (height != 0) {
+          return false;
+        }
+        continue;
+      }
+      if (instruction.classification == InstructionClass::Unknown) {
+        return false;
+      }
+      // Whether the instruction sets the stack pointer: its first (destination) operand is it, or
+      // an exchange names it in either place. A read of it (`mov rdi, rsp`) does not.
+      const auto is_stack_register = [](const Operand& operand) {
+        return operand.kind == OperandKind::Register &&
+               (operand.reg == "rsp" || operand.reg == "esp" || operand.reg == "sp");
+      };
+      bool writes_rsp = !instruction.structured_operands.empty() &&
+                        is_stack_register(instruction.structured_operands.front()) && m != "cmp" &&
+                        m != "test";
+      if (m == "xchg" || m == "xadd") {
+        writes_rsp =
+            writes_rsp || std::any_of(instruction.structured_operands.begin(),
+                                      instruction.structured_operands.end(), is_stack_register);
+      }
+      std::int64_t next_height = height;
+      // Stack pushes and pops by name; popcnt is a bit count.
+      if (m.rfind("push", 0) == 0) {
+        next_height -= 8;
+      } else if (m.rfind("pop", 0) == 0 && m != "popcnt") {
+        if (height + 8 > 0) {
+          return false;  // pops the frame of the code that jumped here
+        }
+        next_height += 8;
+      } else if (m == "leave" || m == "enter") {
+        return false;
+      } else if (writes_rsp) {
+        const bool constant = instruction.structured_operands.size() == 2 &&
+                              instruction.structured_operands[1].kind == OperandKind::Immediate;
+        if (!constant || (m != "sub" && m != "add")) {
+          return false;  // rsp is set in a way this walk does not model
+        }
+        const std::int64_t amount = instruction.structured_operands[1].immediate;
+        next_height = m == "sub" ? height - amount : height + amount;
+        if (next_height > 0) {
+          return false;
+        }
+      }
+      const std::uint64_t after = instruction.address + instruction.length;
+      if (instruction.classification == InstructionClass::Jump) {
+        if (!instruction.direct_target.has_value()) {
+          // An indirect tail jump: its target is not known, and runs on this entry stack, so it
+          // is balanced only at height zero.
+          if (next_height != 0) {
+            return false;
+          }
+          continue;
+        }
+        if (!enter(*instruction.direct_target, next_height, true)) {
+          return false;
+        }
+        continue;
+      }
+      if (instruction.classification == InstructionClass::ConditionalJump) {
+        if (!instruction.direct_target.has_value() ||
+            !enter(*instruction.direct_target, next_height, true) ||
+            !enter(after, next_height, false)) {
+          return false;
+        }
+        continue;
+      }
+      if (!enter(after, next_height, false)) {
+        return false;
+      }
+    }
+    return true;
   };
   const std::set<std::uint64_t> removed_starts(removed.begin(), removed.end());
   const ByteRanges merged_unwind = merged_ranges({}, unwind_ranges);
@@ -862,6 +1017,10 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
     const std::uint64_t seed_address = seeds[function_index].address;
     const std::vector<const BasicBlock*>& blocks = blocks_by_function[function_index];
     for (const BasicBlock* block : blocks) {
+      if (cancellation.is_cancelled()) {
+        out.cancelled = true;
+        return out;
+      }
       if (block->instruction_count == 0) {
         continue;
       }
@@ -909,7 +1068,11 @@ TailCallScan tail_call_function_starts(const BinaryImage& image,
       if (!laid_out_like_a_start(instructions, ends_at, target)) {
         continue;
       }
-      if (!leaves_the_rest(function_index, block_starting(blocks, target), seed_address, target)) {
+      if (!leaves_the_rest(function_index, block_starting(blocks, target), seed_address,
+                           block->address, target)) {
+        continue;
+      }
+      if (!own_frame_is_balanced(target)) {
         continue;
       }
       candidates.try_emplace(target, last.address);
@@ -1525,6 +1688,15 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
         unwind_starts.insert(start);
       }
     }
+    // A continuation entry (UNWIND_IS_NOT_FUNCTION_START) is code of the function before it, not a
+    // start: its range is an unwind range, so a tail-call target cannot be seeded inside it.
+    const std::vector<UnwindInfoEntry>& entries = compact.value().entries;
+    for (std::size_t i = 0; i + 1 < entries.size(); ++i) {
+      if ((entries[i].encoding & kUnwindIsNotFunctionStart) != 0 &&
+          entries[i].start < entries[i + 1].start) {
+        unwind_ranges.emplace_back(entries[i].start, entries[i + 1].start);
+      }
+    }
   } else {
     collection.partial = true;
     collection.diagnostics.push_back(compact.diagnostic());
@@ -1909,7 +2081,11 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
       }
       const TailCallScan scan = tail_call_function_starts(
           image, result.instructions, graph.value(), result.functions, known, unwind_ranges,
-          user_data, options.removed_function_starts);
+          user_data, options.removed_function_starts, options.cancellation_token);
+      if (scan.cancelled) {
+        return make_error<AnalysisResult>(Status::Cancelled, "analysis.cancelled",
+                                          "analysis was cancelled");
+      }
       if (scan.capped) {
         result.partial = true;
         result.diagnostics.push_back(
@@ -2979,7 +3155,10 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     }
     const TailCallScan scan = tail_call_function_starts(
         image, instructions, *pre, final_records, known, collected.unwind_ranges, new_user_data,
-        new_options.removed_function_starts);
+        new_options.removed_function_starts, new_options.cancellation_token);
+    if (scan.cancelled) {
+      return cancelled();
+    }
     if (scan.capped) {
       return fallback();  // the full pass would be Partial
     }
@@ -2993,20 +3172,18 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         final_records.push_back(record);
         final_traverse.insert(record.address);
       }
-      // Owners whose walks run into a new start stop there in the full build's next graph.
+      // Owners whose walks run into a new start stop there in the full build's next graph. Every
+      // owner is checked, not only the owners of new seeds: an owner whose blocks or edges reach a
+      // tail start, or whose constant indirect-call target is one, resolves differently now.
+      const auto touches_tail_seed = [&](std::uint64_t low, std::uint64_t high_inclusive) {
+        const auto at = tail_call_seeds.lower_bound(low);
+        return at != tail_call_seeds.end() && *at <= high_inclusive;
+      };
       for (const auto& [seed, slice] : slices) {
-        if (!new_seed_addresses.contains(seed) && !data_pointer_seeds.contains(seed)) {
-          continue;
-        }
         bool touched = false;
         for (const BasicBlock& block : slice.blocks) {
-          for (const std::uint64_t start : tail_call_seeds) {
-            if (block.address <= start && start <= block.end_address) {
-              touched = true;
-              break;
-            }
-          }
-          if (touched) {
+          if (touches_tail_seed(block.address, block.end_address)) {
+            touched = true;
             break;
           }
         }
@@ -3014,6 +3191,25 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
           for (const CfgEdge& edge : slice.edges) {
             if (tail_call_seeds.contains(edge.to)) {
               touched = true;
+              break;
+            }
+          }
+        }
+        if (!touched) {
+          for (const IndirectCallTargets& record : slice.indirect_calls) {
+            // An incomplete record names only a lower bound, so a new start may be one of the
+            // unnamed targets: that call resolves differently now, and its owner is re-walked.
+            if (!record.complete()) {
+              touched = true;
+              break;
+            }
+            for (const std::uint64_t target : record.targets) {
+              if (tail_call_seeds.contains(target)) {
+                touched = true;
+                break;
+              }
+            }
+            if (touched) {
               break;
             }
           }
@@ -3073,6 +3269,7 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     // every previous function start (previous gaps included).
     std::set<std::uint64_t> final_seed_addresses = new_seed_addresses;
     final_seed_addresses.insert(data_pointer_seeds.begin(), data_pointer_seeds.end());
+    final_seed_addresses.insert(tail_call_seeds.begin(), tail_call_seeds.end());
     final_seed_addresses.insert(gap_set.begin(), gap_set.end());
     std::set<std::uint64_t> boundary_changed;
     std::set_symmetric_difference(old_seed_addresses.begin(), old_seed_addresses.end(),

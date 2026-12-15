@@ -4647,16 +4647,24 @@ its symbols (precision 100.0%); against `.eh_frame` entries, 68.0% on the stripp
   runs into it, or the last non-padding one is a return, a trap, or a 16-aligned unconditional
   jump); and its region, followed inside the function, neither reaches the function's entry (a
   loop) nor shares the function's span with the rest (a target in the middle of the body is a
-  branch). The scan is capped at 1,024 starts (`analysis.tail_call_limit`, the analysis is
-  Partial). Tests: `Analysis.TailCallTargetSeedsAFunction`,
+  branch); on x86 and x86-64 its own code also keeps the stack balanced (followed from its entry
+  with the height known, it never pops above its entry, writes `rsp` only by a constant add or sub,
+  returns at height zero; an indirect jump is taken only at zero), so a shared epilogue that pops
+  the jumper's frame is no function (its summary can never resolve, and seeding it split the
+  jumper's body out: `Analysis.ASharedEpilogueOfTheJumperIsNotAFunction`). The scan is capped at
+  1,024 starts (`analysis.tail_call_limit`, the analysis is Partial). Tests: `Analysis.TailCallTargetSeedsAFunction`,
   `Analysis.ATailCallTargetNeedsAStartLikeLayout`,
   `Analysis.AJumpIntoAKnownFunctionDoesNotSplitIt`, `Analysis.AUserDataRangeStopsATailCallSeed`,
   `Analysis.AConditionalTailCallSeedsItsTarget`,
   `Analysis.AArch64TailCallTargetSeedsAFunction`,
   `Analysis.TheTailCallCapStopsWithADiagnostic`, `Incremental.NewTailCallStartMatchesFull`,
   `Incremental.PreviousTailCallNoEditMatchesFull`,
-  `Incremental.RemovedTailCallStartMatchesFull`. R1 was not re-measured: the R1 corpus is built
-  on Linux.
+  `Incremental.RemovedTailCallStartMatchesFull`. R1 (x86-64 GCC 13.3, Ubuntu 24.04), with the
+  frame rule: the stripped musl-static `lua` goes from 113 to 120 Complete and from 65 to 24 missed
+  starts, the unstripped one stays at 125 Complete, and the six stripped x86-64 glibc builds that
+  missed one start each now miss none; the ratchet (`tools/r1/ci-check.sh` against `origin/main`) passes. Without the frame
+  rule the seed set gave 118 Complete and 23 missed, with `strchr`, `__strchrnul` and `__fmodeflags`
+  Partial on the unstripped binary (125 to 123, a ratchet failure).
 - **T3.** No-return functions: known names first (`exit`, `abort`,
   `__stack_chk_fail` and the like), then propagation through the call graph.
 - **T4.** Thunks and import stubs are named for their targets; a jump is
