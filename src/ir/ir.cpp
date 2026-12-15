@@ -21,9 +21,11 @@ namespace donkey {
 namespace {
 
 bool valid_width(std::uint8_t width) {
-  // Width 16 is a valid width (G08-T3 stage 1) but only assign, load and
-  // store may use it; verify_ir rejects it for every other statement kind.
-  return width == 1 || width == 2 || width == 4 || width == 8 || width == 16;
+  // Width 16 is a valid width (G08-T3 stage 1) for assign, load and store,
+  // and for packed arithmetic with a lane width (stage 3); width 32 carries
+  // the same kinds over two 128-bit lanes (stage 4). verify_ir rejects a
+  // wide width for every other statement kind.
+  return width == 1 || width == 2 || width == 4 || width == 8 || width == 16 || width == 32;
 }
 
 bool is_terminator(IrOp op) {
@@ -66,7 +68,11 @@ const char* width_type(std::uint8_t width) {
     case 8:
       return "u64";
     case 16:
-      return "u128";
+      // The printer's vector type (G08-T3 stage 3): a 16-byte value.
+      return "__m128";
+    case 32:
+      // The 256-bit vector type (G08-T3 stage 4).
+      return "__m256";
     default:
       return "u64";
   }
@@ -374,6 +380,26 @@ class Renderer {
       case IrOp::Shl:
       case IrOp::Shr:
       case IrOp::Sar: {
+        // A width-16 packed integer add/subtract (G08-T3 stage 3) prints as
+        // the intrinsic it lifts from, at its lane width.
+        if ((statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+            (statement.width == 16 || statement.width == 32) &&
+            (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4 ||
+             statement.lane_width == 8)) {
+          return destination(statement.dest) + " = " +
+                 (statement.op == IrOp::Add ? "v_add_epi" : "v_sub_epi") +
+                 std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+                 operand(statement.a) + ", " + operand(statement.b) + ");";
+        }
+        // A width-16/32 packed low multiply (pmullw/pmulld, G08-T2
+        // remainder) keeps the low bits of each lane product, at lane
+        // widths 2 and 4 only.
+        if (statement.op == IrOp::Mul && (statement.width == 16 || statement.width == 32) &&
+            (statement.lane_width == 2 || statement.lane_width == 4)) {
+          return destination(statement.dest) + " = v_mullo_epi" +
+                 std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+                 operand(statement.a) + ", " + operand(statement.b) + ");";
+        }
         const char* symbol = "?";
         switch (statement.op) {
           case IrOp::Add:
@@ -409,6 +435,75 @@ class Renderer {
         return destination(statement.dest) + " = " + operand(statement.a) + " " + symbol + " " +
                operand(statement.b) + ";";
       }
+      case IrOp::SaturatingAddSigned:
+      case IrOp::SaturatingAddUnsigned:
+      case IrOp::SaturatingSubSigned:
+      case IrOp::SaturatingSubUnsigned:
+        // Whole-value packed saturating arithmetic (G08-T2 remainder) prints
+        // as the intrinsic it lifts from, at its lane width: `epi` lanes
+        // clamp signed, `epu` lanes unsigned.
+        return destination(statement.dest) + " = " +
+               ((statement.op == IrOp::SaturatingAddSigned ||
+                 statement.op == IrOp::SaturatingAddUnsigned)
+                    ? "v_adds_"
+                    : "v_subs_") +
+               ((statement.op == IrOp::SaturatingAddUnsigned ||
+                 statement.op == IrOp::SaturatingSubUnsigned)
+                    ? "epu"
+                    : "epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::MultiplyUnsignedDwords:
+        // pmuludq widens even 32-bit lanes to 64-bit products.
+        return destination(statement.dest) + " = v_mul_epu32(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::CompareEqualMask:
+        // pcmpeqb/w/d compare lanes to an all-ones mask.
+        return destination(statement.dest) + " = v_cmpeq_epi" +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedShiftLeft:
+      case IrOp::PackedShiftRightLogical:
+      case IrOp::PackedShiftRightArithmetic:
+        // psll*/psrl*/psra* shift each lane by the count operand (a
+        // register count or an immediate), at its lane width.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedShiftLeft           ? "v_sll_epi"
+                : statement.op == IrOp::PackedShiftRightLogical ? "v_srl_epi"
+                                                                : "v_sra_epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedByteShiftLeft:
+      case IrOp::PackedByteShiftRightLogical:
+        // pslldq/psrldq shift the whole 128-bit lane by a byte count.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedByteShiftLeft ? "v_sll_si128(" : "v_srl_si128(") +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedShuffleBytes:
+        // pshufb shuffles bytes of `a` by the indices in `b`.
+        return destination(statement.dest) + " = v_shuffle_epi8(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::AndNot:
+        // pandn/vpandn combine the complement of `a` with `b`.
+        return destination(statement.dest) + " = ~" + operand(statement.a) + " & " +
+               operand(statement.b) + ";";
+      case IrOp::MultiplyHighSigned:
+      case IrOp::MultiplyHighUnsigned:
+        // pmulhw/pmulhuw keep the high half of each 16-bit product.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::MultiplyHighSigned ? "v_mulhi_epi16(" : "v_mulhi_epu16(") +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::MultiplyAddAdjacent:
+        // pmaddwd sums the products of adjacent signed 16-bit lanes.
+        return destination(statement.dest) + " = v_madd_epi16(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::PackedHorizontalAdd:
+      case IrOp::PackedHorizontalSub:
+        // phadd*/phsub* pair adjacent lanes within each operand's 128-bit lane.
+        return destination(statement.dest) + " = " +
+               (statement.op == IrOp::PackedHorizontalAdd ? "v_hadd_epi" : "v_hsub_epi") +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ", " + operand(statement.b) + ");";
       case IrOp::ZeroExtend:
         return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
                operand(statement.a) + ";";
@@ -548,6 +643,18 @@ class Renderer {
       case IrOp::FSub:
       case IrOp::FMul:
       case IrOp::FDiv: {
+        // A width-16 packed FP operation (G08-T3 stage 3) prints as the
+        // intrinsic it lifts from: four float lanes (`ps`, lane width 4) or
+        // two double lanes (`pd`, lane width 8).
+        if (statement.width == 16 || statement.width == 32) {
+          const char* verb = statement.op == IrOp::FAdd   ? "v_add"
+                             : statement.op == IrOp::FSub ? "v_sub"
+                             : statement.op == IrOp::FMul ? "v_mul"
+                                                          : "v_div";
+          return destination(statement.dest) + " = " + verb +
+                 (statement.lane_width == 4 ? "_ps(" : "_pd(") + operand(statement.a) + ", " +
+                 operand(statement.b) + ");";
+        }
         const char* symbol = statement.op == IrOp::FAdd   ? " + "
                              : statement.op == IrOp::FSub ? " - "
                              : statement.op == IrOp::FMul ? " * "
@@ -877,6 +984,42 @@ const char* ir_op_name(IrOp op) noexcept {
       return "popcount";
     case IrOp::ByteSwap:
       return "byte_swap";
+    case IrOp::SaturatingAddSigned:
+      return "saturating_add_signed";
+    case IrOp::SaturatingAddUnsigned:
+      return "saturating_add_unsigned";
+    case IrOp::SaturatingSubSigned:
+      return "saturating_sub_signed";
+    case IrOp::SaturatingSubUnsigned:
+      return "saturating_sub_unsigned";
+    case IrOp::MultiplyUnsignedDwords:
+      return "multiply_unsigned_dwords";
+    case IrOp::CompareEqualMask:
+      return "compare_equal_mask";
+    case IrOp::PackedShiftLeft:
+      return "packed_shift_left";
+    case IrOp::PackedShiftRightLogical:
+      return "packed_shift_right_logical";
+    case IrOp::PackedShiftRightArithmetic:
+      return "packed_shift_right_arithmetic";
+    case IrOp::PackedByteShiftLeft:
+      return "packed_byte_shift_left";
+    case IrOp::PackedByteShiftRightLogical:
+      return "packed_byte_shift_right_logical";
+    case IrOp::PackedShuffleBytes:
+      return "packed_shuffle_bytes";
+    case IrOp::AndNot:
+      return "and_not";
+    case IrOp::MultiplyHighSigned:
+      return "multiply_high_signed";
+    case IrOp::MultiplyHighUnsigned:
+      return "multiply_high_unsigned";
+    case IrOp::MultiplyAddAdjacent:
+      return "multiply_add_adjacent";
+    case IrOp::PackedHorizontalAdd:
+      return "packed_horizontal_add";
+    case IrOp::PackedHorizontalSub:
+      return "packed_horizontal_sub";
   }
   return "unknown";
 }
@@ -1013,22 +1156,25 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
                               "inferred parameter has an invalid width", function.address);
     }
-    if (parameter.width == 16) {
+    // A vector parameter belongs on the vector register that carries it: a
+    // 16-byte parameter on an XMM (or AArch64 v) register, a 32-byte one on
+    // a YMM register. It is seeded whole by the evaluator (G08-T3 stage 4).
+    if (parameter.width == 16 && parameter.abi_register.rfind("xmm", 0) != 0 &&
+        !internal::is_simd_register(parameter.abi_register)) {
       return make_error<bool>(Status::InternalError, "ir.bad_parameter",
-                              "inferred parameter has a 16-byte width, which is not modelled "
-                              "yet (vector arguments are a later G08-T3 stage)",
+                              "inferred parameter has a 16-byte width on a non-vector "
+                              "register",
+                              function.address);
+    }
+    if (parameter.width == 32 && parameter.abi_register.rfind("ymm", 0) != 0) {
+      return make_error<bool>(Status::InternalError, "ir.bad_parameter",
+                              "inferred parameter has a 32-byte width on a non-YMM register",
                               function.address);
     }
   }
   if (function.return_width != 0 && !valid_width(function.return_width)) {
     return make_error<bool>(Status::InternalError, "ir.bad_return_width",
                             "inferred return width is invalid", function.address);
-  }
-  if (function.return_width == 16) {
-    return make_error<bool>(Status::InternalError, "ir.bad_return_width",
-                            "inferred return width is 16 bytes, which is not modelled yet "
-                            "(vector results are a later G08-T3 stage)",
-                            function.address);
   }
   for (std::size_t block_index = 0; block_index < function.blocks.size(); ++block_index) {
     const IrBlock& block = function.blocks[block_index];
@@ -1100,10 +1246,10 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           return Diagnostic::make(Status::InternalError, "ir.bad_width",
                                   std::string(role) + " has an invalid width", block.address);
         }
-        if (operand.kind == IrOperandKind::Constant && operand.width == 16) {
+        if (operand.kind == IrOperandKind::Constant && operand.width >= 16) {
           return Diagnostic::make(Status::InternalError, "ir.bad_width",
                                   std::string(role) +
-                                      " is a 16-byte constant, which a 64-bit "
+                                      " is a wide constant, which a 64-bit "
                                       "constant cannot carry",
                                   block.address);
         }
@@ -1121,17 +1267,124 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
       if (!valid_width(statement.width)) {
         return fail("ir.bad_width", "statement width is invalid");
       }
-      // G08-T3 stage 1: width 16 is a move width only. The interpreter carries
-      // 16-byte values only through assign, load and store; every other
-      // statement kind at width 16 would truncate to 64 bits there.
+      // G08-T3 stages 1, 3 and 4: widths 16 and 32 are modelled for the moves
+      // (assign, load, store), for packed arithmetic with a lane width --
+      // floating point at lane widths 4 and 8, integer add/subtract at 1, 2,
+      // 4 and 8 -- and for a vector return operand. Every other statement
+      // kind at a wide width (or with a lane width at any other width) would
+      // truncate to 64 bits in the interpreter. The G08-T2 remainder slice
+      // adds its packed forms to the same gate, each at the lane widths
+      // its instruction defines: saturating add/subtract at 1 and 2, a
+      // packed low multiply (`Mul`) at 2 and 4, the widening unsigned
+      // dword multiply at 4 (its input lanes; the results are 8 bytes),
+      // and compare-to-mask at 1, 2 and 4.
+      const bool wide = statement.width == 16 || statement.width == 32;
       const bool wide_move =
           statement.op == IrOp::Assign || statement.op == IrOp::Load || statement.op == IrOp::Store;
-      const bool wide_operand = statement.dest.width == 16 || statement.a.width == 16 ||
-                                statement.b.width == 16 || statement.c.width == 16;
-      if ((statement.width == 16 || wide_operand) && !wide_move) {
-        return fail("ir.bad_width", "16-byte width is only modelled for assign, load and store");
+      const bool packed_fp = wide &&
+                             (statement.op == IrOp::FAdd || statement.op == IrOp::FSub ||
+                              statement.op == IrOp::FMul || statement.op == IrOp::FDiv) &&
+                             (statement.lane_width == 4 || statement.lane_width == 8);
+      const bool packed_int = wide && (statement.op == IrOp::Add || statement.op == IrOp::Sub) &&
+                              (statement.lane_width == 1 || statement.lane_width == 2 ||
+                               statement.lane_width == 4 || statement.lane_width == 8);
+      const bool packed_saturating = wide &&
+                                     (statement.op == IrOp::SaturatingAddSigned ||
+                                      statement.op == IrOp::SaturatingAddUnsigned ||
+                                      statement.op == IrOp::SaturatingSubSigned ||
+                                      statement.op == IrOp::SaturatingSubUnsigned) &&
+                                     (statement.lane_width == 1 || statement.lane_width == 2);
+      const bool packed_mul_low = wide && statement.op == IrOp::Mul &&
+                                  (statement.lane_width == 2 || statement.lane_width == 4);
+      const bool packed_mul_wide_dwords =
+          wide && statement.op == IrOp::MultiplyUnsignedDwords && statement.lane_width == 4;
+      const bool packed_compare_mask = wide && statement.op == IrOp::CompareEqualMask &&
+                                       (statement.lane_width == 1 || statement.lane_width == 2 ||
+                                        statement.lane_width == 4 || statement.lane_width == 8);
+      // The high multiplies and pmaddwd read 16-bit lanes (G08-T2 remainder,
+      // high-multiply slice), and the horizontal forms pair lanes at 2 or 4.
+      const bool packed_mul_high = wide &&
+                                   (statement.op == IrOp::MultiplyHighSigned ||
+                                    statement.op == IrOp::MultiplyHighUnsigned) &&
+                                   statement.lane_width == 2;
+      const bool packed_madd =
+          wide && statement.op == IrOp::MultiplyAddAdjacent && statement.lane_width == 2;
+      const bool packed_horizontal = wide &&
+                                     (statement.op == IrOp::PackedHorizontalAdd ||
+                                      statement.op == IrOp::PackedHorizontalSub) &&
+                                     (statement.lane_width == 2 || statement.lane_width == 4);
+      // The packed shifts slice: per-lane shifts at 2, 4 and 8 bytes
+      // (arithmetic right at 2 and 4 only), the byte shifts at lane
+      // width 16 (one 128-bit lane), and pshufb at lane width 1.
+      const bool packed_shift =
+          wide && ((((statement.op == IrOp::PackedShiftLeft ||
+                      statement.op == IrOp::PackedShiftRightLogical) &&
+                     (statement.lane_width == 2 || statement.lane_width == 4 ||
+                      statement.lane_width == 8)) ||
+                    (statement.op == IrOp::PackedShiftRightArithmetic &&
+                     (statement.lane_width == 2 || statement.lane_width == 4))));
+      const bool packed_byte_shift = wide &&
+                                     (statement.op == IrOp::PackedByteShiftLeft ||
+                                      statement.op == IrOp::PackedByteShiftRightLogical) &&
+                                     statement.lane_width == 16;
+      const bool packed_shuffle_bytes =
+          wide && statement.op == IrOp::PackedShuffleBytes && statement.lane_width == 1;
+      // The VEX integer logicals (G08-T2 remainder, VEX forms): a bitwise
+      // And/Or/Xor over the whole 16- or 32-byte value, with no lane width.
+      const bool packed_logical = wide &&
+                                  (statement.op == IrOp::And || statement.op == IrOp::Or ||
+                                   statement.op == IrOp::Xor || statement.op == IrOp::AndNot) &&
+                                  statement.lane_width == 0;
+      const bool packed_remainder = packed_saturating || packed_mul_low || packed_mul_wide_dwords ||
+                                    packed_compare_mask || packed_shift || packed_byte_shift ||
+                                    packed_shuffle_bytes || packed_mul_high || packed_madd ||
+                                    packed_horizontal;
+      const bool vector_return = statement.op == IrOp::Return &&
+                                 statement.a.kind == IrOperandKind::Register &&
+                                 (statement.a.width == 16 || statement.a.width == 32);
+      const bool wide_operand = statement.dest.width == 16 || statement.dest.width == 32 ||
+                                statement.a.width == 16 || statement.a.width == 32 ||
+                                statement.b.width == 16 || statement.b.width == 32 ||
+                                statement.c.width == 16 || statement.c.width == 32;
+      if ((wide || wide_operand) && !wide_move && !packed_fp && !packed_int && !packed_remainder &&
+          !packed_logical && !vector_return) {
+        return fail("ir.bad_width",
+                    "16- and 32-byte widths are only modelled for assign, load and store, for "
+                    "packed arithmetic with a lane width, and for a vector return");
       }
-
+      if (statement.lane_width != 0 && !packed_fp && !packed_int && !packed_remainder) {
+        return fail("ir.bad_width",
+                    "a lane width is only modelled for 16- and 32-byte packed arithmetic");
+      }
+      // The remainder slice's operations exist only as wide packed forms:
+      // at a scalar width there is no lane to saturate, widen or mask, and
+      // running them at 64 bits would invent a scalar semantics.
+      const bool packed_remainder_op =
+          statement.op == IrOp::SaturatingAddSigned ||
+          statement.op == IrOp::SaturatingAddUnsigned ||
+          statement.op == IrOp::SaturatingSubSigned ||
+          statement.op == IrOp::SaturatingSubUnsigned ||
+          statement.op == IrOp::MultiplyUnsignedDwords || statement.op == IrOp::CompareEqualMask ||
+          statement.op == IrOp::PackedShiftLeft || statement.op == IrOp::PackedShiftRightLogical ||
+          statement.op == IrOp::PackedShiftRightArithmetic ||
+          statement.op == IrOp::PackedByteShiftLeft ||
+          statement.op == IrOp::PackedByteShiftRightLogical ||
+          statement.op == IrOp::PackedShuffleBytes || statement.op == IrOp::MultiplyHighSigned ||
+          statement.op == IrOp::MultiplyHighUnsigned || statement.op == IrOp::MultiplyAddAdjacent ||
+          statement.op == IrOp::PackedHorizontalAdd || statement.op == IrOp::PackedHorizontalSub;
+      // The packed shifts whose count operand may be an immediate (the
+      // per-lane shifts and the byte shifts); pshufb's indices never are.
+      const bool packed_shift_count = statement.op == IrOp::PackedShiftLeft ||
+                                      statement.op == IrOp::PackedShiftRightLogical ||
+                                      statement.op == IrOp::PackedShiftRightArithmetic ||
+                                      statement.op == IrOp::PackedByteShiftLeft ||
+                                      statement.op == IrOp::PackedByteShiftRightLogical;
+      if (packed_remainder_op && !packed_remainder) {
+        return fail("ir.bad_width",
+                    "saturating, widening-multiply, compare-to-mask, packed-shift and "
+                    "byte-shuffle operations are only modelled as 16- and 32-byte packed "
+                    "forms with a lane width");
+      }
       switch (statement.op) {
         case IrOp::Nop:
           break;
@@ -1154,11 +1407,11 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
             return fail("ir.type_width_mismatch",
                         "assign constant source width cannot exceed destination");
           }
-          if (statement.width == 16 && ((statement.a.kind != IrOperandKind::Register &&
+          if (statement.width >= 16 && ((statement.a.kind != IrOperandKind::Register &&
                                          statement.a.kind != IrOperandKind::Memory) ||
-                                        statement.a.width != 16)) {
+                                        statement.a.width != statement.width)) {
             return fail("ir.type_width_mismatch",
-                        "16-byte assign needs a 16-byte register or memory source");
+                        "a wide assign needs a register or memory source of the same width");
           }
           break;
         case IrOp::CondAssign:
@@ -1245,6 +1498,24 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
         case IrOp::FNeg:
         case IrOp::FAbs:
         case IrOp::FCompare: {
+          // A 16-byte packed FP operation (G08-T3 stage 3; the width gate above
+          // has already confined this width to the four binary operations at
+          // lane widths 4 and 8) reads and writes 16-byte registers, as the
+          // scalar forms read and write registers of the statement width.
+          if (statement.width >= 16) {
+            const std::uint8_t wide_width = statement.width;
+            const auto wide_ok = [wide_width](const IrOperand& o) {
+              return o.kind == IrOperandKind::Register && o.width == wide_width;
+            };
+            if (!wide_ok(statement.a) || !wide_ok(statement.b) ||
+                statement.dest.kind != IrOperandKind::Register ||
+                statement.dest.width != wide_width) {
+              return fail("ir.malformed_float",
+                          "wide packed floating-point operands and destination must be "
+                          "registers of the statement width");
+            }
+            break;
+          }
           // Floating-point operands are read at the statement's width, so an
           // integer operand of another width is rejected here.
           const auto float_width = [](std::uint8_t w) { return w == 4 || w == 8; };
@@ -1342,6 +1613,29 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
         case IrOp::Shl:
         case IrOp::Shr:
         case IrOp::Sar:
+        // The G08-T2 remainder slice's packed forms are binary operations
+        // of the same shape (the gate above has confined them to wide
+        // packed statements at their lane widths).
+        case IrOp::SaturatingAddSigned:
+        case IrOp::SaturatingAddUnsigned:
+        case IrOp::SaturatingSubSigned:
+        case IrOp::SaturatingSubUnsigned:
+        case IrOp::MultiplyUnsignedDwords:
+        case IrOp::CompareEqualMask:
+        case IrOp::PackedShiftLeft:
+        case IrOp::PackedShiftRightLogical:
+        case IrOp::PackedShiftRightArithmetic:
+        case IrOp::PackedByteShiftLeft:
+        case IrOp::PackedByteShiftRightLogical:
+        case IrOp::PackedShuffleBytes:
+        // The high-multiply slice's forms (G08-T2 remainder) are binary
+        // operations of the same shape too.
+        case IrOp::AndNot:
+        case IrOp::MultiplyHighSigned:
+        case IrOp::MultiplyHighUnsigned:
+        case IrOp::MultiplyAddAdjacent:
+        case IrOp::PackedHorizontalAdd:
+        case IrOp::PackedHorizontalSub:
           if (statement.dest.kind != IrOperandKind::Register ||
               statement.a.kind == IrOperandKind::None || statement.b.kind == IrOperandKind::None) {
             return fail("ir.malformed_binary",
@@ -1353,9 +1647,37 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                         "binary operation destination and operand 'a' width must match statement "
                         "width");
           }
-          if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar) {
+          // A 16-byte packed integer add/subtract (G08-T3 stage 3) has no
+          // 16-byte constant to read (a constant operand is 64 bits), so its
+          // sources are registers or memory, loaded whole by the lifter.
+          // The remainder slice's wide forms (a packed low multiply and
+          // the saturating, widening and compare-to-mask forms) read the
+          // same way. The packed shifts are the exception for the count
+          // operand: their immediate forms carry the count as a constant
+          // (the value operand `a` is still a register, never a constant).
+          if (statement.width >= 16 &&
+              (statement.op == IrOp::Add || statement.op == IrOp::Sub ||
+               statement.op == IrOp::Mul || packed_remainder_op) &&
+              (statement.a.kind == IrOperandKind::Constant ||
+               (statement.b.kind == IrOperandKind::Constant && !packed_shift_count))) {
+            return fail("ir.type_width_mismatch",
+                        "wide packed arithmetic reads register or memory operands, not "
+                        "constants");
+          }
+          if ((statement.op == IrOp::PackedByteShiftLeft ||
+               statement.op == IrOp::PackedByteShiftRightLogical) &&
+              statement.b.kind != IrOperandKind::Constant) {
+            return fail("ir.type_width_mismatch",
+                        "a packed byte shift count must be an immediate constant");
+          }
+          if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar ||
+              packed_shift_count) {
+            // A packed shift's variable count is a 128-bit operand (its
+            // low 64 bits), also at width 32, where the destination is
+            // 32 bytes but the count operand stays 16.
             if (statement.b.kind == IrOperandKind::Register &&
-                statement.b.width != statement.dest.width && statement.b.width != 1) {
+                statement.b.width != statement.dest.width && statement.b.width != 1 &&
+                !(packed_shift_count && statement.b.width == 16)) {
               return fail("ir.type_width_mismatch",
                           "shift count register width must match operand or be 1 byte");
             }
@@ -1409,9 +1731,10 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
             return fail("ir.type_width_mismatch",
                         "load destination width must be at least statement memory access width");
           }
-          if (statement.width == 16 && (statement.dest.width != 16 || statement.a.width != 16)) {
+          if (statement.width >= 16 &&
+              (statement.dest.width != statement.width || statement.a.width != statement.width)) {
             return fail("ir.type_width_mismatch",
-                        "16-byte load needs a 16-byte destination and memory operand");
+                        "a wide load needs a destination and memory operand of the same width");
           }
           break;
         case IrOp::Store:
@@ -1422,8 +1745,9 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           if (statement.b.width != statement.width) {
             return fail("ir.type_width_mismatch", "store value width must match statement width");
           }
-          if (statement.width == 16 && statement.a.width != 16) {
-            return fail("ir.type_width_mismatch", "16-byte store needs a 16-byte memory operand");
+          if (statement.width >= 16 && statement.a.width != statement.width) {
+            return fail("ir.type_width_mismatch",
+                        "a wide store needs a memory operand of the same width");
           }
           break;
         case IrOp::Call:
@@ -1506,6 +1830,12 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           }
           break;
         case IrOp::Return:
+          // A vector return (G08-T3 stage 4) reads a wide register whole; the
+          // width gate above has confined wide operands to this, the moves
+          // and packed arithmetic.
+          if (statement.a.width >= 16 && statement.a.kind != IrOperandKind::Register) {
+            return fail("ir.malformed_return", "a vector return needs a register operand");
+          }
           break;
         case IrOp::Branch:
           if (statement.a.kind != IrOperandKind::Block) {

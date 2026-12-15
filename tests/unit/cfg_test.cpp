@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -1717,6 +1718,175 @@ TEST(Cfg, ATargetThatIsNotAFunctionStartIsNotComplete) {
   EXPECT_TRUE(indirect_call_edges(result.value(), 0x100c).empty());
 }
 
+// ---- AArch64 indirect call records (G21-T6-S7) ----
+
+/// An AArch64 dispatch image whose `.text` holds `words` and whose table at 0x2010 holds
+/// `entries` as 64-bit values, with a function symbol at every address in `starts`.
+AArch64DispatchImage aarch64_record_image(const std::vector<std::uint32_t>& words,
+                                          std::initializer_list<std::uint64_t> entries,
+                                          std::initializer_list<std::uint64_t> starts) {
+  std::vector<std::uint8_t> table;
+  for (const std::uint64_t entry : entries) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      table.push_back(static_cast<std::uint8_t>((entry >> (8U * i)) & 0xffU));
+    }
+  }
+  AArch64DispatchImage out = aarch64_dispatch_image(words, table);
+  for (const std::uint64_t start : starts) {
+    donkey::Symbol symbol;
+    symbol.name = "target_" + std::to_string(start);
+    symbol.address = start;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    out.image.symbols.push_back(symbol);
+  }
+  return out;
+}
+
+/// The words of `cmp w0, #3; b.hi 0x1018; adrp x2, 0x2000; add x2, x2, #0x10; <load>; <call>;
+/// ret`, with `mov w0, #1; ret` at 0x1040 and `mov w0, #2; ret` at 0x1050. `load`/`call`
+/// default to `ldr x1, [x2, w0, uxtw #3]` / `blr x1`.
+std::vector<std::uint32_t> aarch64_call_dispatch(std::uint32_t load = 0xf8605841U,
+                                                 std::uint32_t call = 0xd63f0020U) {
+  std::vector<std::uint32_t> words = {0x71000c1fU, 0x540000a8U, 0xb0000002U, 0x91004042U,
+                                      load,        call,        0xd65f03c0U};
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;  // 0x1040: mov w0, #1
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;  // 0x1050: mov w0, #2
+  words[0x15] = 0xd65f03c0U;
+  return words;
+}
+
+TEST(Cfg, AArch64IndirectCallThroughABoundedTableIsAgreed) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1014),
+            (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+TEST(Cfg, AArch64IndirectCallWithOneTargetIsSingle) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x1040, 0x1040, 0x1040}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Single);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+}
+
+// The load's destination is the bounded index itself: the load reads the index for its address
+// and then overwrites it, so the bound still proves the set.
+TEST(Cfg, AArch64IndirectCallWhoseLoadOverwritesTheIndexIsProven) {
+  const AArch64DispatchImage dispatch =
+      aarch64_record_image(aarch64_call_dispatch(0xf8605840U, 0xd63f0000U),
+                           {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+// An entry outside the code: the set is a lower bound, no edge is resolved, and the function is
+// estimated.
+TEST(Cfg, AArch64IndirectCallWithOneBadEntryIsNotComplete) {
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      aarch64_call_dispatch(), {0x1040, 0x2000, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+  EXPECT_FALSE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x1014).empty());
+  bool estimated = false;
+  for (const donkey::Function& function : result.value().cfg.functions) {
+    if (function.address == 0x1000) {
+      estimated = function.estimated;
+    }
+  }
+  EXPECT_TRUE(estimated);
+}
+
+// No bounds check on the index: nothing proves the set, so the record says so.
+TEST(Cfg, AArch64IndirectCallWithoutABoundHasNoInformation) {
+  std::vector<std::uint32_t> words = {0xb0000002U, 0x91004042U, 0xf8605841U, 0xd63f0020U,
+                                      0xd65f03c0U};
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;
+  words[0x15] = 0xd65f03c0U;
+  const AArch64DispatchImage dispatch =
+      aarch64_record_image(words, {0x1040, 0x1050, 0x1040, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+  bool estimated = false;
+  for (const donkey::Function& function : result.value().cfg.functions) {
+    if (function.address == 0x1000) {
+      estimated = function.estimated;
+    }
+  }
+  EXPECT_TRUE(estimated);
+}
+
+// Two paths reach the call with different table bases: the join keeps the union as a lower
+// bound and resolves no edge.
+TEST(Cfg, AArch64JoinedPathsThatDisagreeKeepNoTargets) {
+  std::vector<std::uint32_t> words = {
+      0x7100041fU,  // 0x1000: cmp w0, #1
+      0x540000a8U,  // 0x1004: b.hi 0x1018
+      0xb0000002U,  // 0x1008: adrp x2, 0x2000
+      0x91004042U,  // 0x100c: add x2, x2, #0x10
+      0x14000004U,  // 0x1010: b 0x1020
+      0xd503201fU,  // 0x1014: nop
+      0xb0000002U,  // 0x1018: adrp x2, 0x2000
+      0x91008042U,  // 0x101c: add x2, x2, #0x20
+      0x71000c1fU,  // 0x1020: cmp w0, #3
+      0x54000088U,  // 0x1024: b.hi 0x1034
+      0xf8605841U,  // 0x1028: ldr x1, [x2, w0, uxtw #3]
+      0xd63f0020U,  // 0x102c: blr x1
+      0xd65f03c0U,  // 0x1030: ret
+      0xd65f03c0U,  // 0x1034: ret
+  };
+  words.resize(0x16, 0xd503201fU);
+  words[0x10] = 0x52800020U;
+  words[0x11] = 0xd65f03c0U;
+  words[0x14] = 0x52800040U;
+  words[0x15] = 0xd65f03c0U;
+  const AArch64DispatchImage dispatch = aarch64_record_image(
+      words, {0x1040, 0x1040, 0x1040, 0x1040, 0x1050, 0x1050, 0x1050, 0x1050}, {0x1040, 0x1050});
+  auto result = donkey::analyze(dispatch.image, dispatch.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x102c);
+  ASSERT_TRUE(record.has_value());
+  // The joined target set is a lower bound only: paths that disagree on the table base prove
+  // no target, so the record carries no information and resolves no edge. (The S7 branch
+  // kept their union; G24-T7's merged join, which this uses, keeps nothing.)
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+  EXPECT_TRUE(indirect_call_edges(result.value(), 0x102c).empty());
+}
+
 TEST(Cfg, RespectsInstructionLimit) {
   const auto data = branchy_function();
   const auto image = synthetic_image(data.size());
@@ -1868,6 +2038,16 @@ std::pair<std::vector<std::byte>, BinaryImage> image_with_functions(
     image.symbols.push_back(symbol);
   }
   return {std::move(data), std::move(image)};
+}
+
+const donkey::Function* function_named_at(const donkey::AnalysisResult& result,
+                                          std::uint64_t address) {
+  for (const donkey::Function& function : result.functions) {
+    if (function.address == address) {
+      return &function;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace
@@ -2228,9 +2408,11 @@ TEST(Cfg, JumpBackToTheSeedEntryStaysInsideTheFunction) {
 }
 
 TEST(Cfg, JumpIntoUnknownCodeIsABranch) {
-  // f0 (0x1000): jmp 0x1010; 0x1010: ret, which no function starts at.
-  auto [data, image] =
-      image_with_functions({{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0x10, {0xc3}}}, 0x11, {0x1000});
+  // f0 (0x1000): jmp 0x1010; 0x1010: ret, which no function starts at. The byte before 0x1010
+  // is an ordinary instruction (push rax), so the target is not laid out like a start and the
+  // jump stays a branch (a jump to a start-like target seeds it: TailCallTargetSeedsAFunction).
+  auto [data, image] = image_with_functions(
+      {{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0xf, {0x50}}, {0x10, {0xc3}}}, 0x11, {0x1000});
   auto result = donkey::analyze(image, data);
   ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
   int branch = 0;
@@ -2243,19 +2425,197 @@ TEST(Cfg, JumpIntoUnknownCodeIsABranch) {
   EXPECT_EQ(branch, 1);
 }
 
-namespace {
-
-const donkey::Function* function_named_at(const donkey::AnalysisResult& result,
-                                          std::uint64_t address) {
-  for (const donkey::Function& function : result.functions) {
-    if (function.address == address) {
-      return &function;
-    }
-  }
-  return nullptr;
+// G24-T2: a jump out of its function into code no function starts at, laid out like a start
+// (aligned after padding), seeds that target as a function marked from_tail_call, and the jump
+// becomes a tail call.
+TEST(Analysis, TailCallTargetSeedsAFunction) {
+  // 0x1000 (the entry): jmp 0x1010.  0x1010 (no seed): push rbp; pop rbp; ret.
+  auto [data, image] = image_with_functions(
+      {{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0x10, {0x55, 0x5d, 0xc3}}}, 0x13, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+  EXPECT_EQ(target->tail_call_site, 0x1000U);
+  EXPECT_FALSE(target->from_gap);
+  const donkey::Function* entry = function_named_at(result.value(), 0x1000);
+  ASSERT_NE(entry, nullptr);
+  EXPECT_EQ(entry->end_address, 0x1005U);  // the jump is no block of the entry
+  const donkey::CfgEdge* edge = edge_between(result.value().cfg, 0x1000, 0x1010);
+  ASSERT_NE(edge, nullptr);
+  EXPECT_EQ(edge->kind, donkey::CfgEdgeKind::TailCall);
 }
 
-}  // namespace
+// A target laid out after a decoded instruction that is not a boundary is no start: the jump
+// stays a branch and the target stays part of the jumping function.
+TEST(Analysis, ATailCallTargetNeedsAStartLikeLayout) {
+  // 0x1000 (the entry): jmp 0x1010.  0x100f: push rax.  0x1010: ret.
+  auto [data, image] = image_with_functions(
+      {{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0xf, {0x50}}, {0x10, {0xc3}}}, 0x11, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// A jump into a known function never splits it, even when the target is a block start of that
+// function laid out like a start (after a jump, 16-aligned).
+TEST(Analysis, AJumpIntoAKnownFunctionDoesNotSplitIt) {
+  // 0x1000 (the entry): call 0x1020; jmp 0x1030.
+  // 0x1020 (the call target): push rbp; jmp 0x1030; padding; 0x1030: ret.
+  auto [data, image] =
+      image_with_functions({{0x0, {0xe8, 0x1b, 0x00, 0x00, 0x00, 0xe9, 0x26, 0x00, 0x00, 0x00}},
+                            {0x20, {0x55, 0xe9, 0x0a, 0x00, 0x00, 0x00}},
+                            {0x30, {0xc3}}},
+                           0x31, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* known = function_named_at(result.value(), 0x1020);
+  ASSERT_NE(known, nullptr);
+  EXPECT_EQ(known->end_address, 0x1031U);
+  EXPECT_EQ(function_named_at(result.value(), 0x1030), nullptr);
+}
+
+// A user data range is data: no tail-call seed starts inside it.
+TEST(Analysis, AUserDataRangeStopsATailCallSeed) {
+  auto [data, image] = image_with_functions(
+      {{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0x10, {0x55, 0x5d, 0xc3}}}, 0x13, {});
+  donkey::AnalysisOptions options;
+  options.user_data_ranges.push_back(donkey::UserDataRange{0x1010, 0, 3});
+  auto result = donkey::analyze(image, data, options);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// A conditional jump whose fall-through leaves its function too is a tail call: with the
+// fall-through at another function's start, the taken target is seeded like an unconditional
+// jump's.
+TEST(Analysis, AConditionalTailCallSeedsItsTarget) {
+  // 0x1000 (the entry): test edi, edi; je 0x1020; 0x1004 (a symbol): ret; padding; 0x1020:
+  // push rbp; pop rbp; ret.
+  auto [data, image] = image_with_functions(
+      {{0x0, {0x85, 0xff, 0x74, 0x1c}}, {0x4, {0xc3}}, {0x20, {0x55, 0x5d, 0xc3}}}, 0x23, {0x1004});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1020);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+  EXPECT_EQ(target->tail_call_site, 0x1002U);
+}
+
+// A shared epilogue is no function (G24-T2): `jmp` to `pop rbx; ret` that pops the jumper's
+// `push rbx` runs on the jumper's frame, so the target is not seeded and the jumper keeps its body.
+TEST(Analysis, ASharedEpilogueOfTheJumperIsNotAFunction) {
+  // 0x1000 (the entry): push rbx; jmp 0x1010; padding; 0x1010: pop rbx; ret.
+  auto [data, image] = image_with_functions({{0x0,
+                                              {0x53, 0xe9, 0x0a, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc,
+                                               0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc}},
+                                             {0x10, {0x5b, 0xc3}}},
+                                            0x12, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// AArch64 (the epilogue case of the x86 test above): stp x29, x30; b to 0x1010; padding; 0x1010:
+// ldp x29, x30; ret. The target restores the jumper's own frame, so it is not a function.
+TEST(Analysis, AnAArch64SharedEpilogueOfTheJumperIsNotAFunction) {
+  const auto built = aarch64_dispatch_image({0xa9bf7bfdU,   // 0x1000: stp x29, x30, [sp, #-16]!
+                                             0x14000003U,   // 0x1004: b 0x1010
+                                             0xd503201fU,   // 0x1008: nop
+                                             0xd503201fU,   // 0x100c: nop
+                                             0xa8c17bfdU,   // 0x1010: ldp x29, x30, [sp], #16
+                                             0xd65f03c0U},  // 0x1014: ret
+                                            {});
+  auto result = donkey::analyze(built.image, built.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_EQ(function_named_at(result.value(), 0x1010), nullptr);
+}
+
+// The converse: a tail target that sets up and tears down its own frame is balanced, so it is still
+// a function (the AArch64 frame walk does not reject every tail call).
+TEST(Analysis, AnAArch64TailCalleeWithItsOwnFrameIsAFunction) {
+  const auto built = aarch64_dispatch_image({0x14000004U,   // 0x1000: b 0x1010
+                                             0xd503201fU,   // 0x1004: nop
+                                             0xd503201fU,   // 0x1008: nop
+                                             0xd503201fU,   // 0x100c: nop
+                                             0xa9bf7bfdU,   // 0x1010: stp x29, x30, [sp, #-16]!
+                                             0xa8c17bfdU,   // 0x1014: ldp x29, x30, [sp], #16
+                                             0xd65f03c0U},  // 0x1018: ret
+                                            {});
+  auto result = donkey::analyze(built.image, built.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+}
+
+// An indirect tail jump at zero height is balanced whatever it reaches, so the target that ends in
+// it is still a function.
+TEST(Analysis, ATailTargetEndingInAnIndirectJumpIsAFunction) {
+  // 0x1000 (the entry): jmp 0x1010.  0x1010 (no seed): jmp rax.
+  auto [data, image] =
+      image_with_functions({{0x0, {0xe9, 0x0b, 0x00, 0x00, 0x00}}, {0x10, {0xff, 0xe0}}}, 0x12, {});
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+}
+
+// AArch64 uses the same scan: `b` to unknown code laid out like a start seeds it.
+TEST(Analysis, AArch64TailCallTargetSeedsAFunction) {
+  // 0x1000 (the entry): b 0x1010.  0x1010 (no seed): ret.
+  CodeImage fixture = aarch64_code_image(0x20);
+  put_word(fixture.data, 0x0, 0x14000004U);   // b 0x1010
+  put_word(fixture.data, 0x10, 0xd65f03c0U);  // ret
+  auto result = donkey::analyze(fixture.image, fixture.data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::Function* target = function_named_at(result.value(), 0x1010);
+  ASSERT_NE(target, nullptr);
+  EXPECT_TRUE(target->from_tail_call);
+  EXPECT_EQ(target->tail_call_site, 0x1000U);
+}
+
+// The cap bounds how many tail-call targets one analysis adds: past it the analysis is Partial
+// and says so, and the targets in address order up to it are kept.
+TEST(Analysis, TheTailCallCapStopsWithADiagnostic) {
+  // 1,025 functions fN, each `jmp TN` (5 bytes) with int3 padding, and TN: ret. TN is a
+  // tail-call target of fN; the cap keeps the first 1,024 (address order), so T1024 is left out.
+  constexpr std::size_t kTargets = 1025;  // kMaxTailCallStarts + 1 (analysis.cpp)
+  std::vector<std::byte> data(kTargets * 0x20, std::byte{0xcc});
+  BinaryImage image = synthetic_image(data.size());
+  for (std::size_t i = 0; i < kTargets; ++i) {
+    const std::size_t at = i * 0x20;
+    data[at] = std::byte{0xe9};  // jmp at+0x10
+    data[at + 1] = std::byte{0x0b};
+    data[at + 2] = std::byte{0x00};
+    data[at + 3] = std::byte{0x00};
+    data[at + 4] = std::byte{0x00};
+    data[at + 0x10] = std::byte{0xc3};
+    donkey::Symbol symbol;
+    symbol.name = "f" + std::to_string(i);
+    symbol.address = 0x1000 + at;
+    symbol.kind = donkey::SymbolKind::Function;
+    symbol.exported = true;
+    image.symbols.push_back(symbol);
+  }
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const donkey::AnalysisResult& analysis = result.value();
+  EXPECT_TRUE(analysis.partial);
+  EXPECT_TRUE(std::any_of(analysis.diagnostics.begin(), analysis.diagnostics.end(),
+                          [](const donkey::Diagnostic& diagnostic) {
+                            return diagnostic.code == "analysis.tail_call_limit";
+                          }));
+  const auto seeded =
+      std::count_if(analysis.functions.begin(), analysis.functions.end(),
+                    [](const donkey::Function& function) { return function.from_tail_call; });
+  EXPECT_EQ(seeded, 1024);
+  EXPECT_NE(function_named_at(analysis, 0x1000 + 1023 * 0x20 + 0x10), nullptr);  // the last kept
+  EXPECT_EQ(function_named_at(analysis, 0x1000 + 1024 * 0x20 + 0x10),
+            nullptr);  // the first dropped
+}
 
 // A function that is only a jump to another function is a thunk, named after its target.
 TEST(Analysis, ThunkTakesItsTargetsName) {

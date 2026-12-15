@@ -1,0 +1,32 @@
+# G27-T4b: "Emulate from stop" (the Debugger panel's button, and the menu and
+# palette entries) starts the function containing the stop's static PC at
+# that PC, from the stop's registers, flags and captured stack, on a
+# scheduler thread -- T4a's capture verbatim, the target only read.
+# First, with no target stopped (every host): the gesture is refused by the
+# core with emulation.target_not_stopped.
+wait_idle
+frames 5
+assert_no_error
+
+emulate_from_stop
+wait_emulate
+assert_emulate_error emulation.target_not_stopped
+
+# Then, where a native debugger exists: a real breakpoint stop at
+# donkey_debuggee_tick is emulated from. Under the debuggee's ASLR delta the
+# tick's RIP-relative global accesses are absolute in-image operands in the
+# lifted IR, so T4a's outcome at this stop is its emulation.address_space
+# refusal; at a zero delta the run itself completes. Either is the core
+# outcome (assert_emulate_from_stop_ran); the captured static PC is the
+# breakpoint's, and the target is still stopped there afterwards -- the
+# emulation ran over copies and neither resumed nor wrote it.
+require_native_debugger
+debug_run_to donkey_debuggee_tick
+emulate_from_stop
+wait_emulate
+assert_emulate_from_stop_ran
+assert_emulate_from_stop_pc donkey_debuggee_tick
+assert_debug_stopped
+debug_terminate
+end_require
+assert_no_error

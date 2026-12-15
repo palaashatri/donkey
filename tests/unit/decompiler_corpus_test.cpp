@@ -880,8 +880,10 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         if (o.function.rfind("c_call_", 0) != 0) {
           continue;
         }
-        // The indirect dispatches (G21-T6-S6) have no AArch64 target record yet (T6-S7): they
-        // stay Partial, and IndirectCallsAgreeWithTheCompiledCode checks them where one is proved.
+        // The indirect dispatches (G21-T6-S6): the bounded table is checked by
+        // IndirectCallsAgreeWithTheCompiledCode wherever the AArch64 resolver (G21-T6-S7)
+        // produces a record; the others stay Partial and are asserted there. -O0 loads the
+        // pointer from a stack slot, so no record is produced.
         if (o.function == "c_call_table" || o.function == "c_call_choice" ||
             o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
           continue;
@@ -923,6 +925,138 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
 
 // A corpus library is a shared library: without the program that loads it, where its imports bind
 // is not known (G24-T3), so no call of it runs a model and the callers stay Partial.
+// G27-T1 differential: emulating a corpus function with the argument
+// registers preset the way evaluate_ir would place them (named parameter
+// registers for a floating-point signature, else the convention's table)
+// gives the oracle's return value, step count and output regions, and stops
+// with the oracle's code where the oracle fails. The compiled-code
+// comparison itself stays with CompleteResultsAgreeWithTheCompiledCode.
+TEST(DecompilerCorpus, EmulationMatchesTheOracle) {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
+  GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
+#endif
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    eval_options.callees = callees.get();
+
+    // The presets evaluate_ir's placement would make, and whether every
+    // argument fits in them. Past the argument registers there is no register
+    // to preset, so such a vector also passes its arguments positionally
+    // (presets then re-apply the register ones, with the same values).
+    const auto presets_for = [&](const donkey::IrFunction& function, const VectorInputs& in) {
+      std::vector<donkey::IrRegisterValue> presets;
+      const bool named_parameters = std::any_of(
+          function.parameters.begin(), function.parameters.end(), [](const donkey::IrParameter& p) {
+            return p.abi_register.rfind("xmm", 0) == 0 ||
+                   donkey::internal::scalar_fp_width(p.abi_register) != 0 ||
+                   donkey::internal::is_simd_register(p.abi_register);
+          });
+      const bool register_convention = eval_options.convention == IrCallingConvention::SysV64 ||
+                                       eval_options.convention == IrCallingConvention::Win64 ||
+                                       eval_options.convention == IrCallingConvention::Aapcs64;
+      if (named_parameters && register_convention) {
+        const std::size_t count = std::min<std::size_t>(in.count, function.parameters.size());
+        for (std::size_t i = 0; i < count; ++i) {
+          presets.push_back(donkey::IrRegisterValue{
+              function.parameters[i].abi_register, in.ir_args[i],
+              static_cast<std::uint8_t>(
+                  function.parameters[i].width == 0 ? 8 : function.parameters[i].width)});
+        }
+        return std::pair{presets, in.count <= function.parameters.size()};
+      }
+      static const char* const kSysV[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+      static const char* const kWin64[] = {"rcx", "rdx", "r8", "r9"};
+      static const char* const kAapcs[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+      const char* const* table = nullptr;
+      std::size_t capacity = 0;
+      switch (eval_options.convention) {
+        case IrCallingConvention::SysV64:
+          table = kSysV;
+          capacity = 6;
+          break;
+        case IrCallingConvention::Win64:
+          table = kWin64;
+          capacity = 4;
+          break;
+        case IrCallingConvention::Aapcs64:
+          table = kAapcs;
+          capacity = 8;
+          break;
+        case IrCallingConvention::Cdecl32:
+          break;
+      }
+      for (std::size_t i = 0; i < std::min(in.count, capacity); ++i) {
+        presets.push_back(donkey::IrRegisterValue{table[i], in.ir_args[i], 8});
+      }
+      return std::pair{presets, in.count <= capacity};
+    };
+
+    std::size_t compared = 0;
+    for (const CorpusFunction& entry : kCorpus) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      if (function == nullptr) {
+        continue;
+      }
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      if (!lifted || !donkey::verify_ir(lifted.value())) {
+        continue;
+      }
+      ++compared;
+      Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
+      for (int vector = 0; vector < kVectorCount; ++vector) {
+        VectorInputs in;
+        fill_vector_inputs(in, entry, rng, vector);
+        donkey::IrEvalMemory oracle_memory =
+            vector_memory(loaded.value().image, loaded.value().data, in);
+        auto oracle = donkey::evaluate_ir(lifted.value(), std::span(in.ir_args, in.count),
+                                          oracle_memory, eval_options);
+        donkey::IrEvalMemory memory = vector_memory(loaded.value().image, loaded.value().data, in);
+        donkey::IrEmulationOptions emulate_options;
+        emulate_options.eval = eval_options;
+        const auto [presets, fits_registers] = presets_for(lifted.value(), in);
+        emulate_options.initial_registers = presets;
+        const std::span<const std::uint64_t> positional =
+            fits_registers ? std::span<const std::uint64_t>{}
+                           : std::span<const std::uint64_t>(in.ir_args, in.count);
+        auto outcome = donkey::emulate_ir(lifted.value(), positional, memory, emulate_options);
+        ASSERT_TRUE(outcome.has_value())
+            << entry.name << " vector " << vector << ": " << outcome.diagnostic().code;
+        const donkey::IrEmulationOutcome& result = outcome.value();
+        if (oracle) {
+          ASSERT_EQ(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector << ": stopped " << result.code;
+          ASSERT_TRUE(result.return_value.has_value());
+          EXPECT_EQ(*result.return_value, oracle.value().return_value)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.steps, oracle.value().steps) << entry.name << " vector " << vector;
+        } else {
+          EXPECT_NE(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.code, oracle.diagnostic().code) << entry.name << " vector " << vector;
+          EXPECT_FALSE(result.return_value.has_value());
+        }
+        for (const std::uint64_t base : {kP, kQ, kB, kO, kS, kZ, kY}) {
+          ASSERT_NE(oracle_memory.region(base), nullptr);
+          ASSERT_NE(memory.region(base), nullptr);
+          EXPECT_EQ(*memory.region(base), *oracle_memory.region(base))
+              << entry.name << " vector " << vector << " region 0x" << std::hex << base << std::dec;
+        }
+      }
+    }
+    EXPECT_GT(compared, 0U) << library.path << ": no corpus function compared";
+  }
+}
+
 TEST(DecompilerCorpus, CLibraryCallsNeedTheProgramThatLoadsTheLibrary) {
 #if !defined(__linux__) || !(defined(__x86_64__) || defined(_M_X64))
   GTEST_SKIP() << "measured on Linux x86-64";
@@ -1298,6 +1432,16 @@ TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
       if (std::strcmp(entry.name, "c_call_table") == 0 &&
           std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
         EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+      // G21-T6-S7: where the AArch64 resolver produces the bounded table's record, its three
+      // targets agree, so the IR must claim exactly that set and the function must be
+      // Complete. The level is recorded, not required, until the AArch64 corpus measures
+      // which levels produce the record (-O0 loads the pointer from a stack slot).
+      if (std::strcmp(entry.name, "c_call_table") == 0 && !proven.empty()) {
         EXPECT_EQ(claimed, proven) << library.level;
         EXPECT_FALSE(lifted.value().partial) << library.level;
       }
@@ -1896,16 +2040,32 @@ struct PackedFunction {
 };
 
 constexpr PackedFunction kPackedFunctions[] = {
-    {"simd_copy_ps", true, false},       {"simd_add_ps", true, true},
-    {"simd_sub_ps", true, true},         {"simd_mul_ps", true, true},
-    {"simd_div_ps", true, true},         {"simd_copy_pd", false, false},
-    {"simd_add_pd", false, true},        {"simd_sub_pd", false, true},
-    {"simd_mul_pd", false, true},        {"simd_div_pd", false, true},
-    {"simd_copy_i", false, false, true}, {"simd_add_i8", false, true, true},
-    {"simd_sub_i8", false, true, true},  {"simd_add_i16", false, true, true},
-    {"simd_sub_i16", false, true, true}, {"simd_add_i32", false, true, true},
-    {"simd_sub_i32", false, true, true}, {"simd_add_i64", false, true, true},
-    {"simd_sub_i64", false, true, true},
+    {"simd_copy_ps", true, false},         {"simd_add_ps", true, true},
+    {"simd_sub_ps", true, true},           {"simd_mul_ps", true, true},
+    {"simd_div_ps", true, true},           {"simd_copy_pd", false, false},
+    {"simd_add_pd", false, true},          {"simd_sub_pd", false, true},
+    {"simd_mul_pd", false, true},          {"simd_div_pd", false, true},
+    {"simd_copy_i", false, false, true},   {"simd_add_i8", false, true, true},
+    {"simd_sub_i8", false, true, true},    {"simd_add_i16", false, true, true},
+    {"simd_sub_i16", false, true, true},   {"simd_add_i32", false, true, true},
+    {"simd_sub_i32", false, true, true},   {"simd_add_i64", false, true, true},
+    {"simd_sub_i64", false, true, true},   {"simd_adds_i8", false, true, true},
+    {"simd_adds_u8", false, true, true},   {"simd_adds_i16", false, true, true},
+    {"simd_adds_u16", false, true, true},  {"simd_subs_i8", false, true, true},
+    {"simd_subs_u8", false, true, true},   {"simd_subs_i16", false, true, true},
+    {"simd_subs_u16", false, true, true},  {"simd_mullo_i16", false, true, true},
+    {"simd_mul_epu32", false, true, true}, {"simd_cmpeq_i8", false, true, true},
+    {"simd_cmpeq_i16", false, true, true}, {"simd_cmpeq_i32", false, true, true},
+    {"simd_and_i", false, false, true},    {"simd_or_i", false, false, true},
+    {"simd_xor_i", false, false, true},    {"simd_srl_i16", false, true, true},
+    {"simd_sra_i16", false, true, true},   {"simd_sll_i16", false, true, true},
+    {"simd_srl_i32", false, true, true},   {"simd_sra_i32", false, true, true},
+    {"simd_sll_i32", false, true, true},   {"simd_srl_i64", false, true, true},
+    {"simd_sll_i64", false, true, true},   {"simd_srli_i32", false, true, true},
+    {"simd_srai_i32", false, true, true},  {"simd_srli_i64", false, true, true},
+    {"simd_srldq_i", false, true, true},   {"simd_slldq_i", false, true, true},
+    {"simd_mulhi_i16", false, true, true}, {"simd_mulhi_u16", false, true, true},
+    {"simd_madd_i16", false, true, true},  {"simd_andn_i", false, false, true},
 };
 
 using NativePackedPs = void (*)(const float*, const float*, float*);
@@ -2031,6 +2191,52 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
       }
       EXPECT_TRUE(saw_mxcsr_note) << entry.name << " must record the MXCSR assumption";
     }
+    // G08-T3 stage 3: the packed arithmetic instructions lift to whole
+    // 16-byte values and print in intrinsic form (the shuffle/unpack and
+    // copy entries keep their existing forms; a copy compiled to lane moves
+    // is not asserted here). The FP entries print no per-lane float lines.
+    {
+      static const std::pair<const char*, const char*> kIntrinsics[] = {
+          {"simd_add_ps", "v_add_ps("},         {"simd_sub_ps", "v_sub_ps("},
+          {"simd_mul_ps", "v_mul_ps("},         {"simd_div_ps", "v_div_ps("},
+          {"simd_add_pd", "v_add_pd("},         {"simd_sub_pd", "v_sub_pd("},
+          {"simd_mul_pd", "v_mul_pd("},         {"simd_div_pd", "v_div_pd("},
+          {"simd_add_i8", "v_add_epi8("},       {"simd_sub_i8", "v_sub_epi8("},
+          {"simd_add_i16", "v_add_epi16("},     {"simd_sub_i16", "v_sub_epi16("},
+          {"simd_add_i32", "v_add_epi32("},     {"simd_sub_i32", "v_sub_epi32("},
+          {"simd_add_i64", "v_add_epi64("},     {"simd_sub_i64", "v_sub_epi64("},
+          {"simd_adds_i8", "v_adds_epi8("},     {"simd_adds_u8", "v_adds_epu8("},
+          {"simd_adds_i16", "v_adds_epi16("},   {"simd_adds_u16", "v_adds_epu16("},
+          {"simd_subs_i8", "v_subs_epi8("},     {"simd_subs_u8", "v_subs_epu8("},
+          {"simd_subs_i16", "v_subs_epi16("},   {"simd_subs_u16", "v_subs_epu16("},
+          {"simd_mullo_i16", "v_mullo_epi16("}, {"simd_mul_epu32", "v_mul_epu32("},
+          {"simd_cmpeq_i8", "v_cmpeq_epi8("},   {"simd_cmpeq_i16", "v_cmpeq_epi16("},
+          {"simd_cmpeq_i32", "v_cmpeq_epi32("}, {"simd_srl_i16", "v_srl_epi16("},
+          {"simd_sra_i16", "v_sra_epi16("},     {"simd_sll_i16", "v_sll_epi16("},
+          {"simd_srl_i32", "v_srl_epi32("},     {"simd_sra_i32", "v_sra_epi32("},
+          {"simd_sll_i32", "v_sll_epi32("},     {"simd_srl_i64", "v_srl_epi64("},
+          {"simd_sll_i64", "v_sll_epi64("},     {"simd_srli_i32", "v_srl_epi32("},
+          {"simd_srai_i32", "v_sra_epi32("},    {"simd_srli_i64", "v_srl_epi64("},
+          {"simd_srldq_i", "v_srl_si128("},     {"simd_slldq_i", "v_sll_si128("},
+      };
+      const auto pseudocode = donkey::format_pseudocode(ir_function);
+      ASSERT_TRUE(pseudocode.has_value()) << entry.name << ": " << pseudocode.diagnostic().message;
+      for (const auto& [function_name, intrinsic] : kIntrinsics) {
+        if (entry.name == std::string(function_name)) {
+          EXPECT_NE(pseudocode.value().find(intrinsic), std::string::npos)
+              << entry.name << " must print its packed arithmetic as " << intrinsic << ":\n"
+              << pseudocode.value();
+        }
+      }
+      if (entry.arithmetic && !entry.integer) {
+        EXPECT_EQ(pseudocode.value().find("/* float */"), std::string::npos)
+            << entry.name << " must not print per-lane float lines:\n"
+            << pseudocode.value();
+        EXPECT_EQ(pseudocode.value().find("/* double */"), std::string::npos)
+            << entry.name << " must not print per-lane double lines:\n"
+            << pseudocode.value();
+      }
+    }
     std::printf("packed corpus: %s is %s\n", entry.name,
                 ir_function.partial ? "Partial" : "Complete");
 
@@ -2124,7 +2330,7 @@ TEST(DecompilerCorpus, PackedResultsAgreeWithTheCompiledCode) {
     }
   }
   std::printf("packed corpus: %d functions evaluated bit for bit\n", total);
-  EXPECT_EQ(total, 19);
+  EXPECT_EQ(total, 52);
 #endif
 }
 #else

@@ -967,18 +967,6 @@ std::optional<PathTargetSet> resolve_aarch64_indirect_call_targets(
   if (followed_taken != in_range_taken || count == 0 || count > kMaxJumpTableEntries) {
     return std::nullopt;
   }
-  // Nothing between the compare and the call may write the index: the bound is its value.
-  for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
-    const Instruction& step = instructions[run[i]];
-    if (step.structured_operands.empty() ||
-        step.structured_operands[0].kind != OperandKind::Register) {
-      continue;
-    }
-    const auto written = parse_aarch64_register(step.structured_operands[0].reg);
-    if (written.has_value() && written->index == selector->index) {
-      return std::nullopt;
-    }
-  }
   // The call's register must come from the table: its nearest write is a load indexed by the
   // bounded register, or an add of such a load's offset to the table base.
   const auto nearest_write = [&](std::size_t before, int reg) -> std::optional<std::size_t> {
@@ -1005,6 +993,20 @@ std::optional<PathTargetSet> resolve_aarch64_indirect_call_targets(
     // The compare bounds the selector's low bits only: an index wider than it is not bounded.
     return index.has_value() && index->index == selector->index && index->width <= selector->width;
   };
+  // Nothing between the compare and the call may write the index behind the bound's back: an
+  // indexed load consumes it for its address (the register may then be the load's own
+  // destination, a common GCC shape), anything else clobbers it.
+  for (std::size_t i = check + 1; i + 1 < run.size(); ++i) {
+    const Instruction& step = instructions[run[i]];
+    if (step.structured_operands.empty() ||
+        step.structured_operands[0].kind != OperandKind::Register) {
+      continue;
+    }
+    const auto written = parse_aarch64_register(step.structured_operands[0].reg);
+    if (written.has_value() && written->index == selector->index && !is_indexed_load(i)) {
+      return std::nullopt;
+    }
+  }
   const auto call_write = nearest_write(run.size() - 1, call_register->index);
   if (!call_write.has_value()) {
     return std::nullopt;

@@ -11,6 +11,8 @@
 
 #include "donkey/binary/byte_buffer.h"
 #include "donkey/binary/byte_reader.h"
+#include "donkey/binary/firmware.h"
+#include "donkey/binary/svd.h"
 #include "donkey/core/cancellation.h"
 #include "donkey/core/ids.h"
 #include "donkey/core/result.h"
@@ -139,6 +141,13 @@ struct BinaryImage {
   /// Zero size when the image has none (every other format too).
   std::uint64_t function_starts_offset = 0;
   std::uint64_t function_starts_size = 0;
+  /// The Mach-O LC_DYLD_CHAINED_FIXUPS table's place in the file (G25-T3), checked to lie inside
+  /// it. Zero size when the image has none (every other format too). Its presence means the
+  /// image's pointers are dyld-encoded fixups, not plain virtual addresses, until decoded.
+  std::uint64_t chained_fixups_offset = 0;
+  std::uint64_t chained_fixups_size = 0;
+  /// The Mach-O header filetype (MH_EXECUTE=2, MH_OBJECT=1, ...); 0 for every other format.
+  std::uint32_t macho_filetype = 0;
 
   std::vector<Segment> segments;
   std::vector<Section> sections;
@@ -204,6 +213,17 @@ struct LoadOptions {
   /// Carried to the isolated worker by fork on POSIX like every other option here;
   /// process isolation itself is unavailable off POSIX and fails closed there.
   std::optional<std::string> dyld_image;
+  /// Place the file's bytes by this user memory map instead of detecting a
+  /// container (G30-T3, CLI `--memory-map`/`--fwmap`): the file stays raw with
+  /// one segment per map slice. Cannot be combined with `dyld_image`.
+  /// Carried to the isolated worker by fork on POSIX like every other option
+  /// here; process isolation itself is unavailable off POSIX and fails closed.
+  std::optional<MemoryMap> memory_map;
+  /// Names from a user-supplied CMSIS-SVD file (G30-T3, CLI `--svd`), parsed
+  /// by the caller from a span before loading. Attached as register/handler
+  /// labels only; it never changes a completeness claim. Cannot be combined
+  /// with `dyld_image`.
+  std::optional<SvdIndex> svd;
   /// Token used to observe cancellation during file loading.
   CancellationToken cancellation_token;
   /// Files at least this large are memory-mapped read-only instead of copied
