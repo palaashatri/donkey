@@ -152,13 +152,20 @@ TEST(RustDemangle, MalformedNamesAreRefused) {
   // Legacy: bad length, truncated element, and a hash element that is not 16 hex digits.
   expect_refused("_ZN99sample5plainE", "demangle.syntax");
   expect_refused("_ZN6sample5plai", "demangle.syntax");
-  expect_refused("_ZN6sample5plain17h0123456789abcdegE", "demangle.unsupported");
+  // A hash-shaped last element (17 bytes, `h`) that is not 16 hex digits is malformed.
+  expect_refused("_ZN6sample5plain17h0123456789abcdegE", "demangle.syntax");
   expect_refused("_ZN17h0123456789abcdefE", "demangle.syntax");
   // A legacy-shaped name with no hash element is an Itanium name, not a Rust one.
   expect_refused("_ZN3foo3barE", "demangle.unsupported");
   const auto plain = donkey::demangle_rust("main");
   ASSERT_FALSE(plain);
   EXPECT_EQ(plain.diagnostic().code, "demangle.not_mangled");
+}
+
+TEST(RustDemangle, NamedAbiSpellsItsHyphen) {
+  // v0 spells the ABI `C-unwind` as the identifier `C_unwind`; the demangled form keeps `-`.
+  expect_demangled("_RINvCs6OfmMC9Gti3_6sample7genericFK8C_unwindlElEB2_",
+                   "sample::generic::<extern \"C-unwind\" fn(i32) -> i32>");
 }
 
 TEST(RustDemangle, AcceptsTheMachOExtraUnderscore) {

@@ -47,6 +47,8 @@ struct DebugMember {
   std::string name;
   std::uint64_t type = 0;  ///< DebugInfo::types key; 0 = unknown
   std::uint64_t offset = 0;
+  /// The member is a bit-field. Its byte offset is kept, its bit placement is not read.
+  bool bit_field = false;
 };
 
 struct DebugType {
