@@ -1710,7 +1710,12 @@ Result<bool> LocalDebugAdapter::detach() {
 
 Result<bool> LocalDebugAdapter::terminate() {
   Impl& d = *impl_;
-  if (d.pid > 0) {
+  // The pid this call owns, read before the kill loop: wait() may clear `pid`
+  // (a lost target, or a reaped exit), and a cleared pid is not evidence that
+  // the process is gone. `unreaped` carries one a previous call could not
+  // confirm, so a retry keeps checking it.
+  const pid_t owned = d.pid > 0 ? d.pid : d.unreaped;
+  if (owned > 0) {
     d.state = SessionState::Terminating;
     // Bounded rounds of kill + reap: an unbounded wait(-1) here hangs the
     // caller forever if the kill does not take effect on a stopped target
@@ -1720,17 +1725,14 @@ Result<bool> LocalDebugAdapter::terminate() {
       d.kill_target();
       d.wait(kEntryTimeoutMs);
     }
-    // wait() can also report success through its lost-target path while the
-    // process still exists (it then keeps the pid in `unreaped`); only claim
-    // Exited once it is actually gone. On failure the pid and ports are kept,
-    // so a later terminate can retry.
-    const pid_t to_confirm = d.pid > 0 ? d.pid : d.unreaped;
-    if (to_confirm > 0 && !d.ensure_dead(to_confirm, 2000)) {
-      d.unreaped = to_confirm;
+    // Only claim Exited once the process owned at entry is actually gone: a
+    // stop left it a zombie or alive while `pid` was already cleared. On
+    // failure the pid is kept, so a later terminate can retry.
+    if (!d.ensure_dead(owned, 2000)) {
+      d.unreaped = owned;
       d.state = SessionState::Error;
-      return make_error<bool>(
-          Status::InternalError, "debug.kill_failed",
-          "target " + std::to_string(to_confirm) + " did not die after SIGKILL");
+      return make_error<bool>(Status::InternalError, "debug.kill_failed",
+                              "target " + std::to_string(owned) + " did not die after SIGKILL");
     }
     d.unreaped = -1;
     d.forget_process();
