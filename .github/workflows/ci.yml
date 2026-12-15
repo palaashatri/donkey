@@ -34,7 +34,19 @@ jobs:
       - name: Build
         run: cmake --build --preset headless-${{ startsWith(matrix.os, 'macos') && 'macos' || startsWith(matrix.os, 'windows') && 'windows' || 'linux' }} --parallel
       - name: Test
-        run: ctest --preset headless-${{ startsWith(matrix.os, 'macos') && 'macos' || startsWith(matrix.os, 'windows') && 'windows' || 'linux' }} --parallel 4
+        if: ${{ !startsWith(matrix.os, 'macos') }}
+        run: ctest --preset headless-${{ startsWith(matrix.os, 'windows') && 'windows' || 'linux' }} --parallel 4
+      # On macOS the native debugger needs a Mach task port (task_for_pid),
+      # which requires the com.apple.security.cs.debugger entitlement or
+      # root (G14-T3). Run everything else unprivileged, then the native
+      # debugger tests (and the CLI test that launches a real target) under
+      # sudo; RefusedAttach explains itself and skips as root there.
+      - name: Test (excluding the native debugger, which needs privileges on macOS)
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: ctest --preset headless-macos --parallel 4 -E '^(NativeDebug|DebugController|cli\.debug_native)'
+      - name: Native debugger tests (sudo, task_for_pid needs root or the cs.debugger entitlement)
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: sudo ctest --preset headless-macos -R '^(NativeDebug|DebugController|cli\.debug_native)' --output-on-failure
       # Stack one level of the type library comparison takes with this host's compiler (AppleClang
       # on macOS arm64), checked against its depth limit (src/project/typelib_apply.cpp, kMaxDepth).
       - name: Type comparison stack use

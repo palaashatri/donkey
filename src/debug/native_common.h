@@ -40,10 +40,15 @@ struct StaticImage {
   std::uint64_t lowest = 0;   ///< page-aligned lowest mapped static VA
   std::uint64_t highest = 0;  ///< highest mapped static VA (exclusive)
 
-  void load(const std::string& path, std::uint64_t page_size) {
+  /// `preferred` selects the slice of a fat Mach-O (the host architecture for
+  /// a debugger); Unknown keeps the loader's default choice.
+  void load(const std::string& path, std::uint64_t page_size,
+            Architecture preferred = Architecture::Unknown) {
     image.reset();
     lowest = highest = 0;
-    auto loaded = load_binary_file(path);
+    LoadOptions options;
+    options.preferred_architecture = preferred;
+    auto loaded = load_binary_file(path, options);
     if (!loaded) {
       return;
     }
@@ -51,6 +56,14 @@ struct StaticImage {
     bool first = true;
     for (const Segment& segment : image->segments) {
       if (segment.virtual_size == 0) {
+        continue;
+      }
+      // A fileless segment at address 0 (Mach-O __PAGEZERO: a PROT_NONE
+      // reservation below __TEXT) is not a mapped segment; counting its 0
+      // would drag `lowest` to 0 and break base translation, whose static
+      // base must be the VA corresponding to the runtime mapping of file
+      // offset 0.
+      if (segment.virtual_address == 0 && segment.file_size == 0) {
         continue;
       }
       const std::uint64_t start = segment.virtual_address & ~(page_size - 1);
