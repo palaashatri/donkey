@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -110,6 +111,10 @@ constexpr CorpusFunction kCorpus[] = {
     {"c_call_chain", 'i', "ii"},
     {"c_call_nested", 'i', "ii"},
     {"c_call_stack", 'l', "llllllll"},
+    {"c_call_table", 'i', "U"},
+    {"c_call_choice", 'i', "ii"},
+    {"c_call_unbounded", 'i', "ui"},
+    {"c_call_mixed", 'i', "ui"},
     {"c_lib_strlen", 'U', "Z"},
     {"c_lib_strlen_scaled", 'l', "Zl"},
     {"c_lib_strchr_index", 'l', "Za"},
@@ -796,6 +801,25 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     }
     EXPECT_TRUE(seen) << "c_call_nested is missing from the corpus";
   }
+  // Win64 calls (G21-T2): on PE x86-64 the integer arguments are rcx, rdx, r8 and r9, the 32-byte
+  // shadow space comes before the stack arguments, and the result is rax. Every call-heavy
+  // function resolves and agrees with the compiled code. Measured on Windows x86-64 with
+  // MinGW-w64 GCC 16.2 at -O0, -O2, -O3 and -O3 -march=x86-64-v2 (8 functions, 4 levels); before
+  // Win64 call summaries all were Partial there.
+  if (host_convention() == donkey::IrCallingConvention::Win64 &&
+      std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr) {
+    std::size_t seen = 0;
+    for (const Outcome& o : outcomes) {
+      if (std::string_view(o.function).rfind("c_call_", 0) != 0) {
+        continue;
+      }
+      ++seen;
+      EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
+      EXPECT_EQ(o.vectors, kVectorCount) << o.level << " " << o.function;
+    }
+    EXPECT_GT(seen, 0U) << "the call-heavy functions are missing from the corpus";
+  }
   // Calls of C library functions with executable models (G21-T7): the import binds to the C
   // library in this program's scope, the call carries the function's prototype, and the
   // interpreter runs the model. Measured Complete and verified under GCC 13.3 on Linux x86-64 at
@@ -856,6 +880,12 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
         if (o.function.rfind("c_call_", 0) != 0) {
           continue;
         }
+        // The indirect dispatches (G21-T6-S6) have no AArch64 target record yet (T6-S7): they
+        // stay Partial, and IndirectCallsAgreeWithTheCompiledCode checks them where one is proved.
+        if (o.function == "c_call_table" || o.function == "c_call_choice" ||
+            o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
+          continue;
+        }
         ++seen;
         EXPECT_EQ(o.lift, "Complete") << o.level << " " << o.function << ": " << o.detail;
         EXPECT_EQ(o.verdict, "verified") << o.level << " " << o.function << ": " << o.detail;
@@ -881,10 +911,150 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
     }
   }
 #endif
+  // G21-T6-S6: a dispatch with no bound on its index, and one whose targets disagree on their
+  // signature, are never Complete, at any level: a proven set there would be a guess. The two
+  // tables are not read-only and the index is masked, so no record can prove them.
+  for (const Outcome& o : outcomes) {
+    if (o.function == "c_call_unbounded" || o.function == "c_call_mixed") {
+      EXPECT_EQ(o.lift, "Partial") << o.level << " " << o.function << ": " << o.detail;
+    }
+  }
 }
 
 // A corpus library is a shared library: without the program that loads it, where its imports bind
 // is not known (G24-T3), so no call of it runs a model and the callers stay Partial.
+// G27-T1 differential: emulating a corpus function with the argument
+// registers preset the way evaluate_ir would place them (named parameter
+// registers for a floating-point signature, else the convention's table)
+// gives the oracle's return value, step count and output regions, and stops
+// with the oracle's code where the oracle fails. The compiled-code
+// comparison itself stays with CompleteResultsAgreeWithTheCompiledCode.
+TEST(DecompilerCorpus, EmulationMatchesTheOracle) {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
+  GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
+#endif
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    eval_options.callees = callees.get();
+
+    // The presets evaluate_ir's placement would make, and whether every
+    // argument fits in them. Past the argument registers there is no register
+    // to preset, so such a vector also passes its arguments positionally
+    // (presets then re-apply the register ones, with the same values).
+    const auto presets_for = [&](const donkey::IrFunction& function, const VectorInputs& in) {
+      std::vector<donkey::IrRegisterValue> presets;
+      const bool named_parameters = std::any_of(
+          function.parameters.begin(), function.parameters.end(), [](const donkey::IrParameter& p) {
+            return p.abi_register.rfind("xmm", 0) == 0 ||
+                   donkey::internal::scalar_fp_width(p.abi_register) != 0 ||
+                   donkey::internal::is_simd_register(p.abi_register);
+          });
+      const bool register_convention = eval_options.convention == IrCallingConvention::SysV64 ||
+                                       eval_options.convention == IrCallingConvention::Win64 ||
+                                       eval_options.convention == IrCallingConvention::Aapcs64;
+      if (named_parameters && register_convention) {
+        const std::size_t count = std::min<std::size_t>(in.count, function.parameters.size());
+        for (std::size_t i = 0; i < count; ++i) {
+          presets.push_back(donkey::IrRegisterValue{
+              function.parameters[i].abi_register, in.ir_args[i],
+              static_cast<std::uint8_t>(
+                  function.parameters[i].width == 0 ? 8 : function.parameters[i].width)});
+        }
+        return std::pair{presets, in.count <= function.parameters.size()};
+      }
+      static const char* const kSysV[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+      static const char* const kWin64[] = {"rcx", "rdx", "r8", "r9"};
+      static const char* const kAapcs[] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+      const char* const* table = nullptr;
+      std::size_t capacity = 0;
+      switch (eval_options.convention) {
+        case IrCallingConvention::SysV64:
+          table = kSysV;
+          capacity = 6;
+          break;
+        case IrCallingConvention::Win64:
+          table = kWin64;
+          capacity = 4;
+          break;
+        case IrCallingConvention::Aapcs64:
+          table = kAapcs;
+          capacity = 8;
+          break;
+        case IrCallingConvention::Cdecl32:
+          break;
+      }
+      for (std::size_t i = 0; i < std::min(in.count, capacity); ++i) {
+        presets.push_back(donkey::IrRegisterValue{table[i], in.ir_args[i], 8});
+      }
+      return std::pair{presets, in.count <= capacity};
+    };
+
+    std::size_t compared = 0;
+    for (const CorpusFunction& entry : kCorpus) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      if (function == nullptr) {
+        continue;
+      }
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      if (!lifted || !donkey::verify_ir(lifted.value())) {
+        continue;
+      }
+      ++compared;
+      Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
+      for (int vector = 0; vector < kVectorCount; ++vector) {
+        VectorInputs in;
+        fill_vector_inputs(in, entry, rng, vector);
+        donkey::IrEvalMemory oracle_memory =
+            vector_memory(loaded.value().image, loaded.value().data, in);
+        auto oracle = donkey::evaluate_ir(lifted.value(), std::span(in.ir_args, in.count),
+                                          oracle_memory, eval_options);
+        donkey::IrEvalMemory memory = vector_memory(loaded.value().image, loaded.value().data, in);
+        donkey::IrEmulationOptions emulate_options;
+        emulate_options.eval = eval_options;
+        const auto [presets, fits_registers] = presets_for(lifted.value(), in);
+        emulate_options.initial_registers = presets;
+        const std::span<const std::uint64_t> positional =
+            fits_registers ? std::span<const std::uint64_t>{}
+                           : std::span<const std::uint64_t>(in.ir_args, in.count);
+        auto outcome = donkey::emulate_ir(lifted.value(), positional, memory, emulate_options);
+        ASSERT_TRUE(outcome.has_value())
+            << entry.name << " vector " << vector << ": " << outcome.diagnostic().code;
+        const donkey::IrEmulationOutcome& result = outcome.value();
+        if (oracle) {
+          ASSERT_EQ(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector << ": stopped " << result.code;
+          ASSERT_TRUE(result.return_value.has_value());
+          EXPECT_EQ(*result.return_value, oracle.value().return_value)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.steps, oracle.value().steps) << entry.name << " vector " << vector;
+        } else {
+          EXPECT_NE(result.stop, donkey::IrEmulationStop::Returned)
+              << entry.name << " vector " << vector;
+          EXPECT_EQ(result.code, oracle.diagnostic().code) << entry.name << " vector " << vector;
+          EXPECT_FALSE(result.return_value.has_value());
+        }
+        for (const std::uint64_t base : {kP, kQ, kB, kO, kS, kZ, kY}) {
+          ASSERT_NE(oracle_memory.region(base), nullptr);
+          ASSERT_NE(memory.region(base), nullptr);
+          EXPECT_EQ(*memory.region(base), *oracle_memory.region(base))
+              << entry.name << " vector " << vector << " region 0x" << std::hex << base << std::dec;
+        }
+      }
+    }
+    EXPECT_GT(compared, 0U) << library.path << ": no corpus function compared";
+  }
+}
+
 TEST(DecompilerCorpus, CLibraryCallsNeedTheProgramThatLoadsTheLibrary) {
 #if !defined(__linux__) || !(defined(__x86_64__) || defined(_M_X64))
   GTEST_SKIP() << "measured on Linux x86-64";
@@ -1047,6 +1217,227 @@ TEST(DecompilerCorpus, JumpTableFixtureAgreesWithTheCompiledCode) {
   }
 }
 
+// G21-T6-S6: the indirect-call oracle. For every corpus level and every dispatch case:
+//  - a target set the analysis proved (a complete record, G21-T6-S2) is exactly the set the
+//    lifted call statements claim, the function is Complete, and its IR runs;
+//  - on every vector the native call runs the real function pointer, and the target it ran
+//    (identified by the targets' distinct results) is the one the IR resolved at runtime, and
+//    is in the proven set;
+//  - every target of a proven set is executed by some vector: a claimed-but-never-executed
+//    target fails the test;
+//  - an indirect call the record does not prove leaves its function Partial, never Complete.
+// The unbounded and disagreeing variants must be Partial at every level.
+struct IndirectCorpusCase {
+  const char* name;
+  char returns;
+  const char* arguments;
+  int selector;         ///< the argument that selects the target
+  int selector_values;  ///< in-range selector values, each forced on its own vector
+  int bias;             ///< what the case adds to the target's result
+  /// The result when the selector is out of range and no target runs, in the return width;
+  /// nullopt when the dispatch always calls a target.
+  std::optional<std::uint64_t> no_call_result;
+};
+
+const IndirectCorpusCase kIndirectCases[] = {
+    {"c_call_table", 'i', "U", 0, 3, 1, 0xffffffffULL},
+    {"c_call_choice", 'i', "ii", 0, 2, 1, std::nullopt},
+    {"c_call_unbounded", 'i', "ui", 0, 4, 1, std::nullopt},
+    {"c_call_mixed", 'i', "ui", 0, 2, 1, std::nullopt},
+};
+
+using TargetCall = std::uint64_t (*)(std::uint64_t);
+
+/// The targets whose result (plus the case's bias) is `observed`. The corpus targets give
+/// distinct results on purpose, so a vector with a call has exactly one.
+std::vector<std::uint64_t> matching_targets(const std::map<std::uint64_t, TargetCall>& targets,
+                                            std::uint64_t x, std::uint64_t observed, int bias) {
+  std::vector<std::uint64_t> matches;
+  for (const auto& [address, call] : targets) {
+    if (call(x) + static_cast<std::uint64_t>(bias) == observed) {
+      matches.push_back(address);
+    }
+  }
+  return matches;
+}
+
+/// A symbol of a loaded corpus library by its analysis name, with or without the leading
+/// underscore a Mach-O symbol table has.
+void* find_export(void* library, const std::string& name) {
+  const auto lookup = [library](const std::string& candidate) {
+    return find_symbol(library, candidate.c_str());
+  };
+  if (void* symbol = lookup(name)) {
+    return symbol;
+  }
+  if (!name.empty() && name.front() == '_') {
+    if (void* symbol = lookup(name.substr(1))) {
+      return symbol;
+    }
+  }
+  return lookup("_" + name);
+}
+
+TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
+#if !(defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64))
+  GTEST_SKIP() << "the corpus oracle runs on x86-64 and AArch64 hosts";
+#endif
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    void* handle = open_library(library.path);
+    ASSERT_NE(handle, nullptr) << "cannot load " << library.path;
+
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = host_convention();
+    eval_options.thread_canary = host_thread_canary();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    eval_options.callees = callees.get();
+
+    for (const IndirectCorpusCase& entry : kIndirectCases) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      void* symbol = find_symbol(handle, entry.name);
+      ASSERT_NE(function, nullptr) << library.level << " " << entry.name << " not analysed";
+      ASSERT_NE(symbol, nullptr) << library.level << " " << entry.name << " not exported";
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      ASSERT_TRUE(lifted.has_value()) << entry.name << ": " << lifted.diagnostic().code;
+      auto verified = donkey::verify_ir(lifted.value());
+      ASSERT_TRUE(verified.has_value()) << entry.name << ": " << verified.diagnostic().code << ": "
+                                        << verified.diagnostic().message;
+
+      // What the analysis proved: every target of a complete record at a site of this function.
+      std::set<std::uint64_t> proven;
+      for (const donkey::IndirectCallTargets& record : analysis.value().cfg.indirect_calls) {
+        if (record.site >= function->address && record.site < function->end_address &&
+            record.complete()) {
+          proven.insert(record.targets.begin(), record.targets.end());
+        }
+      }
+      // What the IR claims: the target sets its call statements carry, and whether the dispatch
+      // is still indirect.
+      std::set<std::uint64_t> claimed;
+      bool indirect_call = false;
+      for (const donkey::IrBlock& block : lifted.value().blocks) {
+        for (const donkey::IrStatement& statement : block.statements) {
+          if (statement.op != donkey::IrOp::Call) {
+            continue;
+          }
+          indirect_call = indirect_call || statement.a.kind != donkey::IrOperandKind::Constant;
+          claimed.insert(statement.indirect_targets.begin(), statement.indirect_targets.end());
+        }
+      }
+      EXPECT_TRUE(std::includes(proven.begin(), proven.end(), claimed.begin(), claimed.end()))
+          << library.level << " " << entry.name
+          << ": the IR claims a target no complete record proved";
+      if (indirect_call && claimed.empty()) {
+        // No agreement signature: the call keeps its operand and the function stays Partial.
+        EXPECT_TRUE(lifted.value().partial)
+            << library.level << " " << entry.name << " is Complete with an unproven indirect call";
+      }
+      if (!claimed.empty()) {
+        EXPECT_FALSE(lifted.value().partial)
+            << library.level << " " << entry.name << " has a proven target set but is Partial: "
+            << (lifted.value().notes.empty() ? std::string() : lifted.value().notes.back());
+      }
+
+      // The native functions the proven targets name, to identify which one ran from its result.
+      std::map<std::uint64_t, TargetCall> target_calls;
+      for (const std::uint64_t address : proven) {
+        std::string name;
+        for (const donkey::Function& candidate : analysis.value().functions) {
+          if (candidate.address == address) {
+            name = candidate.name;
+          }
+        }
+        ASSERT_FALSE(name.empty()) << entry.name << ": no function at " << address;
+        void* target_symbol = find_export(handle, name);
+        ASSERT_NE(target_symbol, nullptr) << entry.name << ": target " << name << " not exported";
+        target_calls.emplace(address, reinterpret_cast<TargetCall>(target_symbol));
+      }
+
+      const auto native = reinterpret_cast<Native>(symbol);
+      const CorpusFunction corpus_entry{entry.name, entry.returns, entry.arguments};
+      std::set<std::uint64_t> executed;
+      const auto run = [&](const VectorInputs& in) {
+        const std::uint64_t got_native =
+            native(in.native_args[0], in.native_args[1], in.native_args[2], in.native_args[3],
+                   in.native_args[4], in.native_args[5], in.native_args[6], in.native_args[7],
+                   in.native_args[8]);
+        donkey::IrEvalMemory memory = vector_memory(loaded.value().image, loaded.value().data, in);
+        auto ir = donkey::evaluate_ir(lifted.value(), std::span(in.ir_args, in.count), memory,
+                                      eval_options);
+        if (!ir.has_value()) {
+          EXPECT_TRUE(lifted.value().partial)
+              << library.level << " " << entry.name
+              << " is Complete but its IR does not run: " << ir.diagnostic().code;
+          return;
+        }
+        const std::uint64_t mask = width_mask(entry.returns);
+        EXPECT_EQ(ir.value().return_value & mask, got_native & mask)
+            << library.level << " " << entry.name;
+        if (target_calls.empty()) {
+          return;  // no proven set on this level: nothing to identify
+        }
+        const std::uint64_t x = in.native_args[1];
+        const std::uint64_t native_masked = got_native & mask;
+        const std::vector<std::uint64_t> native_matches =
+            matching_targets(target_calls, x, native_masked, entry.bias);
+        if (native_matches.empty()) {
+          ASSERT_TRUE(entry.no_call_result.has_value() &&
+                      native_masked == (*entry.no_call_result & mask))
+              << entry.name << ": the compiled code's result is no target's";
+          return;  // the selector was out of range: no target ran
+        }
+        ASSERT_EQ(native_matches.size(), 1U) << entry.name << ": ambiguous target";
+        const std::uint64_t native_target = native_matches.front();
+        const std::vector<std::uint64_t> ir_matches =
+            matching_targets(target_calls, x, ir.value().return_value & mask, entry.bias);
+        ASSERT_EQ(ir_matches.size(), 1U) << entry.name << ": the IR's result is no target's";
+        EXPECT_EQ(ir_matches.front(), native_target)
+            << entry.name << ": the IR resolved a different target than the compiled code";
+        EXPECT_TRUE(proven.contains(native_target))
+            << entry.name << ": the compiled code called a target outside the proven set";
+        executed.insert(native_target);
+      };
+      Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
+      for (int vector = 0; vector < kVectorCount; ++vector) {
+        VectorInputs in;
+        fill_vector_inputs(in, corpus_entry, rng, vector);
+        run(in);
+      }
+      // One vector per in-range selector value: every target of a proven set is reached.
+      for (int forced = 0; forced < entry.selector_values; ++forced) {
+        Rng forced_rng(0xF0CEDULL + static_cast<std::uint64_t>(forced));
+        VectorInputs in;
+        fill_vector_inputs(in, corpus_entry, forced_rng, forced);
+        in.native_args[entry.selector] = in.ir_args[entry.selector] =
+            static_cast<std::uint64_t>(forced);
+        run(in);
+      }
+      if (!proven.empty()) {
+        EXPECT_EQ(executed, proven)
+            << library.level << " " << entry.name << ": a target of the proven set never ran";
+      }
+      // Measured on Windows x86-64 with MinGW GCC 16.2: at -O2 and -O3 the bounded table
+      // dispatch of c_call_table is proven (three targets), claimed and Complete. Recorded,
+      // not required: another host or compiler may keep it a lower bound until T6-S2's
+      // abstract interpretation lands.
+#if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
+      if (std::strcmp(entry.name, "c_call_table") == 0 &&
+          std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
+        EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+#endif
+    }
+  }
+}
+
 // M8 struct recovery: at -O2 c_point_sum reads every field of
 // struct corpus_point through its untouched pointer argument; the inferred
 // layout must be exactly the real one (offsets and widths).
@@ -1129,7 +1520,8 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                               loaded.value().image.format);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
@@ -1257,7 +1649,8 @@ TEST(DecompilerCorpus, EveryPassPreservesSemantics) {
       }
       // The steps lift_function runs after the passes (mixed-parameter note, call-clobber and
       // sign-only-result checks) run here too, through the same helper.
-      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture);
+      donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
+                                               loaded.value().image.format);
 
       std::vector<std::string> passes;
       for (const PassSnapshot& version : versions) {
@@ -2237,19 +2630,14 @@ TEST(DecompilerCorpus, AppliedPrototypeReachesAnO0SpilledParameter) {
   auto text = donkey::format_pseudocode(applied_function);
   ASSERT_TRUE(text.has_value());
   EXPECT_NE(text.value().find("(struct corpus_point *p)"), std::string::npos) << text.value();
-  if (loaded.value().image.architecture == donkey::Architecture::X86_64) {
-    // x86-64 at -O0 spills rdi and reloads it into another register, so rdi still holds the
-    // parameter and the reload is forwarded to it.
-    EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
-    EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
-    EXPECT_EQ(text.value().find("f_8"), std::string::npos) << text.value();
-    EXPECT_EQ(text.value().find("a0_fields"), std::string::npos) << text.value();
-  }
-  // AArch64 at -O0 reloads the parameter into x0, the register it arrived in, and then
-  // overwrites x0 with the member it read. The stack slot is then the only home of the pointer,
-  // and forward_slot_copies has no register to forward a later reload to, so the accesses stay
-  // untyped there (G05-T3, not done). The prototype still applies and the value is unchanged,
-  // which the checks around this block cover on both architectures.
+  // At -O0 the parameter is spilled to a frame slot. On x86-64 the reloads go to another
+  // register while rdi still holds the parameter; on AArch64 they go back into x0 and each
+  // member access then overwrites x0, so the slot is the only home of the pointer. The type
+  // flow follows the slot in both cases (G05-T3).
+  EXPECT_NE(text.value().find("p->z"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("p->tag"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("f_8"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("a0_fields"), std::string::npos) << text.value();
 
   // A prototype changes no statement, so the function computes the same value.
   auto after = evaluate(applied_function);
@@ -2576,5 +2964,387 @@ TEST(DecompilerCorpus, ThePrintedStatementGuardDoesNotCountALabelAsAStatement) {
   const auto missing = unprinted_statements(function, without_first, checked);
   ASSERT_EQ(missing.size(), 1U);
   EXPECT_EQ(missing.front()->source_address, 0x1000U);
+}
+// ---- G21-T1: the native callee oracle ----
+// The summary of a resolved call (the registers the callee writes and its result) must describe the
+// real compiled callee, not only its lifted IR. The probe in tests/corpus/call_probe.S calls the
+// compiled function with the ABI's integer arguments and records every integer register before and
+// after it; these tests compare that record with the summary the lifter inferred.
+
+#if defined(DONKEY_NATIVE_CALL_PROBE)
+
+struct CallProbeInput {
+  void* function;
+  std::uint64_t argument_count;
+  std::uint64_t arguments[10];
+};
+
+struct CallProbeOutput {
+  std::uint64_t before[32];
+  std::uint64_t after[32];
+  std::uint64_t return_value;
+};
+
+static_assert(offsetof(CallProbeInput, function) == 0);
+static_assert(offsetof(CallProbeInput, argument_count) == 8);
+static_assert(offsetof(CallProbeInput, arguments) == 16);
+static_assert(offsetof(CallProbeOutput, before) == 0);
+static_assert(offsetof(CallProbeOutput, after) == 256);
+static_assert(offsetof(CallProbeOutput, return_value) == 512);
+
+extern "C" void donkey_call_probe(const CallProbeInput*, CallProbeOutput*);
+
+/// One captured register: the family the summary names it by, whether the ABI keeps it across a
+/// call, and whether the probe compares it at all (x30 is written by every `bl`, and x18 is the
+/// platform register on some OSes).
+struct ProbeRegister {
+  std::string family;
+  bool callee_saved = false;
+  bool checked = true;
+};
+
+const std::vector<ProbeRegister>& probe_registers(donkey::IrCallingConvention convention) {
+  // The x86-64 slots, in the probe's order: rax rbx rcx rdx rsi rdi rbp r8-r15 rsp.
+  static const std::vector<ProbeRegister> sysv = {
+      {"rax", false}, {"rbx", true}, {"rcx", false}, {"rdx", false}, {"rsi", false}, {"rdi", false},
+      {"rbp", true},  {"r8", false}, {"r9", false},  {"r10", false}, {"r11", false}, {"r12", true},
+      {"r13", true},  {"r14", true}, {"r15", true},  {"rsp", true}};
+  // Windows x64 keeps rsi and rdi as well.
+  static const std::vector<ProbeRegister> win64 = {
+      {"rax", false}, {"rbx", true}, {"rcx", false}, {"rdx", false}, {"rsi", true},  {"rdi", true},
+      {"rbp", true},  {"r8", false}, {"r9", false},  {"r10", false}, {"r11", false}, {"r12", true},
+      {"r13", true},  {"r14", true}, {"r15", true},  {"rsp", true}};
+  static const std::vector<ProbeRegister> aapcs64 = [] {
+    std::vector<ProbeRegister> registers;
+    for (int n = 0; n <= 30; ++n) {
+      registers.push_back({"x" + std::to_string(n), n >= 19 && n <= 29, n != 18 && n != 30});
+    }
+    registers.push_back({"sp", true});
+    return registers;
+  }();
+  switch (convention) {
+    case donkey::IrCallingConvention::Win64:
+      return win64;
+    case donkey::IrCallingConvention::Aapcs64:
+      return aapcs64;
+    default:
+      return sysv;
+  }
+}
+
+/// The register families the convention passes integer arguments in, in order.
+std::vector<std::string> probe_argument_registers(donkey::IrCallingConvention convention) {
+  switch (convention) {
+    case donkey::IrCallingConvention::Win64:
+      return {"rcx", "rdx", "r8", "r9"};
+    case donkey::IrCallingConvention::Aapcs64:
+      return {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
+    default:
+      return {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+  }
+}
+
+/// The register family the convention returns an integer in.
+const char* probe_return_register(donkey::IrCallingConvention convention) {
+  return convention == donkey::IrCallingConvention::Aapcs64 ? "x0" : "rax";
+}
+
+CallProbeOutput run_native_callee(void* function, std::span<const std::uint64_t> arguments) {
+  CallProbeInput in{};
+  in.function = function;
+  in.argument_count = std::min<std::size_t>(arguments.size(), std::size(in.arguments));
+  // The registers past the arguments are loaded too: give them distinct values, so a
+  // callee that writes one is seen to change it.
+  for (std::size_t i = 0; i < std::size(in.arguments); ++i) {
+    in.arguments[i] = 0xCA11AB1E00001000ULL + i;
+  }
+  std::copy_n(arguments.begin(), in.argument_count, in.arguments);
+  CallProbeOutput out{};
+  donkey_call_probe(&in, &out);
+  return out;
+}
+
+std::optional<std::size_t> probe_register_index(const std::vector<ProbeRegister>& registers,
+                                                const std::string& family) {
+  for (std::size_t i = 0; i < registers.size(); ++i) {
+    if (registers[i].family == family) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+/// Checks one call's summary against runs of the real callee: a caller-saved register the summary
+/// names must change on some run, a register it does not name must never change, and a
+/// callee-saved register must never change whatever the summary says. "" when they agree,
+/// otherwise the first disagreement.
+std::string check_summary_against_native(const std::vector<std::string>& summary_writes,
+                                         const std::vector<CallProbeOutput>& runs,
+                                         donkey::IrCallingConvention convention) {
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  for (std::size_t r = 0; r < registers.size(); ++r) {
+    const ProbeRegister& reg = registers[r];
+    if (!reg.checked) {
+      continue;
+    }
+    bool preserved = true;
+    for (const CallProbeOutput& run : runs) {
+      preserved = preserved && run.before[r] == run.after[r];
+    }
+    const bool named =
+        std::find(summary_writes.begin(), summary_writes.end(), reg.family) != summary_writes.end();
+    if (reg.callee_saved) {
+      if (!preserved) {
+        return "the real callee changed " + reg.family + ", which the ABI keeps";
+      }
+    } else if (named && preserved) {
+      return "the summary names " + reg.family + " but the real callee never changed it";
+    } else if (!named && !preserved) {
+      return "the real callee changed " + reg.family + " but the summary does not name it";
+    }
+  }
+  return "";
+}
+
+/// Finds the analysed function at `address`.
+const donkey::Function* find_function_at(const donkey::AnalysisResult& analysis,
+                                         std::uint64_t address) {
+  for (const donkey::Function& function : analysis.functions) {
+    if (function.address == address) {
+      return &function;
+    }
+  }
+  return nullptr;
+}
+
+/// The number of argument vectors for a callee's summary check. The "must change" rule needs
+/// several: one input can leave a written register with the value it had.
+constexpr int kCalleeVectorCount = 16;
+
+#endif  // DONKEY_NATIVE_CALL_PROBE
+
+TEST(DecompilerCorpus, TheNativeCallProbeSeesTheRealCallee) {
+#if !defined(DONKEY_NATIVE_CALL_PROBE)
+  GTEST_SKIP() << "the native callee probe is built only for x86-64 and AArch64 with GCC or Clang";
+#else
+  auto loaded = donkey::load_binary(DONKEY_CORPUS_O0_PATH);
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analysis =
+      donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  void* handle = open_library(DONKEY_CORPUS_O0_PATH);
+  ASSERT_NE(handle, nullptr);
+  void* add3 = find_symbol(handle, "c_add3");
+  ASSERT_NE(add3, nullptr);
+
+  const donkey::IrCallingConvention convention = host_convention();
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  const std::vector<std::string> argument_registers = probe_argument_registers(convention);
+  const std::uint64_t arguments[] = {0x1234, 0x5678, 0x9abc};
+  const CallProbeOutput run = run_native_callee(add3, arguments);
+  EXPECT_EQ(run.return_value & 0xffffffffULL,
+            (arguments[0] + arguments[1] + arguments[2]) & 0xffffffffULL);
+  // The arguments reached the registers the ABI passes them in.
+  for (std::size_t i = 0; i < std::size(argument_registers) && i < std::size(arguments); ++i) {
+    const auto index = probe_register_index(registers, argument_registers[i]);
+    ASSERT_TRUE(index.has_value());
+    EXPECT_EQ(run.before[*index], arguments[i]) << argument_registers[i];
+  }
+  // The probe sees a real call: the ABI's registers hold, and rax changed from its canary.
+  for (std::size_t r = 0; r < registers.size(); ++r) {
+    if (registers[r].callee_saved) {
+      EXPECT_EQ(run.before[r], run.after[r]) << registers[r].family;
+    }
+  }
+  const auto returned = probe_register_index(registers, probe_return_register(convention));
+  ASSERT_TRUE(returned.has_value());
+  EXPECT_NE(run.before[*returned], run.after[*returned]);
+
+  // Stack arguments: the probe passes the arguments past the register count where the ABI puts
+  // them, so a nine-argument function returns what a direct call through the same uniform integer
+  // signature returns.
+  void* many = find_symbol(handle, "c_many_args");
+  ASSERT_NE(many, nullptr);
+  constexpr std::uint64_t kManyArguments[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  const std::uint64_t direct = reinterpret_cast<Native>(many)(
+      kManyArguments[0], kManyArguments[1], kManyArguments[2], kManyArguments[3], kManyArguments[4],
+      kManyArguments[5], kManyArguments[6], kManyArguments[7], kManyArguments[8]);
+  const CallProbeOutput many_run = run_native_callee(many, kManyArguments);
+  EXPECT_EQ(many_run.return_value, direct);
+  // The stack pointer is back where it was after the call, whatever was pushed.
+  const auto stack = probe_register_index(
+      registers, convention == donkey::IrCallingConvention::Aapcs64 ? "sp" : "rsp");
+  ASSERT_TRUE(stack.has_value());
+  EXPECT_EQ(many_run.before[*stack], many_run.after[*stack]);
+#endif
+}
+
+TEST(DecompilerCorpus, CalleeClobbersMatchTheLiftedSummary) {
+#if !defined(DONKEY_NATIVE_CALL_PROBE)
+  GTEST_SKIP() << "the native callee probe is built only for x86-64 and AArch64 with GCC or Clang";
+#else
+  // Win64 call summaries are lifted (G21-T2), so the clobber comparison runs on every x86-64 host,
+  // Windows included.
+  const donkey::IrCallingConvention convention = host_convention();
+  const std::vector<ProbeRegister>& registers = probe_registers(convention);
+  std::size_t checked_calls = 0;
+  bool summary_mutation_checked = false;
+  bool missing_mutation_checked = false;
+
+  for (const Library& library : kLibraries) {
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    void* handle = open_library(library.path);
+    ASSERT_NE(handle, nullptr) << "cannot load " << library.path;
+
+    // The analysed address and the loaded address of one exported function give the
+    // relocation delta for every other function of this image.
+    const donkey::Function* anchor = find_corpus_function(analysis.value(), "c_add3");
+    ASSERT_NE(anchor, nullptr);
+    void* anchor_symbol = find_symbol(handle, "c_add3");
+    ASSERT_NE(anchor_symbol, nullptr);
+    const std::uint64_t native_delta =
+        reinterpret_cast<std::uintptr_t>(anchor_symbol) - anchor->address;
+
+    donkey::LiftOptions lift_options;
+    lift_options.call_summaries = std::make_shared<donkey::CallSummaryCache>();
+    CalleeResolver callees(loaded.value().image, analysis.value());
+    donkey::IrEvalOptions eval_options;
+    eval_options.architecture = loaded.value().image.architecture;
+    eval_options.convention = convention;
+    eval_options.thread_canary = host_thread_canary();
+    eval_options.callees = callees.get();
+
+    for (const CorpusFunction& entry : kCorpus) {
+      if (std::string_view(entry.name).rfind("c_call_", 0) != 0) {
+        continue;
+      }
+      const donkey::Function* caller = find_corpus_function(analysis.value(), entry.name);
+      if (caller == nullptr) {
+        continue;
+      }
+      auto lifted =
+          donkey::lift_function(loaded.value().image, analysis.value(), *caller, lift_options);
+      ASSERT_TRUE(lifted.has_value()) << entry.name;
+      for (const donkey::IrBlock& block : lifted.value().blocks) {
+        for (const donkey::IrStatement& call : block.statements) {
+          if (call.op != donkey::IrOp::Call || !call.signature_inferred ||
+              !call.call_model.empty() || call.a.kind != donkey::IrOperandKind::Constant ||
+              call.call_arguments.size() > 10) {
+            continue;
+          }
+          const donkey::Function* callee = find_function_at(analysis.value(), call.a.constant);
+          if (callee == nullptr) {
+            continue;
+          }
+          auto lifted_callee =
+              donkey::lift_function(loaded.value().image, analysis.value(), *callee, lift_options);
+          ASSERT_TRUE(lifted_callee.has_value()) << callee->name;
+          void* native =
+              reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.a.constant + native_delta));
+          Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name) ^ call.a.constant);
+          std::vector<std::vector<std::uint64_t>> argument_sets;
+          std::vector<CallProbeOutput> runs;
+          for (int vector = 0; vector < kCalleeVectorCount; ++vector) {
+            std::vector<std::uint64_t> arguments;
+            for (std::size_t i = 0; i < call.call_arguments.size(); ++i) {
+              // Full 64-bit values even for a narrower parameter: the ABI leaves the bits
+              // above it unspecified, and a callee that writes the argument back through a
+              // narrower register then changes them (which a value already zero-extended
+              // would hide).
+              arguments.push_back(rng.next());
+            }
+            argument_sets.push_back(arguments);
+            runs.push_back(run_native_callee(native, arguments));
+          }
+          const std::string mismatch =
+              check_summary_against_native(call.call_writes, runs, convention);
+          EXPECT_EQ(mismatch, "") << entry.name << " at " << library.level << ", call to "
+                                  << callee->name << ": " << mismatch;
+          ++checked_calls;
+
+          // The return value: the lifted callee, run on the same arguments, must give the real
+          // callee's result, masked to the width the summary infers.
+          const std::uint8_t return_width = lifted_callee.value().return_width;
+          // Every k_ fixture returns a value (none is declared void), so a missing width would
+          // silently skip the comparison below.
+          EXPECT_NE(return_width, 0) << entry.name << " at " << library.level << ", call to "
+                                     << callee->name << ": no return width was inferred";
+          if (return_width != 0) {
+            const std::uint64_t mask =
+                return_width >= 8 ? ~0ULL : ((1ULL << (return_width * 8U)) - 1U);
+            for (std::size_t vector = 0; vector < runs.size(); ++vector) {
+              donkey::IrEvalMemory memory;
+              auto interpreted = donkey::evaluate_ir(lifted_callee.value(), argument_sets[vector],
+                                                     memory, eval_options);
+              ASSERT_TRUE(interpreted.has_value())
+                  << callee->name << ": " << interpreted.diagnostic().code << ": "
+                  << interpreted.diagnostic().message;
+              EXPECT_EQ(interpreted.value().return_value & mask, runs[vector].return_value & mask)
+                  << entry.name << " at " << library.level << ", call to " << callee->name
+                  << ", vector " << vector;
+            }
+          }
+
+          // The oracle must be able to fail: a summary that names a register the callee never
+          // changed, or drops one it did change, is reported as a mismatch.
+          if (!summary_mutation_checked) {
+            std::vector<std::string> extra = call.call_writes;
+            for (std::size_t r = 0; r < registers.size(); ++r) {
+              const ProbeRegister& reg = registers[r];
+              if (!reg.checked || reg.callee_saved ||
+                  std::find(extra.begin(), extra.end(), reg.family) != extra.end()) {
+                continue;
+              }
+              bool preserved = true;
+              for (const CallProbeOutput& run : runs) {
+                preserved = preserved && run.before[r] == run.after[r];
+              }
+              if (preserved) {
+                extra.push_back(reg.family);
+                EXPECT_FALSE(check_summary_against_native(extra, runs, convention).empty())
+                    << "a summary with " << reg.family << " added was accepted";
+                summary_mutation_checked = true;
+                break;
+              }
+            }
+          }
+          if (!missing_mutation_checked) {
+            std::vector<std::string> missing = call.call_writes;
+            for (std::size_t r = 0; r < registers.size(); ++r) {
+              const ProbeRegister& reg = registers[r];
+              if (!reg.checked || reg.callee_saved) {
+                continue;
+              }
+              const auto named = std::find(missing.begin(), missing.end(), reg.family);
+              if (named == missing.end()) {
+                continue;
+              }
+              bool changed = false;
+              for (const CallProbeOutput& run : runs) {
+                changed = changed || run.before[r] != run.after[r];
+              }
+              if (changed) {
+                missing.erase(named);
+                EXPECT_FALSE(check_summary_against_native(missing, runs, convention).empty())
+                    << "a summary without " << reg.family << " was accepted";
+                missing_mutation_checked = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  std::printf("[callee summary] %zu resolved calls checked against the real callee\n",
+              checked_calls);
+  EXPECT_GT(checked_calls, 0U) << "no resolved call was checked";
+  EXPECT_TRUE(summary_mutation_checked);
+  EXPECT_TRUE(missing_mutation_checked);
+#endif
 }
 }  // namespace

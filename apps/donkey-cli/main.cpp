@@ -63,6 +63,9 @@ int main(int argc, char** argv) {
   if (command == "decompile") {
     return donkey::cli::command_decompile(rest);
   }
+  if (command == "emulate") {
+    return donkey::cli::command_emulate(rest);
+  }
   if (command == "xrefs") {
     return donkey::cli::command_xrefs(rest);
   }
@@ -75,6 +78,9 @@ int main(int argc, char** argv) {
   if (command == "archive") {
     return donkey::cli::command_archive(rest);
   }
+  if (command == "dyld") {
+    return donkey::cli::command_dyld(rest);
+  }
   if (command == "typelib") {
     return donkey::cli::command_typelib(rest);
   }
@@ -83,6 +89,9 @@ int main(int argc, char** argv) {
   }
   if (command == "link") {
     return donkey::cli::command_link(rest);
+  }
+  if (command == "diff") {
+    return donkey::cli::command_diff(rest);
   }
   if (command == "debug") {
     return donkey::cli::command_debug(rest);
