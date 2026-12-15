@@ -91,6 +91,18 @@ void Workspace::draw(bool& quit) {
     state_.function_edit_requested = false;
     session_.set_function_edit(state_.function_edit_address, state_.function_edit_action);
   }
+  if (state_.emulate_store_comment_requested) {
+    state_.emulate_store_comment_requested = false;
+    store_emulate_comment();
+  }
+  if (state_.emulate_store_data_requested) {
+    state_.emulate_store_data_requested = false;
+    store_emulate_data();
+  }
+  if (state_.emulate_from_stop_requested) {
+    state_.emulate_from_stop_requested = false;
+    run_emulate_from_stop();
+  }
   // A boundary edit made while the worker was busy runs once it is free.
   if (!session_.busy() && session_.reanalysis_pending()) {
     session_.reanalyze();
@@ -670,6 +682,23 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                    open_annotation_editor(AnnotationKind::Comment,
                                                           state_.selected_address);
                                  }});
+  entries.push_back(PaletteEntry{"Emulate selected function", "",
+                                 document && selected && session_.document() != nullptr &&
+                                     !session_.document()->analysis.functions.empty(),
+                                 [this] {
+                                   show_decompiler_ = true;
+                                   focus_window_ = kDecompilerWindow;
+                                   run_emulate_selected();
+                                 }});
+  // G27-T4b: like the Debugger panel's button, only runnable while the
+  // target is stopped (a disabled palette entry cannot be chosen).
+  const bool stopped = state_.debug_controller != nullptr &&
+                       state_.debug_controller->snapshot().state == debug::SessionState::Stopped;
+  entries.push_back(PaletteEntry{"Emulate from stop", "", document && stopped, [this] {
+                                   show_debugger_ = true;
+                                   focus_window_ = kDebuggerWindow;
+                                   run_emulate_from_stop();
+                                 }});
   const bool bookmarked =
       state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
   entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B",
@@ -895,6 +924,25 @@ void Workspace::draw_menu_bar(bool& quit) {
                         state_.selected_address != 0 && session_.document() != nullptr)) {
       open_annotation_editor(AnnotationKind::Comment, state_.selected_address);
     }
+    {
+      const auto menu_document = session_.document();
+      const bool can_emulate = menu_document != nullptr && state_.selected_address != 0 &&
+                               !menu_document->analysis.functions.empty();
+      if (ImGui::MenuItem("Emulate selected function", nullptr, false, can_emulate)) {
+        show_decompiler_ = true;
+        focus_window_ = kDecompilerWindow;
+        run_emulate_selected();
+      }
+      // G27-T4b: the same stopped-only rule as the Debugger panel's button.
+      const bool stopped =
+          menu_document != nullptr && state_.debug_controller != nullptr &&
+          state_.debug_controller->snapshot().state == debug::SessionState::Stopped;
+      if (ImGui::MenuItem("Emulate from stop", nullptr, false, stopped)) {
+        show_debugger_ = true;
+        focus_window_ = kDebuggerWindow;
+        run_emulate_from_stop();
+      }
+    }
     ImGui::EndMenu();
   }
   if (ImGui::BeginMenu("View")) {
@@ -971,7 +1019,7 @@ void Workspace::draw_menu_bar(bool& quit) {
 
 bool Workspace::debug_supported_for_testing() {
   if (state_.debug_controller == nullptr) {
-    state_.debug_controller = std::make_unique<debug::DebugController>(false);
+    state_.debug_controller = std::make_shared<debug::DebugController>(false);
   }
   return state_.debug_controller->snapshot().capabilities.can_launch;
 }
@@ -1213,6 +1261,251 @@ std::string Workspace::search_error() {
 std::string Workspace::search_status() {
   std::lock_guard<std::mutex> lock(state_.search->mutex);
   return state_.search->status;
+}
+
+void Workspace::run_emulate_selected() {
+  const auto document = session_.document();
+  if (!document || document->analysis.functions.empty()) {
+    return;
+  }
+  if (!state_.emulate) {
+    state_.emulate = std::make_shared<AsyncEmulateState>();
+  }
+  // The same resolution the pseudocode uses (`selected_function` in the
+  // Decompiler view): the exact function, else the one whose estimated
+  // extent contains the selection, else the first; a selection inside a
+  // function emulates from its entry.
+  const Function* function = nullptr;
+  for (const Function& candidate : document->analysis.functions) {
+    if (candidate.address == state_.selected_address) {
+      function = &candidate;
+      break;
+    }
+  }
+  if (function == nullptr) {
+    for (const Function& candidate : document->analysis.functions) {
+      if (candidate.has_extent && state_.selected_address >= candidate.address &&
+          state_.selected_address < candidate.end_address) {
+        function = &candidate;
+        break;
+      }
+    }
+  }
+  if (function == nullptr) {
+    function = &document->analysis.functions.front();
+  }
+  Function target = *function;
+  if (const auto annotations = session_.annotations()) {
+    if (const std::string* rename = annotations->rename_at(target.address)) {
+      target.name = *rename;
+    }
+  }
+  EmulateRequest request;
+  request.function = std::move(target);
+  request.registers_text = state_.emulate_registers;
+  request.max_steps_text = state_.emulate_max_steps;
+  request.heap_size_text = state_.emulate_stub_heap ? state_.emulate_heap_size : "0";
+  request.writable_image = state_.emulate_writable_image;
+  state_.emulate->start(document, std::move(request));
+}
+
+void Workspace::run_emulate_from_stop() {
+  const auto document = session_.document();
+  if (!document) {
+    return;
+  }
+  if (!state_.emulate) {
+    state_.emulate = std::make_shared<AsyncEmulateState>();
+  }
+  if (!state_.debug_controller) {
+    state_.debug_controller = std::make_shared<debug::DebugController>(state_.debug_simulation);
+  }
+  // The function containing the stop's static PC -- the CLI's containment
+  // rule (`--emulate-at-stop`): the greatest function start at or below the
+  // PC whose extent, when known, reaches it. None means the worker refuses
+  // with `emulation.start_not_at_statement_boundary`; the gesture never
+  // substitutes another function (a statement-boundary PC inside it is
+  // T4a's to refuse or run, verbatim).
+  const debug::DebugSnapshot snap = state_.debug_controller->snapshot();
+  Function target;
+  if (snap.state == debug::SessionState::Stopped && snap.static_pc != 0) {
+    const Function* containing = nullptr;
+    for (const Function& candidate : document->analysis.functions) {
+      if (candidate.address <= snap.static_pc && candidate.address != 0 &&
+          (containing == nullptr || candidate.address >= containing->address) &&
+          !(candidate.has_extent && snap.static_pc >= candidate.end_address)) {
+        containing = &candidate;
+      }
+    }
+    if (containing != nullptr) {
+      target = *containing;
+      if (const auto annotations = session_.annotations()) {
+        if (const std::string* rename = annotations->rename_at(target.address)) {
+          target.name = *rename;
+        }
+      }
+    }
+  }
+  EmulateRequest request;
+  request.function = std::move(target);
+  request.max_steps_text = state_.emulate_max_steps;
+  request.heap_size_text = state_.emulate_stub_heap ? state_.emulate_heap_size : "0";
+  request.writable_image = state_.emulate_writable_image;
+  request.from_stop = true;
+  request.debug_controller = state_.debug_controller;
+  state_.emulate->start(document, std::move(request));
+}
+
+std::uint64_t Workspace::emulate_from_stop_static_pc() {
+  if (!state_.emulate) {
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  return state_.emulate->from_stop ? state_.emulate->from_stop_static_pc : 0;
+}
+
+bool Workspace::emulate_from_stop_ran() {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  if (!state_.emulate->from_stop || state_.emulate->running) {
+    return false;
+  }
+  if (state_.emulate->outcome.has_value()) {
+    return true;
+  }
+  // At a stop under a non-zero ASLR delta, T4a refuses a function with an
+  // absolute in-image operand by name instead of running it; that refusal
+  // is the core outcome at such a stop, not a desktop failure.
+  return state_.emulate->error.rfind("emulation.address_space:", 0) == 0;
+}
+
+void Workspace::wait_emulate() {
+  if (state_.emulate) {
+    state_.emulate->wait();
+  }
+}
+
+void Workspace::set_emulate_inputs(const std::string& registers, bool writable_image,
+                                   const std::string& heap_size, const std::string& max_steps) {
+  std::snprintf(state_.emulate_registers, sizeof(state_.emulate_registers), "%s",
+                registers.c_str());
+  state_.emulate_writable_image = writable_image;
+  std::snprintf(state_.emulate_heap_size, sizeof(state_.emulate_heap_size), "%s",
+                heap_size.c_str());
+  state_.emulate_stub_heap = heap_size != "0";
+  std::snprintf(state_.emulate_max_steps, sizeof(state_.emulate_max_steps), "%s",
+                max_steps.c_str());
+}
+
+std::string Workspace::emulate_status() {
+  if (!state_.emulate) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  return state_.emulate->status;
+}
+
+std::string Workspace::emulate_error() {
+  if (!state_.emulate) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  return state_.emulate->error;
+}
+
+std::string Workspace::emulate_stop_code() {
+  if (!state_.emulate) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  if (!state_.emulate->outcome || state_.emulate->outcome->return_value.has_value()) {
+    return {};
+  }
+  return state_.emulate->outcome->code;
+}
+
+bool Workspace::emulate_return_value(std::uint64_t& value) {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  if (!state_.emulate->outcome || !state_.emulate->outcome->return_value.has_value()) {
+    return false;
+  }
+  value = *state_.emulate->outcome->return_value;
+  return true;
+}
+
+bool Workspace::emulate_register_value(const std::string& name, std::uint64_t& value) {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+  if (!state_.emulate->outcome) {
+    return false;
+  }
+  for (const IrRegisterValue& reg : state_.emulate->outcome->registers) {
+    if (reg.name == name) {
+      value = reg.value;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool Workspace::store_emulate_comment() {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::string text;
+  std::uint64_t address = 0;
+  std::string document_key;
+  {
+    std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+    if (!state_.emulate->outcome || state_.emulate->comment_text.empty()) {
+      return false;
+    }
+    text = state_.emulate->comment_text;
+    address = state_.emulate->function_address;
+    document_key = state_.emulate->document_key;
+  }
+  if (!document_key.empty()) {
+    const auto document = session_.document();
+    if (!document ||
+        document_key != document->loaded.image.sha256 + "|" + document->loaded.image.path) {
+      return false;  // the run was over another document; never store it here
+    }
+  }
+  session_.set_annotation(AnnotationKind::Comment, address, text);
+  return true;
+}
+
+bool Workspace::store_emulate_data() {
+  if (!state_.emulate) {
+    return false;
+  }
+  std::optional<std::pair<std::uint64_t, std::size_t>> range;
+  std::string document_key;
+  {
+    std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+    range = state_.emulate->data_range;
+    document_key = state_.emulate->document_key;
+  }
+  if (!range.has_value()) {
+    return false;
+  }
+  if (!document_key.empty()) {
+    const auto document = session_.document();
+    if (!document ||
+        document_key != document->loaded.image.sha256 + "|" + document->loaded.image.path) {
+      return false;  // the run was over another document; never store it here
+    }
+  }
+  session_.set_annotation(AnnotationKind::DataRange, range->first,
+                          "1:" + std::to_string(range->second));
+  return true;
 }
 
 std::string Workspace::function_name_shown(std::uint64_t address) {

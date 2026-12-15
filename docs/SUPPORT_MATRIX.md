@@ -327,7 +327,8 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 | PDB 7.00 (`pdb.h`) | procedures and code sizes, global data, struct/class/union/enum names and sizes, the instance fields of complete structs with their offsets, base classes with their offsets, vfptrs and vftable shapes, member functions, pointers, arrays, const/volatile and procedures with their parameters, sections, modules, PDB GUID and age. Mapped into the type store (`types_from_pdb`) with enumerators, base subobjects, vfptrs and method prototypes; a class with a virtual base class is reported and left out, because its offset is not fixed. `LF_DERIVED` lists are read, but no fixture contains one. Checked with the MSVC C++ fixture `tests/fixtures/pdb/cxx` (`PdbReader.ReadsCppClassesWithBasesVftablesAndMethods`, `PdbTypes.MapsCppClassLayoutsWithTheirBases`). Not line information | — | — |
 | ELF core (`ET_CORE`) | threads with x86-64 registers, process name, file mappings (`donkey-cli core`); memory is the PT_LOAD segments | — | — |
 | Windows minidump (`MDMP`) | architecture, exception, threads with x86-64 registers, modules with UTF-16 names, memory ranges read by address (`donkey-cli core`, `read_minidump_memory`). Checked against a generated file that follows Microsoft's documented layout; not yet against a dump written by Windows. Other architectures: threads without registers, reported partial | — | — |
-| Raw | with explicit `--arch --base --entry` | — | — |
+| Raw | with explicit `--arch --base --entry`; or placed by a user memory map (`--memory-map`/`--fwmap`: regions, file slices, optional `entry`, and an optional Cortex-M `vector-table` that is validated — initial SP aligned inside writable RAM, odd in-image reset handler becomes the entry, later odd in-image words become handler symbols) | — unless a user-supplied CMSIS-SVD file (`--svd`) labels registers (Object symbols at peripheral base + offset) and vector-table handlers by interrupt name, recorded in `format_detail` as from the user-supplied SVD and never affecting completeness | — |
+| Firmware limits | Thumb lifting is G13 and not done, so a mapped Cortex-M image is loadable, validated and entry-correct but its code does not thereby decompile. The SVD reader is a bounded subset (peripherals, `derivedFrom`, registers, fields, interrupts; caps 4,096 peripherals / 65,536 registers / 128-byte names, depth 32, five predefined entities only, CDATA refused): `enumeratedValues`, `dim`/`dimIndex` expansion, clusters and `alternateRegister` are not read. Tested on the hand-written synthetic fixture in `tests/fixtures/firmware/` only (`FirmwareMap.*`, `VectorTable.*`, `Svd.*`, `cli.firmware_memory_map_loads`, `cli.svd_marks_register_symbols`); no real firmware or vendor SVD has been tested, and none is bundled | | |
 
 ## Several images (`donkey-cli link`, `project link`)
 
@@ -348,8 +349,10 @@ files, and refuses a file whose SHA-256 has changed.
 | Itanium (`_Z`) | `demangle_itanium` (G10-T1, partial) | 502 of 512 `c++filt` corpus names match; 10 are Unsupported | expression template arguments, generic lambdas |
 | MSVC (`?`, x64 `__cdecl`) | `demangle_msvc` (G10-T2, partial) | 87 of 95 `llvm-undname` corpus names match exactly; 8 are Unsupported | templates, arrays, string literals, vftables, dynamic initialisers, function and member pointers, 32-bit forms and other calling conventions |
 | Rust legacy (`_ZN...E` with hash element) and v0 (`_R`, RFC 2603) | `demangle_rust` (G25-T2, partial) | 218 of 218 `rustfilt` corpus names match exactly (109 legacy, 109 v0, no recorded residual; `tests/fixtures/rust/PROVENANCE.md`) | versioned v0 names, `$` vendor suffixes, const arguments of float/unit/never or non-basic types, legacy names without the strict 17-byte hash form; a legacy name whose last element is a 16-hex-digit `h` element is read as Rust, so an Itanium name spelled that way would be too |
+| Swift (`$s`/`$S`) | `demangle_swift` (G25-T4, partial) | 50 of 50 recorded corpus names match (18 transcribed from swiftlang/swift `manglings.txt`, 32 constructed from the ABI Mangling document; **not verified against a local `swift demangle`** — no Swift toolchain on the generating host; `tests/fixtures/swift/PROVENANCE.md`) | the `_T` mangling, type-metadata and thunk globals, extensions, closures, associated types, word substitutions and Punycode, operator identifiers, nested bound-generic levels, consecutive substitution lists, generic requirements other than protocol requirements |
+| Objective-C runtime metadata (Mach-O) | `read_objc_of_image` (G25-T3, partial) | Synthetic hand-built fixtures (`tests/fixtures/objc/PROVENANCE.md`): 2 classes, 8 methods, 1 category and 10 selrefs read identically from absolute (x86_64) and relative (arm64) method lists, seeding `-[Class selector]`/`+[Class selector]`/`-[Class(Category) selector]` functions in stripped images (`Objc.*`, `Analysis.Objc*`, `cli.functions_objc_json`, `cli.xrefs_objc_selref_json`); a direct call to a named `objc_msgSend` stub whose selector register provably loaded a selref slot in the same block gets a data xref to the slot (`Analysis.ObjcMsgSendCallsGetSelectorXrefs`, `Analysis.ObjcMsgSendAssociationNeedsObjcMetadata`, `cli.xrefs_objc_msgsend_json`; proven, copied, wrong-register, clobbered and non-selref cases); **not verified against `llvm-objdump --objc-meta-data`** — no `llvm-objdump` on the generating host | chained-fixup images and MH_OBJECT refused whole (`objc.chained_fixups`/`objc.object_file`); a category on a class not in the class list is skipped and counted (orphan, analysis Partial); protocols and `__objc_nlclslist` not walked; selector association only for direct calls to a stub Donkey can name (Mach-O `__stubs` naming is G15 TODO): no `objc_msgSendSuper` family (the plan names only `objc_msgSend`), no indirect GOT/lazy-pointer calls, no cross-block or stack-spilled selector loads, and no receiver-to-method `imp` xref; no 32-bit fixture |
 
-`donkey-cli info` shows the demangled form of Rust, Itanium and MSVC exports (the `demangled` JSON field, and the name in brackets in the human output); the raw name is always kept. Rust is tried before Itanium, because a legacy Rust name is also `_Z`-prefixed. The desktop app shows the readable form of a function's symbol in the Functions list, the call graph, the disassembly call-target column, the decompiler header and the debugger's stack frames, with the raw symbol as a tooltip (`ui.script_readable_names`, on the hierarchy fixture). The decompiler's pseudocode body keeps the symbols as C identifiers (a virtual call's proven vtable slot is a comment, not an identifier: `/* vtable slot: Square::area() const */`). Its Classes window lists the classes of the image's C++ RTTI with their direct bases, vtable address and slot count (`ui.script_classes`, on the ELF hierarchy fixture: Itanium; the MSVC display has no UI test).
+`donkey-cli info` shows the demangled form of Rust, Itanium, MSVC and Swift exports (the `demangled` JSON field, and the name in brackets in the human output); the raw name is always kept. Rust is tried before Itanium, because a legacy Rust name is also `_Z`-prefixed; Swift is tried last. The desktop app shows the readable form of a function's symbol in the Functions list, the call graph, the disassembly call-target column, the decompiler header and the debugger's stack frames, with the raw symbol as a tooltip (`ui.script_readable_names`, on the hierarchy fixture). The decompiler's pseudocode body keeps the symbols as C identifiers (a virtual call's proven vtable slot is a comment, not an identifier: `/* vtable slot: Square::area() const */`). Its Classes window lists the classes of the image's C++ RTTI with their direct bases, vtable address and slot count (`ui.script_classes`, on the ELF hierarchy fixture: Itanium; the MSVC display has no UI test).
 
 | MSVC RTTI and vtables (x86 and x64 PE) | `read_msvc_rtti` (G10-T3, partial) | The x64 fixture `tests/fixtures/rtti/msvc/hierarchy.exe` (clang 18 for the MSVC target, linked with LLD; see its PROVENANCE.md). The class names, the direct bases (a three-level chain, so an indirect base is not listed), the vtable groups and the slot counts are checked against the source (`RttiMsvc.*`). The COL-to-vtable reference is checked against the file bytes. `find_rtti_slot` finds a slot by address (`RttiSlot.FindsAnMsvcSlotThatHasNoSymbol`). Virtual bases are marked apart from plain bases on `hierarchy_virtual.exe` (`RttiMsvc.VirtualBasesComeFromTheVirtualBaseTable`, from the source's `Diamond : Left, Right` sharing a virtual `Base`). The x86 build `hierarchy_x86.exe` reads the same graph with 4-byte pointers (`RttiMsvc.ReadsTheClassesOfAnX86PeImage`). The decompiler names a virtual call through a proven slot, keeping it indirect, on `virtual_call.exe` (`VtableCall.NamesAnMsvcVirtualCallWhoseVptrIsWrittenInTheFunction`, `cli.decompile_names_vtable_call`); x86-32 names none (`VtableCall.DoesNotNameCallsOnX86`, `cli.decompile_no_vtable_names_on_x86`) | class names that are templates or use special characters (reported, not shown); the names of the slots (no PDB symbols; they print as `Class::vtable[N]`); the virtual base table's offsets (a virtual base is marked, its runtime offset is not computed); a call site through a vtable whose vptr is written by a constructor call that is not inlined (the constructor is not summarised, so nothing is named) |
 
@@ -840,11 +843,12 @@ compare, because GCC's table code overwrites `x0`.
   (`ir.unreachable_block`) and the function is never shown as Complete.
 - Varargs and struct passing by value.
 
-## Emulation (G27-T1)
+## Emulation (G27-T1, G27-T2, G27-T3 and G27-T4a partial)
 
 `donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]...
-[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N]
-[--max-instructions N] [--json]` interprets one function's lifted, verified IR
+[--map ADDRESS=HEXBYTES]... [--max-steps N] [--stack-size N] [--writable-image]
+[--heap-size N] [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N]
+[--json]` interprets one function's lifted, verified IR
 over a copy of the image's bytes (`emulate_ir` in `donkey/ir/eval.h`, the same
 machine as the corpus oracle `evaluate_ir`). It never executes native code and
 never writes the file. Arguments are placed by the image's convention (AAPCS64
@@ -856,7 +860,20 @@ oracle. Evidence: `Emulation.*` (x86-64 and AArch64 preset runs against
 left untouched), `DecompilerCorpus.EmulationMatchesTheOracle` (every corpus
 vector: same return value, steps and output regions as the oracle, or the same
 stop code), and `cli.emulate_*` (the calls fixture's `caller_add(40, 2)`
-returns 43; the tiny ELF `_start` stops at its unmodelled call).
+returns 43; the tiny ELF `_start` stops at its unmodelled call). G27-T2
+evidence: `Emulation.WritableImageWritesStayInTheCopy` (a store lands in the
+writable copy and loads back, the file bytes and the read-only default are
+unchanged), `Emulation.ImportHookSuppliesResultAndMemory` and
+`Emulation.DeclinedHookStopsAsIrEvalCall` (the hook sees the target, name and
+arguments, its return value, register writes and memory writes flow back, and
+a declined or absent hook stops with `ir.eval_call`),
+`Emulation.HeapAllocatesInsideItsRegionAndStopsPastIt` (deterministic bump
+addresses across two runs; allocation past the heap end stops with
+`emulation.heap_exhausted`), `Emulation.HookStepsAreChargedToTheBudget`, and
+`cli.emulate_writable_image_json` (the check script hashes the raw fixture
+before and after), `cli.emulate_readonly_image_stops`,
+`cli.emulate_import_return_json` and
+`cli.emulate_import_return_unknown_rejected`.
 
 Bounds: `--max-steps` 1 to 100,000,000 (default 1,000,000 statements, calls and
 models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
@@ -864,13 +881,130 @@ models charged to the same budget); `--stack-size` 4 KiB to 16 MiB (default
 image sections or the stack refused as a usage error; an image section over
 256 MiB refused by name (`emulation.section_too_large`) and the mapped total
 over 512 MiB refused, both computed before copying
-(`emulation_memory_bounds`). A run that starts and stops prints its outcome
+(`emulation_memory_bounds`, which also refuses a heap over 64 MiB as
+`emulation.heap_too_large` and counts it in the mapped total). G27-T2
+memory: `--writable-image` makes the image copies writable (the file span is
+copied, never written; without it a store to the image stops with
+`ir.eval_memory`); the stub heap (`--heap-size`, default 1 MiB, 0 to 64 MiB)
+is zero-filled, placed deterministically at or after the end of the highest
+mapped region (`emulation.no_heap_space` when nothing fits), and allocated
+bump-only by import hooks (free-less by design; the base, size and used bytes
+are in the outcome and the CLI's `inputs`). Import hooks run only after a
+no-return check, a C library model and same-image callee IR; the CLI's hook
+is `--import-return NAME_OR_ADDRESS=VALUE` (repeatable), matched against the
+lifted function's `call_names`/unresolved calls and the analysis's import
+names and addresses, with an unmatched or duplicated spec refused before
+running. A run that starts and stops prints its outcome
 registers and changed bytes (at most 64 KiB, flagged when truncated) and exits
 1; precondition failures (an unknown register, two presets of one canonical
 register, a width outside 1/2/4/8, a preset of `__stack_chk_guard`, arguments
 past the registers with a caller-provided stack) are refused before anything
-runs. Not done (G27-T2 to T4): a writable image copy, a heap, import hooks, the
-desktop panel, and starting from a debugger stop.
+runs.
+
+Desktop (G27-T3, partial): the Decompiler view's Emulate panel (and the
+Navigate-menu and command-palette "Emulate selected function" entries,
+enabled only with a document and a selected function) runs the selected
+function -- a selection inside it, from its entry -- on a scheduler thread,
+never the render thread. The worker lifts with a shared summary cache,
+refuses unverified IR (`verify_ir`, reported as `emulation.invalid_ir`),
+resolves same-image callees lifted and verified on demand as the CLI does,
+and runs `emulate_ir` over a copy of the image bytes. Panel inputs:
+`name=value` register preset lines (unlisted registers zero, no positional
+arguments and no `--map` inputs; preset widths from the register name as in
+the CLI), a step cap (1 to 100,000,000, default 1,000,000), a fixed 64 KiB
+stack, the opt-in writable image copy, and the stub heap (checkbox, default
+1 MiB, 0 to 64 MiB). A newer run supersedes an older one (its stale result
+is discarded); a run in flight is not cancellable -- the step cap bounds it,
+stated in the panel. The outcome (return value, or stop code/message and
+location, steps, final registers, changed bytes) is shown in the panel.
+"Store as comment" writes the provenance `emulation: returned
+return=0x.. steps=N` (or `emulation: stopped code=.. steps=N`) as one
+comment at the function's entry through `Session::set_annotation`;
+"Define written data" writes `1:<count>` at the writes' start only when the
+file-backed writes form one range (stack/heap scratch does not count; a
+truncated write list never qualifies). Both are ordinary undoable
+annotations persisted by the project (a data range re-runs analysis through
+the existing path), and a run over one document is never stored into
+another's. Evidence: `ui.script_emulate` (x86-64 hosts: the debuggee's
+`donkey_debuggee_tick` with `rdi=7` preset and a writable image returns --
+the preset register is asserted in the outcome -- and its comment is stored
+and asserted; read-only the same run stops with `ir.eval_memory` and that
+comment is stored too). Partial because the script proves the comment
+round-trip only (the debuggee's written global is in `.bss`, so the
+file-backed data definition is implemented but not script-proven) and the
+panel has no positional arguments, mapped inputs or import returns.
+
+Debugger-stop start (G27-T4a, partial; library and CLI): `emulate_from_stop`
+and `capture_emulation_from_stop` in `donkey/debug/emulate_start.h` convert a
+stopped target into `emulate_ir` inputs: registers canonicalized through the
+evaluator's own preset tables (`canonical_emulation_register`), the
+instruction pointer to a start address, `rflags` (accepted at size 4 or 8,
+the low 32 bits; the Linux adapter reports 8) or `pstate` to preset flag
+bits (`IrFlagBits`, consulted until the first flag-setting statement; the
+outcome exports the live bits), and a bounded copy of the stack range around
+the stack pointer (at most 16 MiB, default 64 KiB: grown outward from the
+pointer in chunks of at most 256 bytes, a refused chunk retried halved down
+to 8 bytes, trimmed to the contiguous readable run containing the pointer).
+Segment registers, the other architecture's flag register and unknown names
+are not preset but are named in `refused_registers`. The target is only
+read, while stopped: never written, never resumed, and the emulation runs
+over a copy of the image bytes plus the captured stack, with the caller's
+stack taken from the stop. A mid-function start is accepted only at a
+statement boundary (`emulation.start_not_at_statement_boundary`,
+`emulation.ambiguous_start` when several statements share the address), and
+nested callees still start at their own entries. Address spaces (M6): at a
+zero ASLR delta the run is over the static image; at a non-zero delta a
+function whose lifted IR contains an absolute in-image operand (a
+base/index-free memory operand at an in-image address, as the lifter folds
+RIP-relative operands, or a constant in-image operand) is refused with
+`emulation.address_space` -- operands are never guess-adjusted -- while
+register/stack code with no such operand runs in the runtime address space
+over image memory built at runtime bases. The CLI form is
+`donkey-cli debug launch <binary> [--emulate-at-stop] [--run] [--break ...]
+[--mock] [--json]`: at the entry stop and at each recorded breakpoint stop
+the first whose static PC is a statement boundary of a lifted, verified
+function is emulated (a stop in no function or at no boundary is passed
+over), and the outcome -- returned, stopped, refused, or no boundary stop --
+is nested under `emulation` in the debug document (with the refused
+registers, captured stack base/size, final registers, flags `cf`/`zf`/`sf`/
+`of`/`pf`/`nzcv`, and changed bytes); the target's lifecycle is exactly as
+without the flag. Evidence: `Emulation.StartsAtAStatementBoundaryWithPresetFlags`,
+`Emulation.RefusesAmbiguousAndNonBoundaryStarts`,
+`Emulation.FlagBitsAgreeWithConditionHolds` (random compare/test operands:
+exported bits reproduce every condition), `Emulation.FromMockStop` (the
+mock adapter's registers and planted stack qword return the hand-computed
+42, a direct `emulate_ir` over the same inputs agrees register for register,
+and the live mock is untouched), `Emulation.AddressSpaceRefusalAndRuntimeSpaceUnderDelta`
+(the M6 probe: fabricated delta, absolute operand refused, register-only
+code runs), `cli.debug_launch_emulate_mock_json` (the hand-built
+`debug-stop-x86_64.elf` fixture returns `0x706050403020100` from the mock
+entry stop), `cli.debug_native_emulate_at_stop_json` and
+`NativeDebug.EmulatesFromARealStopWithoutTouchingTheTarget` (a real
+breakpoint stop on the debuggee, behind the existing native host gating;
+under ASLR the run is the named `emulation.address_space` refusal and the
+target still exits 42). The desktop form (G27-T4b) is the Debugger panel's
+"Emulate from stop" button (Navigate-menu and palette entries carry the same
+rule), enabled only while the target is stopped: the capture is T4a's
+verbatim on the emulation scheduler -- registers from the controller's
+published snapshot, stack bytes through `DebugController::read_memory`
+round-trips on the controller thread -- starting the function containing the
+stop's static PC at that PC, with every refusal (`emulation.target_not_stopped`
+when not stopped, a PC in no function, `emulation.address_space` under a
+delta) shown as the core's diagnostic, including the refused registers and
+the runtime-space flag on a completed run; a from-stop result stores through
+the T3 comment/data paths with `from stop` provenance. Evidence:
+`ui.script_emulate_stop` (the not-stopped refusal asserted on every host;
+behind `require_native_debugger`, a real `donkey_debuggee_tick` breakpoint
+stop emulated from with its static PC asserted and the target still stopped
+afterwards, verified on Windows x64, where that stop's core outcome is the
+`emulation.address_space` refusal the script accepts beside a completed
+outcome). Partial because the from-stop comment store is not script-proven
+(no outcome exists to store at that ASLR stop; the store paths are T3's and
+script-proven there) and, under a non-zero delta, functions with absolute
+in-image operands are refused rather than rebased (a lifter change, not an
+emulation guess). G27-T2 is partial in that
+the CLI hook answers a fixed return value only (general host callbacks are
+library-level `IrImportHook`s), and the heap has no free.
 
 ## Debugger
 

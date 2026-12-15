@@ -135,6 +135,12 @@ struct AnalysisResult {
   /// GOT slots that a GLOB_DAT relocation for an import names (G24-T4), keyed by slot address:
   /// a `-fno-plt` call reads its target from one of them.
   std::map<std::uint64_t, std::string> import_slots;
+  /// Objective-C selector-reference slots that could be read (G25-T3), keyed by slot address:
+  /// a data reference to a slot (the load a message send makes) resolves through it to the
+  /// selector string. A direct call to a function named `objc_msgSend` whose selector
+  /// register provably holds a slot's contents in the same block also gets a data xref to
+  /// that slot, so the call site names its constant selector; any other call gets none.
+  std::map<std::uint64_t, std::string> selector_refs;
   /// Every address a call does not return from (G24-T3), with its evidence: the stub and slot
   /// addresses of bound no-return imports, and the starts of functions propagated from them.
   std::map<std::uint64_t, std::string> no_return;

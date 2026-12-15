@@ -187,11 +187,13 @@ add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
   unit/dyld_cache_test.cpp
+  unit/firmware_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
   unit/demangle_msvc_test.cpp
   unit/demangle_rust_test.cpp
+  unit/demangle_swift_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/diff_test.cpp
@@ -233,6 +235,7 @@ add_executable(donkey_unit_tests
   unit/unwind_info_test.cpp
   unit/init_fini_test.cpp
   unit/data_pointers_test.cpp
+  unit/objc_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
   unit/debug_test.cpp
@@ -513,6 +516,32 @@ add_test(NAME cli.info_demangles_rust_legacy_exports
 set_tests_properties(cli.info_demangles_rust_legacy_exports PROPERTIES
   PASS_REGULAR_EXPRESSION "\"name\": \"_ZN6sample5plain17hf028b35a1e68d3f7E\", \"demangled\": \"sample::plain\"")
 
+# Swift exports keep their raw name and gain the Swift demangling (G25-T4). The fixture is
+# the Rust exports object with one Swift-mangled global added (no Swift toolchain on the
+# generating host; see tests/fixtures/swift/PROVENANCE.md).
+add_test(NAME cli.info_demangles_swift_exports
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/swift/swift-exports-x86_64.o --json)
+set_tests_properties(cli.info_demangles_swift_exports PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"\\$s4main3fooyySiF\", \"demangled\": \"main\\.foo\\(Swift\\.Int\\) -> \\(\\)\"")
+
+# Objective-C methods seed and name functions in a stripped Mach-O (G25-T3); the fixtures are
+# synthetic (no llvm-objdump on the generating host; tests/fixtures/objc/PROVENANCE.md).
+add_test(NAME cli.functions_objc_json
+         COMMAND donkey-cli functions ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_x86_64 --json)
+set_tests_properties(cli.functions_objc_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"name\": \"-\\[Foo bar:\\]\".*\"from_objc\": true.*\"name\": \"\\+\\[Foo make\\]\"")
+add_test(NAME cli.xrefs_objc_selref_json
+         COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_x86_64 --json)
+set_tests_properties(cli.xrefs_objc_selref_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"to\": \"0x100001418\", \"to_name\": \"bar:\", \"kind\": \"data\"")
+# A provable objc_msgSend call site gets a data xref to the selref slot it loads, whose
+# to_name is the constant selector (G25-T3 follow-up; the unproven send cases in the same
+# fixture get none, checked by ObjcMsgSendCallsGetSelectorXrefs).
+add_test(NAME cli.xrefs_objc_msgsend_json
+         COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/objc/objc_msgsend_x86_64 --json)
+set_tests_properties(cli.xrefs_objc_msgsend_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"from\": \"0x1000004a7\", \"to\": \"0x100001420\", \"to_name\": \"name\", \"kind\": \"data\"")
+
 # The core command lists the thread and the mappings of an ELF core (G15-T3), with the values
 # gdb reads from the same core.
 add_test(NAME cli.core_lists_the_thread
@@ -707,6 +736,18 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(types PROJECT ${DONKEY_UI_TYPES_DB})
   set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add FIXTURES_REQUIRED
                                                   ui_types_db)
+  # The emulation gesture (G27-T3) interprets the selected function's verified IR and
+  # keeps the result as a comment. The script presets rdi, so it runs only on x86-64
+  # hosts, whose debuggee it emulates there.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    donkey_ui_script(emulate)
+  endif()
+  # The emulate-from-stop gesture (G27-T4b): with no target stopped the run
+  # is refused with emulation.target_not_stopped, and where a native
+  # debugger exists a real breakpoint stop is emulated from (its static PC
+  # asserted, the target still stopped afterwards). Hosts without a native
+  # debugger skip the stop half behind require_native_debugger.
+  donkey_ui_script(emulate_stop)
   donkey_ui_script(command_palette)
   donkey_ui_script(sync)
   # The search and xref graph scripts assert the x86-64 Linux debuggee's fixed addresses and
@@ -977,6 +1018,37 @@ add_test(NAME cli.emulate_help
          COMMAND donkey-cli --help)
 set_tests_properties(cli.emulate_help PROPERTIES
   PASS_REGULAR_EXPRESSION "donkey-cli emulate <binary> --function")
+
+# G27-T2: --writable-image stores land in the emulation copy of the raw
+# fixture (`writable-store`), are reported, and leave the file byte-identical
+# (the check script hashes it before and after). Without the flag the same
+# store stops with ir.eval_memory, the read-only oracle default.
+add_test(NAME cli.emulate_writable_image_json
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DFIXTURE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/writable-store-x86_64.raw
+                 -P ${PROJECT_SOURCE_DIR}/cmake/checks/check_emulate_writable.cmake)
+set_tests_properties(cli.emulate_writable_image_json PROPERTIES TIMEOUT 300)
+
+add_test(NAME cli.emulate_readonly_image_stops
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/writable-store-x86_64.raw
+                 --raw --arch x86_64 --base 0x1000 --entry 0x1000 --function 0x1000 --json)
+set_tests_properties(cli.emulate_readonly_image_stops PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"outcome\": \"stopped\".*\"code\": \"ir\\.eval_memory\".*\"writable_image\": false")
+
+# G27-T2: --import-return answers the two unresolved imports of consumer_fn
+# (0x1650 in the link fixture): 40 + 2 = 42, with the heap echoed in inputs.
+add_test(NAME cli.emulate_import_return_json
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/libconsumer.so
+                 --function 0x1650 --arg 5 --import-return provided_fn=40
+                 --import-return missing_fn=2 --heap-size 4096 --json)
+set_tests_properties(cli.emulate_import_return_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"outcome\": \"returned\".*\"return_value\": \"0x2a\".*\"heap_size\": 4096.*\"import_returns\": \\[\"provided_fn=0x28\", \"missing_fn=0x2\"\\]")
+
+add_test(NAME cli.emulate_import_return_unknown_rejected
+         COMMAND donkey-cli emulate ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/link/libconsumer.so
+                 --function 0x1650 --import-return no_such_import=1 --json)
+set_tests_properties(cli.emulate_import_return_unknown_rejected PROPERTIES WILL_FAIL TRUE)
 
 # ---------------------------------------------------------------------------
 # Project persistence CLI.
@@ -1304,6 +1376,17 @@ add_test(NAME cli.debug_launch_mock_json
 set_tests_properties(cli.debug_launch_mock_json PROPERTIES
   PASS_REGULAR_EXPRESSION "\"state\": \"Stopped\".*\"stop_reason\": \"Entrypoint\".*\"frames\":")
 
+# G27-T4a: --emulate-at-stop against the mock adapter, whose entry stop
+# (static PC 0x100001000) is the debug-stop fixture's entry statement:
+# rax = [rsp] + rdi over the mock's registers and stack bytes returns
+# 0x0706050403020100, exactly as a direct `emulate` of the same inputs.
+add_test(NAME cli.debug_launch_emulate_mock_json
+         COMMAND donkey-cli debug launch
+                 ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/emulation/debug-stop-x86_64.elf
+                 --mock --emulate-at-stop --json)
+set_tests_properties(cli.debug_launch_emulate_mock_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"adapter\": \"mock\".*\"emulation\": \\{.*\"outcome\": \"returned\".*\"return_value\": \"0x706050403020100\".*\"exit_code\": null")
+
 # A malformed condition is refused before the target is started.
 add_test(NAME cli.debug_break_if_rejects_a_malformed_condition
          COMMAND donkey-cli debug launch ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
@@ -1323,6 +1406,16 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_6
                    --break donkey_debuggee_tick --run --json)
   set_tests_properties(cli.debug_native_run_json PROPERTIES
     PASS_REGULAR_EXPRESSION "\"adapter\": \"native\".*\"stop_reason\": \"Entrypoint\".*\"stops\": \\[.*\"Breakpoint\".*donkey_debuggee_tick.*\"Breakpoint\".*\"Breakpoint\".*\"exit_code\": 42")
+  # G27-T4a on a real target: the first stop at a statement boundary (the
+  # entry stop) is emulated from its live registers and stack -- refused
+  # with emulation.address_space under ASLR, as M6 requires -- and the
+  # target still runs through its breakpoints to its own exit code.
+  add_test(NAME cli.debug_native_emulate_at_stop_json
+           COMMAND donkey-cli debug launch $<TARGET_FILE:donkey_test_debuggee>
+                   --break donkey_debuggee_tick --run --json --emulate-at-stop)
+  set_tests_properties(cli.debug_native_emulate_at_stop_json PROPERTIES
+    PASS_REGULAR_EXPRESSION "\"emulation\": \\{.*\"function\": \\{.*(\"code\": \"emulation\\.address_space\"|\"outcome\": \"(returned|stopped)\").*\"exit_code\": 42"
+    FAIL_REGULAR_EXPRESSION "\"outcome\": \"no_boundary_stop\"")
   # Hardware watchpoints from the command line (G14-T5): the debuggee writes its counter once per
   # tick, so the watch stops three times, then the program exits with its own code.
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
@@ -1494,6 +1587,40 @@ set_tests_properties(cli.dyld_image_info PROPERTIES
 add_test(NAME cli.dyld_without_image_is_refused
          COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dyld_cache/dyld_shared_cache)
 set_tests_properties(cli.dyld_without_image_is_refused PROPERTIES WILL_FAIL TRUE)
+
+# Firmware (G30-T3): the synthetic firmware places by the user memory map, the
+# vector table supplies the entry, and the user-supplied SVD names registers.
+add_test(NAME cli.firmware_memory_map_loads
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.firmware_memory_map_loads PROPERTIES
+  PASS_REGULAR_EXPRESSION "firmware \\(user memory map\\).*\nArch:.*\nBase:.*\nEntry:.*0x8001000")
+add_test(NAME cli.firmware_fwmap_flag_loads
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --fwmap ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.firmware_fwmap_flag_loads PROPERTIES
+  PASS_REGULAR_EXPRESSION "Entry:.*0x8001000")
+add_test(NAME cli.svd_marks_register_symbols
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/device.svd)
+set_tests_properties(cli.svd_marks_register_symbols PROPERTIES
+  PASS_REGULAR_EXPRESSION "object +DR +0x40011000 \\(DEMO_UART\\)")
+add_test(NAME cli.svd_marks_register_symbols_json
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/device.svd --json)
+set_tests_properties(cli.svd_marks_register_symbols_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"kind\": \"object\", \"name\": \"DR\", \"demangled\": \"\", \"module\": \"DEMO_UART\", \"address\": \"0x40011000\"")
+add_test(NAME cli.firmware_bad_memory_map_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/bad_memory_map.txt)
+set_tests_properties(cli.firmware_bad_memory_map_is_refused PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.svd_bad_file_is_refused
+         COMMAND donkey-cli info ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/firmware.bin
+                 --memory-map ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt
+                 --svd ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/firmware/memory_map.txt)
+set_tests_properties(cli.svd_bad_file_is_refused PROPERTIES WILL_FAIL TRUE)
 # Signature generation (G09-T2): the fixture archive gives five functions (four global, one static),
 # with no skips and no partial reading.
 add_test(NAME cli.sig_make_writes_a_set_from_an_archive

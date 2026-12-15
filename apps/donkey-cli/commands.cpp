@@ -40,17 +40,20 @@
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/demangle.h"
 #include "donkey/binary/dyld_cache.h"
+#include "donkey/binary/firmware.h"
 #include "donkey/binary/gobuildinfo.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/link.h"
 #include "donkey/binary/minidump.h"
 #include "donkey/binary/rtti.h"
 #include "donkey/binary/separate_debug.h"
+#include "donkey/binary/svd.h"
 #include "donkey/core/checked.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
 #include "donkey/debug/condition.h"
 #include "donkey/debug/debug.h"
+#include "donkey/debug/emulate_start.h"
 #include "donkey/decode/decode.h"
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/eval.h"
@@ -76,6 +79,15 @@ constexpr int kExitOk = 0;
 constexpr int kExitFailure = 1;
 constexpr int kExitUsage = 2;
 constexpr std::size_t kMaxDisassemblyCount = 100000;
+/// Whole-file caps for the text inputs a load flag reads before loading
+/// (G30-T3): the user memory map and the user-supplied CMSIS-SVD file.
+constexpr std::uint64_t kMaxMemoryMapBytes = 1ULL << 20;
+constexpr std::uint64_t kMaxSvdBytes = 16ULL << 20;
+
+/// A load flag that reads and parses a file before loading (`--memory-map`,
+/// `--svd`) reports its library diagnostic through here, so the caller's
+/// `flag_error` usage path can still print the `fwmap.`/`svd.` code.
+thread_local std::optional<Diagnostic> load_flag_diagnostic;
 
 bool parse_u64(std::string_view text, std::uint64_t& out) {
   int base = 10;
@@ -104,6 +116,52 @@ int fail(const Diagnostic& diagnostic) {
 int usage_error(const char* message) {
   std::fprintf(stderr, "donkey-cli: %s\n", message);
   return kExitUsage;
+}
+
+int report_flag_error(const char* message) {
+  if (load_flag_diagnostic.has_value()) {
+    const Diagnostic diagnostic = load_flag_diagnostic.value();
+    load_flag_diagnostic.reset();
+    return fail(diagnostic);
+  }
+  return usage_error(message);
+}
+
+/// Reads a whole regular file of at most `cap` bytes. False with `diagnostic`
+/// set when the file cannot be opened, sized or read, or exceeds the cap.
+bool read_whole_file_capped(const std::string& path, std::uint64_t cap, std::vector<std::byte>& out,
+                            Diagnostic& diagnostic, const char* too_large_code,
+                            const char* read_code, const char* what) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not open the ") + what + " file");
+    return false;
+  }
+  const std::streampos end = file.tellg();
+  if (end < 0) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not determine the ") + what + " file size");
+    return false;
+  }
+  const auto size = static_cast<std::uint64_t>(end);
+  if (size > cap) {
+    diagnostic = Diagnostic::make(Status::ResourceLimit, too_large_code,
+                                  std::string("the ") + what + " file exceeds the size limit");
+    return false;
+  }
+  out.resize(static_cast<std::size_t>(size));
+  if (size == 0) {
+    return true;
+  }
+  file.seekg(0, std::ios::beg);
+  file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+  if (!file || static_cast<std::uint64_t>(file.gcount()) != size) {
+    diagnostic = Diagnostic::make(Status::InvalidInput, read_code,
+                                  std::string("could not read the whole ") + what + " file");
+    return false;
+  }
+  return true;
 }
 
 bool take_value(const std::vector<std::string_view>& arguments, std::size_t& index,
@@ -181,6 +239,7 @@ AnalysisOptions analysis_options() {
 
 bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::size_t& index,
                          LoadOptions& options, const char*& error_message) {
+  load_flag_diagnostic.reset();
   const std::string_view argument = arguments[index];
   if (argument == "--isolate") {
     options.isolate = true;
@@ -217,6 +276,62 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
       return true;
     }
     options.dyld_image = std::string(value);
+    return true;
+  }
+  if (argument == "--memory-map" || argument == "--fwmap") {
+    std::string_view value;
+    if (!take_value(arguments, index, value) || value.empty()) {
+      error_message = "--memory-map needs a memory-map file";
+      return true;
+    }
+    if (options.memory_map.has_value()) {
+      error_message = "duplicate --memory-map";
+      return true;
+    }
+    // The library API stays span-based: the CLI reads the map whole (1 MiB
+    // cap) and parses it before loading (G30-T3).
+    std::vector<std::byte> bytes;
+    Diagnostic diagnostic;
+    if (!read_whole_file_capped(std::string(value), kMaxMemoryMapBytes, bytes, diagnostic,
+                                "fwmap.file_too_large", "fwmap.read_failed", "memory map")) {
+      load_flag_diagnostic = std::move(diagnostic);
+      error_message = "invalid memory map";
+      return true;
+    }
+    auto map = parse_memory_map(bytes);
+    if (!map) {
+      load_flag_diagnostic = map.diagnostic();
+      error_message = "invalid memory map";
+      return true;
+    }
+    options.memory_map = std::move(map.value());
+    return true;
+  }
+  if (argument == "--svd") {
+    std::string_view value;
+    if (!take_value(arguments, index, value) || value.empty()) {
+      error_message = "--svd needs an SVD file";
+      return true;
+    }
+    if (options.svd.has_value()) {
+      error_message = "duplicate --svd";
+      return true;
+    }
+    std::vector<std::byte> bytes;
+    Diagnostic diagnostic;
+    if (!read_whole_file_capped(std::string(value), kMaxSvdBytes, bytes, diagnostic,
+                                "svd.file_too_large", "svd.read_failed", "SVD")) {
+      load_flag_diagnostic = std::move(diagnostic);
+      error_message = "invalid SVD file";
+      return true;
+    }
+    auto svd = read_svd(bytes);
+    if (!svd) {
+      load_flag_diagnostic = svd.diagnostic();
+      error_message = "invalid SVD file";
+      return true;
+    }
+    options.svd = std::move(svd.value());
     return true;
   }
   if (argument == "--arch") {
@@ -294,11 +409,11 @@ bool try_parse_load_flag(const std::vector<std::string_view>& arguments, std::si
   return false;
 }
 
-/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z` or MSVC `?`), or an empty string
-/// when `name` is not a mangled name or the demangler does not read it. The raw name is
-/// always printed too. Rust is tried before Itanium because a legacy Rust name is also
-/// `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather than
-/// an Itanium one.
+/// The demangling of `name` (Rust `_R`/`_ZN`, Itanium `_Z`, MSVC `?` or Swift `$s`/`$S`), or
+/// an empty string when `name` is not a mangled name or the demangler does not read it. The
+/// raw name is always printed too. Rust is tried before Itanium because a legacy Rust name
+/// is also `_Z`-prefixed; a Rust name the Rust demangler refuses yields no demangling rather
+/// than an Itanium one. Swift is tried last: its prefix is disjoint from `_Z` and `?`.
 std::string demangled_name(const std::string& name) {
   if (is_rust_name(name)) {
     const auto demangled = demangle_rust(name);
@@ -308,11 +423,31 @@ std::string demangled_name(const std::string& name) {
     const auto demangled = demangle_msvc(name);
     return demangled.has_value() ? demangled.value() : std::string();
   }
-  if (!is_itanium_name(name)) {
-    return {};
+  if (is_itanium_name(name)) {
+    const auto demangled = demangle_itanium(name);
+    if (demangled.has_value()) {
+      return demangled.value();
+    }
   }
-  const auto demangled = demangle_itanium(name);
-  return demangled.has_value() ? demangled.value() : std::string();
+  if (is_swift_name(name)) {
+    const auto swift = demangle_swift(name);
+    return swift.has_value() ? swift.value() : std::string();
+  }
+  return {};
+}
+
+/// A label symbol `info` lists beside imports/exports: an SVD register
+/// (Object with its peripheral module) or a firmware handler (Function on a
+/// Raw image). Ordinary local symbols of other formats are not listed, as
+/// before.
+bool is_label_symbol(const BinaryImage& image, const Symbol& symbol) noexcept {
+  if (symbol.imported || symbol.exported) {
+    return false;
+  }
+  if (symbol.kind == SymbolKind::Object) {
+    return !symbol.module.empty() || image.format == BinaryFormat::Raw;
+  }
+  return symbol.kind == SymbolKind::Function && image.format == BinaryFormat::Raw;
 }
 
 void print_human_info(const BinaryImage& image, std::size_t max_symbols,
@@ -375,12 +510,14 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols,
   std::printf("\nSymbols: %zu total, %zu imports, %zu exports\n", image.symbols.size(), imports,
               exports);
   std::size_t shown = 0;
+  bool truncated = false;
   for (const auto& symbol : image.symbols) {
     if (!symbol.imported && !symbol.exported) {
       continue;
     }
     if (shown++ >= max_symbols) {
       std::printf("  ... truncated\n");
+      truncated = true;
       break;
     }
     std::printf("  %-8s %-40s %s", symbol.imported ? "import" : "export", symbol.name.c_str(),
@@ -392,6 +529,25 @@ void print_human_info(const BinaryImage& image, std::size_t max_symbols,
       std::printf("  [%s]", demangled.c_str());
     }
     std::printf("\n");
+  }
+  // Label symbols (G30-T3): SVD registers and firmware handlers, listed with
+  // their kind so a label is never mistaken for an import/export.
+  if (!truncated) {
+    for (const auto& symbol : image.symbols) {
+      if (!is_label_symbol(image, symbol)) {
+        continue;
+      }
+      if (shown++ >= max_symbols) {
+        std::printf("  ... truncated\n");
+        break;
+      }
+      std::printf("  %-8s %-40s %s", symbol_kind_name(symbol.kind), symbol.name.c_str(),
+                  hex(symbol.address).c_str());
+      if (!symbol.module.empty()) {
+        std::printf(" (%s)", symbol.module.c_str());
+      }
+      std::printf("\n");
+    }
   }
 
   if (!image.diagnostics.empty()) {
@@ -485,23 +641,27 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols,
 
   std::size_t imports = 0;
   std::size_t exports = 0;
+  std::size_t labels = 0;
   for (const auto& symbol : image.symbols) {
     imports += symbol.imported ? 1U : 0U;
     exports += symbol.exported ? 1U : 0U;
+    labels += is_label_symbol(image, symbol) ? 1U : 0U;
   }
   out += "  \"symbols\": {\"total\": " + std::to_string(image.symbols.size()) +
          ", \"imports\": " + std::to_string(imports) + ", \"exports\": " + std::to_string(exports) +
          ", \"items\": [";
   std::size_t written = 0;
   for (const auto& symbol : image.symbols) {
-    if (!symbol.imported && !symbol.exported) {
+    const bool label = is_label_symbol(image, symbol);
+    if (!symbol.imported && !symbol.exported && !label) {
       continue;
     }
     if (written >= max_symbols) {
       break;
     }
     out += written == 0 ? "\n" : ",\n";
-    out += "    {\"kind\": " + quote(symbol.imported ? "import" : "export") +
+    out += "    {\"kind\": " +
+           quote(label ? symbol_kind_name(symbol.kind) : (symbol.imported ? "import" : "export")) +
            ", \"name\": " + quote(symbol.name) +
            ", \"demangled\": " + quote(demangled_name(symbol.name)) +
            ", \"module\": " + quote(symbol.module) +
@@ -514,7 +674,7 @@ std::string json_info(const BinaryImage& image, std::size_t max_symbols,
     out += "], \"truncated\": false},\n";
   } else {
     out += "\n  ], \"truncated\": ";
-    out += written < imports + exports ? "true" : "false";
+    out += written < imports + exports + labels ? "true" : "false";
     out += "},\n";
   }
 
@@ -871,6 +1031,7 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
             ", \"from_gopclntab\": " + (function.from_gopclntab ? "true" : "false") +
             ", \"from_init_fini\": " + (function.from_init_fini ? "true" : "false") +
             ", \"from_gap\": " + (function.from_gap ? "true" : "false") +
+            ", \"from_objc\": " + (function.from_objc ? "true" : "false") +
             ", \"from_data_pointer\": " + (function.from_data_pointer ? "true" : "false") +
             ", \"data_pointer_evidence\": " +
             (function.data_pointer_evidence.empty() ? std::string("null")
@@ -922,12 +1083,19 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
 
   if (mode == "xrefs") {
     // The name at each xref's target (G24-T4): a function's name (an import stub is `abort@plt`),
-    // or for a GOT slot that an import's relocation names, the import. Empty otherwise.
+    // or for a GOT slot that an import's relocation names, the import, or for an Objective-C
+    // selref slot, its selector (G25-T3). Empty otherwise.
     std::unordered_map<std::uint64_t, std::string> target_names;
     for (const Function& function : analysis.functions) {
       target_names.emplace(function.address, function.name);
     }
     for (const auto& [slot, name] : analysis.import_slots) {
+      target_names.emplace(slot, name);
+    }
+    // An Objective-C selref slot (G25-T3): a data reference to the slot names its selector.
+    // A data xref from an `objc_msgSend` call site to the slot it provably loads (G25-T3
+    // follow-up) names that call's constant selector the same way.
+    for (const auto& [slot, name] : analysis.selector_refs) {
       target_names.emplace(slot, name);
     }
     auto target_name = [&](std::uint64_t address) {
@@ -1037,6 +1205,16 @@ int command_analysis(const AnalysisRequest& request, const std::string& mode) {
 /// register presets, extra mapped bytes, and the emulation bounds. The
 /// register width of a preset is derived from its name once the image's
 /// architecture is known (`eax` is 4 bytes, `rax` 8, `w3` 4, `x3` 8).
+/// One `--import-return` spec (G27-T2): a return value for the unresolved
+/// import named (or addressed) before the `=`, answered by the CLI's import
+/// hook. A spec that matches no call is a usage error before anything runs.
+struct EmulateImportReturn {
+  bool by_address = false;
+  std::uint64_t address = 0;
+  std::string name;
+  std::uint64_t value = 0;
+};
+
 struct EmulateOptions {
   std::string path;
   bool json = false;
@@ -1044,8 +1222,11 @@ struct EmulateOptions {
   std::vector<std::uint64_t> arguments;
   std::vector<std::pair<std::string, std::uint64_t>> registers;
   std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> maps;
+  std::vector<EmulateImportReturn> import_returns;
+  bool writable_image = false;
   std::size_t max_steps = 1'000'000;
   std::size_t stack_size = 64 * 1024;
+  std::size_t heap_size = 1024 * 1024;
   std::size_t max_instructions = 1'000'000;
   LoadOptions load_options;
 };
@@ -1053,6 +1234,7 @@ struct EmulateOptions {
 constexpr std::size_t kMaxEmulateSteps = 100'000'000;
 constexpr std::size_t kMinEmulateStack = 4 * 1024;
 constexpr std::size_t kMaxEmulateStack = 16 * 1024 * 1024;
+constexpr std::size_t kMaxEmulateHeap = 64 * 1024 * 1024;
 constexpr std::uint64_t kMaxMapBytesTotal = 16ULL * 1024ULL * 1024ULL;
 constexpr std::size_t kMaxMapBytesOne = 1024 * 1024;
 
@@ -1242,7 +1424,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
-      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--max-instructions N] [--json]\n"
+      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
+      "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
       "--license L --out FILE [--json]\n"
@@ -1275,7 +1458,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli debug launch <binary> [--arg A]... [--break SYMBOL|ADDR]... [--break-if "
       "SYMBOL|ADDR CONDITION]... [--watch "
       "SYMBOL|ADDR[:LEN][:rw]]... [--watch-if SYMBOL|ADDR[:LEN][:rw] CONDITION]... [--run]"
-      " [--mock] [--json]\n"
+      " [--emulate-at-stop] [--mock] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
@@ -1300,7 +1483,9 @@ void print_usage(std::FILE* out) {
       "file's native code, and anything it cannot model stops the run with a diagnostic.\n"
       "`debug launch` runs the program under the native debugger (it stops at the\n"
       "entry point; --run continues through breakpoints and terminates the target\n"
-      "when done).\n",
+      "when done). --emulate-at-stop additionally emulates, over the lifted IR and a\n"
+      "copy of the stopped target's registers and stack, from the first stop at a\n"
+      "statement boundary; it reads the target while stopped and never resumes it.\n",
       std::string(version()).c_str());
 }
 
@@ -1323,7 +1508,7 @@ int command_info(const std::vector<std::string_view>& arguments) {
       options.max_symbols = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for info");
@@ -1393,7 +1578,7 @@ int command_disasm(const std::vector<std::string_view>& arguments) {
       options.section = std::string(value);
     } else if (try_parse_load_flag(arguments, i, options.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for disasm");
@@ -1448,7 +1633,7 @@ int command_strings(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for strings");
@@ -1490,7 +1675,7 @@ int command_functions(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for functions");
@@ -1532,7 +1717,7 @@ int command_callgraph(const std::vector<std::string_view>& arguments) {
       request.function_starts.push_back(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for callgraph");
@@ -1619,7 +1804,7 @@ int command_core(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for core");
@@ -1708,7 +1893,7 @@ int command_debuginfo(const std::vector<std::string_view>& arguments) {
       debug_file = std::string(value);
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for debuginfo");
@@ -1879,7 +2064,7 @@ int command_xrefs(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for xrefs");
@@ -1914,7 +2099,7 @@ int command_analyze(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for analyze");
@@ -1959,7 +2144,7 @@ int command_cfg(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for cfg");
@@ -2235,7 +2420,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
       request.no_pseudocode = true;
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for decompile");
@@ -2694,6 +2879,40 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
         return usage_error("invalid --stack-size value (expected 4096 to 16777216)");
       }
       request.stack_size = static_cast<std::size_t>(parsed);
+    } else if (argument == "--writable-image") {
+      request.writable_image = true;
+    } else if (argument == "--heap-size") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--heap-size needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed > kMaxEmulateHeap) {
+        return usage_error("invalid --heap-size value (expected 0 to 67108864)");
+      }
+      request.heap_size = static_cast<std::size_t>(parsed);
+    } else if (argument == "--import-return") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--import-return needs NAME_OR_ADDRESS=VALUE");
+      }
+      const std::size_t equal = value.find('=');
+      std::uint64_t parsed = 0;
+      if (equal == std::string_view::npos || equal == 0 ||
+          !parse_u64(value.substr(equal + 1), parsed)) {
+        return usage_error("invalid --import-return value (expected NAME_OR_ADDRESS=VALUE)");
+      }
+      EmulateImportReturn spec;
+      spec.value = parsed;
+      const std::string_view key = value.substr(0, equal);
+      std::uint64_t address = 0;
+      if (parse_u64(key, address)) {
+        spec.by_address = true;
+        spec.address = address;
+      } else {
+        spec.name = std::string(key);
+      }
+      request.import_returns.push_back(std::move(spec));
     } else if (argument == "--max-instructions") {
       std::string_view value;
       if (!take_value(arguments, i, value)) {
@@ -2706,7 +2925,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       request.max_instructions = static_cast<std::size_t>(parsed);
     } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for emulate");
@@ -2751,8 +2970,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   const std::uint64_t stack_top =
       loaded.image.architecture == Architecture::X86 ? 0x7fff'f000ULL : 0x7fff'f000'0000ULL;
   // The emulation memory bounds, computed before anything is copied.
-  if (const auto bounds = emulation_memory_bounds(loaded.image, request.stack_size,
-                                                  static_cast<std::size_t>(map_bytes_total));
+  if (const auto bounds =
+          emulation_memory_bounds(loaded.image, request.stack_size,
+                                  static_cast<std::size_t>(map_bytes_total), request.heap_size);
       !bounds) {
     return fail(bounds.diagnostic());
   }
@@ -2792,7 +3012,69 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
                          "the lifted IR does not verify: " + verified.diagnostic().message));
   }
 
-  IrEvalMemory memory(loaded.image, loaded.data);
+  // `--import-return` specs are matched against the lifted function's
+  // `call_names` (and its unresolved calls) and the analysis's import names
+  // and addresses, before anything runs: an unmatched or duplicated spec is
+  // a usage error listing the offenders, never a silently unused answer.
+  if (!request.import_returns.empty()) {
+    std::set<std::string> known_names;
+    std::set<std::uint64_t> known_addresses;
+    for (const auto& [address, name] : lifted.value().call_names) {
+      known_addresses.insert(address);
+      known_names.insert(name);
+    }
+    for (const IrUnresolvedCall& call : lifted.value().unresolved_calls) {
+      if (!call.name.empty()) {
+        known_names.insert(call.name);
+      }
+      if (call.target != 0) {
+        known_addresses.insert(call.target);
+      }
+    }
+    for (const Function& candidate : analysis.value().functions) {
+      if (!candidate.import_name.empty()) {
+        known_names.insert(candidate.import_name);
+        known_addresses.insert(candidate.address);
+      }
+      if (!candidate.stub_target.empty()) {
+        known_names.insert(candidate.stub_target);
+        known_addresses.insert(candidate.address);
+      }
+    }
+    for (const auto& [slot, name] : analysis.value().import_slots) {
+      known_addresses.insert(slot);
+      known_names.insert(name);
+    }
+    for (const auto& [address, bound] : analysis.value().c_library_imports) {
+      known_addresses.insert(address);
+      if (!bound.name.empty()) {
+        known_names.insert(bound.name);
+      }
+    }
+    std::set<std::string> seen;
+    std::string offenders;
+    for (const EmulateImportReturn& spec : request.import_returns) {
+      const std::string label = spec.by_address ? hex(spec.address) : spec.name;
+      const std::string seen_key =
+          spec.by_address ? "a:" + std::to_string(spec.address) : "n:" + spec.name;
+      const bool matched = spec.by_address ? known_addresses.count(spec.address) != 0
+                                           : known_names.count(spec.name) != 0;
+      if (!matched || seen.count(seen_key) != 0) {
+        if (!offenders.empty()) {
+          offenders += ", ";
+        }
+        offenders +=
+            label + (seen.count(seen_key) != 0 ? " (given twice)" : " (matches no import call)");
+      }
+      seen.insert(seen_key);
+    }
+    if (!offenders.empty()) {
+      std::fprintf(stderr, "donkey-cli: --import-return %s\n", offenders.c_str());
+      return kExitUsage;
+    }
+  }
+
+  IrEvalMemory memory(loaded.image, loaded.data, request.writable_image);
   for (const auto& [base, bytes] : request.maps) {
     if (!memory.add_region(base, bytes)) {
       return usage_error("--map region overlaps existing memory");
@@ -2805,7 +3087,26 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   emulate_options.eval.max_steps = request.max_steps;
   emulate_options.eval.stack_size = request.stack_size;
   emulate_options.eval.stack_top = stack_top;
+  emulate_options.eval.heap_size = request.heap_size;
   emulate_options.eval.callees = callees.get();
+  // The CLI's import hook (G27-T2): `--import-return` answers a call the
+  // library models and the callee IR did not, by name or by called/slot
+  // address. It invents nothing else: an unlisted import still stops the
+  // run with `ir.eval_call`.
+  IrImportHook import_return_hook;
+  if (!request.import_returns.empty()) {
+    import_return_hook = [&request](const IrImportHookContext& context) {
+      for (const EmulateImportReturn& spec : request.import_returns) {
+        const bool matches =
+            spec.by_address ? context.target == spec.address : context.name == spec.name;
+        if (matches) {
+          return std::optional<IrImportHookResult>(IrImportHookResult{spec.value, {}, 0});
+        }
+      }
+      return std::optional<IrImportHookResult>(std::nullopt);
+    };
+    emulate_options.eval.import_hook = &import_return_hook;
+  }
   for (const auto& [name, value] : request.registers) {
     emulate_options.initial_registers.push_back(
         IrRegisterValue{name, value, emulate_preset_width(name, loaded.image.architecture)});
@@ -2873,7 +3174,17 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       out += "{\"address\": " + quote(hex(request.maps[i].first)) +
              ", \"size\": " + std::to_string(request.maps[i].second.size()) + "}";
     }
-    out += "], \"stack_size\": " + std::to_string(request.stack_size) + "}\n";
+    out += "], \"stack_size\": " + std::to_string(request.stack_size) +
+           ", \"writable_image\": " + std::string(request.writable_image ? "true" : "false") +
+           ", \"heap_base\": " +
+           (result.heap_size != 0 ? quote(hex(result.heap_base)) : std::string("null")) +
+           ", \"heap_size\": " + std::to_string(result.heap_size) + ", \"import_returns\": [";
+    for (std::size_t i = 0; i < request.import_returns.size(); ++i) {
+      const EmulateImportReturn& spec = request.import_returns[i];
+      out += i == 0 ? "" : ", ";
+      out += quote((spec.by_address ? hex(spec.address) : spec.name) + "=" + hex(spec.value));
+    }
+    out += "]}\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
   } else {
@@ -2892,6 +3203,13 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       std::printf(" (block %zu, statement %zu)\n", result.block, result.statement);
     }
     std::printf("Steps:     %zu of %zu\n", result.steps, request.max_steps);
+    if (request.writable_image) {
+      std::printf("Writable:  image copy (the file is unchanged)\n");
+    }
+    if (result.heap_size != 0) {
+      std::printf("Heap:      %s (%zu bytes, %zu used)\n", hex(result.heap_base).c_str(),
+                  result.heap_size, result.heap_used);
+    }
     if (!result.registers.empty()) {
       std::printf("Registers:\n");
       for (const IrRegisterValue& reg : result.registers) {
@@ -4102,7 +4420,7 @@ int command_link(const std::vector<std::string_view>& arguments) {
       const char* flag_error = nullptr;
       try_parse_load_flag(arguments, i, unused, flag_error);
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for link");
@@ -4140,7 +4458,7 @@ int command_diff(const std::vector<std::string_view>& arguments) {
       json = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for diff");
@@ -4317,7 +4635,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
       apply = true;
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
-        return usage_error(flag_error);
+        return report_flag_error(flag_error);
       }
     } else if (!argument.empty() && argument.front() == '-') {
       return usage_error("unknown option for project");
@@ -5256,6 +5574,89 @@ std::string json_stop(const DebugStopRecord& stop) {
          ", \"description\": " + quote(stop.info.description) + "}";
 }
 
+/// The `--emulate-at-stop` outcome of `debug launch` (G27-T4): decided once a
+/// stop whose static PC is a statement boundary of a lifted function has
+/// been emulated (or terminally refused there); until then each stop is
+/// tried in order and the last one's addresses are kept for the report.
+struct DebugEmulationReport {
+  bool decided = false;
+  bool refused = false;
+  std::string code;
+  std::string message;
+  std::uint64_t runtime_pc = 0;
+  std::uint64_t static_pc = 0;
+  std::uint64_t function_address = 0;
+  std::string function_name;
+  bool partial = false;
+  debug::StopEmulationCapture capture;
+  std::optional<IrEmulationOutcome> outcome;
+  bool ran_in_runtime_space = false;
+};
+
+std::string json_emulation(const DebugEmulationReport& report) {
+  std::string out = "{\"runtime_pc\": " + quote(hex(report.runtime_pc)) +
+                    ", \"static_pc\": " + quote(hex(report.static_pc));
+  if (!report.decided) {
+    return out +
+           ", \"outcome\": \"no_boundary_stop\", \"code\": null, \"message\": "
+           "\"no stopped PC was a statement boundary of a lifted function\"}";
+  }
+  out += ", \"function\": {\"address\": " + quote(hex(report.function_address)) +
+         ", \"name\": " + quote(report.function_name) + "}";
+  if (report.refused) {
+    return out + ", \"outcome\": \"refused\", \"code\": " + quote(report.code) +
+           ", \"message\": " + quote(report.message) +
+           ", \"return_value\": null, \"steps\": 0, \"registers\": [], \"memory_writes\": [], "
+           "\"memory_writes_truncated\": false}";
+  }
+  const IrEmulationOutcome& outcome = *report.outcome;
+  const bool returned = outcome.return_value.has_value();
+  out += std::string(", \"lift\": ") + quote(report.partial ? "Partial" : "Complete") +
+         ", \"outcome\": " + quote(returned ? "returned" : "stopped") +
+         ", \"code\": " + (returned ? std::string("null") : quote(outcome.code)) +
+         ", \"message\": " + (returned ? std::string("null") : quote(outcome.message)) +
+         ", \"ran_in_runtime_space\": " + (report.ran_in_runtime_space ? "true" : "false") +
+         ", \"refused_registers\": [";
+  for (std::size_t i = 0; i < report.capture.refused_registers.size(); ++i) {
+    out += (i == 0 ? "" : ", ") + quote(report.capture.refused_registers[i]);
+  }
+  out += "], \"stack_base\": " +
+         std::string(report.capture.has_stack ? quote(hex(report.capture.stack_base)) : "null") +
+         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size());
+  out += ", \"stop\": ";
+  if (returned) {
+    out += "null";
+  } else {
+    out += std::string("{\"code\": ") + quote(outcome.code) +
+           ", \"message\": " + quote(outcome.message) + ", \"source_address\": " +
+           (outcome.source_address != 0 ? quote(hex(outcome.source_address)) : "null") +
+           ", \"block\": " + std::to_string(outcome.block) +
+           ", \"statement\": " + std::to_string(outcome.statement) + "}";
+  }
+  out +=
+      ", \"return_value\": " + std::string(returned ? quote(hex(*outcome.return_value)) : "null") +
+      ", \"steps\": " + std::to_string(outcome.steps) + ", \"registers\": [";
+  for (std::size_t i = 0; i < outcome.registers.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"name\": " + quote(outcome.registers[i].name) +
+           ", \"value\": " + quote(hex(outcome.registers[i].value)) + "}";
+  }
+  out += "], \"memory_writes\": [";
+  for (std::size_t i = 0; i < outcome.memory_writes.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"address\": " + quote(hex(outcome.memory_writes[i].address)) +
+           ", \"bytes\": " + quote(bytes_hex(outcome.memory_writes[i].bytes)) + "}";
+  }
+  const auto boolean = [](bool value) { return value ? "true" : "false"; };
+  out += std::string("], \"memory_writes_truncated\": ") +
+         (outcome.memory_writes_truncated ? "true" : "false") +
+         ", \"flags\": {\"cf\": " + boolean(outcome.flags.cf) +
+         ", \"zf\": " + boolean(outcome.flags.zf) + ", \"sf\": " + boolean(outcome.flags.sf) +
+         ", \"of\": " + boolean(outcome.flags.of) + ", \"pf\": " + boolean(outcome.flags.pf) +
+         ", \"nzcv\": " + std::to_string(outcome.flags.nzcv) + "}}";
+  return out;
+}
+
 /// Resolve a breakpoint spec: a hex/decimal static address or a symbol name.
 bool resolve_breakpoint(const BinaryImage* image, std::string_view spec, std::uint64_t& out);
 
@@ -5370,6 +5771,7 @@ int command_debug(const std::vector<std::string_view>& arguments) {
   bool json = false;
   bool mock = false;
   bool run = false;
+  bool emulate_at_stop = false;
   std::string binary_path;
   std::vector<std::string> args;
   std::vector<std::string> break_specs;
@@ -5385,6 +5787,8 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       mock = true;
     } else if (arg == "--run") {
       run = true;
+    } else if (arg == "--emulate-at-stop") {
+      emulate_at_stop = true;
     } else if (arg == "--break-if") {
       std::string_view spec;
       std::string_view condition;
@@ -5528,12 +5932,109 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     return stop;
   };
 
+  // `--emulate-at-stop` (G27-T4): at the entry stop and at each recorded
+  // breakpoint stop, while the target is still stopped there, the first stop
+  // whose static PC is a statement boundary of a lifted function is
+  // emulated from that stop's registers and stack. The emulation only reads
+  // the target; it never resumes it, and the run loop below then continues
+  // exactly as it would without the flag. A stop in no function, or at no
+  // statement boundary, is passed over for the next stop.
+  DebugEmulationReport emulation;
+  std::optional<LoadedBinary> emulate_loaded;
+  std::optional<AnalysisResult> emulate_analysis;
+  auto emulate_summaries = std::make_shared<CallSummaryCache>();
+  auto try_emulate_at_stop = [&](std::uint64_t static_pc, std::uint64_t runtime_pc) {
+    if (!emulate_at_stop || emulation.decided) {
+      return;
+    }
+    emulation.runtime_pc = runtime_pc;
+    emulation.static_pc = static_pc;
+    const auto refuse = [&](const std::string& code, const std::string& message) {
+      emulation.decided = true;
+      emulation.refused = true;
+      emulation.code = code;
+      emulation.message = message;
+    };
+    if (!emulate_loaded.has_value()) {
+      auto loaded = load_binary(binary_path);
+      if (!loaded) {
+        refuse(loaded.diagnostic().code, loaded.diagnostic().message);
+        return;
+      }
+      emulate_loaded = std::move(loaded.value());
+    }
+    if (!emulate_analysis.has_value()) {
+      auto analyzed = analyze(emulate_loaded->image, emulate_loaded->data);
+      if (!analyzed) {
+        refuse(analyzed.diagnostic().code, analyzed.diagnostic().message);
+        return;
+      }
+      emulate_analysis = std::move(analyzed.value());
+    }
+    const Function* containing = nullptr;
+    for (const Function& candidate : emulate_analysis->functions) {
+      if (candidate.address <= static_pc && candidate.address != 0 &&
+          (containing == nullptr || candidate.address >= containing->address) &&
+          !(candidate.has_extent && static_pc >= candidate.end_address)) {
+        containing = &candidate;
+      }
+    }
+    if (containing == nullptr) {
+      return;
+    }
+    LiftOptions lift_options;
+    lift_options.call_summaries = emulate_summaries;
+    lift_options.file_bytes = emulate_loaded->data;
+    auto lifted =
+        lift_function(emulate_loaded->image, *emulate_analysis, *containing, lift_options);
+    if (!lifted) {
+      return;  // no lifted statements to be at a boundary of; try the next stop
+    }
+    bool boundary = false;
+    for (const IrBlock& block : lifted.value().blocks) {
+      for (const IrStatement& statement : block.statements) {
+        if (static_pc != 0 && statement.source_address == static_pc) {
+          boundary = true;
+        }
+      }
+    }
+    if (!boundary) {
+      return;
+    }
+    emulation.function_address = containing->address;
+    emulation.function_name = containing->name;
+    emulation.partial = lifted.value().partial;
+    if (const auto verified = verify_ir(lifted.value()); !verified) {
+      refuse("emulation.invalid_ir",
+             "the lifted IR does not verify: " + verified.diagnostic().message);
+      return;
+    }
+    EmulateCallees callees(emulate_loaded->image, *emulate_analysis, emulate_summaries,
+                           emulate_loaded->data);
+    debug::EmulateFromStopOptions options;
+    options.convention = emulate_convention(emulate_loaded->image);
+    options.callees = callees.get();
+    auto ran = debug::emulate_from_stop(*adapter, emulate_loaded->image, emulate_loaded->data,
+                                        lifted.value(), options);
+    emulation.decided = true;
+    if (!ran) {
+      emulation.refused = true;
+      emulation.code = ran.diagnostic().code;
+      emulation.message = ran.diagnostic().message;
+      return;
+    }
+    emulation.capture = std::move(ran.value().capture);
+    emulation.outcome = std::move(ran.value().outcome);
+    emulation.ran_in_runtime_space = ran.value().ran_in_runtime_space;
+  };
+
   auto entry_event = adapter->poll_events();
   const DebugStopRecord entry =
       record(entry_event.has_value() ? entry_event.value() : debug::StopInfo{});
   auto frames = adapter->call_stack();
   auto threads = adapter->threads();
   auto registers = adapter->read_registers();
+  try_emulate_at_stop(entry.static_address, entry.info.address);
 
   for (std::uint64_t address : static_breaks) {
     auto bp = adapter->set_breakpoint(translator.static_to_runtime(address));
@@ -5615,7 +6116,9 @@ int command_debug(const std::vector<std::string_view>& arguments) {
         exit_code = event.value().exit_code;
         break;
       }
-      stops.push_back(record(event.value()));
+      const DebugStopRecord stop_record = record(event.value());
+      stops.push_back(stop_record);
+      try_emulate_at_stop(stop_record.static_address, stop_record.info.address);
     }
   }
   const std::string final_state = debug::session_state_name(adapter->state());
@@ -5671,6 +6174,8 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       out += (i == 0 ? "\n    " : ",\n    ") + json_stop(stops[i]);
     }
     out += stops.empty() ? "],\n" : "\n  ],\n";
+    out += "  \"emulation\": " + std::string(emulate_at_stop ? json_emulation(emulation) : "null") +
+           ",\n";
     out += "  \"exit_code\": " + (exit_code ? std::to_string(*exit_code) : std::string("null")) +
            "\n}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
@@ -5698,6 +6203,20 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     std::printf("Stop: %s at %s (static %s) %s\n", debug::stop_reason_name(stop.info.reason),
                 hex(stop.info.address).c_str(), hex(stop.static_address).c_str(),
                 stop.function.c_str());
+  }
+  if (emulate_at_stop) {
+    if (!emulation.decided) {
+      std::printf("Emulation: no stopped PC was a statement boundary\n");
+    } else if (emulation.refused) {
+      std::printf("Emulation: refused (%s: %s)\n", emulation.code.c_str(),
+                  emulation.message.c_str());
+    } else if (emulation.outcome.has_value() && emulation.outcome->return_value.has_value()) {
+      std::printf("Emulation: returned %s (%zu steps)\n",
+                  hex(*emulation.outcome->return_value).c_str(), emulation.outcome->steps);
+    } else if (emulation.outcome.has_value()) {
+      std::printf("Emulation: stopped (%s: %s, %zu steps)\n", emulation.outcome->code.c_str(),
+                  emulation.outcome->message.c_str(), emulation.outcome->steps);
+    }
   }
   if (exit_code) {
     std::printf("Exited with code %d\n", *exit_code);
