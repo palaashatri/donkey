@@ -32,11 +32,11 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
-#include "donkey/binary/image.h"
 #include "donkey/binary/debug_info.h"
-#include "donkey/project/types.h"
+#include "donkey/binary/image.h"
 #include "donkey/project/cdecl.h"
 #include "donkey/project/project.h"
+#include "donkey/project/types.h"
 #include "test_io.h"
 
 namespace {
@@ -2835,12 +2835,11 @@ TEST(Types, DwarfFunctionWithAnUnknownParameterDoesNotHideItsNeighbours) {
   donkey::DebugType function = debug_type(donkey::DebugTypeKind::Function, "", 0);
   function.target = 1;
   // The first parameter's type was not recorded: key 0 means unknown.
-  function.members = {donkey::DebugMember{"x", 0, 0, false},
-                      donkey::DebugMember{"y", 1, 0, false}};
+  function.members = {donkey::DebugMember{"x", 0, 0, false}, donkey::DebugMember{"y", 1, 0, false}};
   info.types[2] = function;
-  info.types[3] = debug_record(donkey::DebugTypeKind::Struct, "point", 8,
-                               {donkey::DebugMember{"x", 1, 0, false},
-                                donkey::DebugMember{"y", 1, 4, false}});
+  info.types[3] =
+      debug_record(donkey::DebugTypeKind::Struct, "point", 8,
+                   {donkey::DebugMember{"x", 1, 0, false}, donkey::DebugMember{"y", 1, 4, false}});
 
   donkey::DebugTypeAttach summary;
   std::vector<donkey::Diagnostic> diagnostics;
@@ -2883,8 +2882,8 @@ TEST(Types, DwarfSharedNestedLayoutsAreLaidOutOnce) {
   // this finishes at once and every union is attached.
   donkey::DebugInfo info;
   info.types[1] = debug_int("int", 4);
-  info.types[100] = debug_record(donkey::DebugTypeKind::Union, "U0", 4,
-                                 {donkey::DebugMember{"x", 1, 0, false}});
+  info.types[100] =
+      debug_record(donkey::DebugTypeKind::Union, "U0", 4, {donkey::DebugMember{"x", 1, 0, false}});
   constexpr std::uint64_t kLevels = 32;
   for (std::uint64_t level = 1; level <= kLevels; ++level) {
     const std::uint64_t below = 100 + level - 1;
