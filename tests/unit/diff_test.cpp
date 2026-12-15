@@ -551,8 +551,7 @@ TEST(Diff, GeneratedCallChainMatchesPromptly) {
     }
     return counts;
   };
-  const auto body = [&composition, helper](std::size_t index, std::uint64_t at,
-                                           std::uint32_t immediate) {
+  const auto body = [&composition](std::size_t index, std::uint64_t at, std::uint32_t immediate) {
     const std::array<std::size_t, 4> counts = composition(index);
     std::vector<std::byte> bytes;
     const auto append = [&bytes](std::initializer_list<std::byte> part) {

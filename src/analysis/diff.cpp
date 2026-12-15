@@ -470,7 +470,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> collect_internal_targets(
     }
     const std::uint64_t offset = instruction->address - begin;
     const std::vector<Operand>& operands = instruction->structured_operands;
-    const auto record = [&targets, offset](std::uint64_t function_offset, std::uint64_t target) {
+    const auto record = [&targets](std::uint64_t function_offset, std::uint64_t target) {
       targets.emplace_back(function_offset, target);
     };
     if (is_branch(instruction->classification) && instruction->direct_target.has_value() &&
