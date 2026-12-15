@@ -36,8 +36,8 @@ struct LiftRequest {
 };
 
 /// One local of a lifted function (G12-T3): the key a user name is stored under
-/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot) and the
-/// name the pseudocode shows for it.
+/// ("arg:<index>" for a parameter, "frame:<base register>:<offset>" for a stack slot,
+/// "reg:<register>" for a register-resident local) and the name the pseudocode shows for it.
 struct LocalEntry {
   std::string variable;
   std::string name;
@@ -185,6 +185,13 @@ struct UiState {
   std::string string_filter;
   /// The Classes panel filter (G10-T4).
   std::string class_filter;
+  /// The Types panel (G05-T4): the filter over type names, and the selected type (zero when
+  /// none). The panel lists the open document's type store.
+  std::string type_filter;
+  TypeId selected_type{};
+  /// The type store `selected_type` belongs to: ids are only unique within one store, so a
+  /// selection from another project's store is dropped (see Workspace::sync_selected_type).
+  const void* selected_type_store = nullptr;
   /// The Symbols window filter (G17).
   std::string symbol_filter;
   /// The cross-reference graph's depth: 1 or 2 calls out (G17).
@@ -251,17 +258,26 @@ struct UiState {
   // The same gesture family as the rename editor: F2's row menu, the palette, here with no key
   // of its own. Workspace forwards the typed text to Session::set_local_type, which resolves it
   // against the type store; a refusal keeps the modal open with the session's error shown.
+  // When the Types panel chose the type (G05-T4), `local_type_id` is that type's id and
+  // `local_type_initial` the text it pre-filled: an unedited field applies the exact type by id
+  // through Session::set_local_type_id, an edited one resolves as typed.
   bool local_type_modal_requested = false;
   std::uint64_t local_type_function = 0;
   std::string local_type_variable;
+  TypeId local_type_id{};
+  std::string local_type_initial;
   char local_type_buffer[256] = {};
   std::string local_type_error;
   void request_local_type(std::uint64_t function, const std::string& variable,
-                          const std::string& snippet) {
+                          const std::string& snippet, TypeId type_id = TypeId{}) {
     local_type_function = function;
     local_type_variable = variable;
+    local_type_id = type_id;
     local_type_error.clear();
     std::snprintf(local_type_buffer, sizeof(local_type_buffer), "%s", snippet.c_str());
+    // The baseline is what the field shows (a long name is cut to the buffer), so an unedited
+    // field still counts as unedited.
+    local_type_initial = local_type_buffer;
     local_type_modal_requested = true;
   }
 
@@ -477,6 +493,14 @@ class Workspace {
   /// ("arg", "frame", "frame:rbp"). UI scripts set the gesture up with them.
   [[nodiscard]] std::string local_key_at(std::size_t row) const;
   bool select_local(const std::string& selector);
+  /// The Types panel (G05-T4): how many types it lists under the current filter, selecting a
+  /// type by exact name (or clearing with "-"), the selected type's name, and the summary line
+  /// the panel shows for it (kind, provenance, declaration, ABI size and alignment). UI scripts
+  /// read the same state the panel draws.
+  [[nodiscard]] std::size_t type_row_count() const;
+  bool select_type(const std::string& selector);
+  [[nodiscard]] std::string selected_type_name() const;
+  [[nodiscard]] std::string selected_type_summary() const;
   /// The cross-reference graph of the selected function: its node and edge counts and the readable
   /// names of its nodes. False when no function is selected.
   [[nodiscard]] bool xref_graph_snapshot(std::size_t& nodes, std::size_t& edges,
@@ -519,6 +543,8 @@ class Workspace {
   /// save it; the Theme window's last-save status is updated either way.
   void commit_theme(const theme::Theme& candidate, bool persist);
   [[nodiscard]] std::vector<PaletteEntry> palette_entries();
+  /// Drops the selected type when the document's type store is not the one it was chosen in.
+  void sync_selected_type();
   void draw_dockspace();
   void draw_panels();
   void build_default_layout(ImGuiID dockspace_id);
@@ -545,6 +571,7 @@ class Workspace {
   bool show_debugger_ = true;
   bool show_diagnostics_ = true;
   bool show_classes_ = true;
+  bool show_types_ = false;
   bool show_search_ = true;
   bool show_symbols_ = true;
   bool show_xref_graph_ = true;

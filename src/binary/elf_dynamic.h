@@ -21,6 +21,13 @@ constexpr std::uint64_t kSymbolEntrySize = 24;  // Elf64_Sym
 /// without bound.
 constexpr std::size_t kMaxRelocationEntries = 1'000'000;
 
+/// R_*_RELATIVE for the image's machine, or 0 when it has none this reader knows.
+[[nodiscard]] std::uint32_t relative_relocation_type(Architecture architecture) noexcept;
+
+/// R_*_IRELATIVE for the image's machine, or 0 when it has none this reader knows. Its addend is
+/// the code address of an IFUNC resolver, so it names code like a RELATIVE entry does.
+[[nodiscard]] std::uint32_t irelative_relocation_type(Architecture architecture) noexcept;
+
 /// The names of the dynamic symbols, by index, as relocations refer to them. Reads `.dynsym` and
 /// `.dynstr`. An unreadable entry ends the list, and `unreadable_at` (when given) receives the file
 /// offset of the symbol table. Empty when either section is missing.

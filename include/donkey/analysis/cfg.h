@@ -52,6 +52,18 @@ struct Function {
   /// or padding, that no jump targets and that decodes to a terminator. No table or symbol names
   /// it, so it is a guess checked only by the measurement in docs/IDA_GAP_LEDGER.md.
   bool from_gap = false;
+  /// The start is a code address stored in data (G24-T2): a relocation of a data section names
+  /// it, or a pointer-sized word there lands on a decoded instruction boundary outside every
+  /// known function. `data_pointer_evidence` says which and where.
+  bool from_data_pointer = false;
+  /// The evidence for `from_data_pointer`: `<source> at <hex place>`, for example
+  /// `relocation at 0x2008` or `word at 0x2010`. Empty otherwise.
+  std::string data_pointer_evidence;
+  /// The start is the target of a direct jump out of another function (G24-T2): the target lay
+  /// outside every known function and is laid out like a start, so the jump is a tail call and
+  /// the code it reaches is a function of its own. `tail_call_site` is the jumping instruction.
+  bool from_tail_call = false;
+  std::uint64_t tail_call_site = 0;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds
@@ -143,12 +155,60 @@ struct JumpTable {
   std::uint8_t entry_size = 0;
 };
 
+/// The proven target set of one indirect call site (G21-T6-S2), joined over the paths that reach
+/// it. The state says what the set is worth: an entry that could not be read, a value that is not
+/// a function start, a path with no value, a loop or the path cap all keep the record incomplete.
+/// An incomplete record is a lower bound and never resolves an edge.
+struct IndirectCallTargets {
+  enum class State : std::uint8_t {
+    NoInformation = 0,  ///< no path proved a value set
+    Empty,              ///< every path proved a finite set, and their union is empty
+    Single,             ///< exactly one target, proved by every path
+    Agreed,             ///< several targets, and every path proved the same set
+    /// A union over paths that disagree, a path that proved no value, or a capped set (a loop,
+    /// the path cap, or an unreadable entry): `targets` is then a lower bound, never the set.
+    Joined,
+  };
+  std::uint64_t site = 0;
+  /// Sorted and unique. A lower bound unless complete().
+  std::vector<std::uint64_t> targets;
+  State state = State::NoInformation;
+
+  /// The record proves the whole target set: non-empty, every path agreed, no cap. Only then may
+  /// a consumer read it for a signature (G21-T6-S3).
+  [[nodiscard]] bool complete() const noexcept {
+    return (state == State::Single || state == State::Agreed) && !targets.empty();
+  }
+};
+
+const char* indirect_call_targets_state_name(IndirectCallTargets::State state) noexcept;
+
+/// A range of constant data embedded in executable code (G24-T5): bytes a decoded
+/// instruction of a reached function read through an address it computed - an x86-64
+/// rip-relative memory operand, an AArch64 literal load, or a load through a register set
+/// from `lea`/`adr`/`adrp`/`add`. Every read word is bounded by the access width, the
+/// whole read lies in the same section as the reading instruction, and the read does not
+/// overlap code that supports it (the reading instruction or its function's start). Such
+/// a range is excluded from decoding like declared data: no instruction is decoded from
+/// it and no function starts inside it.
+struct LiteralPool {
+  std::uint64_t address = 0;  ///< first byte of the range
+  std::uint64_t size = 0;     ///< bytes in the range
+};
+
 struct ControlFlowGraph {
   /// Seeded functions with estimated extents, in the order they were seeded.
   std::vector<Function> functions;
   std::vector<BasicBlock> blocks;
   std::vector<CfgEdge> edges;
   std::vector<JumpTable> jump_tables;
+  /// Constant data read out of executable code (G24-T5), merged and in address order.
+  std::vector<LiteralPool> literal_pools;
+  /// The proven target set of every indirect call site (G21-T6-S2), sorted by site. A record is
+  /// a lower bound unless complete(); a Call edge exists only for a complete record's targets.
+  std::vector<IndirectCallTargets> indirect_calls;
+  /// The record of the call at `site`, or nullptr.
+  [[nodiscard]] const IndirectCallTargets* indirect_call_at(std::uint64_t site) const noexcept;
   /// True when a limit was hit, code overlapped, or an indirect branch left
   /// successors unknown. Extents are then lower bounds, never exact.
   bool partial = false;

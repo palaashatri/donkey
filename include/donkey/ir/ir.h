@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -143,8 +144,9 @@ struct IrOperand {
   /// The interpreter's register file holds a 16-byte register whole (stage 2):
   /// its 8-byte views are its two halves.
   std::uint8_t width = 0;
-  /// Display name for a memory operand that is a named frame slot (G04-T4). The access is
-  /// unchanged; only the text of the operand is replaced. Empty when the slot is unnamed.
+  /// Display name for a memory operand that is a named frame slot (G04-T4), or for a register
+  /// operand whose register the user renamed (G12-T3, `reg:<register>`). The access is
+  /// unchanged; only the text of the operand is replaced. Empty when unnamed.
   std::string name;
 
   [[nodiscard]] static IrOperand none() { return {}; }
@@ -221,6 +223,12 @@ struct IrStatement {
   /// Complete and makes no calls, so these are every register it can change; a caller-saved
   /// register outside this set keeps its value across the call (the clobber check uses this).
   std::vector<std::string> call_writes;
+  /// Only for a Call whose target set was proven (G21-T6-S3): every function the call can reach,
+  /// sorted and unique. Non-empty only with `signature_inferred`, never with `call_model` or
+  /// `signature_source`. The call's operand stays what it was (a register or a memory reference),
+  /// never a constant: a proven target is not printed as a direct call. The arguments are the
+  /// agreement of the targets' summaries and `call_writes` the union of their write sets.
+  std::vector<std::uint64_t> indirect_targets;
   /// Only for Call (G21-T7): the C library function the call runs, when its target is an import
   /// shown to bind to the C library and the function has an executable model
   /// (donkey/ir/libc_models.h). The arguments then come from the function's C prototype (not an
@@ -317,18 +325,48 @@ struct IrUnresolvedCall {
     UnknownTarget,
     /// A call through a register or memory that is no import slot.
     Indirect,
-    /// An AArch64 call: no AArch64 call is resolved yet.
+    /// An AArch64 call, as output of a CLI before G21-T6-S1 classified AArch64 calls by target
+    /// kind like every other architecture. Kept so old census output still reads.
     AArch64,
+  };
+  /// The operand class of a call through a register or memory (G21-T6-S1): the evidence that
+  /// would resolve it, or why it cannot be resolved. None for a direct call.
+  enum class OperandClass : std::uint8_t {
+    None,
+    /// The address is an import's GOT or IAT slot: the import paths own it.
+    ImportSlot,
+    /// The analysis proved the targets of a bounded table (G24-T7).
+    BoundedTable,
+    /// The RTTI proof names the slot (G10-T3). Display only: the call stays indirect.
+    VtableSlot,
+    /// A fixed data address that is no import slot.
+    DataSlot,
+    /// The operand is a register.
+    Register,
+    /// Anything else: memory through registers, with no proof.
+    Other,
   };
   std::uint64_t address = 0;  ///< the call instruction
   std::uint64_t target = 0;   ///< the called address, or the slot address; 0 when indirect
   Kind kind = Kind::Indirect;
+  OperandClass operand_class = OperandClass::None;
+  /// The targets the analysis proved for this site (a bounded table), sorted and unique; empty
+  /// otherwise.
+  std::vector<std::uint64_t> targets;
+  /// The targets of the bounded table that are not function starts: they would make the record
+  /// T6-S2 defines incomplete.
+  std::size_t dropped_targets = 0;
   std::string name;  ///< the import's name for Import and ImportSlot; empty otherwise
 };
 
 /// A stable name for a kind: "import", "import_slot", "same_image", "unknown_target", "indirect",
 /// "aarch64".
 [[nodiscard]] const char* unresolved_call_kind_name(IrUnresolvedCall::Kind kind) noexcept;
+
+/// A stable name for an operand class: "import_slot", "bounded_table", "vtable_slot", "data_slot",
+/// "register", "other", and "" for None.
+[[nodiscard]] const char* unresolved_call_class_name(
+    IrUnresolvedCall::OperandClass operand_class) noexcept;
 
 struct IrFunction {
   std::uint64_t address = 0;
@@ -392,10 +430,22 @@ struct PassOptions {
 /// (DecompilerCorpus.EveryPassPreservesSemantics).
 void run_ir_passes(IrFunction& function, const PassOptions& options);
 
+/// What the verifier checks against besides the function itself (G21-T6-S5).
+struct IrVerifyContext {
+  /// Every function start the analysis found, sorted and unique. When set, a proven indirect
+  /// call target must be one of them: a target the analysis did not decode as a function start
+  /// is a verifier error, never a warning. Null: the check is skipped (a hand-built function has
+  /// no analysis behind it).
+  const std::vector<std::uint64_t>* function_starts = nullptr;
+};
+
 /// Check structural invariants: operand widths, block indices, def-use order
 /// within each block, and required block terminators. Returns InvalidData with
 /// a precise message; never throws.
 [[nodiscard]] Result<bool> verify_ir(const IrFunction& function);
+/// The same, plus the checks that need what the analysis knows (G21-T6-S5): every proven
+/// indirect call target is a decoded function start.
+[[nodiscard]] Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& context);
 
 /// True for `r ^ r` and `r - r` of one register at one width (`xor eax, eax`, `sub rax, rax`): the
 /// result is 0 whatever the register holds, so the statement reads no value of it. A check of
@@ -422,6 +472,9 @@ struct PseudocodeOptions {
   /// exactly that address (a `mov` of an absolute address), prints the literal in place of the
   /// address. Other uses of the address print as before.
   std::map<std::uint64_t, std::string> string_literals;
+  /// Function starts of the image, sorted and unique (G21-T6-S5). When set, the verifier that
+  /// guards the printer also checks that every proven indirect call target is one of them.
+  const std::vector<std::uint64_t>* function_starts = nullptr;
 };
 
 /// Verified C-like rendering of an IR function broken into line records with source addresses.
