@@ -659,11 +659,11 @@ std::optional<Diagnostic> validate_presets(std::span<const IrRegisterValue> pres
   return std::nullopt;
 }
 
-Result<IrEmulationOutcome> run_emulation(const IrFunction& function,
-                                         std::span<const std::uint64_t> arguments,
-                                         IrEvalMemory& memory, const IrEvalOptions& options,
-                                         std::span<const IrRegisterValue> presets,
-                                         bool caller_provided_stack, bool report_writes);
+Result<IrEmulationOutcome> run_emulation(
+    const IrFunction& function, std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
+    const IrEvalOptions& options, std::span<const IrRegisterValue> presets,
+    bool caller_provided_stack, bool report_writes, std::optional<IrFlagBits> initial_flags,
+    std::optional<std::uint64_t> start_source_address, std::optional<std::size_t> start_block);
 
 class Machine {
  public:
@@ -1627,7 +1627,8 @@ class Machine {
             // count as this evaluation's.
             nested.max_steps = options_.max_steps - steps;
             // The callee's stop is kept whole, and its steps count even when it stops.
-            auto result = run_emulation(*callee, args, memory_, nested, {}, false, false);
+            auto result = run_emulation(*callee, args, memory_, nested, {}, false, false,
+                                        std::nullopt, std::nullopt, std::nullopt);
             if (!result) {
               fail(result.diagnostic().code, result.diagnostic().message);
               return std::nullopt;
@@ -2520,8 +2521,8 @@ std::size_t IrEvalMemory::mapped_bytes() const {
 Result<IrEvalResult> evaluate_ir(const IrFunction& function,
                                  std::span<const std::uint64_t> arguments, IrEvalMemory& memory,
                                  const IrEvalOptions& options) {
-  auto outcome = run_emulation(function, arguments, memory, options, {}, false, false,
-                               std::nullopt, std::nullopt, std::nullopt);
+  auto outcome = run_emulation(function, arguments, memory, options, {}, false, false, std::nullopt,
+                               std::nullopt, std::nullopt);
   if (!outcome) {
     const Diagnostic& diagnostic = outcome.diagnostic();
     return make_error<IrEvalResult>(diagnostic.status, diagnostic.code, diagnostic.message,
