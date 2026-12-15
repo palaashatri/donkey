@@ -86,6 +86,71 @@ enum class IrOp : std::uint8_t {
   // dest = a * b + c; FMulSub is dest = c - a * b. Both follow the AArch64 rules.
   FMulAdd,
   FMulSub,
+  // Packed saturating arithmetic (x86 padds*/psubs*): each lane's result is
+  // clamped to the lane range instead of wrapping. The signed forms clamp
+  // to the signed range of the lane width and the unsigned forms to
+  // [0, 2^(8*width) - 1]. These operations exist only as whole 16- or
+  // 32-byte packed statements with a lane width of 1 or 2 bytes (the lane
+  // width of the saturating forms SSE defines); `verify_ir` rejects every
+  // other width, and the interpreter refuses them elsewhere rather than
+  // saturating at 64 bits.
+  SaturatingAddSigned,
+  SaturatingAddUnsigned,
+  SaturatingSubSigned,
+  SaturatingSubUnsigned,
+  /// Packed widening unsigned dword multiply (pmuludq): each 64-bit result
+  /// lane is the product of the corresponding even 32-bit input lanes,
+  /// zero-extended; the odd input lanes are ignored. Whole 16- or 32-byte
+  /// statements only, with lane width 4 naming the input lane width.
+  MultiplyUnsignedDwords,
+  /// Packed compare to an all-ones mask (pcmpeqb/w/d): each result lane is
+  /// all ones when the corresponding input lanes are equal and zero
+  /// otherwise. Whole 16- or 32-byte statements only, with a lane width of
+  /// 1, 2 or 4 bytes.
+  CompareEqualMask,
+  /// Packed per-lane shifts (psrlw/psllw/psraw, psrld/pslld/psrad,
+  /// psrlq/psllq): each lane of `a` is shifted by the count in `b` (the low
+  /// 64 bits of a 128-bit count operand, or an immediate constant), within
+  /// its lane. A count at or past the lane width in bits shifts a logical
+  /// or left lane to zero and an arithmetic lane to its sign fill; the
+  /// count is never masked to the lane width. Whole 16- or 32-byte
+  /// statements only, with a lane width of 2, 4 or 8 bytes (arithmetic
+  /// right shifts at 2 and 4 only: no psraq exists).
+  PackedShiftLeft,
+  PackedShiftRightLogical,
+  PackedShiftRightArithmetic,
+  /// Packed byte shifts (pslldq/psrldq): the whole 128-bit lane of `a` is
+  /// shifted by `b` bytes (an immediate constant), zero filling; a count
+  /// of 16 or more bytes gives zero. Whole 16- or 32-byte statements only,
+  /// with lane width 16 naming the 128-bit lane (one per 128-bit half).
+  PackedByteShiftLeft,
+  PackedByteShiftRightLogical,
+  /// Packed byte shuffle (pshufb): each result byte comes from the same
+  /// 128-bit lane of `a` at the index in the corresponding byte of `b`,
+  /// or is zero when that index byte's high bit is set; the other index
+  /// bits wrap within the lane. Whole 16- or 32-byte statements only,
+  /// with lane width 1.
+  PackedShuffleBytes,
+  /// Packed bitwise and-not (the VEX integer logical vpandn, and the legacy
+  /// pandn lowered the same way): dest = ~a & b. Whole 16- or 32-byte
+  /// statements only, like the wide And/Or/Xor of the same group.
+  AndNot,
+  /// Packed high multiply (pmulhw/pmulhuw): each 16-bit result lane is the
+  /// high half of the product of the corresponding 16-bit input lanes,
+  /// signed (pmulhw) or unsigned (pmulhuw). Whole 16- or 32-byte statements
+  /// only, with lane width 2.
+  MultiplyHighSigned,
+  MultiplyHighUnsigned,
+  /// Packed multiply-add (pmaddwd): each 32-bit result lane is the sum of
+  /// the products of two adjacent signed 16-bit input lanes of `a` and `b`,
+  /// wrapping at 32 bits. Whole 16- or 32-byte statements only, lane width 2.
+  MultiplyAddAdjacent,
+  /// Packed horizontal add/subtract (phaddw/phaddd, phsubw/phsubd): within
+  /// each 128-bit lane, adjacent pairs of lanes of `a` are added (or
+  /// subtracted), then the same for `b`, and the results concatenated into
+  /// the lane. Whole 16- or 32-byte statements only, lane width 2 or 4.
+  PackedHorizontalAdd,
+  PackedHorizontalSub,
 };
 
 const char* ir_op_name(IrOp op) noexcept;
@@ -139,8 +204,12 @@ struct IrOperand {
   std::int32_t scale = 1;
   /// Target block index for Block operands.
   std::uint32_t block = 0;
-  /// Access/operation width in bytes. Width 16 exists only for assign, load
-  /// and store moves (G08-T3 stage 1; `verify_ir` rejects every other use).
+  /// Access/operation width in bytes. Width 16 exists for assign, load and
+  /// store moves (G08-T3 stage 1) and for packed arithmetic with a lane width
+  /// (stage 3); width 32 carries the same statement kinds over two 128-bit
+  /// lanes (stage 4). `verify_ir` rejects every other wide use. The
+  /// interpreter's register file holds a vector register whole (stage 2,
+  /// extended to 256 bits in stage 4): its 8-byte views are its quarters.
   std::uint8_t width = 0;
   /// Display name for a memory operand that is a named frame slot (G04-T4), or for a register
   /// operand whose register the user renamed (G12-T3, `reg:<register>`). The access is
@@ -190,6 +259,15 @@ struct IrStatement {
   /// the value merged in (a sub-word write, or a single-precision result). Zero otherwise.
   /// Return inference reads the width of the value a register holds from this field.
   std::uint8_t merged_width = 0;
+  /// Only for a width-16 or width-32 packed arithmetic statement (G08-T3
+  /// stages 3 and 4): the lane width in bytes the operation applies per lane
+  /// (4 or 8 for packed floating point, four float lanes or two double lanes
+  /// per 128-bit lane; 1, 2, 4 or 8 for packed integer add/subtract; 1 or 2
+  /// for saturating add/subtract; 2 or 4 for a packed low multiply, whose
+  /// `Mul` operation it shares; 4 for the widening unsigned dword multiply
+  /// (the input lane width; result lanes are 8 bytes); 1, 2 or 4 for a
+  /// compare-to-mask). Zero for every other statement.
+  std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).
   std::uint64_t source_address = 0;
