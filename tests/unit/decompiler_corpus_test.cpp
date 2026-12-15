@@ -2750,11 +2750,9 @@ TEST(DecompilerCorpus, CalleeClobbersMatchTheLiftedSummary) {
 #if !defined(DONKEY_NATIVE_CALL_PROBE)
   GTEST_SKIP() << "the native callee probe is built only for x86-64 and AArch64 with GCC or Clang";
 #else
+  // Win64 call summaries are lifted (G21-T2), so the clobber comparison runs on every x86-64 host,
+  // Windows included.
   const donkey::IrCallingConvention convention = host_convention();
-  if (convention == donkey::IrCallingConvention::Win64) {
-    GTEST_SKIP() << "Win64 call summaries are not modelled yet (the Win64 ABI table is another "
-                    "change); the probe itself is checked by TheNativeCallProbeSeesTheRealCallee";
-  }
   const std::vector<ProbeRegister>& registers = probe_registers(convention);
   std::size_t checked_calls = 0;
   bool summary_mutation_checked = false;
