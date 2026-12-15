@@ -54,8 +54,9 @@ re-verified with a real toolchain before it is described as oracle-checked:
 On a host with a pinned Swift toolchain, re-derive both sections and diff:
 
 ```powershell
-# 32 constructed symbols, one per line in symbols.txt:
-swift demangle < symbols.txt > swift-demangle-output.txt
+# 32 constructed symbols, one per line in symbols.txt, then in cmd.exe (PowerShell has no
+# `<` input redirection and re-encodes `>`):
+#   swift demangle < symbols.txt > swift-demangle-output.txt
 # compare with the demangled column of swift-pairs.txt section 2, tab-joined
 ```
 

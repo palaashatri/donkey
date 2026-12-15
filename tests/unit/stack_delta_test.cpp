@@ -195,6 +195,49 @@ TEST(StackDelta, AArch64SpHasNoReturnAddress) {
   EXPECT_EQ(*deltas.before_instruction(0x100c), 0);
 }
 
+TEST(StackDelta, LeaOfAConstantAdjustsTheStackAndFramePointer) {
+  // lea rsp, [rsp - 8]; lea rbp, [rsp + 16]; lea rsp, [rbp - 8]; ret
+  IrFunction function;
+  function.blocks.resize(1);
+  auto& statements = function.blocks[0].statements;
+  statements.push_back(make_statement(IrOp::Lea, stack_register(),
+                                      IrOperand::memory_reference("rsp", "", 1, -8, 8), IrOperand{},
+                                      0x1000));
+  statements.push_back(make_statement(IrOp::Lea, IrOperand::register_ref("rbp", 8),
+                                      IrOperand::memory_reference("rsp", "", 1, 16, 8), IrOperand{},
+                                      0x1001));
+  statements.push_back(make_statement(IrOp::Lea, stack_register(),
+                                      IrOperand::memory_reference("rbp", "", 1, -8, 8), IrOperand{},
+                                      0x1002));
+  statements.push_back(return_statement(0x1003));
+
+  const StackDeltas deltas = donkey::stack_deltas(function, Architecture::X86_64);
+  EXPECT_TRUE(deltas.complete);
+  EXPECT_EQ(*deltas.before_instruction(0x1000), 0);
+  EXPECT_EQ(*deltas.after_instruction(0x1000), -8);
+  EXPECT_EQ(*deltas.before_instruction(0x1001), -8);
+  EXPECT_EQ(*deltas.after_instruction(0x1001), -8);
+  // The frame pointer is 8 from the second lea on: rsp was -8 and the lea adds 16.
+  ASSERT_GT(deltas.frame_pointer[0].size(), 2U);
+  EXPECT_EQ(deltas.frame_pointer[0][2], std::optional<std::int64_t>(8));
+  // lea rsp, [rbp - 8] is 8 - 8.
+  EXPECT_EQ(*deltas.after_instruction(0x1002), 0);
+  EXPECT_EQ(*deltas.before_instruction(0x1003), 0);
+}
+
+TEST(StackDelta, LeaThroughAnIndexIsUnknown) {
+  // lea rsp, [rsp + rax * 8]: the index is not a constant the dataflow knows.
+  IrFunction function;
+  function.blocks.resize(1);
+  function.blocks[0].statements.push_back(
+      make_statement(IrOp::Lea, stack_register(),
+                     IrOperand::memory_reference("rsp", "rax", 8, 0, 8), IrOperand{}, 0x1000));
+  function.blocks[0].statements.push_back(return_statement(0x1001));
+  const StackDeltas deltas = donkey::stack_deltas(function, Architecture::X86_64);
+  EXPECT_FALSE(deltas.complete);
+  EXPECT_FALSE(deltas.statement(0, 0)->after.has_value());
+}
+
 TEST(StackDelta, LeaveRestoresTheStackFromTheFramePointer) {
   IrFunction function;
   function.blocks.resize(1);

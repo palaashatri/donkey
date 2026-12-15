@@ -3,8 +3,10 @@
 // Demanglers for the Itanium C++ ABI (G10-T1), MSVC decoration (G10-T2), Rust legacy and
 // v0 mangling (G25-T2) and Swift `$s`/`$S` mangling (G25-T4). Each is written from the public
 // grammar of its scheme; no demangler's source was used. The output follows the reference
-// tool's spelling (GNU c++filt, llvm-undname, rustfilt, swift demangle), which the corpus
-// tests record.
+// tool's spelling (GNU c++filt, llvm-undname, rustfilt, swift demangle). The Itanium, MSVC
+// and Rust corpus tests record those tools' output; the Swift corpus is derived from the
+// mangling documentation and has not been checked against `swift demangle` (no Swift
+// toolchain on the generating host).
 
 #include <cstddef>
 #include <string>
@@ -76,8 +78,10 @@ struct DemangleOptions {
 /// (modules and nominal and protocol types, standard substitutions, bound-generic types
 /// with the Array, Dictionary and Optional spellings, tuple and function types, generic
 /// parameters and signatures with protocol requirements, and the function, variable,
-/// subscript and constructor entities). The output follows `swift demangle`'s spelling,
-/// which the corpus (tests/fixtures/swift/swift-pairs.txt) records. The extra leading
+/// subscript and constructor entities). The output intends to follow `swift demangle`'s
+/// spelling; the corpus (tests/fixtures/swift/swift-pairs.txt) is derived from the mangling
+/// documentation and has not been verified against `swift demangle` (no Swift toolchain on
+/// the generating host). The extra leading
 /// underscore of a Mach-O spelling is accepted. Errors are `InvalidInput` with a code
 /// under `demangle.`: `not_mangled` for a name without the `$s`/`$S` prefix, `syntax` for
 /// a malformed name (a truncated identifier, a substitution index out of range, a list

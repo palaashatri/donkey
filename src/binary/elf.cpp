@@ -174,6 +174,8 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
   // Program headers: mapped segments.
   std::uint64_t lowest_load = 0;
   bool have_load = false;
+  // PT_GNU_RELRO ranges: [start, end) made read-only after relocation (G21-T6-S2).
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> relro_ranges;
   const std::uint64_t ph_count = program_count.value();
   if (ph_count != 0) {
     const std::uint64_t program_header_size = is_64 ? 56 : 32;
@@ -227,6 +229,13 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
       if (!p_type || !p_flags || !p_offset || !p_vaddr || !p_filesz || !p_memsz) {
         return elf_error(Status::InternalError, "elf.program_header_read",
                          "failed to read a validated program header", header_offset);
+      }
+      if (p_type.value() == 0x6474e552U) {  // PT_GNU_RELRO
+        std::uint64_t relro_end = 0;
+        if (!checked::add_overflow(p_vaddr.value(), p_memsz.value(), relro_end)) {
+          relro_ranges.emplace_back(p_vaddr.value(), relro_end);
+        }
+        continue;
       }
       if (p_type.value() != 1) {
         continue;  // PT_LOAD only
@@ -416,6 +425,41 @@ Result<void> parse_elf(ByteReader reader, BinaryImage& image) {
     section.executable = (raw.flags & 0x4U) != 0;    // SHF_EXECINSTR
     section.compressed = (raw.flags & 0x800U) != 0;  // SHF_COMPRESSED
     image.sections.push_back(std::move(section));
+  }
+
+  // A file-backed section wholly inside PT_GNU_RELRO is read-only once the loader has
+  // applied relocations (G21-T6-S2). The flag records the segment only: the file bytes are
+  // pre-relocation values, so no reader may trust them as runtime values. Ranges are
+  // indexed by start with a prefix maximum end, so each section needs one lookup instead
+  // of a scan over every range (the prefix maximum is the end of a single range whose
+  // start is at or before the section, which is exactly the containment test below).
+  std::sort(relro_ranges.begin(), relro_ranges.end());
+  std::vector<std::uint64_t> relro_prefix_end;
+  relro_prefix_end.reserve(relro_ranges.size());
+  std::uint64_t widest_end = 0;
+  for (const auto& [begin, end] : relro_ranges) {
+    (void)begin;
+    widest_end = std::max(widest_end, end);
+    relro_prefix_end.push_back(widest_end);
+  }
+  for (Section& section : image.sections) {
+    if (!section.has_file_data || relro_ranges.empty()) {
+      continue;
+    }
+    const std::uint64_t size = section.virtual_size != 0 ? section.virtual_size : section.file_size;
+    const auto first_after = std::upper_bound(
+        relro_ranges.begin(), relro_ranges.end(), section.address,
+        [](std::uint64_t address, const std::pair<std::uint64_t, std::uint64_t>& known) {
+          return address < known.first;
+        });
+    if (first_after == relro_ranges.begin()) {
+      continue;
+    }
+    const std::uint64_t containing_end =
+        relro_prefix_end[static_cast<std::size_t>(first_after - relro_ranges.begin()) - 1];
+    if (section.address <= containing_end && size <= containing_end - section.address) {
+      section.read_only_after_relocation = true;
+    }
   }
 
   // Symbols from .symtab and .dynsym.

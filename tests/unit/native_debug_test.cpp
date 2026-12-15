@@ -21,9 +21,13 @@
 #include <thread>
 #include <vector>
 
+#include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
 #include "donkey/debug/controller.h"
 #include "donkey/debug/debug.h"
+#include "donkey/debug/emulate_start.h"
+#include "donkey/ir/eval.h"
+#include "donkey/ir/lift.h"
 
 #if !defined(_WIN32)
 #include <signal.h>
@@ -753,6 +757,103 @@ TEST(NativeDebug, UnsupportedHostsReportNothingAndFabricateNothing) {
   EXPECT_FALSE(adapter->read_memory(0, 1).has_value());
   EXPECT_FALSE(adapter->read_registers().has_value());
   EXPECT_FALSE(adapter->step_into().has_value());
+}
+
+// G27-T4: emulate from a real breakpoint stop. The capture reads the live
+// target's registers and stack while it stays stopped; the emulation runs
+// over copies, so the target must be exactly as it was at the hit
+// afterwards. Under a non-zero ASLR delta the tick function's RIP-relative
+// global accesses are absolute in-image operands in the lifted IR, so the
+// run is refused with `emulation.address_space` (M6); at delta zero it runs
+// and must agree, register for register, with a direct `emulate_ir` over
+// the same inputs.
+TEST(NativeDebug, EmulatesFromARealStopWithoutTouchingTheTarget) {
+  REQUIRE_NATIVE();
+  auto adapter = launch_at_entry();
+  const auto& translator = adapter->address_translator();
+  const std::uint64_t tick_static = static_symbol("donkey_debuggee_tick");
+  const std::uint64_t tick_runtime = translator.static_to_runtime(tick_static);
+  const std::uint64_t counter_runtime =
+      translator.static_to_runtime(static_symbol("donkey_debuggee_counter"));
+  auto bp = adapter->set_breakpoint(tick_runtime);
+  ASSERT_TRUE(bp.has_value()) << bp.diagnostic().message;
+  ASSERT_TRUE(adapter->resume().has_value());
+  auto hit = adapter->wait_for_event(10000);
+  ASSERT_TRUE(hit.has_value());
+  ASSERT_EQ(hit.value().reason, StopReason::Breakpoint);
+  ASSERT_EQ(pc(*adapter), tick_runtime);
+  ASSERT_EQ(read_int(*adapter, counter_runtime), 0);
+
+  const donkey::BinaryImage& image = debuggee_image().image;
+  const donkey::ByteBuffer& file = debuggee_image().data;
+  auto analyzed = donkey::analyze(image, file);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  const donkey::Function* tick = nullptr;
+  for (const donkey::Function& candidate : analyzed.value().functions) {
+    if (candidate.address == tick_static) {
+      tick = &candidate;
+    }
+  }
+  ASSERT_NE(tick, nullptr);
+  donkey::LiftOptions lift_options;
+  lift_options.call_summaries = std::make_shared<donkey::CallSummaryCache>();
+  lift_options.file_bytes = file;
+  auto lifted = donkey::lift_function(image, analyzed.value(), *tick, lift_options);
+  ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  ASSERT_TRUE(donkey::verify_ir(lifted.value()).has_value());
+
+  donkey::debug::EmulateFromStopOptions options;
+  if (image.architecture == donkey::Architecture::AArch64) {
+    options.convention = donkey::IrCallingConvention::Aapcs64;
+  } else if (image.format == donkey::BinaryFormat::Pe) {
+    options.convention = donkey::IrCallingConvention::Win64;
+  }
+  auto ran = donkey::debug::emulate_from_stop(*adapter, image, file, lifted.value(), options);
+
+  if (translator.runtime_base != translator.static_base) {
+    ASSERT_FALSE(ran.has_value());
+    EXPECT_EQ(ran.diagnostic().code, "emulation.address_space");
+  } else {
+    ASSERT_TRUE(ran.has_value()) << ran.diagnostic().code << ": " << ran.diagnostic().message;
+    EXPECT_FALSE(ran.value().ran_in_runtime_space);
+    EXPECT_EQ(ran.value().capture.static_pc, tick_static);
+    EXPECT_EQ(ran.value().outcome.stop == donkey::IrEmulationStop::Returned,
+              ran.value().outcome.return_value.has_value());
+
+    // The same inputs through a direct `emulate_ir` agree exactly.
+    donkey::IrEvalMemory memory(image, file);
+    ASSERT_TRUE(memory.add_region(ran.value().capture.stack_base, ran.value().capture.stack_bytes));
+    donkey::IrEmulationOptions direct;
+    direct.eval.architecture = image.architecture;
+    direct.eval.convention = options.convention;
+    direct.caller_provided_stack = true;
+    direct.initial_registers = ran.value().capture.registers;
+    direct.initial_flags = ran.value().capture.flags;
+    direct.start_source_address = ran.value().capture.static_pc;
+    auto again = donkey::emulate_ir(lifted.value(), {}, memory, direct);
+    ASSERT_TRUE(again.has_value()) << again.diagnostic().code;
+    EXPECT_EQ(again.value().stop, ran.value().outcome.stop);
+    EXPECT_EQ(again.value().code, ran.value().outcome.code);
+    EXPECT_EQ(again.value().return_value, ran.value().outcome.return_value);
+    EXPECT_EQ(again.value().steps, ran.value().outcome.steps);
+    ASSERT_EQ(again.value().registers.size(), ran.value().outcome.registers.size());
+    for (std::size_t i = 0; i < again.value().registers.size(); ++i) {
+      EXPECT_EQ(again.value().registers[i].name, ran.value().outcome.registers[i].name);
+      EXPECT_EQ(again.value().registers[i].value, ran.value().outcome.registers[i].value);
+    }
+  }
+
+  // Untouched: still stopped at the tick, counter still 0, and the program
+  // then runs to its own exit code.
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  EXPECT_EQ(pc(*adapter), tick_runtime);
+  EXPECT_EQ(read_int(*adapter, counter_runtime), 0);
+  ASSERT_TRUE(adapter->remove_breakpoint(bp.value().id).has_value());
+  ASSERT_TRUE(adapter->resume().has_value());
+  auto exited = adapter->wait_for_event(10000);
+  ASSERT_TRUE(exited.has_value());
+  EXPECT_EQ(exited.value().reason, StopReason::Exited);
+  EXPECT_EQ(exited.value().exit_code, 42);
 }
 
 // ---------------------------------------------------------------------------

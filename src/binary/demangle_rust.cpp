@@ -27,6 +27,10 @@ namespace donkey {
 namespace {
 
 constexpr std::size_t kPathStart = 2;  // just after "_R" in a v0 spelling
+// Parse steps one v0 name may take, counting every recursive entry (including the discarded
+// impl paths of the M case and each back-reference re-parse). Depth and output caps do not
+// bound the work of a name whose nodes each refer to the one before, so this bounds it.
+constexpr std::size_t kMaxRustParseSteps = std::size_t{1} << 18;
 
 bool is_digit(char c) {
   return c >= '0' && c <= '9';
@@ -362,6 +366,12 @@ class V0Parser {
   }
 
   bool check_depth(int depth) { return depth <= options_.max_depth || too_deep(); }
+  bool charge() {
+    if (++work_ > kMaxRustParseSteps) {
+      return fail("demangle.too_large", "the name needs more parse work than the limit");
+    }
+    return true;
+  }
 
   bool emit(std::string& out, std::string_view piece) {
     if (piece.size() > options_.max_output_bytes ||
@@ -562,6 +572,9 @@ class V0Parser {
   }
 
   bool backref_target(std::size_t start, std::size_t& target) {
+    if (!charge()) {
+      return false;
+    }
     std::uint64_t offset = 0;
     if (!parse_base62(offset)) {
       return false;
@@ -635,7 +648,7 @@ class V0Parser {
   }
 
   bool parse_path(std::string& out, PathCtx ctx, int depth, bool* outermost_generic) {
-    if (!check_depth(depth)) {
+    if (!charge() || !check_depth(depth)) {
       return false;
     }
     if (outermost_generic != nullptr) {
@@ -794,7 +807,7 @@ class V0Parser {
   }
 
   bool parse_generic_arg(std::string& out, int depth) {
-    if (!check_depth(depth)) {
+    if (!charge() || !check_depth(depth)) {
       return false;
     }
     if (at('L')) {
@@ -816,7 +829,7 @@ class V0Parser {
   }
 
   bool parse_type(std::string& out, int depth) {
-    if (!check_depth(depth)) {
+    if (!charge() || !check_depth(depth)) {
       return false;
     }
     if (at_end()) {
@@ -986,6 +999,12 @@ class V0Parser {
         if (!parse_undisambiguated(abi)) {
           return false;
         }
+        // An identifier cannot hold `-`, so v0 spells an ABI such as `C-unwind` as `C_unwind`.
+        for (char& c : abi) {
+          if (c == '_') {
+            c = '-';
+          }
+        }
         if (!emit(out, "\"") || !emit(out, abi) || !emit(out, "\" ")) {
           return false;
         }
@@ -1118,7 +1137,7 @@ class V0Parser {
   }
 
   bool parse_const(std::string& out, int depth) {
-    if (!check_depth(depth)) {
+    if (!charge() || !check_depth(depth)) {
       return false;
     }
     if (at('p')) {
@@ -1216,6 +1235,7 @@ class V0Parser {
   std::vector<std::uint64_t> binders_;
   std::uint64_t binder_total_ = 0;
   std::optional<Failure> failure_;
+  std::size_t work_ = 0;
 };
 
 class LegacyParser {
@@ -1259,6 +1279,10 @@ class LegacyParser {
       return error_result();
     }
     if (!is_hash_element(elements.back())) {
+      if (elements.back().size() == 17 && elements.back()[0] == 'h') {
+        syntax("a legacy hash element is malformed");
+        return error_result();
+      }
       unsupported("a legacy name has no hash element");
       return error_result();
     }

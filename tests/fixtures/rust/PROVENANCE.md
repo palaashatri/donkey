@@ -38,8 +38,12 @@ Recorded on a Windows x64 host with:
 
 SHA-256:
 
-- `rust-pairs.txt`:
-  `53689ffa8e2d38be2706d150ab053058c023f42c4100ef66433de9cdc8a45397`
+- `rust-pairs.txt` (as stored here, LF line endings; the digest of the file in this
+  repository):
+  `b6c518d79a8c49b280cb6359671545ee655d6641dd3c42376fe9c6739ad339d6`. The generating
+  host wrote the same text with CRLF line endings, digest
+  `53689ffa8e2d38be2706d150ab053058c023f42c4100ef66433de9cdc8a45397`; converting that copy
+  to LF gives the digest above.
 - `rust-exports-x86_64.o`:
   `18f51692fb5b616e5e96fb8327f082bac6ab5eb68f8a5c01c043687951ef9012`
 - `rust-legacy-exports-x86_64.o`:
@@ -47,7 +51,10 @@ SHA-256:
 
 ## Recipe
 
-Run from the repository root (PowerShell form, on the generating host):
+Run from the repository root on the generating host. The `rustc` steps work in
+PowerShell (backtick continuation), but the `rustfilt` step must run in `cmd.exe`:
+PowerShell has no `<` input redirection (and `>` re-encodes the output), so use cmd.exe
+for that step to get byte-exact text.
 
 ```powershell
 rustc --edition 2021 --crate-name sample --crate-type lib `
@@ -58,8 +65,8 @@ rustc --edition 2021 --crate-name sample --crate-type lib `
   -C symbol-mangling-version=legacy -Z unstable-options -C panic=abort `
   tests/fixtures/rust/sample.rs -o sample-legacy.rlib
 # Defined `_R`/`_ZN` symbols of both rlibs (GNU nm), sorted and deduplicated,
-# one per line in mangled.txt (218 names), then:
-rustfilt < mangled.txt > demangled.txt   # byte-exact redirection, not a pipe
+# one per line in mangled.txt (218 names), then, in cmd.exe:
+#   rustfilt < mangled.txt > demangled.txt
 # rust-pairs.txt: the four `#` header lines, then mangled TAB demangled per line.
 ```
 
