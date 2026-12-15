@@ -5616,8 +5616,10 @@ Rules shared by T1 to T4:
   Optional spellings, tuples, function types (`async`, `throws` and typed throws,
   `@Sendable`, global actors, `@convention(c)`/`(block)`/`(thin)`), generic parameters
   and signatures with protocol requirements, substitutions, and the function, variable,
-  subscript and allocating/non-allocating constructor entities plus the static marker —
-  the `swiftc`-built Mach-O fixture sketched above, for the same no-toolchain reason.
+  subscript and allocating/non-allocating constructor entities plus the static marker. The
+  Mach-O underscore case is a unit test on a synthetic name; no `swiftc`-built fixture exists
+  (no Swift toolchain on the generating host), and the corpus is documentation-derived, not
+  recorded from `swift demangle`.
   Not done (refused, never guessed): the `_T` mangling (by decision), type-metadata and
   thunk globals (type metadata stays out of T4), extensions, closures and other `f`
   entities, associated types, word substitutions and Punycode identifiers, operator

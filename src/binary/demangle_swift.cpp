@@ -111,6 +111,7 @@ struct Node {
   bool known_module = false;
   bool is_function_type = false;
   bool is_tuple = false;
+  bool is_existential = false;
   std::string base_name;
   std::vector<Element> elements;
   Element element;
@@ -236,8 +237,7 @@ class SwiftParser {
     std::uint64_t parsed = 0;
     while (!at_end() && is_digit(peek())) {
       const std::uint64_t digit = static_cast<std::uint64_t>(peek() - '0');
-      if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U ||
-          parsed > in_.size()) {
+      if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
         return syntax("a number in the name is out of range");
       }
       parsed = parsed * 10U + digit;
@@ -260,8 +260,7 @@ class SwiftParser {
     std::uint64_t parsed = 0;
     while (!at_end() && is_digit(peek())) {
       const std::uint64_t digit = static_cast<std::uint64_t>(peek() - '0');
-      if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U ||
-          parsed > in_.size()) {
+      if (parsed > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
         return syntax("an index in the name is out of range");
       }
       parsed = parsed * 10U + digit;
@@ -1579,6 +1578,7 @@ class SwiftParser {
   bool step_existential() {
     Node node;
     node.kind = Node::Kind::Type;
+    node.is_existential = true;
     if (!stack_.empty() && stack_.back().kind == Node::Kind::EmptyList) {
       stack_.pop_back();
       node.text = "Any";
@@ -1756,8 +1756,13 @@ class SwiftParser {
         }
         Node node;
         node.kind = Node::Kind::Type;
-        node.text = type.text;
-        if (!add(node.text, ".Type")) {
+        // A function type's metatype is `(() -> ()).Type`, not `() -> ().Type`,
+        // and an existential metatype is spelled `.Protocol` (`Test.P.Protocol`).
+        if (type.is_function_type && !add(node.text, "(")) {
+          return false;
+        }
+        if (!add(node.text, type.text) || (type.is_function_type && !add(node.text, ")")) ||
+            !add(node.text, type.is_existential ? ".Protocol" : ".Type")) {
           return false;
         }
         node.depth = type.depth + 1;
