@@ -211,3 +211,86 @@ TEST(GapStarts, CandidateInsideAnUnwindRangeIsNotAStart) {
   ASSERT_NE(outside, nullptr);
   EXPECT_TRUE(outside->from_gap);
 }
+
+namespace {
+
+// A PE-style `.text` at 0x1000 with an import address table at 0x2000, laid out as a MinGW link
+// leaves one: the entry, then a run of 6-byte `jmp *slot(%rip)` stubs, one per imported name,
+// that no call in the image reaches.
+//   0x1000: push rbp; pop rbp; ret           the entry
+//   0x1008: jmp *0x2000(%rip)  (Foo)         the first stub, after the entry's return
+//   0x1010: jmp *0x2008(%rip)  (Bar)         not 16-aligned: stubs are packed at 8
+//   0x1016: jmp *0x2010(%rip)  (Baz)
+//   0x101c: jmp *0x2018(%rip)                a slot no import owns: not a stub
+std::vector<std::byte> thunk_run_layout() {
+  std::vector<std::byte> data(0x1100, std::byte{0xcc});
+  put(data, 0x00, {0x55, 0x5d, 0xc3});
+  const auto jump_through = [&](std::size_t at, std::uint64_t slot) {
+    const auto rel = static_cast<std::uint32_t>(slot - (0x1000 + at + 6));
+    put(data, at,
+        {0xff, 0x25, rel & 0xffU, (rel >> 8) & 0xffU, (rel >> 16) & 0xffU, (rel >> 24) & 0xffU});
+  };
+  jump_through(0x08, 0x2000);
+  jump_through(0x10, 0x2008);
+  jump_through(0x16, 0x2010);
+  jump_through(0x1c, 0x2018);
+  return data;
+}
+
+donkey::BinaryImage thunk_run_image(std::vector<std::byte>& data) {
+  donkey::BinaryImage image = text_image(data, ".text");
+  image.format = donkey::BinaryFormat::Pe;
+  image.sections[0].file_size = 0x100;
+  image.sections[0].virtual_size = 0x100;
+  donkey::Section idata;
+  idata.name = ".idata";
+  idata.address = 0x2000;
+  idata.file_offset = 0x1000;
+  idata.file_size = 0x100;
+  idata.virtual_size = 0x100;
+  idata.readable = true;
+  idata.has_file_data = true;
+  image.sections.push_back(idata);
+  const std::pair<const char*, std::uint64_t> imports[] = {
+      {"Foo", 0x2000}, {"Bar", 0x2008}, {"Baz", 0x2010}};
+  for (const auto& [name, slot] : imports) {
+    donkey::Symbol symbol;
+    symbol.name = name;
+    symbol.address = slot;
+    symbol.imported = true;
+    image.symbols.push_back(symbol);
+  }
+  return image;
+}
+
+}  // namespace
+
+// IDA and Ghidra list every import stub of a MinGW image as a function, called or not. An
+// uncalled stub opens with no frame and is 8-aligned, so the layout rule for gap starts did not
+// see it; it has its own: a lone jump through an import's slot after a return or another jump.
+TEST(GapStarts, UncalledImportThunksAreFunctionsNamedByTheirImport) {
+  auto data = thunk_run_layout();
+  auto analysis = donkey::analyze(thunk_run_image(data), data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  const auto& result = analysis.value();
+  const std::pair<std::uint64_t, const char*> stubs[] = {
+      {0x1008, "Foo"}, {0x1010, "Bar"}, {0x1016, "Baz"}};
+  for (const auto& [address, name] : stubs) {
+    const auto* stub = find(result, address);
+    ASSERT_NE(stub, nullptr) << std::hex << address;
+    EXPECT_TRUE(stub->from_gap) << std::hex << address;
+    EXPECT_EQ(stub->import_name, name) << std::hex << address;
+    EXPECT_EQ(stub->name, name) << std::hex << address;
+  }
+  // A jump through a slot that is not an import is not a stub.
+  EXPECT_EQ(find(result, 0x101c), nullptr);
+}
+
+TEST(GapStarts, ImportThunkRunIsNotSeededWhenGapStartsAreOff) {
+  auto data = thunk_run_layout();
+  donkey::AnalysisOptions off;
+  off.gap_function_starts = false;
+  auto analysis = donkey::analyze(thunk_run_image(data), data, off);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  EXPECT_EQ(find(analysis.value(), 0x1008), nullptr);
+}
