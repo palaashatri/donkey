@@ -4196,6 +4196,9 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         final_traverse.insert(gap);
       }
     }
+    // A gap start can be an import thunk no call reached. Name it by its import now, before the
+    // final walk copies the records into the CFG, as the full pass does.
+    name_import_thunks(final_records, instructions, collected.import_slots, image.format);
     // Owners whose walks run into a gap start stop there in the full build's second graph.
     for (const auto& [seed, slice] : slices) {
       if (!new_seed_addresses.contains(seed) && !data_pointer_seeds.contains(seed) &&
@@ -4444,7 +4447,6 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
   }
   result.cfg = std::move(*final_cfg);
   result.instructions = std::move(instructions);
-  name_import_thunks(result.functions, result.instructions, result.import_slots, image.format);
   name_thunks(result);
   if (!result.cfg.blocks.empty()) {
     add_exception_edges(image, file, result);

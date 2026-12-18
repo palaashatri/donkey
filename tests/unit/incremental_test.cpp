@@ -1404,3 +1404,48 @@ TEST(Incremental, TinyElfDefinedCodeStartMatchesFull) {
   ASSERT_TRUE(incremental->has_value()) << incremental->diagnostic().message;
   expect_analysis_equal(full, incremental->value().result);
 }
+
+// An uncalled import stub found as a gap start is named by its import in the CFG's copy of the
+// record too, not only in the function list (a review finding on #240).
+TEST(Incremental, NewImportThunkGapStartIsNamedInTheCfgToo) {
+  // A PE-shaped file: a header the exception-directory reader accepts (PE32+, no data
+  // directories), then the code at file offset 0x200, mapped at 0x1000.
+  std::vector<std::byte> data(0x400, std::byte{0xcc});
+  put(data, 0x3c, {0x40, 0, 0, 0});
+  put(data, 0x40, {'P', 'E', 0, 0});
+  put(data, 0x58, {0x0b, 0x02});
+  put(data, 0xc4, {0, 0, 0, 0});
+  constexpr std::size_t kCode = 0x200;
+  put(data, kCode, {0x55, 0x5d, 0xc3});
+  const auto jump_through = [&](std::size_t at, std::uint64_t slot) {
+    const auto rel = static_cast<std::uint32_t>(slot - (0x1000 + at + 6));
+    put(data, kCode + at,
+        {0xff, 0x25, rel & 0xffU, (rel >> 8) & 0xffU, (rel >> 16) & 0xffU, (rel >> 24) & 0xffU});
+  };
+  jump_through(0x08, 0x2000);
+  jump_through(0x10, 0x2008);
+  auto image = text_image(data);
+  image.format = donkey::BinaryFormat::Pe;
+  image.sections[0].file_offset = kCode;
+  image.sections[0].file_size = 0x100;
+  image.sections[0].virtual_size = 0x100;
+  for (const auto& [name, slot] : {std::pair<const char*, std::uint64_t>{"Foo", 0x2000},
+                                   std::pair<const char*, std::uint64_t>{"Bar", 0x2008}}) {
+    donkey::Symbol symbol;
+    symbol.name = name;
+    symbol.address = slot;
+    symbol.imported = true;
+    image.symbols.push_back(symbol);
+  }
+
+  donkey::AnalysisOptions previous_options;
+  previous_options.removed_function_starts = {0x1008, 0x1010};
+  const auto previous = clean_previous(image, data, previous_options);
+  const donkey::AnalysisOptions options;
+  const donkey::AnalysisResult full = analyze_or_die(image, data, options);
+  const auto named = std::find_if(full.cfg.functions.begin(), full.cfg.functions.end(),
+                                  [](const donkey::Function& f) { return f.address == 0x1008; });
+  ASSERT_NE(named, full.cfg.functions.end());
+  EXPECT_EQ(named->import_name, "Foo");
+  expect_matches_full(image, data, previous, previous_options, options);
+}
