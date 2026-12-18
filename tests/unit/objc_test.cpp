@@ -543,6 +543,26 @@ TEST(Analysis, ObjcMsgSendCallsGetSelectorXrefs) {
   }
 }
 
+TEST(Analysis, ObjcLoadIntoItsOwnBaseRegisterKeepsTheSelectorProof) {
+  // arm64 "wrongreg" case: adrp x2, selref(baz); ldr x2, [x2, #off]; bl stub. The load
+  // overwrites its own base register, which is the path that erased the base's map entry
+  // while an iterator into it was still in use (heap-use-after-free under ASan). The slot is
+  // still a selref, but the call sends x1, not x2, so the call must get no selector xref.
+  auto loaded = donkey::load_binary(fixture("objc_msgsend_arm64"));
+  ASSERT_TRUE(loaded.has_value());
+  auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  const donkey::AnalysisResult& result = analysis.value();
+  const std::uint64_t site = kBase + 0x4cc;
+  const auto instruction =
+      std::find_if(result.instructions.begin(), result.instructions.end(),
+                   [&](const donkey::Instruction& i) { return i.address == site; });
+  ASSERT_NE(instruction, result.instructions.end());
+  EXPECT_EQ(instruction->classification, donkey::InstructionClass::Call);
+  EXPECT_FALSE(has_data_xref_from(result, site));
+  EXPECT_NE(selref_slot_for(result, "baz"), 0U);
+}
+
 TEST(Analysis, ObjcMsgSendAssociationNeedsObjcMetadata) {
   // The plain ObjC fixture has selrefs but no objc_msgSend stub and no sender: the lea in
   // -[Foo bar:] keeps its data xref to the slot, and no call site gains one.

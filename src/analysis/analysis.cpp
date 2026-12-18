@@ -1534,11 +1534,15 @@ void add_objc_msg_send_xrefs(AnalysisResult& result) {
           operands[1].kind == OperandKind::Memory && operands[1].memory.index.empty()) {
         const std::string family = aarch64_register_family(operands[0].reg);
         const MemoryOperand& memory = operands[1].memory;
+        // Copy the base value before clear_value(): when the destination is the base register
+        // (ldr x2, [x2, #off]) clear_value erases the very entry an iterator would point to.
         const auto known = address_of.find(aarch64_register_family(memory.base));
+        const std::optional<std::uint64_t> base_value =
+            known == address_of.end() ? std::nullopt : std::optional<std::uint64_t>(known->second);
         clear_value(family);
-        if (known != address_of.end()) {
+        if (base_value.has_value()) {
           const std::uint64_t effective =
-              known->second + static_cast<std::uint64_t>(memory.displacement);
+              *base_value + static_cast<std::uint64_t>(memory.displacement);
           if (result.selector_refs.contains(effective) && !tainted.contains(effective) &&
               !taint_all) {
             loaded[family] = effective;
