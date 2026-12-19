@@ -175,11 +175,14 @@ jobs:
       # the com.apple.security.cs.debugger entitlement or root (G14-T3): run
       # everything else unprivileged, then the debugger tests and the
       # screenshot script's debugger section under sudo. RefusedAttach skips
-      # as root there, as it does in ci.yml.
+      # as root there, as it does in ci.yml. ui.script_emulate_stop stops at a
+      # real breakpoint in the debuggee, so it belongs with the debugger tests
+      # (unprivileged, the stop never came: "the debuggee did not stop at the
+      # breakpoint in time").
       - name: Test (excluding the native debugger, which needs privileges on macOS)
-        run: ctest --preset package-macos --parallel 4 --output-on-failure -E '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots)'
+        run: ctest --preset package-macos --parallel 4 --output-on-failure -E '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots|ui\.script_emulate_stop)'
       - name: Native debugger tests (sudo, task_for_pid needs root or the cs.debugger entitlement)
-        run: sudo ctest --preset package-macos -R '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots)' --output-on-failure
+        run: sudo ctest --preset package-macos -R '^(NativeDebug|DebugController|cli\.debug_native|ui\.screenshots|ui\.script_emulate_stop)' --output-on-failure
       - name: Package
         working-directory: build/package-macos
         env:
