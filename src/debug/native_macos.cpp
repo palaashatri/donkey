@@ -712,6 +712,21 @@ struct LocalDebugAdapter::Impl {
     return true;
   }
 
+  // The breakpoint a trap at program counter `pc_value` belongs to. An x86-64
+  // int3 leaves the pc one byte past it. On AArch64 the pc is normally the BRK
+  // itself, but a stop can report the instruction after it (the BRK plus four),
+  // so either candidate that holds an armed breakpoint is the trap address.
+  std::uint64_t trap_address_for_pc(std::uint64_t pc_value) {
+    if (kTrap.size() == 1) {
+      return pc_value > 0 ? pc_value - 1 : 0;
+    }
+    if (breakpoint_at(pc_value) == nullptr && pc_value >= kTrap.size() &&
+        breakpoint_at(pc_value - kTrap.size()) != nullptr) {
+      return pc_value - kTrap.size();
+    }
+    return pc_value;
+  }
+
   SoftwareBreakpoint* breakpoint_at(std::uint64_t address) {
     for (auto& bp : breakpoints) {
       if (bp.info.address == address && bp.inserted) {
@@ -879,7 +894,7 @@ struct LocalDebugAdapter::Impl {
       if (!at) {
         continue;
       }
-      const std::uint64_t trap_address = kTrap.size() == 1 ? (*at > 0 ? *at - 1 : 0) : *at;
+      const std::uint64_t trap_address = trap_address_for_pc(*at);
       if (breakpoint_at(trap_address) != nullptr) {
         matches.push_back(thread);
       }
@@ -932,8 +947,7 @@ struct LocalDebugAdapter::Impl {
           if (!thread_pc) {
             return false;
           }
-          const std::uint64_t addr =
-              kTrap.size() == 1 ? (*thread_pc > 0 ? *thread_pc - 1 : 0) : *thread_pc;
+          const std::uint64_t addr = trap_address_for_pc(*thread_pc);
           return breakpoint_at(addr) != nullptr;
         };
         if (!trap_here(current_thread)) {
@@ -950,7 +964,7 @@ struct LocalDebugAdapter::Impl {
       std::uint64_t at = have_regs ? reg_pc(regs) : 0;
       // A software breakpoint traps after the int3 on x86-64 and at the BRK
       // on AArch64.
-      const std::uint64_t trap_address = kTrap.size() == 1 ? (at > 0 ? at - 1 : 0) : at;
+      const std::uint64_t trap_address = trap_address_for_pc(at);
       SoftwareBreakpoint* bp = breakpoint_at(trap_address);
       if (bp != nullptr && !was_stepping) {
         if (have_regs && trap_address != at) {
