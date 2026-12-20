@@ -625,9 +625,13 @@ struct LocalDebugAdapter::Impl {
     std::optional<std::uint64_t> runtime_base;
     std::uint64_t runtime_base_offset = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t runtime_end = 0;
+    bool dyld_mapped = false;
     for (const Mapping& mapping : regions()) {
       if (mapping.path.empty() || canonical_or_self(mapping.path) != exe) {
         continue;
+      }
+      if (dyld_base && mapping.start == *dyld_base) {
+        dyld_mapped = true;
       }
       // Runtime base = start of the file-offset-0 mapping (__TEXT), as in
       // modules(): the lowest same-path mapping need not be that segment,
@@ -641,7 +645,9 @@ struct LocalDebugAdapter::Impl {
       }
       runtime_end = std::max(runtime_end, mapping.end);
     }
-    if (dyld_base) {
+    // dyld's address is trusted only when an OS mapping of the executable
+    // starts there: a wrong dyld record must not move the translator.
+    if (dyld_base && dyld_mapped) {
       runtime_base = dyld_base;
     }
     if (!runtime_base) {
@@ -651,7 +657,7 @@ struct LocalDebugAdapter::Impl {
     translator.static_base = image.image->image_base != 0 ? image.image->image_base : image.lowest;
     translator.size = std::max<std::uint64_t>(
         image.highest > translator.static_base ? image.highest - translator.static_base : 0x1000,
-        runtime_end - *runtime_base);
+        runtime_end > *runtime_base ? runtime_end - *runtime_base : 0);
   }
 
   // ---- memory ------------------------------------------------------------------
@@ -788,6 +794,13 @@ struct LocalDebugAdapter::Impl {
     std::vector<std::byte> readback(kTrap.size(), std::byte{0});
     if (!raw_read(bp.info.address, readback.data(), readback.size()) ||
         std::memcmp(readback.data(), kTrap.data(), kTrap.size()) != 0) {
+      // The trap may be in the target although it did not read back. Put the
+      // original bytes back; if that fails too, the record keeps ownership
+      // (inserted) so that uninsert and detach retry the restore.
+      if (raw_write(bp.info.address, bp.original.data(), bp.original.size()) ==
+          WriteOutcome::Failed) {
+        bp.inserted = true;
+      }
       return false;
     }
     bp.inserted = true;  // the trap is in memory even if a protection stayed changed
@@ -1336,7 +1349,13 @@ struct LocalDebugAdapter::Impl {
     } else {
       breakpoints.push_back(temp);
       if (!insert(breakpoints.back())) {
-        breakpoints.pop_back();
+        if (breakpoints.back().inserted) {
+          // The trap could not be taken back out: keep the record so detach
+          // restores it, and never arm it again.
+          breakpoints.back().info.enabled = false;
+        } else {
+          breakpoints.pop_back();
+        }
         return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
                                 "could not place a temporary breakpoint");
       }
@@ -1994,6 +2013,12 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
     bp.original = existing->original;
     bp.inserted = true;
   } else if (!d.insert(bp)) {
+    if (bp.inserted) {
+      // The trap could not be taken back out: keep the record so detach
+      // restores it, and never arm it again.
+      bp.info.enabled = false;
+      d.breakpoints.push_back(bp);
+    }
     return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
                                   "could not write a breakpoint at that address (unmapped?)");
   }
@@ -2296,6 +2321,7 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
     std::uint64_t base_file_offset = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t base_span = 0;
     std::uint64_t max_end = 0;
+    std::vector<std::uint64_t> starts;  // every mapping start of this path
   };
   std::map<std::string, ModuleAccum> by_path;
   for (const Mapping& mapping : d.regions()) {
@@ -2314,6 +2340,7 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
       acc.module.name = std::filesystem::path(mapping.path).filename().string();
     }
     acc.max_end = std::max(acc.max_end, mapping.end);
+    acc.starts.push_back(mapping.start);
     const std::uint64_t span = mapping.end - mapping.start;
     if (mapping.file_offset < acc.base_file_offset ||
         (mapping.file_offset == acc.base_file_offset && mapping.start > acc.module.base_address)) {
@@ -2322,8 +2349,9 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
       acc.module.base_address = mapping.start;
     }
   }
-  // dyld's load address is the image's runtime base; use it wherever dyld
-  // lists the same path and the image's mappings lie at or above it.
+  // dyld's load address is the image's runtime base, but only where an OS
+  // mapping of the same path starts there (a wrong dyld record must not
+  // shift or widen a module).
   std::map<std::string, std::uint64_t> dyld_bases;
   for (const auto& dyld_image : d.dyld_images()) {
     dyld_bases.try_emplace(dyld_image.path, dyld_image.load_address);
@@ -2331,7 +2359,9 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
   for (auto& entry : by_path) {
     DebugModule module = entry.second.module;
     const auto known = dyld_bases.find(module.path);
-    if (known != dyld_bases.end() && known->second <= entry.second.max_end) {
+    if (known != dyld_bases.end() &&
+        std::find(entry.second.starts.begin(), entry.second.starts.end(), known->second) !=
+            entry.second.starts.end()) {
       module.base_address = known->second;
     }
     module.size = entry.second.max_end > module.base_address
