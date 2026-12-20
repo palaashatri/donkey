@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -148,6 +149,14 @@ TEST(NativeDebug, LaunchStopsAtTheRealProgramEntry) {
 
   auto modules = adapter->modules();
   ASSERT_TRUE(modules.has_value());
+  std::fprintf(stderr, "DIAG launch runtime_base=%llx static_base=%llx\n",
+               static_cast<unsigned long long>(translator.runtime_base),
+               static_cast<unsigned long long>(translator.static_base));
+  for (const auto& m : modules.value()) {
+    std::fprintf(stderr, "DIAG module base=%llx size=%llx path=%s\n",
+                 static_cast<unsigned long long>(m.base_address),
+                 static_cast<unsigned long long>(m.size), m.path.c_str());
+  }
   EXPECT_TRUE(std::any_of(modules.value().begin(), modules.value().end(), [&](const auto& m) {
     return m.base_address == translator.runtime_base;
   }));
@@ -404,6 +413,11 @@ TEST(NativeDebug, SingleStepAndStepOutMoveTheRealProgramCounter) {
   ASSERT_TRUE(adapter->step_into().has_value());
   auto stepped = adapter->poll_events();
   ASSERT_TRUE(stepped.has_value());
+  std::fprintf(stderr, "DIAG step reason=%d pc=%llx entry=%llx state=%d runtime_base=%llx static_base=%llx\n",
+               static_cast<int>(stepped.value().reason), static_cast<unsigned long long>(pc(*adapter)),
+               static_cast<unsigned long long>(entry), static_cast<int>(adapter->state()),
+               static_cast<unsigned long long>(translator.runtime_base),
+               static_cast<unsigned long long>(translator.static_base));
   EXPECT_EQ(stepped.value().reason, StopReason::SingleStep);
   EXPECT_NE(pc(*adapter), entry);
 
