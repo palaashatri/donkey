@@ -12,9 +12,9 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -413,11 +413,13 @@ TEST(NativeDebug, SingleStepAndStepOutMoveTheRealProgramCounter) {
   ASSERT_TRUE(adapter->step_into().has_value());
   auto stepped = adapter->poll_events();
   ASSERT_TRUE(stepped.has_value());
-  std::fprintf(stderr, "DIAG step reason=%d pc=%llx entry=%llx state=%d runtime_base=%llx static_base=%llx\n",
-               static_cast<int>(stepped.value().reason), static_cast<unsigned long long>(pc(*adapter)),
-               static_cast<unsigned long long>(entry), static_cast<int>(adapter->state()),
-               static_cast<unsigned long long>(translator.runtime_base),
-               static_cast<unsigned long long>(translator.static_base));
+  std::fprintf(
+      stderr,
+      "DIAG step reason=%d pc=%llx entry=%llx state=%d runtime_base=%llx static_base=%llx\n",
+      static_cast<int>(stepped.value().reason), static_cast<unsigned long long>(pc(*adapter)),
+      static_cast<unsigned long long>(entry), static_cast<int>(adapter->state()),
+      static_cast<unsigned long long>(translator.runtime_base),
+      static_cast<unsigned long long>(translator.static_base));
   EXPECT_EQ(stepped.value().reason, StopReason::SingleStep);
   EXPECT_NE(pc(*adapter), entry);
 
