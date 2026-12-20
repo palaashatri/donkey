@@ -476,13 +476,6 @@ struct LocalDebugAdapter::Impl {
       if (length > 0) {
         mapping.path.assign(path, static_cast<std::size_t>(length < PATH_MAX ? length : 0));
       }
-      if (mapping.path.find("debuggee") != std::string::npos) {
-        std::fprintf(stderr, "DIAGR start=%llx end=%llx off=%llx prot=%d path=%s\n",
-                     static_cast<unsigned long long>(mapping.start),
-                     static_cast<unsigned long long>(mapping.end),
-                     static_cast<unsigned long long>(mapping.file_offset), mapping.protection,
-                     mapping.path.c_str());
-      }
       maps.push_back(std::move(mapping));
       if (mapping.end <= start) {
         break;
@@ -490,6 +483,88 @@ struct LocalDebugAdapter::Impl {
       address = mapping.end;
     }
     return maps;
+  }
+
+  /// One image as dyld records it: its load address (the address of its Mach-O
+  /// header, which is the image's runtime base) and its file path.
+  struct DyldImage {
+    std::uint64_t load_address = 0;
+    std::string path;
+  };
+
+  /// Images dyld has loaded, read from the target's dyld_all_image_infos (the
+  /// table lldb reads). Empty when the table is unavailable (before dyld has
+  /// registered the images, or a non-64-bit target); callers then fall back to
+  /// the mappings. A vm_region offset is not used here: on a packaged build
+  /// it can report the same file offset for several segments of one image.
+  std::vector<DyldImage> dyld_images() const {
+    std::vector<DyldImage> images;
+    if (task == MACH_PORT_NULL || pid <= 0) {
+      return images;
+    }
+    task_dyld_info_data_t info{};
+    mach_msg_type_number_t info_count = TASK_DYLD_INFO_COUNT;
+    if (::task_info(task, TASK_DYLD_INFO, reinterpret_cast<task_info_t>(&info), &info_count) !=
+            KERN_SUCCESS ||
+        info.all_image_info_addr == 0 ||
+        info.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64) {
+      return images;
+    }
+    // dyld_all_image_infos (64-bit): uint32 version, uint32 infoArrayCount,
+    // then a uint64 infoArray pointer.
+    std::array<std::uint8_t, 16> head{};
+    if (!raw_read(info.all_image_info_addr, head.data(), head.size())) {
+      return images;
+    }
+    std::uint32_t count = 0;
+    std::uint64_t array = 0;
+    std::memcpy(&count, head.data() + 4, sizeof count);
+    std::memcpy(&array, head.data() + 8, sizeof array);
+    constexpr std::uint32_t kMaxDyldImages = 65536;
+    if (array == 0 || count == 0 || count > kMaxDyldImages) {
+      return images;
+    }
+    // dyld_image_info (64-bit): uint64 imageLoadAddress, imageFilePath
+    // (a C string pointer), imageFileModDate.
+    for (std::uint32_t index = 0; index < count; ++index) {
+      std::array<std::uint64_t, 3> entry{};
+      if (!raw_read(array + index * sizeof(entry), entry.data(), sizeof(entry))) {
+        break;
+      }
+      DyldImage image;
+      image.load_address = entry[0];
+      image.path = read_c_string(entry[1]);
+      images.push_back(std::move(image));
+    }
+    return images;
+  }
+
+  /// A NUL-terminated string in the target, read without crossing a page
+  /// boundary in one read (an unmapped neighbour page would fail the read).
+  std::string read_c_string(std::uint64_t address) const {
+    std::string text;
+    if (address == 0) {
+      return text;
+    }
+    while (text.size() < static_cast<std::size_t>(PATH_MAX)) {
+      const std::uint64_t at = address + text.size();
+      const std::size_t room = 4096 - static_cast<std::size_t>(at % 4096);
+      std::array<char, 256> chunk{};
+      const std::size_t want = std::min(room, chunk.size());
+      if (!raw_read(at, chunk.data(), want)) {
+        break;
+      }
+      for (std::size_t i = 0; i < want; ++i) {
+        if (chunk[i] == '\0') {
+          return text;
+        }
+        text.push_back(chunk[i]);
+        if (text.size() >= static_cast<std::size_t>(PATH_MAX)) {
+          return text;
+        }
+      }
+    }
+    return text;
   }
 
   /// Protection of the region containing `address`, or -1 when unmapped.
@@ -538,6 +613,15 @@ struct LocalDebugAdapter::Impl {
       return;
     }
     const std::string exe = canonical_or_self(executable);
+    // dyld's own record of the executable's load address is authoritative;
+    // the mapping heuristic below is the fallback when dyld has none.
+    std::optional<std::uint64_t> dyld_base;
+    for (const auto& dyld_image : dyld_images()) {
+      if (canonical_or_self(dyld_image.path) == exe) {
+        dyld_base = dyld_image.load_address;
+        break;
+      }
+    }
     std::optional<std::uint64_t> runtime_base;
     std::uint64_t runtime_base_offset = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t runtime_end = 0;
@@ -556,6 +640,9 @@ struct LocalDebugAdapter::Impl {
         runtime_base_offset = mapping.file_offset;
       }
       runtime_end = std::max(runtime_end, mapping.end);
+    }
+    if (dyld_base) {
+      runtime_base = dyld_base;
     }
     if (!runtime_base) {
       return;
@@ -2235,8 +2322,18 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
       acc.module.base_address = mapping.start;
     }
   }
+  // dyld's load address is the image's runtime base; use it wherever dyld
+  // lists the same path and the image's mappings lie at or above it.
+  std::map<std::string, std::uint64_t> dyld_bases;
+  for (const auto& dyld_image : d.dyld_images()) {
+    dyld_bases.try_emplace(dyld_image.path, dyld_image.load_address);
+  }
   for (auto& entry : by_path) {
     DebugModule module = entry.second.module;
+    const auto known = dyld_bases.find(module.path);
+    if (known != dyld_bases.end() && known->second <= entry.second.max_end) {
+      module.base_address = known->second;
+    }
     module.size = entry.second.max_end > module.base_address
                       ? entry.second.max_end - module.base_address
                       : entry.second.base_span;
