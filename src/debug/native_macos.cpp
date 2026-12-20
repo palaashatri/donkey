@@ -117,7 +117,7 @@ std::uint64_t reg_fp(const NativeRegs& regs) {
 #if defined(__x86_64__)
 struct RegisterSlot {
   const char* name;
-  std::uint64_t NativeRegs::*field;
+  std::uint64_t NativeRegs::* field;
 };
 
 constexpr RegisterSlot kRegisterSlots[] = {
