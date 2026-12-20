@@ -921,6 +921,30 @@ struct LocalDebugAdapter::Impl {
       if (trap_thread != MACH_PORT_NULL) {
         current_thread = trap_thread;
       }
+      if (!was_stepping) {
+        // The thread identified above can be the wrong one when the trap
+        // races with thread bookkeeping: its program counter is then not at
+        // a breakpoint, and the stop was reported as a plain SIGTRAP. A
+        // breakpoint trap is at the program counter of the thread that ran
+        // it, so select the thread whose pc is at one.
+        const auto trap_here = [this](mach_port_t thread) {
+          const std::optional<std::uint64_t> thread_pc = pc_of(thread);
+          if (!thread_pc) {
+            return false;
+          }
+          const std::uint64_t addr =
+              kTrap.size() == 1 ? (*thread_pc > 0 ? *thread_pc - 1 : 0) : *thread_pc;
+          return breakpoint_at(addr) != nullptr;
+        };
+        if (!trap_here(current_thread)) {
+          for (const mach_port_t candidate : refresh_threads()) {
+            if (trap_here(candidate)) {
+              current_thread = candidate;
+              break;
+            }
+          }
+        }
+      }
       NativeRegs regs{};
       const bool have_regs = get_regs(regs);
       std::uint64_t at = have_regs ? reg_pc(regs) : 0;
