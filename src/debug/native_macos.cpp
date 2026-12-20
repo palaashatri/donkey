@@ -531,10 +531,10 @@ struct LocalDebugAdapter::Impl {
       if (!raw_read(array + index * sizeof(entry), entry.data(), sizeof(entry))) {
         break;
       }
-      DyldImage image;
-      image.load_address = entry[0];
-      image.path = read_c_string(entry[1]);
-      images.push_back(std::move(image));
+      DyldImage loaded;
+      loaded.load_address = entry[0];
+      loaded.path = read_c_string(entry[1]);
+      images.push_back(std::move(loaded));
     }
     return images;
   }
