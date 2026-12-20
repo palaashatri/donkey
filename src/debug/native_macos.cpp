@@ -686,7 +686,15 @@ struct LocalDebugAdapter::Impl {
     if (!raw_read(bp.info.address, bp.original.data(), bp.original.size())) {
       return false;
     }
-    if (raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
+    const WriteOutcome diag_outcome = raw_write(bp.info.address, kTrap.data(), kTrap.size());
+    std::byte diag_back[4]{};
+    const bool diag_read = raw_read(bp.info.address, diag_back, kTrap.size());
+    std::fprintf(stderr, "DIAG insert addr=%llx outcome=%d read=%d bytes=%02x%02x%02x%02x\n",
+                 static_cast<unsigned long long>(bp.info.address), static_cast<int>(diag_outcome),
+                 diag_read ? 1 : 0, static_cast<unsigned>(diag_back[0]),
+                 static_cast<unsigned>(diag_back[1]), static_cast<unsigned>(diag_back[2]),
+                 static_cast<unsigned>(diag_back[3]));
+    if (diag_outcome == WriteOutcome::Failed) {
       return false;
     }
     bp.inserted = true;  // the trap is in memory even if a protection stayed changed
@@ -921,6 +929,10 @@ struct LocalDebugAdapter::Impl {
       // on AArch64.
       const std::uint64_t trap_address = kTrap.size() == 1 ? (at > 0 ? at - 1 : 0) : at;
       SoftwareBreakpoint* bp = breakpoint_at(trap_address);
+      std::fprintf(stderr, "DIAG sigtrap pc=%llx trap=%llx bp=%d stepping=%d\n",
+                   static_cast<unsigned long long>(at),
+                   static_cast<unsigned long long>(trap_address), bp != nullptr ? 1 : 0,
+                   was_stepping ? 1 : 0);
       if (bp != nullptr && !was_stepping) {
         if (have_regs && trap_address != at) {
           reg_pc(regs) = trap_address;
