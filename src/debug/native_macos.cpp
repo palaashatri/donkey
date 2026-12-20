@@ -117,7 +117,7 @@ std::uint64_t reg_fp(const NativeRegs& regs) {
 #if defined(__x86_64__)
 struct RegisterSlot {
   const char* name;
-  std::uint64_t NativeRegs::* field;
+  std::uint64_t NativeRegs::*field;
 };
 
 constexpr RegisterSlot kRegisterSlots[] = {
@@ -475,6 +475,13 @@ struct LocalDebugAdapter::Impl {
       const int length = ::proc_regionfilename(pid, start, path, sizeof(path));
       if (length > 0) {
         mapping.path.assign(path, static_cast<std::size_t>(length < PATH_MAX ? length : 0));
+      }
+      if (mapping.path.find("debuggee") != std::string::npos) {
+        std::fprintf(stderr, "DIAGR start=%llx end=%llx off=%llx prot=%d path=%s\n",
+                     static_cast<unsigned long long>(mapping.start),
+                     static_cast<unsigned long long>(mapping.end),
+                     static_cast<unsigned long long>(mapping.file_offset), mapping.protection,
+                     mapping.path.c_str());
       }
       maps.push_back(std::move(mapping));
       if (mapping.end <= start) {
