@@ -179,6 +179,8 @@ struct LocalDebugAdapter::Impl {
   StopInfo stop;
   int pending_signal = 0;  ///< signal to deliver to the target on resume
   bool stepping = false;
+  // An enabled breakpoint could not be re-armed; execution must not continue past it.
+  bool armed_incomplete = false;
   /// SIGSTOPs this debugger sent (attach, pause, detach) that no stop has
   /// consumed yet. A SIGSTOP stop is reported as a user pause only while one
   /// is outstanding; a pause that loses a race to another stop stays counted
@@ -875,12 +877,46 @@ struct LocalDebugAdapter::Impl {
     return ok;
   }
 
-  void reinsert_enabled() {
+  // Arms every enabled breakpoint that is not in memory. Returns false, and
+  // keeps `armed_incomplete` set, when one still cannot be armed.
+  bool reinsert_enabled() {
+    bool all = true;
     for (auto& candidate : breakpoints) {
-      if (candidate.info.enabled && !candidate.inserted) {
-        insert(candidate);
+      if (candidate.info.enabled && !candidate.inserted && !insert(candidate)) {
+        all = false;
       }
     }
+    armed_incomplete = !all;
+    return all;
+  }
+
+  // Refuses to run the target while an enabled breakpoint is not armed.
+  Result<bool> ensure_armed(const char* action) {
+    if (!armed_incomplete || reinsert_enabled()) {
+      return true;
+    }
+    return make_error<bool>(
+        Status::InvalidInput, "debug.breakpoint_failed",
+        std::string("cannot ") + action + ": an enabled breakpoint could not be re-armed");
+  }
+
+  // Writes and verifies a kept record's trap. The original bytes it already
+  // saved are kept; a trap that is already in memory is only verified.
+  bool arm_kept_record(SoftwareBreakpoint& bp) {
+    if (!bp.inserted) {
+      return insert(bp);
+    }
+    std::vector<std::byte> now(kTrap.size(), std::byte{0});
+    if (raw_read(bp.info.address, now.data(), now.size()) &&
+        std::memcmp(now.data(), kTrap.data(), kTrap.size()) == 0) {
+      return true;
+    }
+    if (raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
+      return false;
+    }
+    std::vector<std::byte> readback(kTrap.size(), std::byte{0});
+    return raw_read(bp.info.address, readback.data(), readback.size()) &&
+           std::memcmp(readback.data(), kTrap.data(), kTrap.size()) == 0;
   }
 
   void forget_process() {
@@ -1904,6 +1940,9 @@ Result<bool> LocalDebugAdapter::resume() {
   if (auto ok = d.require_stopped("resume"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("resume"); !ok) {
+    return ok;
+  }
   return d.continue_running();
 }
 
@@ -1931,6 +1970,9 @@ Result<bool> LocalDebugAdapter::step_into() {
   if (auto ok = d.require_stopped("step"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("step"); !ok) {
+    return ok;
+  }
   auto stepped = d.single_step(kStepTimeoutMs);
   if (!stepped) {
     return stepped;
@@ -1941,6 +1983,9 @@ Result<bool> LocalDebugAdapter::step_into() {
 Result<bool> LocalDebugAdapter::step_over() {
   Impl& d = *impl_;
   if (auto ok = d.require_stopped("step"); !ok) {
+    return ok;
+  }
+  if (auto ok = d.ensure_armed("step"); !ok) {
     return ok;
   }
   const auto here = d.pc();
@@ -1969,6 +2014,9 @@ Result<bool> LocalDebugAdapter::step_out() {
   if (auto ok = d.require_stopped("step out"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("step out"); !ok) {
+    return ok;
+  }
   NativeRegs regs{};
   if (!d.get_regs(regs)) {
     return errno_error("debug.step_failed", "could not read registers");
@@ -1984,9 +2032,20 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
   Impl& d = *impl_;
   for (auto& bp : d.breakpoints) {
     if (!bp.internal && bp.info.address == address) {
+      if (!bp.info.enabled) {
+        // A record kept after its arm failed: success is reported only once it
+        // is armed and verified, otherwise the record keeps its ownership.
+        if (d.pid > 0 && d.arm_kept_record(bp)) {
+          bp.info.enabled = true;
+          return bp.info;
+        }
+        return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
+                                      "a breakpoint at that address is kept but could not be "
+                                      "armed; remove it and set it again");
+      }
       // A breakpoint kept from an earlier session (or lifted by a failed step)
       // is armed again here, not just reported.
-      if (!bp.inserted && bp.info.enabled && d.pid > 0 && !d.insert(bp)) {
+      if (!bp.inserted && d.pid > 0 && !d.insert(bp)) {
         return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
                                       "could not write a breakpoint at that address (unmapped?)");
       }
