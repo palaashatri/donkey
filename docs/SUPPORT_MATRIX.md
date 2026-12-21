@@ -90,6 +90,11 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `.eh_frame` on R1 x86-64 it lifts recall of named functions (lua -O2 70.2% to 90.5%, sqlite3 -O2
   64.9% to 90.9%); with `.eh_frame` it adds no wrong start. It is a heuristic: a computed-goto
   interpreter (lua -O2) gets 63 handler blocks wrongly marked.
+  A second candidate kind covers uncalled import stubs: a lone `jmp *slot(%rip)` through a slot an
+  import owns, after a return, trap or another jump (so a linker's run of stubs is found whole, at any
+  alignment), is a start named by its import. On the PE `donkey-cli.exe` comparison with IDA Pro and
+  Ghidra this was the whole disagreement: all 219 starts IDA had and Donkey lacked were such 6-byte
+  stubs (`docs` of the comparison are the owner's, not in this repository).
 - ELF initialisation and termination functions (G24): `DT_INIT`, `DT_FINI`, the entries of
   `DT_INIT_ARRAY`, `DT_FINI_ARRAY` and `DT_PREINIT_ARRAY` (and of the matching sections), and the
   starts of `.init` and `.fini` seed functions, marked `from_init_fini`. An array entry takes its

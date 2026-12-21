@@ -73,10 +73,18 @@ bool is_trap_instruction(const Instruction& instruction) {
 /// conditional jump anywhere in the image targets it (that would make it a block of a function);
 /// and a straight run of valid instructions from it reaches a terminator within 4096 bytes. x86
 /// only, and only in `.text` (`__text`): other instruction sets have no such layout rule here.
+///
+/// One more candidate kind is an uncalled import thunk: a lone indirect jump through an import's
+/// slot (`jmp *slot(%rip)`, six bytes on x86-64), as MinGW lays out in runs for every imported
+/// symbol whether or not the program calls it. Such a stub opens with neither a frame nor an
+/// `endbr64` and need not be 16-aligned, so it has its own rule: it follows a return, a trap or
+/// another unconditional jump (the previous stub of the run), and its slot is in `import_slots`.
+/// A reader of the listing sees an import stub there, not unreachable bytes.
 std::vector<std::uint64_t> gap_function_starts(
     const BinaryImage& image, std::span<const Instruction> instructions,
     const ControlFlowGraph& cfg, const std::set<std::uint64_t>& known,
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges,
+    const std::map<std::uint64_t, std::string>& import_slots) {
   // A candidate inside a range an unwind table gave is part of that function (a case block or a
   // cold part laid out after a return), not a start.
   std::sort(ranges.begin(), ranges.end());
@@ -148,6 +156,10 @@ std::vector<std::uint64_t> gap_function_starts(
       continue;
     }
     const bool start_candidate = before == 1 || (before == 2 && instruction.address % 16 == 0);
+    const bool import_thunk_candidate =
+        (before == 1 || before == 2) && instruction.classification == InstructionClass::Jump &&
+        !instruction.direct_target.has_value() && instruction.data_references.size() == 1 &&
+        import_slots.contains(instruction.data_references.front());
     // Only the program's own code sections: lazy PLT entries, `.init` and linker stubs are
     // not functions a layout rule can tell from their neighbours.
     const Section* section = image.section_for_va(instruction.address);
@@ -160,9 +172,13 @@ std::vector<std::uint64_t> gap_function_starts(
         instruction.mnemonic == "push" ||
         (instruction.mnemonic == "sub" && (instruction.operands.rfind("rsp,", 0) == 0 ||
                                            instruction.operands.rfind("esp,", 0) == 0));
-    if (start_candidate && in_text && opens_function && !in_unwind_range(instruction.address) &&
+    if (import_thunk_candidate && in_text && !in_unwind_range(instruction.address) &&
         !known.contains(instruction.address) && !is_covered(instruction.address) &&
         !jumped_to.contains(instruction.address)) {
+      found.push_back(instruction.address);
+    } else if (start_candidate && in_text && opens_function &&
+               !in_unwind_range(instruction.address) && !known.contains(instruction.address) &&
+               !is_covered(instruction.address) && !jumped_to.contains(instruction.address)) {
       // A straight run of valid instructions to a terminator.
       bool terminated = false;
       std::uint64_t at = instruction.address;
@@ -1534,11 +1550,17 @@ void add_objc_msg_send_xrefs(AnalysisResult& result) {
           operands[1].kind == OperandKind::Memory && operands[1].memory.index.empty()) {
         const std::string family = aarch64_register_family(operands[0].reg);
         const MemoryOperand& memory = operands[1].memory;
+        // Read the base's known address before the destination is cleared: `ldr x1, [x1, #n]`
+        // (adrp/ldr into one register, the usual selref load) erases the very entry that a held
+        // iterator would then read -- undefined behaviour that libstdc++ happened to survive and
+        // libc++ (macOS) did not.
         const auto known = address_of.find(aarch64_register_family(memory.base));
+        const std::optional<std::uint64_t> base_address =
+            known == address_of.end() ? std::nullopt : std::optional<std::uint64_t>(known->second);
         clear_value(family);
-        if (known != address_of.end()) {
+        if (base_address.has_value()) {
           const std::uint64_t effective =
-              known->second + static_cast<std::uint64_t>(memory.displacement);
+              *base_address + static_cast<std::uint64_t>(memory.displacement);
           if (result.selector_refs.contains(effective) && !tainted.contains(effective) &&
               !taint_all) {
             loaded[family] = effective;
@@ -2570,8 +2592,8 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
       for (const Function& function : result.functions) {
         known.insert(function.address);
       }
-      std::vector<std::uint64_t> gaps =
-          gap_function_starts(image, result.instructions, graph.value(), known, unwind_ranges);
+      std::vector<std::uint64_t> gaps = gap_function_starts(
+          image, result.instructions, graph.value(), known, unwind_ranges, result.import_slots);
       std::erase_if(gaps, [&](std::uint64_t address) {
         return in_user_data(user_data, address) ||
                std::find(options.removed_function_starts.begin(),
@@ -2586,6 +2608,9 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
           seed.name = synthetic_function_name(address);
           result.functions.push_back(std::move(seed));
         }
+        // A gap start can be an import thunk no call reached: name it by its import.
+        name_import_thunks(result.functions, result.instructions, result.import_slots,
+                           image.format);
         for (std::size_t i = 0; i < result.functions.size(); ++i) {
           result.functions[i].id = FunctionId{i + 1};
         }
@@ -4026,7 +4051,8 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
     std::set<std::uint64_t> known = new_seed_addresses;
     known.insert(data_pointer_seeds.begin(), data_pointer_seeds.end());
     known.insert(tail_call_seeds.begin(), tail_call_seeds.end());
-    gaps = gap_function_starts(image, instructions, *pre_gap, known, collected.unwind_ranges);
+    gaps = gap_function_starts(image, instructions, *pre_gap, known, collected.unwind_ranges,
+                               collected.import_slots);
     std::erase_if(gaps, [&](std::uint64_t address) {
       return in_user_data(new_user_data, address) ||
              std::find(new_options.removed_function_starts.begin(),
@@ -4170,6 +4196,9 @@ std::optional<Result<IncrementalAnalysis>> analyze_incremental(
         final_traverse.insert(gap);
       }
     }
+    // A gap start can be an import thunk no call reached. Name it by its import now, before the
+    // final walk copies the records into the CFG, as the full pass does.
+    name_import_thunks(final_records, instructions, collected.import_slots, image.format);
     // Owners whose walks run into a gap start stop there in the full build's second graph.
     for (const auto& [seed, slice] : slices) {
       if (!new_seed_addresses.contains(seed) && !data_pointer_seeds.contains(seed) &&
