@@ -1663,6 +1663,32 @@ add_test(NAME cli.sig_make_writes_a_set_from_a_coff_archive
 set_tests_properties(cli.sig_make_writes_a_set_from_a_coff_archive PROPERTIES
   PASS_REGULAR_EXPRESSION "\"signatures\": 5,.*\"functions\": 5,.*\"skipped\": 0,.*\"partial\": false")
 
+# Signature matching (G09-T1): match the shipped musl 1.2.4 set against the stripped static fixture
+# and check the counts against symbols.txt (34 named, 28 ambiguous, 5 unmatched, 0 wrong), plus
+# refusals for wrong-architecture binaries and malformed, truncated, oversized or missing inputs.
+add_test(NAME cli.sig_match_musl_json
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DMUSL_BIN=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/musl/sig_musl
+                 -DMUSL_SIG=${PROJECT_SOURCE_DIR}/signatures/musl-1.2.4.json
+                 -DMUSL_SYMBOLS=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/musl/symbols.txt
+                 -DMODE=musl
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/sig_match.cmake)
+add_test(NAME cli.sig_match_refuses_wrong_arch
+         COMMAND ${CMAKE_COMMAND}
+                 "-DREFUSED_COMMAND=$<TARGET_FILE:donkey-cli>;sig;match;${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64;${PROJECT_SOURCE_DIR}/signatures/musl-1.2.4.json"
+                 "-DEXPECT=sig\\.architecture"
+                 -P ${PROJECT_SOURCE_DIR}/cmake/checks/expect_refusal.cmake)
+add_test(NAME cli.sig_match_refuses_bad_inputs
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DMUSL_BIN=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/musl/sig_musl
+                 -DMUSL_SIG=${PROJECT_SOURCE_DIR}/signatures/musl-1.2.4.json
+                 -DMUSL_SYMBOLS=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/sig/musl/symbols.txt
+                 -DMODE=refusals
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/sig_match.cmake)
 
 # Several images (G15-T2): the consumer's import is bound to the library it needs, not to the
 # first input that exports the name (libother.so.1 is listed before libprovider.so.1).

@@ -1429,6 +1429,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
       "--license L --out FILE [--json]\n"
+      "  donkey-cli sig match <binary> <sigfile> [--json] [--help]\n"
       "  donkey-cli dyld list <cache> [--json]\n"
       "  donkey-cli typelib make <preprocessed.i> --out FILE --library NAME ... (tools/typelib)\n"
       "  donkey-cli typelib show <library.dtl>\n"
@@ -3795,11 +3796,260 @@ std::string octal_mode(std::uint32_t mode) {
   return buffer;
 }
 
+/// Whole-file cap for a signature set JSON file, matching JsonLimits::max_bytes.
+constexpr std::uint64_t kMaxSignatureBytes = 16ULL << 20;
+/// Cap on candidate start addresses searched by `sig match` (function starts plus 16-byte slots).
+constexpr std::size_t kMaxSignatureCandidateStarts = 1'000'000;
+
+void print_sig_make_usage(std::FILE* out) {
+  std::fprintf(
+      out,
+      "Usage:\n"
+      "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
+      "--license L --out FILE [--json]\n");
+}
+
+void print_sig_match_usage(std::FILE* out) {
+  std::fprintf(
+      out,
+      "Usage:\n"
+      "  donkey-cli sig match <binary> <sigfile> [--json] [--help]\n"
+      "\n"
+      "Matches a donkey.signatures.v1 JSON set against every analyzed function start and every\n"
+      "16-byte boundary inside executable sections that have file data.\n");
+}
+
+void print_sig_usage(std::FILE* out) {
+  std::fprintf(
+      out,
+      "Usage:\n"
+      "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
+      "--license L --out FILE [--json]\n"
+      "  donkey-cli sig match <binary> <sigfile> [--json] [--help]\n");
+}
+
+int command_sig_match(const std::vector<std::string_view>& arguments) {
+  bool json = false;
+  LoadOptions load_options;
+  std::vector<std::string_view> positional;
+  for (std::size_t i = 1; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    const char* flag_error = nullptr;
+    if (arg == "--help" || arg == "-h") {
+      print_sig_match_usage(stdout);
+      return kExitOk;
+    }
+    if (arg == "--json") {
+      json = true;
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!arg.empty() && arg.front() == '-') {
+      return usage_error("unknown option for sig match");
+    } else {
+      positional.push_back(arg);
+    }
+  }
+  if (positional.size() != 2) {
+    return usage_error("sig match needs a binary and a signature file");
+  }
+  const std::string binary_path(positional[0]);
+  const std::string sig_path(positional[1]);
+
+  std::error_code status_error;
+  const std::filesystem::file_status sig_status = std::filesystem::status(sig_path, status_error);
+  if (!status_error) {
+    if (std::filesystem::is_directory(sig_status)) {
+      return fail(
+          Diagnostic::make(Status::InvalidInput, "sig.read", "the signature path is a directory"));
+    }
+    if (!std::filesystem::is_regular_file(sig_status)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "sig.read",
+                                   "the signature path is not a regular file"));
+    }
+  }
+  std::vector<std::byte> sig_bytes;
+  Diagnostic read_diagnostic;
+  if (!read_whole_file_capped(sig_path, kMaxSignatureBytes, sig_bytes, read_diagnostic,
+                              "sig.file_too_large", "sig.read", "signature")) {
+    return fail(read_diagnostic);
+  }
+  const std::string_view sig_text(
+      sig_bytes.empty() ? "" : reinterpret_cast<const char*>(sig_bytes.data()), sig_bytes.size());
+  auto parsed = donkey::parse_signature_set(sig_text);
+  if (!parsed) {
+    return fail(parsed.diagnostic());
+  }
+  const donkey::SignatureSet& set = parsed.value();
+
+  LoadedBinary loaded;
+  if (!load(binary_path, loaded, load_options)) {
+    return kExitFailure;
+  }
+  // Refuse an architecture mismatch before spending time analysing the binary.
+  if (set.architecture != architecture_name(loaded.image.architecture)) {
+    return fail(Diagnostic::make(Status::Unsupported, "sig.architecture",
+                                 "the signature set is for " + set.architecture +
+                                     " and the image is " +
+                                     architecture_name(loaded.image.architecture)));
+  }
+  auto analysis = donkey::analyze(loaded.image, loaded.data, analysis_options());
+  if (!analysis) {
+    return fail(analysis.diagnostic());
+  }
+  const donkey::AnalysisResult& analyzed = analysis.value();
+
+  // Match the start-mode rule used by Signatures.IdentifyMuslFunctionsInAStaticBinary:
+  // every analyzed function start plus every 16-byte boundary inside executable sections
+  // backed by file bytes, with overflow-safe bounds and a hard candidate cap.
+  std::vector<std::uint64_t> candidates;
+  candidates.reserve(analyzed.functions.size());
+  for (const donkey::Function& function : analyzed.functions) {
+    if (candidates.size() >= kMaxSignatureCandidateStarts) {
+      return fail(Diagnostic::make(Status::ResourceLimit, "sig.limit",
+                                   "the binary exceeds the candidate start limit"));
+    }
+    candidates.push_back(function.address);
+  }
+  const std::uint64_t file_size = loaded.data.size();
+  for (const donkey::Section& section : loaded.image.sections) {
+    if (!section.executable || !section.has_file_data || section.file_size == 0 ||
+        section.file_offset > file_size) {
+      continue;
+    }
+    const std::uint64_t available = file_size - section.file_offset;
+    const std::uint64_t max_span = std::numeric_limits<std::uint64_t>::max() - section.address;
+    const std::uint64_t readable =
+        std::min({section.virtual_size, section.file_size, available, max_span});
+    const std::uint64_t end = section.address + readable;
+    std::uint64_t address = section.address;
+    const std::uint64_t remainder = address & 15U;
+    if (remainder != 0) {
+      const std::uint64_t pad = 16U - remainder;
+      if (pad > end - address) {
+        continue;
+      }
+      address += pad;
+    }
+    while (address < end) {
+      if (candidates.size() >= kMaxSignatureCandidateStarts) {
+        return fail(Diagnostic::make(Status::ResourceLimit, "sig.limit",
+                                     "the binary exceeds the candidate start limit"));
+      }
+      candidates.push_back(address);
+      if (end - address <= 16U) {
+        break;
+      }
+      address += 16U;
+    }
+  }
+  std::sort(candidates.begin(), candidates.end());
+  candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+
+  auto matched = donkey::identify_at_starts(set, loaded.image, loaded.data, candidates, {});
+  if (!matched) {
+    return fail(matched.diagnostic());
+  }
+  const std::vector<donkey::SignatureMatch>& matches = matched.value();
+  std::size_t named_count = 0;
+  std::size_t ambiguous_count = 0;
+  std::set<std::uint64_t> matched_addresses;
+  for (const donkey::SignatureMatch& match : matches) {
+    matched_addresses.insert(match.address);
+    if (match.ambiguous) {
+      ++ambiguous_count;
+    } else {
+      ++named_count;
+    }
+  }
+  std::size_t matched_functions = 0;
+  for (const donkey::Function& function : analyzed.functions) {
+    if (matched_addresses.contains(function.address)) {
+      ++matched_functions;
+    }
+  }
+  const std::size_t unmatched_functions = analyzed.functions.size() - matched_functions;
+  const bool partial = loaded.image.partial || analyzed.partial;
+
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += "  \"binary\": {\"path\": " + quote(binary_path) +
+           ", \"sha256\": " + quote(loaded.image.sha256) +
+           ", \"format\": " + quote(donkey::format_name(loaded.image.format)) +
+           ", \"architecture\": " + quote(donkey::architecture_name(loaded.image.architecture)) +
+           ", \"bits\": " + std::to_string(loaded.image.bits) + "},\n";
+    out += "  \"signatures\": {\"path\": " + quote(sig_path) +
+           ", \"format\": " + quote(donkey::kSignatureFormat) +
+           ", \"library\": " + quote(set.library) + ", \"version\": " + quote(set.version) +
+           ", \"license\": " + quote(set.license) +
+           ", \"architecture\": " + quote(set.architecture) +
+           ", \"count\": " + std::to_string(set.signatures.size()) + "},\n";
+    out += "  \"mode\": \"starts\",\n";
+    out += std::string("  \"partial\": ") + (partial ? "true" : "false") + ",\n";
+    out += "  \"summary\": {\"functions\": " + std::to_string(analyzed.functions.size()) +
+           ", \"candidate_starts\": " + std::to_string(candidates.size()) +
+           ", \"named\": " + std::to_string(named_count) +
+           ", \"ambiguous\": " + std::to_string(ambiguous_count) +
+           ", \"matched_functions\": " + std::to_string(matched_functions) +
+           ", \"unmatched\": " + std::to_string(unmatched_functions) +
+           ", \"matches\": " + std::to_string(matches.size()) + "},\n";
+    out += "  \"matches\": [";
+    for (std::size_t i = 0; i < matches.size(); ++i) {
+      const donkey::SignatureMatch& match = matches[i];
+      out += i == 0 ? "\n" : ",\n";
+      out += "    {\"address\": " + quote(hex(match.address)) +
+             ", \"length\": " + std::to_string(match.length) +
+             ", \"status\": " + quote(match.ambiguous ? "ambiguous" : "named") +
+             ", \"name\": " + quote(match.name) + ", \"provenance\": " + quote(match.provenance) +
+             ", \"candidates\": " + std::to_string(match.candidates) + "}";
+    }
+    out += matches.empty() ? "]\n}\n" : "\n  ]\n}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return kExitOk;
+  }
+
+  std::printf(
+      "matched %s %s (%s, %s) against %s: %zu named, %zu ambiguous, %zu unmatched "
+      "(%zu analyzed functions, %zu matched; %zu candidate starts)\n",
+      set.library.c_str(), set.version.c_str(), set.license.c_str(), set.architecture.c_str(),
+      binary_path.c_str(), named_count, ambiguous_count, unmatched_functions,
+      analyzed.functions.size(), matched_functions, candidates.size());
+  for (const donkey::SignatureMatch& match : matches) {
+    if (match.ambiguous) {
+      std::printf("  %s  len=%u  ambiguous  <%zu matching signatures>\n",
+                  hex(match.address).c_str(), static_cast<unsigned>(match.length),
+                  match.candidates);
+    } else {
+      std::printf("  %s  len=%u  named      %s  (%s)\n", hex(match.address).c_str(),
+                  static_cast<unsigned>(match.length), match.name.c_str(),
+                  match.provenance.c_str());
+    }
+  }
+  if (partial) {
+    std::printf("note: the binary or its analysis is partial; results may be incomplete\n");
+  }
+  return kExitOk;
+}
+
 }  // namespace
 
 int command_sig(const std::vector<std::string_view>& arguments) {
-  if (arguments.empty() || arguments[0] != "make") {
-    return usage_error("sig needs a subcommand: make");
+  if (arguments.empty()) {
+    return usage_error("sig needs a subcommand: make or match");
+  }
+  if (arguments[0] == "--help" || arguments[0] == "-h") {
+    print_sig_usage(stdout);
+    return kExitOk;
+  }
+  if (arguments[0] == "match") {
+    return command_sig_match(arguments);
+  }
+  if (arguments[0] != "make") {
+    return usage_error("sig needs a subcommand: make or match");
   }
   std::string path;
   std::string out;
@@ -3807,6 +4057,10 @@ int command_sig(const std::vector<std::string_view>& arguments) {
   bool json = false;
   for (std::size_t i = 1; i < arguments.size(); ++i) {
     const std::string_view arg = arguments[i];
+    if (arg == "--help" || arg == "-h") {
+      print_sig_make_usage(stdout);
+      return kExitOk;
+    }
     if (arg == "--json") {
       json = true;
     } else if (arg == "--lib" || arg == "--version" || arg == "--license" || arg == "--out") {
