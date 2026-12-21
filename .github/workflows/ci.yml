@@ -44,9 +44,51 @@ jobs:
       - name: Test (excluding the native debugger, which needs privileges on macOS)
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: ctest --preset headless-macos --parallel 4 -E '^(NativeDebug|DebugController|cli\.debug_native)'
+      # TEMPORARY (#244/#248): run up to 10 verbose iterations under sudo to
+      # capture DIAG lines on both passing runs (exact vs minus4) and failures.
       - name: Native debugger tests (sudo, task_for_pid needs root or the cs.debugger entitlement)
         if: ${{ startsWith(matrix.os, 'macos') }}
-        run: sudo ctest --preset headless-macos -R '^(NativeDebug|DebugController|cli\.debug_native)' --output-on-failure
+        run: |
+          iter_log=$(mktemp)
+          trap 'rm -f "$iter_log"' EXIT
+          total_exact=0
+          total_minus4=0
+          total_unmatched=0
+          failures=0
+          status=0
+          for i in $(seq 1 10); do
+            rc=0
+            sudo ctest --preset headless-macos -R '^(NativeDebug|DebugController|cli\.debug_native)' -V --output-on-failure >"$iter_log" 2>&1 || rc=$?
+            e=$(grep -c 'DIAG stop .* exact=1' "$iter_log" || true)
+            m=$(grep -c 'DIAG stop .* minus4=1' "$iter_log" || true)
+            u=$(grep -c 'DIAG stop .* stepping=0 .* exact=0 minus4=0 bp=0' "$iter_log" || true)
+            total_exact=$((total_exact + e))
+            total_minus4=$((total_minus4 + m))
+            total_unmatched=$((total_unmatched + u))
+            echo "=== DIAG iter $i rc=$rc exact1=$e minus4=$m unmatched=$u ==="
+            if [ "$rc" -ne 0 ]; then
+              status=$rc
+              failures=$((failures + 1))
+              grep -E 'DIAG |Test #|Failure|Expected|Which is:|Actual:|exit_code|reason|Failed|FAILED' "$iter_log" || cat "$iter_log"
+              if [ "$failures" -ge 2 ]; then
+                echo "=== stopping after $failures failing iterations ==="
+                break
+              fi
+            else
+              if [ "$m" -gt 0 ]; then
+                grep 'DIAG stop .* minus4=1' "$iter_log" || true
+              fi
+              if [ "$u" -gt 0 ]; then
+                grep 'DIAG stop .* stepping=0 .* exact=0 minus4=0 bp=0' "$iter_log" || true
+              fi
+            fi
+          done
+          echo "=== DIAG summary: completed=$i failures=$failures exact1=$total_exact minus4=$total_minus4 unmatched=$total_unmatched ==="
+          if [ "$failures" -eq 0 ]; then
+            echo "=== sample DIAG stop lines from final passing iteration ==="
+            grep -E 'DIAG (stop|step_begin|step_end|cont_begin)' "$iter_log" | head -n 40 || true
+          fi
+          exit "$status"
       # Stack one level of the type library comparison takes with this host's compiler (AppleClang
       # on macOS arm64), checked against its depth limit (src/project/typelib_apply.cpp, kMaxDepth).
       - name: Type comparison stack use
