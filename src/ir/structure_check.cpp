@@ -32,7 +32,7 @@ namespace {
 struct Arm;
 
 /// The shape of a node of the tree rebuilt from the tags.
-enum class Shape : std::uint8_t { Leaf, IfJump, If, While, Do, Switch };
+enum class Shape : std::uint8_t { Leaf, IfJump, If, While, GuardedFor, Do, Switch };
 
 /// One node of the tree rebuilt from the tags.
 struct Node {
@@ -47,6 +47,10 @@ struct Node {
   BlockId second = kNoBlock;  ///< If with a compound condition: the second test (see LineTag)
   bool second_negated = false;
   bool second_or = false;
+  BlockId guard = kNoBlock;            ///< GuardedFor: the entry guard block
+  BlockId guard_preheader = kNoBlock;  ///< GuardedFor: empty preheader when guard_folded
+  bool guard_negated = false;
+  bool guard_folded = false;
   LineKind jump = LineKind::Plain;  ///< IfJump: the jump it guards
   std::size_t line = 0;             ///< index of the line the node came from
   std::string
@@ -279,11 +283,16 @@ class TagParser {
             return fail("a loop whose text does not open a brace: " + describe(current, pos_));
           }
           Node node;
-          node.shape = Shape::While;
+          node.shape = tag.kind == LineKind::ForOpen && tag.guard != kNoBlock ? Shape::GuardedFor
+                                                                              : Shape::While;
           node.block = tag.block;
           node.follow = tag.follow;
           node.negated = tag.negated;
           node.pure = tag.pure;
+          node.guard = tag.guard;
+          node.guard_preheader = tag.guard_preheader;
+          node.guard_negated = tag.guard_negated;
+          node.guard_folded = tag.guard_folded;
           node.line = pos_;
           node.label = opener_label(current.text);
           ++pos_;
@@ -593,6 +602,36 @@ class Lowerer {
         }
         emit(Op::Kind::Jump, kNoBlock, node.line);
         ops.back().labels = {top};
+        place(end);
+        return true;
+      }
+      case Shape::GuardedFor: {
+        const std::size_t top = new_label();
+        const std::size_t test = new_label();
+        const std::size_t end = new_label();
+        if (node.guard_folded) {
+          const std::size_t enter = new_label();
+          emit(Op::Kind::CJump, node.guard, node.line);
+          ops.back().negated = node.guard_negated;
+          ops.back().labels = {enter, end};
+          place(enter);
+          if (node.guard_preheader != kNoBlock) {
+            emit(Op::Kind::Block, node.guard_preheader, node.line);
+          }
+        }
+        place(top);
+        // Header is kNoBlock so any `continue` inside a guarded do-while `for` is refused: in C a
+        // `for`'s continue runs the step, whereas a do-while's continue skips it.
+        frames_.push_back(Frame{true, node.follow, kNoBlock, end, test});
+        const bool ok = lower(node.body);
+        frames_.pop_back();
+        if (!ok) {
+          return false;
+        }
+        place(test);
+        emit(Op::Kind::CJump, node.block, node.line);
+        ops.back().negated = node.negated;
+        ops.back().labels = {top, end};
         place(end);
         return true;
       }
@@ -1069,6 +1108,22 @@ std::optional<std::string> check_control_text(
       }
       case LineKind::ForOpen: {
         if (!block_ok(tag.block)) return wrong("a block the function does not have");
+        if (tag.guard != kNoBlock) {
+          if (!block_ok(tag.guard)) return wrong("a guard block the function does not have");
+          if (tag.guard_preheader != kNoBlock && !block_ok(tag.guard_preheader)) {
+            return wrong("a guard preheader block the function does not have");
+          }
+          const IrBlock& guard_block = function.blocks[tag.guard];
+          if (guard_block.statements.empty() ||
+              guard_block.statements.back().op != IrOp::CondBranch) {
+            return wrong("a guard block that does not end in a conditional branch");
+          }
+          const IrBlock& latch_block = function.blocks[tag.block];
+          if (latch_block.statements.empty() ||
+              latch_block.statements.back().op != IrOp::CondBranch) {
+            return wrong("a latch block that does not end in a conditional branch");
+          }
+        }
         const std::string condition =
             expected_condition(function, tag.block, tag.negated, literals);
         if (!starts_with(text, "for (") ||

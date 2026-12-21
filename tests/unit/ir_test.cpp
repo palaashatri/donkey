@@ -1256,8 +1256,10 @@ TEST(Ir, SelfLoopWithAnEarlyReturnIsStructuredWithoutGoto) {
 
   const auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
-  EXPECT_NE(text.value().find("} while ("), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("if (rdi == 0x0) {"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("for (; rdi != 0x0; rdi = rdi - 0x1) {"), std::string::npos)
+      << text.value();
+  EXPECT_EQ(text.value().find("do {"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("return 0x0;"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("goto"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("labeled blocks"), std::string::npos) << text.value();
@@ -13174,4 +13176,714 @@ TEST(Ir, LsdaLandingPadFunctionStaysPartial) {
     }
   }
   EXPECT_TRUE(handler_noted);
+}
+
+namespace {
+
+IrStatement make_cmp(const IrOperand& a, const IrOperand& b, IrCondition cond,
+                     std::uint8_t width = 8, std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::Compare;
+  s.a = a;
+  s.b = b;
+  s.condition = cond;
+  s.width = width;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_test_self(const char* reg, std::uint8_t width = 4, std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::Test;
+  s.a = IrOperand::register_ref(reg, width);
+  s.b = IrOperand::register_ref(reg, width);
+  s.width = width;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_cbranch(IrCondition cond, std::uint32_t target, std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::CondBranch;
+  s.condition = cond;
+  s.a = IrOperand::register_ref("flags", 8);
+  s.b = IrOperand::block_ref(target);
+  s.width = 8;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_add_const(const char* reg, std::uint64_t delta, std::uint8_t width = 8,
+                           std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::Add;
+  s.dest = IrOperand::register_ref(reg, width);
+  s.a = IrOperand::register_ref(reg, width);
+  s.b = IrOperand::constant_value(delta, width);
+  s.width = width;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_assign_const(const char* reg, std::uint64_t val, std::uint8_t width = 8,
+                              std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::Assign;
+  s.dest = IrOperand::register_ref(reg, width);
+  s.a = IrOperand::constant_value(val, width);
+  s.width = width;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_xor_zero(const char* reg, std::uint8_t width = 4, std::uint64_t addr = 0) {
+  IrStatement s;
+  s.op = IrOp::Xor;
+  s.dest = IrOperand::register_ref(reg, width);
+  s.a = IrOperand::register_ref(reg, width);
+  s.b = IrOperand::register_ref(reg, width);
+  s.width = width;
+  s.source_address = addr;
+  return s;
+}
+
+IrStatement make_ret_reg(const char* reg) {
+  IrStatement s;
+  s.op = IrOp::Return;
+  s.a = IrOperand::register_ref(reg, 8);
+  s.width = 8;
+  return s;
+}
+
+/// Builds a 3-block guarded do-while loop:
+///   B0: rax = 0; cmp rax, 10; jge B2
+///   B1: rbx = rbx + 2; rax = rax + 1; cmp rax, 10; jl B1
+///   B2: return rbx
+IrFunction guarded_dowhile_counter_function() {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "guarded_counter";
+  function.return_width = 8;
+  function.blocks.push_back(make_block(0x1000));
+  function.blocks.push_back(make_block(0x1010));
+  function.blocks.push_back(make_block(0x1020));
+
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedGreaterEqual, 8, 0x1004),
+      make_cbranch(IrCondition::SignedGreaterEqual, 2, 0x1008),
+  };
+  function.blocks[1].statements = {
+      make_add_const("rbx", 2, 8, 0x1010),
+      make_add_const("rax", 1, 8, 0x1014),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedLess, 8, 0x1018),
+      make_cbranch(IrCondition::SignedLess, 1, 0x101c),
+  };
+  function.blocks[2].statements = {make_ret_reg("rbx")};
+  return function;
+}
+
+/// Builds a 5-block GCC -O2 style guarded do-while with an early return:
+///   B0: test rdx:4, rdx:4; jle B4
+///   B1: assign rdx:4 = rdx:4; xor rcx:4; xor r8:4; branch B2
+///   B2: add r8:4, 2; add rcx:4, 1; cmp rcx:4, rdx:4; jne B2
+///   B3: return r8
+///   B4: xor r8:4; return r8
+IrFunction guarded_dowhile_early_return_function() {
+  IrFunction function;
+  function.address = 0x2000;
+  function.name = "guarded_early_ret";
+  function.return_width = 8;
+  for (int i = 0; i < 5; ++i) {
+    function.blocks.push_back(make_block(0x2000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  IrStatement zext;
+  zext.op = IrOp::Assign;
+  zext.dest = IrOperand::register_ref("rdx", 4);
+  zext.a = IrOperand::register_ref("rdx", 4);
+  zext.width = 4;
+  zext.source_address = 0x2010;
+
+  function.blocks[0].statements = {
+      make_test_self("rdx", 4, 0x2000),
+      make_cbranch(IrCondition::SignedLessEqual, 4, 0x2004),
+  };
+  function.blocks[1].statements = {
+      zext,
+      make_xor_zero("rcx", 4, 0x2014),
+      make_xor_zero("r8", 4, 0x2018),
+      branch_statement(2),
+  };
+  function.blocks[2].statements = {
+      make_add_const("r8", 2, 4, 0x2020),
+      make_add_const("rcx", 1, 4, 0x2024),
+      make_cmp(IrOperand::register_ref("rcx", 4), IrOperand::register_ref("rdx", 4),
+               IrCondition::Equal, 4, 0x2028),
+      make_cbranch(IrCondition::NonZero, 2, 0x202c),
+  };
+  function.blocks[3].statements = {make_ret_reg("r8")};
+  function.blocks[4].statements = {make_xor_zero("r8", 4, 0x2040), make_ret_reg("r8")};
+  return function;
+}
+
+}  // namespace
+
+TEST(Ir, StructuresGuardedDoWhileCounterAsFor) {
+  IrFunction function = guarded_dowhile_counter_function();
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+
+  const donkey::detail::StructureResult structure =
+      donkey::detail::structure_function(function, nullptr);
+  EXPECT_EQ(structure.outcome, donkey::detail::StructureOutcome::Structured);
+  EXPECT_EQ(structure.oracle_rejections, 0U) << structure.oracle_detail;
+  EXPECT_FALSE(
+      donkey::detail::check_structured_control_flow(function, structure.lines).has_value());
+
+  auto lines = donkey::format_pseudocode_lines(function);
+  ASSERT_TRUE(lines.has_value()) << lines.diagnostic().message;
+  bool header_ok = false;
+  bool body_ok = false;
+  for (const donkey::PseudocodeLine& line : lines.value().lines) {
+    if (line.text.find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {") != std::string::npos) {
+      header_ok = line.source_address == 0x1000 &&
+                  line.folded_addresses == std::vector<std::uint64_t>{0x1014};
+    }
+    if (line.source_address == 0x1010 && line.text.find("rbx = rbx + 0x2;") != std::string::npos) {
+      body_ok = true;
+    }
+  }
+  EXPECT_TRUE(header_ok) << lines.value().full_text;
+  EXPECT_TRUE(body_ok) << lines.value().full_text;
+
+  const std::string& code = lines.value().full_text;
+  EXPECT_EQ(code.find("if ("), std::string::npos) << code;
+  EXPECT_EQ(code.find("do {"), std::string::npos) << code;
+  EXPECT_EQ(code.find("goto "), std::string::npos) << code;
+  EXPECT_EQ(code.find("rax = 0x0;", code.find("rax = 0x0;") + 1), std::string::npos) << code;
+}
+
+TEST(Ir, StructuresGuardedDoWhileWithBranchOnlyPreheaderAsFor) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "guarded_preheader";
+  function.return_width = 8;
+  for (int i = 0; i < 4; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedGreaterEqual, 8, 0x1004),
+      make_cbranch(IrCondition::SignedGreaterEqual, 3, 0x1008),
+  };
+  function.blocks[1].statements = {branch_statement(2)};
+  function.blocks[2].statements = {
+      make_add_const("rbx", 2, 8, 0x1020),
+      make_add_const("rax", 1, 8, 0x1024),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedLess, 8, 0x1028),
+      make_cbranch(IrCondition::SignedLess, 2, 0x102c),
+  };
+  function.blocks[3].statements = {make_ret_reg("rbx")};
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  const donkey::detail::StructureResult structure =
+      donkey::detail::structure_function(function, nullptr);
+  EXPECT_EQ(structure.outcome, donkey::detail::StructureOutcome::Structured);
+  EXPECT_EQ(structure.oracle_rejections, 0U) << structure.oracle_detail;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {"),
+            std::string::npos)
+      << text.value();
+  EXPECT_EQ(text.value().find("do {"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("if ("), std::string::npos) << text.value();
+}
+
+TEST(Ir, StructuresGuardedDoWhileWithEarlyReturnAndInterleavedStepAsFor) {
+  IrFunction function = guarded_dowhile_early_return_function();
+  // Interleave `r9 = r8` between the step `rcx += 1` and the latch compare `cmp rcx, rdx`.
+  IrStatement copy;
+  copy.op = IrOp::Assign;
+  copy.dest = IrOperand::register_ref("r9", 4);
+  copy.a = IrOperand::register_ref("r8", 4);
+  copy.width = 4;
+  copy.source_address = 0x2026;
+  function.blocks[2].statements.insert(function.blocks[2].statements.begin() + 2, copy);
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  const donkey::detail::StructureResult structure =
+      donkey::detail::structure_function(function, nullptr);
+  EXPECT_EQ(structure.outcome, donkey::detail::StructureOutcome::Structured);
+  EXPECT_EQ(structure.oracle_rejections, 0U) << structure.oracle_detail;
+  auto lines = donkey::format_pseudocode_lines(function);
+  ASSERT_TRUE(lines.has_value()) << lines.diagnostic().message;
+  const std::string& code = lines.value().full_text;
+  EXPECT_NE(code.find("if (((i32)rdx & (i32)rdx) <= 0) {"), std::string::npos) << code;
+  EXPECT_NE(code.find("for (rcx = 0x0; (u32)rcx != (u32)rdx; rcx = (u32)rcx + 0x1) {"),
+            std::string::npos)
+      << code;
+  EXPECT_NE(code.find("r9 = (u32)r8;"), std::string::npos) << code;
+  EXPECT_EQ(code.find("do {"), std::string::npos) << code;
+}
+
+TEST(Ir, StructuresMultiBlockGuardedDoWhileWithBreakAsFor) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "guarded_break";
+  function.return_width = 8;
+  for (int i = 0; i < 5; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedGreaterEqual, 8, 0x1004),
+      make_cbranch(IrCondition::SignedGreaterEqual, 4, 0x1008),
+  };
+  function.blocks[1].statements = {
+      make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(7, 8),
+               IrCondition::Equal, 8, 0x1010),
+      make_cbranch(IrCondition::Equal, 4, 0x1014),
+  };
+  function.blocks[2].statements = {
+      make_add_const("rbx", 2, 8, 0x1020),
+      branch_statement(3),
+  };
+  // Note: block 1 has fallthrough to block 2; ensure header ends in Branch to 2 for multi-block
+  // do-while by putting the break test in block 2.
+  function.blocks[1].statements = {make_add_const("r8", 1, 8, 0x1010), branch_statement(2)};
+  function.blocks[2].statements = {
+      make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(7, 8),
+               IrCondition::Equal, 8, 0x1020),
+      make_cbranch(IrCondition::Equal, 4, 0x1024),
+  };
+  function.blocks[3].statements = {
+      make_add_const("rbx", 2, 8, 0x1030),
+      make_add_const("rax", 1, 8, 0x1034),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedLess, 8, 0x1038),
+      make_cbranch(IrCondition::SignedLess, 1, 0x103c),
+  };
+  function.blocks[4].statements = {make_ret_reg("rbx")};
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  const donkey::detail::StructureResult structure =
+      donkey::detail::structure_function(function, nullptr);
+  EXPECT_EQ(structure.outcome, donkey::detail::StructureOutcome::Structured);
+  EXPECT_EQ(structure.oracle_rejections, 0U) << structure.oracle_detail;
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("for (rax = 0x0; (i64)rax < 0xa; rax = rax + 0x1) {"),
+            std::string::npos)
+      << text.value();
+  EXPECT_NE(text.value().find("break;"), std::string::npos) << text.value();
+  EXPECT_EQ(text.value().find("do {"), std::string::npos) << text.value();
+}
+
+TEST(Ir, GuardedDoWhileWithGuardMismatchStaysDoWhile) {
+  // Off-by-one guard: guard checks `rax < 9` while latch checks `rax < 10`.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[0].statements[1].b = IrOperand::constant_value(9, 8);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Mode 2 off-by-one: guard checks `(i32)rdx >= 0`, init is `rcx = 0`, latch checks `rcx != rdx`.
+  {
+    IrFunction function = guarded_dowhile_early_return_function();
+    function.blocks[0].statements[1].condition = IrCondition::SignedLess;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Different variable: guard compares `rcx` while latch compares `rax`.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[0].statements[1].a = IrOperand::register_ref("rcx", 8);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithSignedUnsignedMismatchStaysDoWhile) {
+  // Mode 1: guard uses unsigned comparison while latch uses signed comparison.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[0].statements[2].condition = IrCondition::UnsignedGreaterEqual;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Mode 2: guard checks `(u32)rdx > 0` (allows 0x80000000) while latch checks `(i32)rcx <
+  // (i32)rdx`.
+  {
+    IrFunction function = guarded_dowhile_early_return_function();
+    function.blocks[0].statements[0] =
+        make_cmp(IrOperand::register_ref("rdx", 4), IrOperand::constant_value(0, 4),
+                 IrCondition::UnsignedLessEqual, 4, 0x2000);
+    function.blocks[0].statements[1].condition = IrCondition::UnsignedLessEqual;
+    function.blocks[2].statements[3].condition = IrCondition::SignedLess;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Mode 2 negative signed guard: `(i32)rdx > -1` allows `rdx == 0`, so `0 != rdx` is not proved.
+  {
+    IrFunction function = guarded_dowhile_early_return_function();
+    function.blocks[0].statements[0] =
+        make_cmp(IrOperand::register_ref("rdx", 4), IrOperand::constant_value(0xffffffffULL, 4),
+                 IrCondition::SignedLessEqual, 4, 0x2000);
+    function.blocks[0].statements[1].condition = IrCondition::SignedLessEqual;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithContinueSkippingStepStaysDoWhile) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "guarded_continue";
+  function.return_width = 8;
+  for (int i = 0; i < 5; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedGreaterEqual, 8, 0x1004),
+      make_cbranch(IrCondition::SignedGreaterEqual, 4, 0x1008),
+  };
+  function.blocks[1].statements = {make_add_const("r8", 1, 8, 0x1010), branch_statement(2)};
+  // Block 2 branches back to header (block 1), skipping the step in block 3.
+  function.blocks[2].statements = {
+      make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+               IrCondition::Equal, 8, 0x1020),
+      make_cbranch(IrCondition::Equal, 1, 0x1024),
+  };
+  function.blocks[3].statements = {
+      make_add_const("rbx", 2, 8, 0x1030),
+      make_add_const("rax", 1, 8, 0x1034),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedLess, 8, 0x1038),
+      make_cbranch(IrCondition::SignedLess, 1, 0x103c),
+  };
+  function.blocks[4].statements = {make_ret_reg("rbx")};
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("continue;"), std::string::npos) << text.value();
+}
+
+TEST(Ir, GuardedDoWhileWithNonConstantOrSideEffectingStepStaysDoWhile) {
+  // Non-constant step: `rax = rax + rcx`.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[1].statements[1].b = IrOperand::register_ref("rcx", 8);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Zero step: `rax = rax + 0`.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[1].statements[1].b = IrOperand::constant_value(0, 8);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Step value read by a subsequent body statement before the latch compare.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    IrStatement use_step;
+    use_step.op = IrOp::Add;
+    use_step.dest = IrOperand::register_ref("rbx", 8);
+    use_step.a = IrOperand::register_ref("rbx", 8);
+    use_step.b = IrOperand::register_ref("rax", 8);
+    use_step.width = 8;
+    use_step.source_address = 0x1016;
+    function.blocks[1].statements.insert(function.blocks[1].statements.begin() + 2, use_step);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Store between step and latch compare.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    IrStatement store;
+    store.op = IrOp::Store;
+    store.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+    store.b = IrOperand::register_ref("r8", 8);
+    store.width = 8;
+    store.source_address = 0x1016;
+    function.blocks[1].statements.insert(function.blocks[1].statements.begin() + 2, store);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithMutatedCounterInBodyStaysDoWhile) {
+  // Body writes an alias (`eax`) of the counter `rax` before the step.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[1].statements.insert(function.blocks[1].statements.begin(),
+                                         make_assign_const("eax", 3, 4, 0x100e));
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Body has an unresolved call that could clobber the counter.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    IrStatement call;
+    call.op = IrOp::Call;
+    call.dest = IrOperand::register_ref("r8", 8);
+    call.a = IrOperand::constant_value(0x4000, 8);
+    call.width = 8;
+    call.signature_inferred = false;
+    function.blocks[1].statements.insert(function.blocks[1].statements.begin(), call);
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithInitNotBeforeGuardStaysWithoutFoldedInit) {
+  // An unrelated statement sits between `rax = 0` and the guard compare, so Mode 1 must not fold
+  // `rax = 0` into the `for` header.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[0].statements.insert(function.blocks[0].statements.begin() + 1,
+                                         make_assign_const("r9", 7, 8, 0x1002));
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for (rax = 0x0;"), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("for (; (i64)rax < 0xa; rax = rax + 0x1) {"), std::string::npos)
+        << text.value();
+    EXPECT_NE(text.value().find("rax = 0x0;\n"), std::string::npos) << text.value();
+  }
+  // A load init is never folded into the `for` header.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    IrStatement load;
+    load.op = IrOp::Assign;
+    load.dest = IrOperand::register_ref("rax", 8);
+    load.a = IrOperand::memory_reference("rdi", "", 1, 0, 8);
+    load.width = 8;
+    load.source_address = 0x1000;
+    function.blocks[0].statements[0] = load;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for (*(u64 *)"), std::string::npos) << text.value();
+    EXPECT_EQ(text.value().find("for (rax = *"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithLeaWraparoundOrFpCompareStaysDoWhile) {
+  // Unsigned 64-bit `rdx > 0` does NOT prevent `rdx * 4` from wrapping to 0 mod 2^64.
+  {
+    IrFunction function;
+    function.address = 0x3000;
+    function.name = "lea_wrap";
+    function.return_width = 8;
+    for (int i = 0; i < 4; ++i) {
+      function.blocks.push_back(make_block(0x3000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+    }
+    IrStatement lea;
+    lea.op = IrOp::Lea;
+    lea.dest = IrOperand::register_ref("rdx", 8);
+    lea.a = IrOperand::memory_reference("rcx", "rdx", 4, 0, 8);
+    lea.width = 8;
+    function.blocks[0].statements = {
+        make_cmp(IrOperand::register_ref("rdx", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::UnsignedLessEqual, 8),
+        make_cbranch(IrCondition::UnsignedLessEqual, 3),
+    };
+    function.blocks[1].statements = {lea, branch_statement(2)};
+    function.blocks[2].statements = {
+        make_add_const("rcx", 4, 8),
+        make_cmp(IrOperand::register_ref("rcx", 8), IrOperand::register_ref("rdx", 8),
+                 IrCondition::Equal, 8),
+        make_cbranch(IrCondition::NonZero, 2),
+    };
+    function.blocks[3].statements = {make_ret_reg("rax")};
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+  // Floating-point compare in latch stays do-while.
+  {
+    IrFunction function = guarded_dowhile_counter_function();
+    function.blocks[1].statements[2].op = IrOp::FCompare;
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto text = donkey::format_pseudocode(function);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  }
+}
+
+TEST(Ir, GuardedForCheckRefusesWrongGuardPolarityAndContinue) {
+  IrFunction function = guarded_dowhile_counter_function();
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  donkey::detail::StructureResult structure = donkey::detail::structure_function(function, nullptr);
+  ASSERT_EQ(structure.outcome, donkey::detail::StructureOutcome::Structured);
+  ASSERT_FALSE(
+      donkey::detail::check_structured_control_flow(function, structure.lines).has_value());
+
+  // Flipping `guard_negated` swaps the guard's true and false edges and must be refused.
+  {
+    auto broken = structure.lines;
+    for (donkey::detail::StructuredLine& line : broken) {
+      if (line.tag.kind == donkey::detail::LineKind::ForOpen) {
+        line.tag.guard_negated = !line.tag.guard_negated;
+      }
+    }
+    EXPECT_TRUE(donkey::detail::check_structured_control_flow(function, broken).has_value());
+  }
+  // Inserting a `continue;` inside a GuardedFor must be refused.
+  {
+    auto broken = structure.lines;
+    for (std::size_t i = 0; i < broken.size(); ++i) {
+      if (broken[i].tag.kind == donkey::detail::LineKind::ForOpen) {
+        broken.insert(broken.begin() + static_cast<std::ptrdiff_t>(i + 1),
+                      donkey::detail::StructuredLine{
+                          "continue;",
+                          0,
+                          donkey::detail::make_tag(donkey::detail::LineKind::Continue, 1),
+                          {}});
+        break;
+      }
+    }
+    EXPECT_TRUE(donkey::detail::check_structured_control_flow(function, broken).has_value());
+  }
+}
+
+TEST(Ir, GuardedDoWhileWithFlagWritingPreheaderStaysDoWhile) {
+  // Mode 1 must not fold a guard across a preheader that writes flags read by the loop header:
+  // dropping `cmp rbx, 5` from blocks[1] would make `cmov` in blocks[2] read stale guard flags.
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "flag_writing_preheader";
+  function.return_width = 8;
+  for (int i = 0; i < 4; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  IrStatement cmov;
+  cmov.op = IrOp::CondAssign;
+  cmov.dest = IrOperand::register_ref("r8", 8);
+  cmov.a = IrOperand::constant_value(1, 8);
+  cmov.condition = IrCondition::Equal;
+  cmov.width = 8;
+  cmov.source_address = 0x1020;
+
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedGreaterEqual, 8, 0x1004),
+      make_cbranch(IrCondition::SignedGreaterEqual, 3, 0x1008),
+  };
+  function.blocks[1].statements = {
+      make_cmp(IrOperand::register_ref("rbx", 8), IrOperand::constant_value(5, 8),
+               IrCondition::Equal, 8, 0x1010),
+      branch_statement(2),
+  };
+  function.blocks[2].statements = {
+      cmov,
+      make_add_const("rax", 1, 8, 0x1024),
+      make_cmp(IrOperand::register_ref("rax", 8), IrOperand::constant_value(10, 8),
+               IrCondition::SignedLess, 8, 0x1028),
+      make_cbranch(IrCondition::SignedLess, 2, 0x102c),
+  };
+  function.blocks[3].statements = {make_ret_reg("r8")};
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("rbx == 0x5"), std::string::npos) << text.value();
+}
+
+TEST(Ir, Is64BitGprFunctionIgnoresWideFloatAndMemoryOperands) {
+  // An x86-32-style function touching an 8-byte double load, xmm0, d0, var_0, and flags must NOT
+  // be classified as 64-bit (so 4-byte GPR writes are never assumed to zero-extend to 8 bytes).
+  IrFunction x86_32_fp = guarded_dowhile_early_return_function();
+  x86_32_fp.return_width = 4;
+  // Convert all GPR operands to 4-byte width so only float/memory/temp operands have width 8.
+  for (IrBlock& block : x86_32_fp.blocks) {
+    for (IrStatement& s : block.statements) {
+      if (s.op == IrOp::Branch || s.op == IrOp::CondBranch || s.op == IrOp::Return) {
+        continue;
+      }
+      s.width = 4;
+      for (IrOperand* op : {&s.dest, &s.a, &s.b, &s.c}) {
+        if (op->kind != IrOperandKind::None) {
+          op->width = 4;
+        }
+      }
+    }
+  }
+  IrStatement load_double;
+  load_double.op = IrOp::Assign;
+  load_double.dest = IrOperand::register_ref("xmm0", 8);
+  load_double.a = IrOperand::memory_reference("ebp", "", 1, -8, 8);
+  load_double.width = 8;
+  IrStatement copy_d0;
+  copy_d0.op = IrOp::Assign;
+  copy_d0.dest = IrOperand::register_ref("d0", 8);
+  copy_d0.a = IrOperand::register_ref("xmm0", 8);
+  copy_d0.width = 8;
+  IrStatement temp_wide;
+  temp_wide.op = IrOp::Assign;
+  temp_wide.dest = IrOperand::register_ref("var_0", 8);
+  temp_wide.a = IrOperand::constant_value(0, 8);
+  temp_wide.width = 8;
+  x86_32_fp.blocks[1].statements.insert(x86_32_fp.blocks[1].statements.begin(),
+                                        {load_double, copy_d0, temp_wide});
+  EXPECT_FALSE(donkey::detail::is_64bit_gpr_function(x86_32_fp));
+
+  // Real 64-bit GPR operands on x86-64 and AArch64 classify as 64-bit.
+  for (const char* gpr : {"rax", "r12", "rsp", "x0", "sp"}) {
+    IrFunction wide = single_block_function();
+    wide.blocks[0].statements.insert(wide.blocks[0].statements.begin(),
+                                     make_assign_const(gpr, 1, 8));
+    EXPECT_TRUE(donkey::detail::is_64bit_gpr_function(wide)) << gpr;
+  }
 }
