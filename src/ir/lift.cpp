@@ -838,6 +838,16 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "psrldq",
       "pslldq",
       "pshufb",
+      // Legacy SSE2 dword shuffle and low/high unpacks (G08-T2 shuffle slice).
+      "pshufd",
+      "punpcklbw",
+      "punpcklwd",
+      "punpckldq",
+      "punpcklqdq",
+      "punpckhbw",
+      "punpckhwd",
+      "punpckhdq",
+      "punpckhqdq",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -2604,11 +2614,11 @@ struct Lifter {
   /// its low and high lane registers, and a memory operand gives two 8-byte loads
   /// (the second at the address plus 8), each into a temporary. The loads are
   /// emitted before the destination is written, as the instruction reads its
-  /// source first. Returns nullopt for anything else. The shuffle and unpack
-  /// forms still lower lane-wise onto the two 8-byte halves (G08-T3 stage 3
-  /// left them decomposed); packed arithmetic and moves read the whole 16
-  /// bytes there. An alignment or page-crossing fault of a 16-byte access is
-  /// not modelled, as no load's fault is.
+  /// source first. Returns nullopt for anything else. The legacy SSE2 pshufd
+  /// and punpckl*/punpckh* forms read the whole 16 bytes via sse_source; the
+  /// remaining unmodelled shuffles stay Unsupported. An alignment or
+  /// page-crossing fault of a 16-byte access is not modelled, as no load's
+  /// fault is.
   std::optional<std::pair<IrOperand, IrOperand>> packed_halves(IrBlock& block,
                                                                const Instruction& instruction,
                                                                const Operand& operand) {
@@ -2749,10 +2759,12 @@ struct Lifter {
   bool lift_scalar_sse(IrBlock& block, const Instruction& instruction) {
     const std::string& m = instruction.mnemonic;
     const std::vector<Operand>& ops = instruction.structured_operands;
-    // The VEX packed forms take a third operand (the first source), and
-    // vzeroupper takes none.
+    // The VEX packed forms take a third operand (the first source), pshufd
+    // takes a third operand (its 8-bit lane order immediate), and vzeroupper
+    // takes none.
     const bool vex = !m.empty() && m.front() == 'v';
-    if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3)) {
+    if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3) &&
+        !(m == "pshufd" && ops.size() == 3)) {
       return false;
     }
 
@@ -3102,8 +3114,8 @@ struct Lifter {
     // destination is written, and a register source that is the destination
     // itself is read whole before it is overwritten. The saturating,
     // multiply and compare-to-mask forms are not this lowering: they lift
-    // to their own wide operations in the next block. The shuffles lower
-    // below, lane by lane as before.
+    // to their own wide operations in the next block. pshufd and punpck*
+    // lower to whole 16-byte statements below.
     static const char* const kPackedIntBinary[] = {"paddb", "paddw", "paddd", "paddq",
                                                    "psubb", "psubw", "psubd", "psubq"};
     if (std::find(std::begin(kPackedIntBinary), std::end(kPackedIntBinary), m) !=
@@ -3278,6 +3290,59 @@ struct Lifter {
       statement.lane_width = 1;
       push(block, std::move(statement));
       return true;
+    }
+    // Legacy SSE2 dword shuffle (pshufd) and low/high interleaves
+    // (punpcklbw/wd/dq/qdq, punpckhbw/wd/dq/qdq): whole 16-byte statements
+    // only (VEX forms remain Unsupported). pshufd ignores the prior value of
+    // its destination register and reads `ops[1]` (register or 16-byte memory
+    // operand) whole before writing `ops[0]`. MMX forms (non-XMM operands)
+    // stay Unsupported.
+    if (m == "pshufd") {
+      if (ops.size() != 3 || !is_xmm(ops[0]) ||
+          (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+          ops[2].kind != OperandKind::Immediate) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand order =
+          IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+      IrStatement statement =
+          statement_of(IrOp::PackedShuffleDwords, IrOperand::register_ref(ops[0].reg, 16), *source,
+                       order, 16, instruction);
+      statement.lane_width = 4;
+      push(block, std::move(statement));
+      return true;
+    }
+    struct PackedUnpackForm {
+      const char* mnemonic;
+      IrOp op;
+      std::uint8_t lane_width;
+    };
+    static const PackedUnpackForm kPackedUnpack[] = {
+        {"punpcklbw", IrOp::PackedUnpackLow, 1},  {"punpcklwd", IrOp::PackedUnpackLow, 2},
+        {"punpckldq", IrOp::PackedUnpackLow, 4},  {"punpcklqdq", IrOp::PackedUnpackLow, 8},
+        {"punpckhbw", IrOp::PackedUnpackHigh, 1}, {"punpckhwd", IrOp::PackedUnpackHigh, 2},
+        {"punpckhdq", IrOp::PackedUnpackHigh, 4}, {"punpckhqdq", IrOp::PackedUnpackHigh, 8},
+    };
+    for (const PackedUnpackForm& form : kPackedUnpack) {
+      if (m == form.mnemonic) {
+        if (!is_xmm(ops[0]) || (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory)) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], 16);
+        if (!source) {
+          return false;
+        }
+        const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+        IrStatement statement =
+            statement_of(form.op, destination, destination, *source, 16, instruction);
+        statement.lane_width = form.lane_width;
+        push(block, std::move(statement));
+        return true;
+      }
     }
     // Scalar moves. The register form keeps the bits the instruction does not write.
     if (m == "movss" || m == "movsd") {
