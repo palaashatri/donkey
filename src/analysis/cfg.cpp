@@ -442,10 +442,12 @@ bool writes_register(const Instruction& instruction, const std::string& family) 
     return true;
   }
   static const char* const kImplicit[] = {
-      "mul",   "div",   "idiv",    "cpuid", "rdtsc", "rdrand", "syscall", "sysenter",
-      "leave", "xchg",  "cmpxchg", "mulx",  "movsb", "movsd",  "movsq",   "stosb",
-      "stosd", "stosq", "lodsb",   "lodsd", "lodsq", "scasb",  "scasd",   "scasq",
-      "cmpsb", "cmpsd", "cmpsq",   "popf",  "popfq", "iret",   "iretq"};
+      "mul",        "div",    "idiv",    "cpuid",    "rdtsc", "rdtscp", "rdpmc",   "rdmsr",
+      "rdrand",     "xgetbv", "syscall", "sysenter", "leave", "xchg",   "cmpxchg", "cmpxchg8b",
+      "cmpxchg16b", "mulx",   "cdq",     "cqo",      "cwd",   "cdqe",   "cwde",    "cbw",
+      "xlat",       "xlatb",  "lahf",    "movsb",    "movsd", "movsq",  "stosb",   "stosd",
+      "stosq",      "lodsb",  "lodsd",   "lodsq",    "scasb", "scasd",  "scasq",   "cmpsb",
+      "cmpsd",      "cmpsq",  "popf",    "popfq",    "iret",  "iretq"};
   for (const char* name : kImplicit) {
     if (instruction.mnemonic == name) {
       return true;
@@ -1079,67 +1081,47 @@ std::uint64_t defined_value(const Instruction& candidate, std::uint64_t value) {
   return dest.size == 4 ? (value & 0xffffffffULL) : value;
 }
 
-std::optional<PathTargetSet> resolve_indirect_call_targets(
+constexpr std::size_t kMaxCmovValueSet = 16;
+constexpr std::size_t kMaxValueResolveSteps = 128;
+
+/// Exact match against the x86 `CMOVcc` mnemonics (all 30 condition-code spellings).
+bool is_x86_cmov(const std::string& m) {
+  static const char* const kNames[] = {"cmova",  "cmovae",  "cmovb",  "cmovbe", "cmovc",  "cmove",
+                                       "cmovg",  "cmovge",  "cmovl",  "cmovle", "cmovna", "cmovnae",
+                                       "cmovnb", "cmovnbe", "cmovnc", "cmovne", "cmovng", "cmovnge",
+                                       "cmovnl", "cmovnle", "cmovno", "cmovnp", "cmovns", "cmovnz",
+                                       "cmovo",  "cmovp",   "cmovpe", "cmovpo", "cmovs",  "cmovz"};
+  for (const char* name : kNames) {
+    if (m == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Whether `table` at `run[load_index]` is a read from a bounded read-only table: the nearest
+/// preceding conditional branch is `ja`/`jae`, fed by a `cmp` against the index, nothing between
+/// the compare and `load_index` writes the index, and the base comes from a `lea`, immediate or
+/// read-only RIP-relative slot. `load_size` is the width read from each entry (4 or 8 bytes).
+std::optional<PathTargetSet> resolve_x86_bounded_table_load(
     const BinaryImage& image, std::span<const std::byte> file,
     std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
-    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
-  if (run.size() < 2) {
+    std::size_t load_index, const Operand& mem_operand, std::size_t load_size,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address, bool x86_64) {
+  if (file.empty() || mem_operand.kind != OperandKind::Memory ||
+      (mem_operand.size != 0 && mem_operand.size != load_size) ||
+      (load_size != 4 && load_size != 8)) {
     return std::nullopt;
   }
-  if (image.architecture == Architecture::AArch64) {
-    return resolve_aarch64_indirect_call_targets(image, file, instructions, run, index_by_address);
-  }
-  if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::X86) {
-    return std::nullopt;
-  }
-  const bool x86_64 = image.architecture == Architecture::X86_64;
-  const Instruction& call = instructions[run.back()];
-  if (call.classification != InstructionClass::Call || call.direct_target.has_value() ||
-      call.structured_operands.size() != 1) {
-    return std::nullopt;
-  }
-  if (call.structured_operands[0].kind == OperandKind::Register) {
-    // `call r`: the nearest write of the register decides its value, and only a constant
-    // (an immediate or a rip-relative `lea`) is a proven target. A load, an arithmetic
-    // result or a register from the caller is unknown.
-    const Operand& target = call.structured_operands[0];
-    for (std::size_t i = run.size() - 1; i-- > 0;) {
-      const Instruction& candidate = instructions[run[i]];
-      if (!writes_register(candidate, x86_family(target.reg))) {
-        continue;
-      }
-      const auto& operands = candidate.structured_operands;
-      PathTargetSet out;
-      if (!defines_full_register(candidate, x86_64)) {
-        return std::nullopt;  // a partial write leaves the upper bits unknown
-      }
-      if (candidate.mnemonic == "mov" && operands.size() == 2 &&
-          operands[1].kind == OperandKind::Immediate) {
-        out.targets.push_back(
-            defined_value(candidate, static_cast<std::uint64_t>(operands[1].immediate)));
-        return out;
-      }
-      if (candidate.mnemonic == "lea" && operands.size() == 2 &&
-          operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
-          operands[1].memory.index.empty()) {
-        out.targets.push_back(defined_value(
-            candidate, candidate.address + candidate.length +
-                           static_cast<std::uint64_t>(operands[1].memory.displacement)));
-        return out;
-      }
-      return std::nullopt;  // the nearest write decides, whatever it is
-    }
-    return std::nullopt;
-  }
-  const MemoryOperand& table = call.structured_operands[0].memory;
-  if (file.empty() || call.structured_operands[0].kind != OperandKind::Memory ||
-      !table.segment.empty() || table.base.empty() || table.index.empty() ||
+  const MemoryOperand& table = mem_operand.memory;
+  if (!table.segment.empty() || table.base.empty() || table.index.empty() ||
+      table.displacement != 0 ||
       (table.scale != 1 && table.scale != 2 && table.scale != 4 && table.scale != 8)) {
     return std::nullopt;
   }
-  // The bounds check: the nearest conditional branch before the call, and its compare.
-  std::size_t check = run.size();
-  for (std::size_t i = run.size() - 1; i-- > 0;) {
+  // The bounds check: the nearest conditional branch before the load, and its compare.
+  std::size_t check = load_index;
+  for (std::size_t i = load_index; i-- > 0;) {
     const Instruction& candidate = instructions[run[i]];
     if (candidate.classification == InstructionClass::ConditionalJump) {
       if (candidate.mnemonic == "ja" || candidate.mnemonic == "jae") {
@@ -1151,7 +1133,7 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
       return std::nullopt;
     }
   }
-  if (check == run.size() || check == 0) {
+  if (check == load_index || check == 0) {
     return std::nullopt;
   }
   const Instruction& branch = instructions[run[check]];
@@ -1197,11 +1179,11 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
     return std::nullopt;  // more entries than a table may have: no bound is proven
   }
   if (count == 0) {
-    // The in-range side holds no selector value (cmp r, 0; jae): the call has no target here.
+    // The in-range side holds no selector value (cmp r, 0; jae): the load has no target here.
     return PathTargetSet{};
   }
-  // Nothing between the compare and the call may write the index: the bound is its value.
-  for (std::size_t i = compare + 1; i + 1 < run.size(); ++i) {
+  // Nothing between the compare and the load may write the index: the bound is its value.
+  for (std::size_t i = compare + 1; i < load_index; ++i) {
     const Instruction& step = instructions[run[i]];
     if (writes_register(step, x86_family(table.index))) {
       return std::nullopt;
@@ -1209,7 +1191,7 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
   }
   // The nearest write of the table's base register decides its value.
   std::optional<std::uint64_t> base;
-  for (std::size_t i = run.size() - 1; i-- > 0;) {
+  for (std::size_t i = load_index; i-- > 0;) {
     const Instruction& candidate = instructions[run[i]];
     if (!writes_register(candidate, x86_family(table.base))) {
       continue;
@@ -1224,12 +1206,12 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
       base =
           defined_value(candidate, candidate.address + candidate.length +
                                        static_cast<std::uint64_t>(operands[1].memory.displacement));
-    } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
-               operands[1].kind == OperandKind::Immediate) {
+    } else if ((candidate.mnemonic == "mov" || candidate.mnemonic == "movabs") &&
+               operands.size() == 2 && operands[1].kind == OperandKind::Immediate) {
       base = defined_value(candidate, static_cast<std::uint64_t>(operands[1].immediate));
     } else if (candidate.mnemonic == "mov" && operands.size() == 2 &&
                operands[1].kind == OperandKind::Memory && operands[1].memory.base == "rip" &&
-               operands[1].memory.index.empty()) {
+               operands[1].memory.index.empty() && operands[1].memory.segment.empty()) {
       // A GOT slot: the pointer the loader writes there is in the file when it is not relocated.
       // read_table_entry refuses writable sections, so a relocated GOT slot stays unknown.
       const std::uint64_t slot = candidate.address + candidate.length +
@@ -1244,19 +1226,18 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
     return std::nullopt;
   }
   PathTargetSet out;
-  const unsigned pointer_size = x86_64 ? 8 : 4;
   for (std::uint64_t value = 0; value < count; ++value) {
     const std::uint64_t step = value * static_cast<std::uint64_t>(table.scale);
     if (*base > std::numeric_limits<std::uint64_t>::max() - step) {
       out.partial = true;
       break;
     }
-    const auto entry = read_table_entry(image, file, *base + step, pointer_size);
+    const auto entry = read_table_entry(image, file, *base + step, load_size);
     if (!entry.has_value()) {
       out.partial = true;
       continue;
     }
-    const std::uint64_t target = *entry & (x86_64 ? ~0ULL : 0xffffffffULL);
+    const std::uint64_t target = *entry & (load_size == 4 ? 0xffffffffULL : ~0ULL);
     if (!index_by_address.contains(target)) {
       out.partial = true;
       continue;
@@ -1269,6 +1250,195 @@ std::optional<PathTargetSet> resolve_indirect_call_targets(
     return std::nullopt;
   }
   return out;
+}
+
+/// Bounded, memoized backward value-set resolver for x86 `call r` on one straight-line path
+/// (G21-T6-S2). Follows `mov`/`movabs` (immediate, register, read-only RIP-relative load, bounded
+/// read-only table load), RIP-relative `lea`, and `cmovcc` (unioning both arms without assuming
+/// the condition). Any unknown, partial-width, unreadable, writable, or capped arm keeps the set
+/// partial so callers never claim a complete set from a lower bound.
+class X86ValueResolver {
+ public:
+  X86ValueResolver(const BinaryImage& image, std::span<const std::byte> file,
+                   std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+                   const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address,
+                   bool x86_64)
+      : image_(image),
+        file_(file),
+        instructions_(instructions),
+        run_(run),
+        index_by_address_(index_by_address),
+        x86_64_(x86_64) {}
+
+  std::optional<PathTargetSet> resolve_reg(std::size_t before, const std::string& family) {
+    std::size_t def = before;
+    for (std::size_t i = before; i-- > 0;) {
+      if (writes_register(instructions_[run_[i]], family)) {
+        def = i;
+        break;
+      }
+    }
+    if (def == before) {
+      return std::nullopt;  // caller register or path entry: unknown
+    }
+    const auto key = std::make_pair(def, family);
+    if (const auto cached = memo_.find(key); cached != memo_.end()) {
+      return cached->second;
+    }
+    if (steps_ >= kMaxValueResolveSteps) {
+      return std::nullopt;
+    }
+    ++steps_;
+    std::optional<PathTargetSet> result = evaluate_def(def);
+    memo_.emplace(key, result);
+    return result;
+  }
+
+ private:
+  static void normalize(PathTargetSet& set, const Instruction& candidate) {
+    for (std::uint64_t& value : set.targets) {
+      value = defined_value(candidate, value);
+    }
+    std::sort(set.targets.begin(), set.targets.end());
+    set.targets.erase(std::unique(set.targets.begin(), set.targets.end()), set.targets.end());
+  }
+
+  std::optional<PathTargetSet> resolve_source(std::size_t def, const Operand& source,
+                                              std::uint8_t dest_size) {
+    if (source.kind == OperandKind::Register) {
+      if (source.size != dest_size) {
+        return std::nullopt;
+      }
+      return resolve_reg(def, x86_family(source.reg));
+    }
+    if (source.kind == OperandKind::Memory) {
+      if (source.size != 0 && source.size != dest_size) {
+        return std::nullopt;
+      }
+      const MemoryOperand& mem = source.memory;
+      if (!mem.segment.empty()) {
+        return std::nullopt;
+      }
+      if (mem.base == "rip" && mem.index.empty()) {
+        const Instruction& candidate = instructions_[run_[def]];
+        const std::uint64_t slot =
+            candidate.address + candidate.length + static_cast<std::uint64_t>(mem.displacement);
+        const auto loaded = read_table_entry(image_, file_, slot, dest_size);
+        if (!loaded.has_value()) {
+          return std::nullopt;
+        }
+        PathTargetSet out;
+        out.targets.push_back(defined_value(candidate, *loaded));
+        return out;
+      }
+      return resolve_x86_bounded_table_load(image_, file_, instructions_, run_, def, source,
+                                            dest_size, index_by_address_, x86_64_);
+    }
+    return std::nullopt;
+  }
+
+  std::optional<PathTargetSet> evaluate_def(std::size_t def) {
+    const Instruction& candidate = instructions_[run_[def]];
+    const auto& operands = candidate.structured_operands;
+    if (!defines_full_register(candidate, x86_64_) || operands.size() != 2) {
+      return std::nullopt;  // partial-width write or unsupported shape
+    }
+    const Operand& dest = operands[0];
+    if ((candidate.mnemonic == "mov" || candidate.mnemonic == "movabs") &&
+        operands[1].kind == OperandKind::Immediate) {
+      PathTargetSet out;
+      out.targets.push_back(
+          defined_value(candidate, static_cast<std::uint64_t>(operands[1].immediate)));
+      return out;
+    }
+    if (candidate.mnemonic == "lea" && operands[1].kind == OperandKind::Memory &&
+        operands[1].memory.base == "rip" && operands[1].memory.index.empty()) {
+      PathTargetSet out;
+      out.targets.push_back(defined_value(
+          candidate, candidate.address + candidate.length +
+                         static_cast<std::uint64_t>(operands[1].memory.displacement)));
+      return out;
+    }
+    if (candidate.mnemonic == "mov") {
+      auto source = resolve_source(def, operands[1], dest.size);
+      if (!source.has_value() || source->targets.empty()) {
+        return std::nullopt;
+      }
+      normalize(*source, candidate);
+      return source;
+    }
+    if (is_x86_cmov(candidate.mnemonic)) {
+      const auto dest_arm = resolve_reg(def, x86_family(dest.reg));
+      const auto src_arm = resolve_source(def, operands[1], dest.size);
+      PathTargetSet merged;
+      const auto absorb = [&](const std::optional<PathTargetSet>& arm) {
+        if (!arm.has_value() || arm->targets.empty()) {
+          merged.partial = true;
+          return;
+        }
+        if (arm->partial) {
+          merged.partial = true;
+        }
+        for (const std::uint64_t value : arm->targets) {
+          merged.targets.push_back(defined_value(candidate, value));
+        }
+      };
+      absorb(dest_arm);
+      absorb(src_arm);
+      std::sort(merged.targets.begin(), merged.targets.end());
+      merged.targets.erase(std::unique(merged.targets.begin(), merged.targets.end()),
+                           merged.targets.end());
+      if (merged.targets.size() > kMaxCmovValueSet) {
+        merged.targets.resize(kMaxCmovValueSet);
+        merged.partial = true;
+      }
+      if (merged.targets.empty()) {
+        return std::nullopt;
+      }
+      return merged;
+    }
+    return std::nullopt;  // the nearest write decides, whatever it is
+  }
+
+  const BinaryImage& image_;
+  std::span<const std::byte> file_;
+  std::span<const Instruction> instructions_;
+  const std::vector<std::uint32_t>& run_;
+  const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address_;
+  bool x86_64_;
+  std::size_t steps_ = 0;
+  std::map<std::pair<std::size_t, std::string>, std::optional<PathTargetSet>> memo_;
+};
+
+std::optional<PathTargetSet> resolve_indirect_call_targets(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::vector<std::uint32_t>& run,
+    const std::unordered_map<std::uint64_t, std::uint32_t>& index_by_address) {
+  if (run.size() < 2) {
+    return std::nullopt;
+  }
+  if (image.architecture == Architecture::AArch64) {
+    return resolve_aarch64_indirect_call_targets(image, file, instructions, run, index_by_address);
+  }
+  if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::X86) {
+    return std::nullopt;
+  }
+  const bool x86_64 = image.architecture == Architecture::X86_64;
+  const Instruction& call = instructions[run.back()];
+  if (call.classification != InstructionClass::Call || call.direct_target.has_value() ||
+      call.structured_operands.size() != 1) {
+    return std::nullopt;
+  }
+  if (call.structured_operands[0].kind == OperandKind::Register) {
+    // `call r`: follow the register back through constants, RIP-relative `lea`/loads, bounded
+    // read-only table loads, register copies and `cmovcc` (unioning both arms).
+    X86ValueResolver resolver(image, file, instructions, run, index_by_address, x86_64);
+    return resolver.resolve_reg(run.size() - 1, x86_family(call.structured_operands[0].reg));
+  }
+  const unsigned pointer_size = x86_64 ? 8 : 4;
+  return resolve_x86_bounded_table_load(image, file, instructions, run, run.size() - 1,
+                                        call.structured_operands[0], pointer_size, index_by_address,
+                                        x86_64);
 }
 
 // ---- indirect call target records (G21-T6-S2) -----------------------------
