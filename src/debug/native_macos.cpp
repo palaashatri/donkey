@@ -31,6 +31,9 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
+#if defined(__arm64__) || defined(__aarch64__)
+#include <mach/arm/thread_status.h>
+#endif
 #include <signal.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
@@ -113,6 +116,13 @@ std::uint64_t reg_fp(const NativeRegs& regs) {
   return regs.__fp;
 #endif
 }
+std::uint64_t reg_flags(const NativeRegs& regs) {
+#if defined(__x86_64__)
+  return regs.__rflags;
+#else
+  return static_cast<std::uint64_t>(regs.__cpsr);
+#endif
+}
 
 #if defined(__x86_64__)
 struct RegisterSlot {
@@ -179,6 +189,8 @@ struct LocalDebugAdapter::Impl {
   StopInfo stop;
   int pending_signal = 0;  ///< signal to deliver to the target on resume
   bool stepping = false;
+  // TEMPORARY (#244/#248): PC captured immediately before PT_STEP for DIAG logs.
+  std::optional<std::uint64_t> diag_step_from_pc;
   // An enabled breakpoint could not be re-armed; execution must not continue past it.
   bool armed_incomplete = false;
   /// SIGSTOPs this debugger sent (attach, pause, detach) that no stop has
@@ -440,6 +452,41 @@ struct LocalDebugAdapter::Impl {
       return std::nullopt;
     }
     return reg_pc(regs);
+  }
+
+  struct DiagMdscr {
+    kern_return_t kr = KERN_FAILURE;
+    std::uint64_t value = 0;
+  };
+
+  // TEMPORARY (#244/#248): read-only snapshot of ARM64 MDSCR_EL1.
+  static DiagMdscr diag_mdscr(mach_port_t thread) {
+    DiagMdscr out;
+#if defined(__arm64__) || defined(__aarch64__)
+    if (thread == MACH_PORT_NULL) {
+      return out;
+    }
+    arm_debug_state64_t dbg{};
+    mach_msg_type_number_t count = ARM_DEBUG_STATE64_COUNT;
+    out.kr = ::thread_get_state(thread, ARM_DEBUG_STATE64, reinterpret_cast<thread_state_t>(&dbg),
+                                &count);
+    if (out.kr == KERN_SUCCESS) {
+      out.value = dbg.__mdscr_el1;
+    }
+#else
+    (void)thread;
+#endif
+    return out;
+  }
+
+  // TEMPORARY (#244/#248): read-only 4-byte peek for DIAG logs.
+  void diag_bytes(std::uint64_t address, char* buf, std::size_t buf_size) const {
+    std::array<std::uint8_t, 4> bytes{};
+    if (raw_read(address, bytes.data(), bytes.size())) {
+      std::snprintf(buf, buf_size, "%02x%02x%02x%02x", bytes[0], bytes[1], bytes[2], bytes[3]);
+    } else {
+      std::snprintf(buf, buf_size, "unreadable");
+    }
   }
 
   // ---- mappings --------------------------------------------------------------
@@ -940,6 +987,7 @@ struct LocalDebugAdapter::Impl {
     launched = false;
     task_suspended = false;
     stepping = false;
+    diag_step_from_pc.reset();
     pause_stops_outstanding = 0;
     pending_signal = 0;
     pending_run = PendingRun{};
@@ -1111,6 +1159,33 @@ struct LocalDebugAdapter::Impl {
       // on AArch64.
       const std::uint64_t trap_address = trap_address_for_pc(at);
       SoftwareBreakpoint* bp = breakpoint_at(trap_address);
+      {
+        // TEMPORARY (#244/#248): read-only stop classification diagnostics.
+        const bool diag_exact = have_regs && breakpoint_at(at) != nullptr;
+        const bool diag_minus4 = have_regs && kTrap.size() > 1 && at >= kTrap.size() &&
+                                 breakpoint_at(at - kTrap.size()) != nullptr;
+        const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+        char diag_mem[32]{};
+        if (have_regs) {
+          diag_bytes(at, diag_mem, sizeof(diag_mem));
+        } else {
+          std::snprintf(diag_mem, sizeof(diag_mem), "no_regs");
+        }
+        std::fprintf(stderr,
+                     "DIAG stop status=0x%x sig=%d stepping=%d susp=%d have_from=%d from_pc=0x%llx "
+                     "pc=0x%llx trap=0x%llx exact=%d minus4=%d bp=%d flags=0x%llx "
+                     "mdscr_kr=%d mdscr=0x%llx bytes=%s\n",
+                     status, sig, was_stepping ? 1 : 0, task_suspended ? 1 : 0,
+                     diag_step_from_pc.has_value() ? 1 : 0,
+                     static_cast<unsigned long long>(diag_step_from_pc.value_or(0)),
+                     static_cast<unsigned long long>(at),
+                     static_cast<unsigned long long>(trap_address), diag_exact ? 1 : 0,
+                     diag_minus4 ? 1 : 0, bp != nullptr ? 1 : 0,
+                     static_cast<unsigned long long>(have_regs ? reg_flags(regs) : 0),
+                     static_cast<int>(diag_dbg.kr), static_cast<unsigned long long>(diag_dbg.value),
+                     diag_mem);
+        diag_step_from_pc.reset();
+      }
       if (bp != nullptr && !was_stepping) {
         if (have_regs && trap_address != at) {
           reg_pc(regs) = trap_address;
@@ -1181,6 +1256,19 @@ struct LocalDebugAdapter::Impl {
       return true;
     }
     const auto at = pc().value_or(0);
+    {
+      // TEMPORARY (#244/#248): read-only non-SIGTRAP stop diagnostics.
+      const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+      std::fprintf(stderr,
+                   "DIAG stop_other status=0x%x sig=%d stepping=%d susp=%d have_from=%d "
+                   "from_pc=0x%llx pc=0x%llx mdscr_kr=%d mdscr=0x%llx\n",
+                   status, sig, was_stepping ? 1 : 0, task_suspended ? 1 : 0,
+                   diag_step_from_pc.has_value() ? 1 : 0,
+                   static_cast<unsigned long long>(diag_step_from_pc.value_or(0)),
+                   static_cast<unsigned long long>(at), static_cast<int>(diag_dbg.kr),
+                   static_cast<unsigned long long>(diag_dbg.value));
+      diag_step_from_pc.reset();
+    }
     if (sig == SIGSTOP && pause_stops_outstanding > 0) {
       --pause_stops_outstanding;
       stop = StopInfo{StopReason::UserPause, thread_public_id(current_thread), at, "paused", 0};
@@ -1195,6 +1283,9 @@ struct LocalDebugAdapter::Impl {
 
   void handle_exit(int status) {
     const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    std::fprintf(stderr, "DIAG exit status=0x%x code=%d have_from=%d from_pc=0x%llx\n", status,
+                 code, diag_step_from_pc.has_value() ? 1 : 0,
+                 static_cast<unsigned long long>(diag_step_from_pc.value_or(0)));
     const std::string description =
         WIFEXITED(status) ? "process exited with code " + std::to_string(code)
                           : std::string("process killed by signal ") + strsignal(WTERMSIG(status));
@@ -1312,9 +1403,29 @@ struct LocalDebugAdapter::Impl {
     }
     stepping = true;
     stepping_thread = current_thread;
+    {
+      // TEMPORARY (#244/#248): read-only snapshot right before PT_STEP.
+      NativeRegs diag_regs{};
+      const bool have_diag_regs = get_regs(diag_regs);
+      const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+      char diag_mem[32]{};
+      diag_bytes(*here, diag_mem, sizeof(diag_mem));
+      std::fprintf(
+          stderr,
+          "DIAG step_begin before_pc=0x%llx lifted=%d susp=%d flags=0x%llx "
+          "mdscr_kr=%d mdscr=0x%llx bytes=%s\n",
+          static_cast<unsigned long long>(*here), lifted != nullptr ? 1 : 0, task_suspended ? 1 : 0,
+          static_cast<unsigned long long>(have_diag_regs ? reg_flags(diag_regs) : 0),
+          static_cast<int>(diag_dbg.kr), static_cast<unsigned long long>(diag_dbg.value), diag_mem);
+      diag_step_from_pc = *here;
+    }
     resume_task();
     if (::ptrace(PT_STEP, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
+      const int saved_errno = errno;
+      std::fprintf(stderr, "DIAG step_pt_fail errno=%d\n", saved_errno);
+      errno = saved_errno;
       Result<bool> failed = errno_error("debug.step_failed", "could not single-step the target");
+      diag_step_from_pc.reset();
       stepping = false;
       stepping_thread = MACH_PORT_NULL;
       suspend_task();
@@ -1334,12 +1445,33 @@ struct LocalDebugAdapter::Impl {
     if (pid > 0 && state == SessionState::Stopped) {
       reinsert_enabled();
     }
+    {
+      // TEMPORARY (#244/#248): read-only snapshot right after PT_STEP wait.
+      const bool stopped = pid > 0 && state == SessionState::Stopped;
+      const std::uint64_t after_pc = stopped ? pc().value_or(0) : 0;
+      const DiagMdscr diag_dbg = stopped ? diag_mdscr(current_thread) : DiagMdscr{};
+      char diag_mem[32]{};
+      if (stopped) {
+        diag_bytes(*here, diag_mem, sizeof(diag_mem));
+      } else {
+        std::snprintf(diag_mem, sizeof(diag_mem), "not_stopped");
+      }
+      std::fprintf(stderr,
+                   "DIAG step_end finished=%d state=%d susp=%d before_pc=0x%llx after_pc=0x%llx "
+                   "reason=%d mdscr_kr=%d mdscr=0x%llx bytes_at_before=%s\n",
+                   finished ? 1 : 0, static_cast<int>(state), task_suspended ? 1 : 0,
+                   static_cast<unsigned long long>(*here),
+                   static_cast<unsigned long long>(after_pc), static_cast<int>(stop.reason),
+                   static_cast<int>(diag_dbg.kr), static_cast<unsigned long long>(diag_dbg.value),
+                   diag_mem);
+    }
     return finished;
   }
 
   Result<bool> continue_running() {
     auto here = pc();
-    if (here && breakpoint_at(*here) != nullptr) {
+    const bool stepped_off = here && breakpoint_at(*here) != nullptr;
+    if (stepped_off) {
       // Step off the breakpoint first so it stays armed for the next pass.
       auto stepped = single_step(kStepTimeoutMs);
       if (!stepped) {
@@ -1357,6 +1489,20 @@ struct LocalDebugAdapter::Impl {
     if (armed_incomplete && !reinsert_enabled()) {
       return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
                               "cannot resume: an enabled breakpoint could not be re-armed");
+    }
+    {
+      // TEMPORARY (#244/#248): read-only snapshot right before PT_CONTINUE.
+      const std::uint64_t cont_pc = pc().value_or(0);
+      const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+      char diag_mem[32]{};
+      diag_bytes(cont_pc, diag_mem, sizeof(diag_mem));
+      std::fprintf(stderr,
+                   "DIAG cont_begin stepped_off=%d pc=0x%llx susp=%d pending_sig=%d "
+                   "armed_inc=%d mdscr_kr=%d mdscr=0x%llx bytes=%s\n",
+                   stepped_off ? 1 : 0, static_cast<unsigned long long>(cont_pc),
+                   task_suspended ? 1 : 0, pending_signal, armed_incomplete ? 1 : 0,
+                   static_cast<int>(diag_dbg.kr), static_cast<unsigned long long>(diag_dbg.value),
+                   diag_mem);
     }
     resume_task();
     if (::ptrace(PT_CONTINUE, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
