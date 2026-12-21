@@ -882,7 +882,9 @@ struct LocalDebugAdapter::Impl {
   bool reinsert_enabled() {
     bool all = true;
     for (auto& candidate : breakpoints) {
-      if (candidate.info.enabled && !candidate.inserted && !insert(candidate)) {
+      // A record that kept its ownership after an unverified write is checked
+      // against memory again, not skipped as if it were armed.
+      if (candidate.info.enabled && !arm_kept_record(candidate)) {
         all = false;
       }
     }
@@ -1350,6 +1352,11 @@ struct LocalDebugAdapter::Impl {
           stop.reason == StopReason::Exception) {
         return true;  // something more interesting happened during the step
       }
+    }
+    // A breakpoint that could not be re-armed during the step must not be run past.
+    if (armed_incomplete && !reinsert_enabled()) {
+      return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
+                              "cannot resume: an enabled breakpoint could not be re-armed");
     }
     resume_task();
     if (::ptrace(PT_CONTINUE, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
