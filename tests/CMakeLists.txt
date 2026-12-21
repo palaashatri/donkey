@@ -1408,9 +1408,10 @@ add_test(NAME cli.debug_launch_human
 set_tests_properties(cli.debug_launch_human PROPERTIES
   PASS_REGULAR_EXPRESSION "Debugger .mock adapter.: stopped at Entrypoint.*Call stack:")
 
-# Real native debugging through the CLI where the host has a backend.
+# Real native debugging through the CLI where the host has a backend. Windows x64 and Windows on
+# Arm both have one (native_windows.cpp, G14-T4); the old x64-only exclusion predates that backend.
 if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64")
-   OR (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64")
+   OR (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
    OR (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|aarch64|arm64"))
   # The fixture's default loop calls donkey_debuggee_tick three times on the main thread, so this
   # covers the main-thread path on every host (the worker-thread gap is covered by
@@ -1470,6 +1471,8 @@ if((CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_6
   set_tests_properties(cli.debug_mock_condition_is_unsupported PROPERTIES
     PASS_REGULAR_EXPRESSION "debug\\.conditions_unsupported")
 else()
+  # Only hosts with no native debugger backend reach this branch (see the condition above).
+  # The unsupported-platform diagnostic is the contract there, so the test asserts it.
   add_test(NAME cli.debug_native_unsupported
            COMMAND donkey-cli debug launch $<TARGET_FILE:donkey_test_debuggee>)
   set_tests_properties(cli.debug_native_unsupported PROPERTIES

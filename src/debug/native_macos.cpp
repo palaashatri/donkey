@@ -179,6 +179,8 @@ struct LocalDebugAdapter::Impl {
   StopInfo stop;
   int pending_signal = 0;  ///< signal to deliver to the target on resume
   bool stepping = false;
+  // An enabled breakpoint could not be re-armed; execution must not continue past it.
+  bool armed_incomplete = false;
   /// SIGSTOPs this debugger sent (attach, pause, detach) that no stop has
   /// consumed yet. A SIGSTOP stop is reported as a user pause only while one
   /// is outstanding; a pause that loses a race to another stop stays counted
@@ -485,6 +487,88 @@ struct LocalDebugAdapter::Impl {
     return maps;
   }
 
+  /// One image as dyld records it: its load address (the address of its Mach-O
+  /// header, which is the image's runtime base) and its file path.
+  struct DyldImage {
+    std::uint64_t load_address = 0;
+    std::string path;
+  };
+
+  /// Images dyld has loaded, read from the target's dyld_all_image_infos (the
+  /// table lldb reads). Empty when the table is unavailable (before dyld has
+  /// registered the images, or a non-64-bit target); callers then fall back to
+  /// the mappings. A vm_region offset is not used here: on a packaged build
+  /// it can report the same file offset for several segments of one image.
+  std::vector<DyldImage> dyld_images() const {
+    std::vector<DyldImage> images;
+    if (task == MACH_PORT_NULL || pid <= 0) {
+      return images;
+    }
+    task_dyld_info_data_t info{};
+    mach_msg_type_number_t info_count = TASK_DYLD_INFO_COUNT;
+    if (::task_info(task, TASK_DYLD_INFO, reinterpret_cast<task_info_t>(&info), &info_count) !=
+            KERN_SUCCESS ||
+        info.all_image_info_addr == 0 ||
+        info.all_image_info_format != TASK_DYLD_ALL_IMAGE_INFO_64) {
+      return images;
+    }
+    // dyld_all_image_infos (64-bit): uint32 version, uint32 infoArrayCount,
+    // then a uint64 infoArray pointer.
+    std::array<std::uint8_t, 16> head{};
+    if (!raw_read(info.all_image_info_addr, head.data(), head.size())) {
+      return images;
+    }
+    std::uint32_t count = 0;
+    std::uint64_t array = 0;
+    std::memcpy(&count, head.data() + 4, sizeof count);
+    std::memcpy(&array, head.data() + 8, sizeof array);
+    constexpr std::uint32_t kMaxDyldImages = 65536;
+    if (array == 0 || count == 0 || count > kMaxDyldImages) {
+      return images;
+    }
+    // dyld_image_info (64-bit): uint64 imageLoadAddress, imageFilePath
+    // (a C string pointer), imageFileModDate.
+    for (std::uint32_t index = 0; index < count; ++index) {
+      std::array<std::uint64_t, 3> entry{};
+      if (!raw_read(array + index * sizeof(entry), entry.data(), sizeof(entry))) {
+        break;
+      }
+      DyldImage loaded;
+      loaded.load_address = entry[0];
+      loaded.path = read_c_string(entry[1]);
+      images.push_back(std::move(loaded));
+    }
+    return images;
+  }
+
+  /// A NUL-terminated string in the target, read without crossing a page
+  /// boundary in one read (an unmapped neighbour page would fail the read).
+  std::string read_c_string(std::uint64_t address) const {
+    std::string text;
+    if (address == 0) {
+      return text;
+    }
+    while (text.size() < static_cast<std::size_t>(PATH_MAX)) {
+      const std::uint64_t at = address + text.size();
+      const std::size_t room = 4096 - static_cast<std::size_t>(at % 4096);
+      std::array<char, 256> chunk{};
+      const std::size_t want = std::min(room, chunk.size());
+      if (!raw_read(at, chunk.data(), want)) {
+        break;
+      }
+      for (std::size_t i = 0; i < want; ++i) {
+        if (chunk[i] == '\0') {
+          return text;
+        }
+        text.push_back(chunk[i]);
+        if (text.size() >= static_cast<std::size_t>(PATH_MAX)) {
+          return text;
+        }
+      }
+    }
+    return text;
+  }
+
   /// Protection of the region containing `address`, or -1 when unmapped.
   int protection_at(std::uint64_t address) const {
     if (task == MACH_PORT_NULL) {
@@ -531,12 +615,25 @@ struct LocalDebugAdapter::Impl {
       return;
     }
     const std::string exe = canonical_or_self(executable);
+    // dyld's own record of the executable's load address is authoritative;
+    // the mapping heuristic below is the fallback when dyld has none.
+    std::optional<std::uint64_t> dyld_base;
+    for (const auto& dyld_image : dyld_images()) {
+      if (canonical_or_self(dyld_image.path) == exe) {
+        dyld_base = dyld_image.load_address;
+        break;
+      }
+    }
     std::optional<std::uint64_t> runtime_base;
     std::uint64_t runtime_base_offset = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t runtime_end = 0;
+    bool dyld_mapped = false;
     for (const Mapping& mapping : regions()) {
       if (mapping.path.empty() || canonical_or_self(mapping.path) != exe) {
         continue;
+      }
+      if (dyld_base && mapping.start == *dyld_base) {
+        dyld_mapped = true;
       }
       // Runtime base = start of the file-offset-0 mapping (__TEXT), as in
       // modules(): the lowest same-path mapping need not be that segment,
@@ -550,6 +647,11 @@ struct LocalDebugAdapter::Impl {
       }
       runtime_end = std::max(runtime_end, mapping.end);
     }
+    // dyld's address is trusted only when an OS mapping of the executable
+    // starts there: a wrong dyld record must not move the translator.
+    if (dyld_base && dyld_mapped) {
+      runtime_base = dyld_base;
+    }
     if (!runtime_base) {
       return;
     }
@@ -557,7 +659,7 @@ struct LocalDebugAdapter::Impl {
     translator.static_base = image.image->image_base != 0 ? image.image->image_base : image.lowest;
     translator.size = std::max<std::uint64_t>(
         image.highest > translator.static_base ? image.highest - translator.static_base : 0x1000,
-        runtime_end - *runtime_base);
+        runtime_end > *runtime_base ? runtime_end - *runtime_base : 0);
   }
 
   // ---- memory ------------------------------------------------------------------
@@ -689,6 +791,20 @@ struct LocalDebugAdapter::Impl {
     if (raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
       return false;
     }
+    // Read the trap back: a breakpoint that is not in the target would be
+    // silently missed (the target runs past it), so refuse to report it armed.
+    std::vector<std::byte> readback(kTrap.size(), std::byte{0});
+    if (!raw_read(bp.info.address, readback.data(), readback.size()) ||
+        std::memcmp(readback.data(), kTrap.data(), kTrap.size()) != 0) {
+      // The trap may be in the target although it did not read back. Put the
+      // original bytes back; if that fails too, the record keeps ownership
+      // (inserted) so that uninsert and detach retry the restore.
+      if (raw_write(bp.info.address, bp.original.data(), bp.original.size()) ==
+          WriteOutcome::Failed) {
+        bp.inserted = true;
+      }
+      return false;
+    }
     bp.inserted = true;  // the trap is in memory even if a protection stayed changed
     return true;
   }
@@ -703,6 +819,21 @@ struct LocalDebugAdapter::Impl {
     }
     bp.inserted = false;
     return true;
+  }
+
+  // The breakpoint a trap at program counter `pc_value` belongs to. An x86-64
+  // int3 leaves the pc one byte past it. On AArch64 the pc is normally the BRK
+  // itself, but a stop can report the instruction after it (the BRK plus four),
+  // so either candidate that holds an armed breakpoint is the trap address.
+  std::uint64_t trap_address_for_pc(std::uint64_t pc_value) {
+    if (kTrap.size() == 1) {
+      return pc_value > 0 ? pc_value - 1 : 0;
+    }
+    if (breakpoint_at(pc_value) == nullptr && pc_value >= kTrap.size() &&
+        breakpoint_at(pc_value - kTrap.size()) != nullptr) {
+      return pc_value - kTrap.size();
+    }
+    return pc_value;
   }
 
   SoftwareBreakpoint* breakpoint_at(std::uint64_t address) {
@@ -746,12 +877,48 @@ struct LocalDebugAdapter::Impl {
     return ok;
   }
 
-  void reinsert_enabled() {
+  // Arms every enabled breakpoint that is not in memory. Returns false, and
+  // keeps `armed_incomplete` set, when one still cannot be armed.
+  bool reinsert_enabled() {
+    bool all = true;
     for (auto& candidate : breakpoints) {
-      if (candidate.info.enabled && !candidate.inserted) {
-        insert(candidate);
+      // A record that kept its ownership after an unverified write is checked
+      // against memory again, not skipped as if it were armed.
+      if (candidate.info.enabled && !arm_kept_record(candidate)) {
+        all = false;
       }
     }
+    armed_incomplete = !all;
+    return all;
+  }
+
+  // Refuses to run the target while an enabled breakpoint is not armed.
+  Result<bool> ensure_armed(const char* action) {
+    if (!armed_incomplete || reinsert_enabled()) {
+      return true;
+    }
+    return make_error<bool>(
+        Status::InvalidInput, "debug.breakpoint_failed",
+        std::string("cannot ") + action + ": an enabled breakpoint could not be re-armed");
+  }
+
+  // Writes and verifies a kept record's trap. The original bytes it already
+  // saved are kept; a trap that is already in memory is only verified.
+  bool arm_kept_record(SoftwareBreakpoint& bp) {
+    if (!bp.inserted) {
+      return insert(bp);
+    }
+    std::vector<std::byte> now(kTrap.size(), std::byte{0});
+    if (raw_read(bp.info.address, now.data(), now.size()) &&
+        std::memcmp(now.data(), kTrap.data(), kTrap.size()) == 0) {
+      return true;
+    }
+    if (raw_write(bp.info.address, kTrap.data(), kTrap.size()) == WriteOutcome::Failed) {
+      return false;
+    }
+    std::vector<std::byte> readback(kTrap.size(), std::byte{0});
+    return raw_read(bp.info.address, readback.data(), readback.size()) &&
+           std::memcmp(readback.data(), kTrap.data(), kTrap.size()) == 0;
   }
 
   void forget_process() {
@@ -872,7 +1039,7 @@ struct LocalDebugAdapter::Impl {
       if (!at) {
         continue;
       }
-      const std::uint64_t trap_address = kTrap.size() == 1 ? (*at > 0 ? *at - 1 : 0) : *at;
+      const std::uint64_t trap_address = trap_address_for_pc(*at);
       if (breakpoint_at(trap_address) != nullptr) {
         matches.push_back(thread);
       }
@@ -914,12 +1081,35 @@ struct LocalDebugAdapter::Impl {
       if (trap_thread != MACH_PORT_NULL) {
         current_thread = trap_thread;
       }
+      if (!was_stepping) {
+        // The thread identified above can be the wrong one when the trap
+        // races with thread bookkeeping: its program counter is then not at
+        // a breakpoint, and the stop was reported as a plain SIGTRAP. A
+        // breakpoint trap is at the program counter of the thread that ran
+        // it, so select the thread whose pc is at one.
+        const auto trap_here = [this](mach_port_t thread) {
+          const std::optional<std::uint64_t> thread_pc = pc_of(thread);
+          if (!thread_pc) {
+            return false;
+          }
+          const std::uint64_t addr = trap_address_for_pc(*thread_pc);
+          return breakpoint_at(addr) != nullptr;
+        };
+        if (!trap_here(current_thread)) {
+          for (const mach_port_t candidate : refresh_threads()) {
+            if (trap_here(candidate)) {
+              current_thread = candidate;
+              break;
+            }
+          }
+        }
+      }
       NativeRegs regs{};
       const bool have_regs = get_regs(regs);
       std::uint64_t at = have_regs ? reg_pc(regs) : 0;
       // A software breakpoint traps after the int3 on x86-64 and at the BRK
       // on AArch64.
-      const std::uint64_t trap_address = kTrap.size() == 1 ? (at > 0 ? at - 1 : 0) : at;
+      const std::uint64_t trap_address = trap_address_for_pc(at);
       SoftwareBreakpoint* bp = breakpoint_at(trap_address);
       if (bp != nullptr && !was_stepping) {
         if (have_regs && trap_address != at) {
@@ -1163,6 +1353,11 @@ struct LocalDebugAdapter::Impl {
         return true;  // something more interesting happened during the step
       }
     }
+    // A breakpoint that could not be re-armed during the step must not be run past.
+    if (armed_incomplete && !reinsert_enabled()) {
+      return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
+                              "cannot resume: an enabled breakpoint could not be re-armed");
+    }
     resume_task();
     if (::ptrace(PT_CONTINUE, pid, reinterpret_cast<caddr_t>(1), pending_signal) != 0) {
       return errno_error("debug.resume_failed", "could not resume the target");
@@ -1197,7 +1392,13 @@ struct LocalDebugAdapter::Impl {
     } else {
       breakpoints.push_back(temp);
       if (!insert(breakpoints.back())) {
-        breakpoints.pop_back();
+        if (breakpoints.back().inserted) {
+          // The trap could not be taken back out: keep the record so detach
+          // restores it, and never arm it again.
+          breakpoints.back().info.enabled = false;
+        } else {
+          breakpoints.pop_back();
+        }
         return make_error<bool>(Status::InvalidInput, "debug.breakpoint_failed",
                                 "could not place a temporary breakpoint");
       }
@@ -1746,6 +1947,9 @@ Result<bool> LocalDebugAdapter::resume() {
   if (auto ok = d.require_stopped("resume"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("resume"); !ok) {
+    return ok;
+  }
   return d.continue_running();
 }
 
@@ -1773,6 +1977,9 @@ Result<bool> LocalDebugAdapter::step_into() {
   if (auto ok = d.require_stopped("step"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("step"); !ok) {
+    return ok;
+  }
   auto stepped = d.single_step(kStepTimeoutMs);
   if (!stepped) {
     return stepped;
@@ -1783,6 +1990,9 @@ Result<bool> LocalDebugAdapter::step_into() {
 Result<bool> LocalDebugAdapter::step_over() {
   Impl& d = *impl_;
   if (auto ok = d.require_stopped("step"); !ok) {
+    return ok;
+  }
+  if (auto ok = d.ensure_armed("step"); !ok) {
     return ok;
   }
   const auto here = d.pc();
@@ -1811,6 +2021,9 @@ Result<bool> LocalDebugAdapter::step_out() {
   if (auto ok = d.require_stopped("step out"); !ok) {
     return ok;
   }
+  if (auto ok = d.ensure_armed("step out"); !ok) {
+    return ok;
+  }
   NativeRegs regs{};
   if (!d.get_regs(regs)) {
     return errno_error("debug.step_failed", "could not read registers");
@@ -1826,9 +2039,20 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
   Impl& d = *impl_;
   for (auto& bp : d.breakpoints) {
     if (!bp.internal && bp.info.address == address) {
+      if (!bp.info.enabled) {
+        // A record kept after its arm failed: success is reported only once it
+        // is armed and verified, otherwise the record keeps its ownership.
+        if (d.pid > 0 && d.arm_kept_record(bp)) {
+          bp.info.enabled = true;
+          return bp.info;
+        }
+        return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
+                                      "a breakpoint at that address is kept but could not be "
+                                      "armed; remove it and set it again");
+      }
       // A breakpoint kept from an earlier session (or lifted by a failed step)
       // is armed again here, not just reported.
-      if (!bp.inserted && bp.info.enabled && d.pid > 0 && !d.insert(bp)) {
+      if (!bp.inserted && d.pid > 0 && !d.insert(bp)) {
         return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
                                       "could not write a breakpoint at that address (unmapped?)");
       }
@@ -1855,6 +2079,12 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
     bp.original = existing->original;
     bp.inserted = true;
   } else if (!d.insert(bp)) {
+    if (bp.inserted) {
+      // The trap could not be taken back out: keep the record so detach
+      // restores it, and never arm it again.
+      bp.info.enabled = false;
+      d.breakpoints.push_back(bp);
+    }
     return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_failed",
                                   "could not write a breakpoint at that address (unmapped?)");
   }
@@ -2157,6 +2387,7 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
     std::uint64_t base_file_offset = std::numeric_limits<std::uint64_t>::max();
     std::uint64_t base_span = 0;
     std::uint64_t max_end = 0;
+    std::vector<std::uint64_t> starts;  // every mapping start of this path
   };
   std::map<std::string, ModuleAccum> by_path;
   for (const Mapping& mapping : d.regions()) {
@@ -2175,6 +2406,7 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
       acc.module.name = std::filesystem::path(mapping.path).filename().string();
     }
     acc.max_end = std::max(acc.max_end, mapping.end);
+    acc.starts.push_back(mapping.start);
     const std::uint64_t span = mapping.end - mapping.start;
     if (mapping.file_offset < acc.base_file_offset ||
         (mapping.file_offset == acc.base_file_offset && mapping.start > acc.module.base_address)) {
@@ -2183,8 +2415,21 @@ Result<std::vector<DebugModule>> LocalDebugAdapter::modules() {
       acc.module.base_address = mapping.start;
     }
   }
+  // dyld's load address is the image's runtime base, but only where an OS
+  // mapping of the same path starts there (a wrong dyld record must not
+  // shift or widen a module).
+  std::map<std::string, std::uint64_t> dyld_bases;
+  for (const auto& dyld_image : d.dyld_images()) {
+    dyld_bases.try_emplace(dyld_image.path, dyld_image.load_address);
+  }
   for (auto& entry : by_path) {
     DebugModule module = entry.second.module;
+    const auto known = dyld_bases.find(module.path);
+    if (known != dyld_bases.end() &&
+        std::find(entry.second.starts.begin(), entry.second.starts.end(), known->second) !=
+            entry.second.starts.end()) {
+      module.base_address = known->second;
+    }
     module.size = entry.second.max_end > module.base_address
                       ? entry.second.max_end - module.base_address
                       : entry.second.base_span;

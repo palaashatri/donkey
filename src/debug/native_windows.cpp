@@ -3,12 +3,15 @@
 //
 // Model: the debugger owns the debug event loop. While the target is stopped
 // the triggering debug event is held (not continued), which freezes every
-// thread of the process. Software breakpoints are int3 on x64 and BRK #0 on
-// ARM64 (a fixed 4-byte instruction, so breakpoint addresses must be 4-byte
+// thread of the process. Software breakpoints are int3 on x64 and BRK #0xF000
+// on ARM64 (a fixed 4-byte instruction, so breakpoint addresses must be 4-byte
 // aligned; an unaligned address is refused rather than patched over part of
-// an instruction). Single-step uses the trap flag on x64 (EFlags.TF) and
-// PSTATE.SS, the AArch64 software single-step enable bit (Cpsr bit 21), on
-// ARM64; Windows surfaces both as EXCEPTION_SINGLE_STEP. Pause uses
+// an instruction). BRK #0 is not used: on Windows on Arm, a BRK #0 written at
+// the program entry made the target raise STATUS_ILLEGAL_INSTRUCTION there
+// instead of a breakpoint (CI log, windows-arm64 package job, 2026-12-15).
+// Single-step uses the trap flag on x64 (EFlags.TF) and PSTATE.SS, the AArch64
+// software single-step enable bit (Cpsr bit 21), on ARM64; Windows surfaces
+// both as EXCEPTION_SINGLE_STEP. Pause uses
 // DebugBreakProcess. Stack walks use DbgHelp's unwinder because x64 Windows
 // code does not keep an RBP frame chain and ARM64 Windows unwinds through
 // .pdata/.xdata. Register names follow the Linux and macOS AArch64 backends
@@ -57,8 +60,10 @@ namespace {
 using native::SoftwareBreakpoint;
 
 #if defined(_M_ARM64) || defined(__aarch64__)
-// BRK #0, little endian.
-constexpr std::array<std::byte, 4> kTrap{std::byte{0x00}, std::byte{0x00}, std::byte{0x20},
+// BRK #0xF000, little endian: D43E0000. This is the immediate that
+// DbgBreakPoint and __debugbreak use on Windows on Arm. BRK #0 (D4200000)
+// was the previous value and failed there, see the header comment.
+constexpr std::array<std::byte, 4> kTrap{std::byte{0x00}, std::byte{0x00}, std::byte{0x3e},
                                          std::byte{0xd4}};
 constexpr Architecture kHostArch = Architecture::AArch64;
 // PSTATE.SS (bit 21) in CONTEXT.Cpsr.
