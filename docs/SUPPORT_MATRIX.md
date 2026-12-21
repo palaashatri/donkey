@@ -90,6 +90,11 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `.eh_frame` on R1 x86-64 it lifts recall of named functions (lua -O2 70.2% to 90.5%, sqlite3 -O2
   64.9% to 90.9%); with `.eh_frame` it adds no wrong start. It is a heuristic: a computed-goto
   interpreter (lua -O2) gets 63 handler blocks wrongly marked.
+  A second candidate kind covers uncalled import stubs: a lone `jmp *slot(%rip)` through a slot an
+  import owns, after a return, trap or another jump (so a linker's run of stubs is found whole, at any
+  alignment), is a start named by its import. On the PE `donkey-cli.exe` comparison with IDA Pro and
+  Ghidra this was the whole disagreement: all 219 starts IDA had and Donkey lacked were such 6-byte
+  stubs (`docs` of the comparison are the owner's, not in this repository).
 - ELF initialisation and termination functions (G24): `DT_INIT`, `DT_FINI`, the entries of
   `DT_INIT_ARRAY`, `DT_FINI_ARRAY` and `DT_PREINIT_ARRAY` (and of the matching sections), and the
   starts of `.init` and `.fini` seed functions, marked `from_init_fini`. An array entry takes its
@@ -298,7 +303,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   sample). The gotos are the open part: most go to a block that is already printed (shared joins and
   short-circuit conditions; `docs/AUDIT.md`, W1 and W1b).
 - Not done: calls of imports beyond the ten C library models and the three sign-only comparison models (Partial); calls to other images;
-  Windows x64 calls with arguments; .xdata and ARM64
+  Win64 calls with floating-point arguments or results (integer arguments are carried, `Ir.Win64CallCarriesFourRegisterArguments`; a callee with floating-point arguments or a floating-point result stays unresolved, `Ir.Win64CalleeWithFloatingPointArgumentsStaysUnresolved`, `Ir.Win64CalleeReturningInXmm0StaysUnresolved`); .xdata and ARM64
   unwind; structured output without gotos for the 913 functions that G04-T5 prints with gotos.
 
 | Platform | Packages | Desktop app | CLI | Native debugger |
