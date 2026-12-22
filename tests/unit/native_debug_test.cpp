@@ -404,7 +404,8 @@ TEST(NativeDebug, SingleStepAndStepOutMoveTheRealProgramCounter) {
   ASSERT_TRUE(adapter->step_into().has_value());
   auto stepped = adapter->poll_events();
   ASSERT_TRUE(stepped.has_value());
-  EXPECT_EQ(stepped.value().reason, StopReason::SingleStep);
+  EXPECT_EQ(stepped.value().reason, StopReason::SingleStep)
+      << stepped.value().description << " (exit_code=" << stepped.value().exit_code << ")";
   EXPECT_NE(pc(*adapter), entry);
 
   const std::uint64_t tick = translator.static_to_runtime(static_symbol("donkey_debuggee_tick"));
