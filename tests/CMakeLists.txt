@@ -252,6 +252,7 @@ add_executable(donkey_unit_tests
   unit/library_call_test.cpp
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
+  unit/interchange_test.cpp
   unit/ir_test.cpp
   unit/emulation_test.cpp
   unit/ir_json_test.cpp
@@ -1774,6 +1775,16 @@ add_test(NAME cli.project_carry_refuses_a_changed_file
                  -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
                  -DMODE=changed
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+
+# Open annotation interchange (`donkey.annotations.v1`, #257 Slice 1).
+add_test(NAME cli.project_annotations_roundtrip
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBIN_A=$<TARGET_FILE:donkey_diff_v1>
+                 -DBIN_B=$<TARGET_FILE:donkey_diff_v2>
+                 -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_annotations.cmake)
 
 # G22-T2: the shipped musl type library loads and describes itself.
 add_test(NAME cli.typelib_make_rejects_a_bad_char_signed

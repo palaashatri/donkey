@@ -1939,6 +1939,9 @@ Result<void> Project::replace_types(const TypeTable& table) {
     return make_void_error(Status::InvalidInput, "project.not_open", "no project database is open");
   }
   sqlite3* db = impl_->db;
+  if (sqlite3_get_autocommit(db) == 0) {
+    return write_type_rows(db, table);
+  }
   if (!execute(db, "BEGIN IMMEDIATE")) {
     return make_void_error(Status::InternalError, "project.transaction_failed",
                            storage_error(db, "project.transaction_failed", "begin types").message);

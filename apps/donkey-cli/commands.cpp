@@ -63,6 +63,7 @@
 #include "donkey/plugin/plugin.h"
 #include "donkey/project/carry.h"
 #include "donkey/project/cdecl.h"
+#include "donkey/project/interchange.h"
 #include "donkey/project/local_types.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
@@ -1445,6 +1446,9 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project comment <database> <image-id> <address> <text>|--clear\n"
       "  donkey-cli project bookmark <database> <image-id> <address> [<text>]|--clear\n"
       "  donkey-cli project annotations <database> <image-id> [--json]\n"
+      "  donkey-cli project export-annotations <database> <image-id> <out.json> [--json]\n"
+      "  donkey-cli project import-annotations <database> <image-id> <in.json> [--apply] "
+      "[--json]\n"
       "  donkey-cli project local-name <database> <image-id> <function> <variable> <name>|--clear\n"
       "  donkey-cli project local-names <database> <image-id> [--json]\n"
       "  donkey-cli project local-type <database> <image-id> <function> <variable> <type>|--clear\n"
@@ -4618,7 +4622,9 @@ int command_diff(const std::vector<std::string_view>& arguments) {
 
 int command_project(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("project needs a subcommand: save, info, link, carry, string or type");
+    return usage_error(
+        "project needs a subcommand: save, info, link, carry, string, export-annotations, "
+        "import-annotations or type");
   }
   const std::string_view subcommand = arguments[0];
   bool json = false;
@@ -5469,6 +5475,124 @@ int command_project(const std::vector<std::string_view>& arguments) {
     return kExitOk;
   }
 
+  if (subcommand == "export-annotations") {
+    if (positional.size() != 3) {
+      return usage_error(
+          "project export-annotations needs a database, an image id and an output path");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    const std::filesystem::path output_path{std::string(positional[2])};
+    std::error_code ec;
+    if (output_path.empty() || std::filesystem::is_directory(output_path, ec)) {
+      return usage_error("output path must be a file path");
+    }
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    auto exported = export_annotations_json(project.value(), static_cast<std::int64_t>(parsed_id));
+    if (!exported) {
+      return fail(exported.diagnostic());
+    }
+    const std::filesystem::path temp_path = output_path.string() + ".tmp";
+    {
+      std::ofstream out_file(temp_path, std::ios::binary | std::ios::trunc);
+      if (!out_file) {
+        return fail(Diagnostic::make(Status::InternalError, "interchange.write_failed",
+                                     "could not open temporary export file"));
+      }
+      out_file.write(exported.value().data(),
+                     static_cast<std::streamsize>(exported.value().size()));
+      out_file.flush();
+      if (!out_file) {
+        out_file.close();
+        std::filesystem::remove(temp_path, ec);
+        return fail(Diagnostic::make(Status::InternalError, "interchange.write_failed",
+                                     "could not write exported annotations JSON"));
+      }
+    }
+    std::filesystem::rename(temp_path, output_path, ec);
+    if (ec) {
+      std::error_code cleanup_ec;
+      std::filesystem::remove(temp_path, cleanup_ec);
+      return fail(
+          Diagnostic::make(Status::InternalError, "interchange.write_failed",
+                           "could not move exported annotations file into place: " + ec.message()));
+    }
+    if (json) {
+      std::string out;
+      out += "{\n  \"schema\": " + quote(kAnnotationInterchangeSchema) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"output\": " + quote(output_path.string()) + ",\n";
+      out += "  \"bytes\": " + std::to_string(exported.value().size()) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("Exported image %llu annotations to %s (%zu bytes)\n",
+                  static_cast<unsigned long long>(parsed_id), output_path.string().c_str(),
+                  exported.value().size());
+    }
+    return kExitOk;
+  }
+
+  if (subcommand == "import-annotations") {
+    if (positional.size() != 3) {
+      return usage_error(
+          "project import-annotations needs a database, an image id and an input path");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    const std::string input_path(positional[2]);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(input_path, ec)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "interchange.read_failed",
+                                   "annotations input path is not a readable regular file"));
+    }
+    std::vector<std::byte> bytes;
+    Diagnostic read_diag;
+    const AnnotationImportLimits limits;
+    if (!read_whole_file_capped(input_path, limits.max_bytes, bytes, read_diag,
+                                "interchange.too_large", "interchange.read_failed",
+                                "annotations")) {
+      return fail(read_diag);
+    }
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    AnnotationImportOptions options;
+    options.apply = apply;
+    auto imported = import_annotations_json(project.value(), static_cast<std::int64_t>(parsed_id),
+                                            text, options, limits);
+    if (!imported) {
+      return fail(imported.diagnostic());
+    }
+    const AnnotationImportReport& report = imported.value();
+    if (json) {
+      const std::string out = format_annotation_import_report_json(report, database, input_path);
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("Image %llu (%s): added=%zu skipped_identical=%zu conflicts=%zu rejected=%zu\n",
+                  static_cast<unsigned long long>(parsed_id),
+                  report.applied ? "applied" : "dry-run", report.added.size(),
+                  report.skipped_identical.size(), report.conflicts.size(), report.rejected.size());
+    }
+    return kExitOk;
+  }
+
   if (subcommand == "backup") {
     if (positional.size() != 2) {
       return usage_error("project backup needs a database path and a backup path");
@@ -5558,8 +5682,8 @@ int command_project(const std::vector<std::string_view>& arguments) {
 
   return usage_error(
       "unknown project subcommand (expected save, info, link, carry, rename, comment, bookmark, "
-      "annotations, "
-      "local-name, local-names, backup, restore or type)");
+      "annotations, export-annotations, import-annotations, "
+      "local-name, local-names, local-type, local-types, backup, restore or type)");
 }
 
 namespace {
