@@ -450,6 +450,7 @@ Result<StopReply> parse_stop_reply(std::string_view payload) {
       }
       reply.kind = StopReply::Kind::Signal;
       reply.signal = signal.value();
+      bool has_watch = false;
       std::size_t pos = 3;
       while (pos < payload.size()) {
         if (payload[pos] == ';') {
@@ -489,20 +490,25 @@ Result<StopReply> parse_stop_reply(std::string_view payload) {
             return make_error<StopReply>(Status::InvalidInput, "debug.rsp_malformed",
                                          "a stop reply thread id is invalid");
           }
+        } else if (name == "watch" || name == "rwatch" || name == "awatch") {
+          std::uint64_t address = 0;
+          if (!parse_hex(value, address)) {
+            return make_error<StopReply>(Status::InvalidInput, "debug.rsp_malformed",
+                                         "a stop reply watchpoint address is invalid");
+          }
+          if (has_watch) {
+            return make_error<StopReply>(Status::InvalidInput, "debug.rsp_malformed",
+                                         "a stop reply names more than one watchpoint");
+          }
+          has_watch = true;
+          reply.address = address;
+          reply.fields.emplace_back(std::string(name), std::string(value));
         } else {
           reply.fields.emplace_back(std::string(name), std::string(value));
         }
       }
-      for (const char* watch : {"watch", "rwatch", "awatch"}) {
-        const std::string value = reply.field(watch);
-        std::uint64_t address = 0;
-        if (!value.empty() && parse_hex(value, address)) {
-          reply.address = address;
-          break;
-        }
-      }
       const auto pc = reply.registers.find(16);
-      if (reply.address == 0 && pc != reply.registers.end()) {
+      if (!has_watch && reply.address == 0 && pc != reply.registers.end()) {
         reply.address = pc->second;
       }
       return reply;
