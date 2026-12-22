@@ -1736,7 +1736,8 @@ void add_exception_edges(const BinaryImage& image, std::span<const std::byte> fi
           add(*call, scope.jump_target);
         }
       }
-    } else if (function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) {
+    } else if (function.exception.kind == ExceptionData::Kind::CxxFrameInfo3 ||
+               function.exception.kind == ExceptionData::Kind::CxxFrameInfo4) {
       const std::vector<CxxIpState>& states = function.exception.ip_states;
       // Only this function's calls can be in its try blocks: bound the scan once, as the SEH
       // branch bounds by scope, instead of visiting every call in the image per try block.
@@ -1775,7 +1776,8 @@ void add_exception_edges(const BinaryImage& image, std::span<const std::byte> fi
           " functions have protected regions whose handler funclets are linked as edges" +
           (read.undecoded_handlers > 0
                ? "; " + std::to_string(read.undecoded_handlers) +
-                     " handlers were not decoded (__CxxFrameHandler4 or an unknown personality)"
+                     " handlers were not decoded (unknown personality, ambiguous magic, or "
+                     "incomplete data)"
                : ""),
       std::nullopt));
 }
