@@ -489,6 +489,29 @@ struct LocalDebugAdapter::Impl {
     }
   }
 
+  // TEMPORARY (#244 Test A): explicitly write back ARM_DEBUG_STATE64 with
+  // MDSCR_EL1.SS (bit 0) cleared to resync XNU's cached debug state.
+  static kern_return_t clear_single_step_state(mach_port_t thread) {
+#if defined(__arm64__) || defined(__aarch64__)
+    if (thread == MACH_PORT_NULL) {
+      return KERN_FAILURE;
+    }
+    arm_debug_state64_t dbg{};
+    mach_msg_type_number_t count = ARM_DEBUG_STATE64_COUNT;
+    kern_return_t kr = ::thread_get_state(thread, ARM_DEBUG_STATE64,
+                                          reinterpret_cast<thread_state_t>(&dbg), &count);
+    if (kr != KERN_SUCCESS) {
+      return kr;
+    }
+    dbg.__mdscr_el1 &= ~std::uint64_t{1};
+    return ::thread_set_state(thread, ARM_DEBUG_STATE64, reinterpret_cast<thread_state_t>(&dbg),
+                              ARM_DEBUG_STATE64_COUNT);
+#else
+    (void)thread;
+    return KERN_SUCCESS;
+#endif
+  }
+
   // ---- mappings --------------------------------------------------------------
 
   /// Every VM region of the target, in address order, with the file behind it
@@ -869,16 +892,11 @@ struct LocalDebugAdapter::Impl {
   }
 
   // The breakpoint a trap at program counter `pc_value` belongs to. An x86-64
-  // int3 leaves the pc one byte past it. On AArch64 the pc is normally the BRK
-  // itself, but a stop can report the instruction after it (the BRK plus four),
-  // so either candidate that holds an armed breakpoint is the trap address.
+  // int3 leaves the pc one byte past it. On AArch64, BRK reports the BRK
+  // address itself (ARM DDI 0487).
   std::uint64_t trap_address_for_pc(std::uint64_t pc_value) {
     if (kTrap.size() == 1) {
       return pc_value > 0 ? pc_value - 1 : 0;
-    }
-    if (breakpoint_at(pc_value) == nullptr && pc_value >= kTrap.size() &&
-        breakpoint_at(pc_value - kTrap.size()) != nullptr) {
-      return pc_value - kTrap.size();
     }
     return pc_value;
   }
@@ -1165,6 +1183,7 @@ struct LocalDebugAdapter::Impl {
         const bool diag_minus4 = have_regs && kTrap.size() > 1 && at >= kTrap.size() &&
                                  breakpoint_at(at - kTrap.size()) != nullptr;
         const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+        const kern_return_t diag_set_kr = clear_single_step_state(current_thread);
         char diag_mem[32]{};
         if (have_regs) {
           diag_bytes(at, diag_mem, sizeof(diag_mem));
@@ -1174,7 +1193,7 @@ struct LocalDebugAdapter::Impl {
         std::fprintf(stderr,
                      "DIAG stop status=0x%x sig=%d stepping=%d susp=%d have_from=%d from_pc=0x%llx "
                      "pc=0x%llx trap=0x%llx exact=%d minus4=%d bp=%d flags=0x%llx "
-                     "mdscr_kr=%d mdscr=0x%llx bytes=%s\n",
+                     "mdscr_kr=%d mdscr=0x%llx set_kr=%d bytes=%s\n",
                      status, sig, was_stepping ? 1 : 0, task_suspended ? 1 : 0,
                      diag_step_from_pc.has_value() ? 1 : 0,
                      static_cast<unsigned long long>(diag_step_from_pc.value_or(0)),
@@ -1183,7 +1202,7 @@ struct LocalDebugAdapter::Impl {
                      diag_minus4 ? 1 : 0, bp != nullptr ? 1 : 0,
                      static_cast<unsigned long long>(have_regs ? reg_flags(regs) : 0),
                      static_cast<int>(diag_dbg.kr), static_cast<unsigned long long>(diag_dbg.value),
-                     diag_mem);
+                     static_cast<int>(diag_set_kr), diag_mem);
         diag_step_from_pc.reset();
       }
       if (bp != nullptr && !was_stepping) {
@@ -1259,14 +1278,15 @@ struct LocalDebugAdapter::Impl {
     {
       // TEMPORARY (#244/#248): read-only non-SIGTRAP stop diagnostics.
       const DiagMdscr diag_dbg = diag_mdscr(current_thread);
+      const kern_return_t diag_set_kr = clear_single_step_state(current_thread);
       std::fprintf(stderr,
                    "DIAG stop_other status=0x%x sig=%d stepping=%d susp=%d have_from=%d "
-                   "from_pc=0x%llx pc=0x%llx mdscr_kr=%d mdscr=0x%llx\n",
+                   "from_pc=0x%llx pc=0x%llx mdscr_kr=%d mdscr=0x%llx set_kr=%d\n",
                    status, sig, was_stepping ? 1 : 0, task_suspended ? 1 : 0,
                    diag_step_from_pc.has_value() ? 1 : 0,
                    static_cast<unsigned long long>(diag_step_from_pc.value_or(0)),
                    static_cast<unsigned long long>(at), static_cast<int>(diag_dbg.kr),
-                   static_cast<unsigned long long>(diag_dbg.value));
+                   static_cast<unsigned long long>(diag_dbg.value), static_cast<int>(diag_set_kr));
       diag_step_from_pc.reset();
     }
     if (sig == SIGSTOP && pause_stops_outstanding > 0) {

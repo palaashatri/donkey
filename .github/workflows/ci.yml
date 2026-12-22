@@ -44,8 +44,8 @@ jobs:
       - name: Test (excluding the native debugger, which needs privileges on macOS)
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: ctest --preset headless-macos --parallel 4 -E '^(NativeDebug|DebugController|cli\.debug_native)'
-      # TEMPORARY (#244/#248): run up to 10 verbose iterations under sudo to
-      # capture DIAG lines on both passing runs (exact vs minus4) and failures.
+      # TEMPORARY (#244/#248 Test A): run up to 50 verbose iterations under sudo
+      # to test removing BRK+4 and explicitly clearing ARM_DEBUG_STATE64 MDSCR.SS.
       - name: Native debugger tests (sudo, task_for_pid needs root or the cs.debugger entitlement)
         if: ${{ startsWith(matrix.os, 'macos') }}
         run: |
@@ -54,18 +54,21 @@ jobs:
           total_exact=0
           total_minus4=0
           total_unmatched=0
+          total_set_fail=0
           failures=0
           status=0
-          for i in $(seq 1 10); do
+          for i in $(seq 1 50); do
             rc=0
             sudo ctest --preset headless-macos -R '^(NativeDebug|DebugController|cli\.debug_native)' -V --output-on-failure >"$iter_log" 2>&1 || rc=$?
             e=$(grep -c 'DIAG stop .* exact=1' "$iter_log" || true)
             m=$(grep -c 'DIAG stop .* minus4=1' "$iter_log" || true)
             u=$(grep -c 'DIAG stop .* stepping=0 .* exact=0 minus4=0 bp=0' "$iter_log" || true)
+            sf=$(grep -cE 'DIAG stop.* set_kr=-?[1-9]' "$iter_log" || true)
             total_exact=$((total_exact + e))
             total_minus4=$((total_minus4 + m))
             total_unmatched=$((total_unmatched + u))
-            echo "=== DIAG iter $i rc=$rc exact1=$e minus4=$m unmatched=$u ==="
+            total_set_fail=$((total_set_fail + sf))
+            echo "=== DIAG iter $i rc=$rc exact1=$e minus4=$m unmatched=$u set_fail=$sf ==="
             if [ "$rc" -ne 0 ]; then
               status=$rc
               failures=$((failures + 1))
@@ -83,7 +86,7 @@ jobs:
               fi
             fi
           done
-          echo "=== DIAG summary: completed=$i failures=$failures exact1=$total_exact minus4=$total_minus4 unmatched=$total_unmatched ==="
+          echo "=== DIAG summary: completed=$i failures=$failures exact1=$total_exact minus4=$total_minus4 unmatched=$total_unmatched set_fail=$total_set_fail ==="
           if [ "$failures" -eq 0 ]; then
             echo "=== sample DIAG stop lines from final passing iteration ==="
             grep -E 'DIAG (stop|step_begin|step_end|cont_begin)' "$iter_log" | head -n 40 || true
