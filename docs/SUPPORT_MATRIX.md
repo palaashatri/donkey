@@ -1189,7 +1189,10 @@ Covered by the scripted UI tests (`docs/UI_TESTING.md`) on every platform
 whose package job runs them: keyboard-only navigation, IME commit and
 composition, focus changes, display-scale changes, display removal (where
 the window manager allows an off-screen window), graphics device loss and
-recreation, layout persistence, and a 1,000,000-row virtualised table. On
+recreation, layout persistence, inline data/array/string/undefined rows in
+Disassembly (`ui.script_data_inline`, `ui.script_utf16`; bounded 16-byte hex
+preview, `(unmapped)` safe, Linux/macOS UI legs pending), and a 1,000,000-row
+virtualised table. On
 the former FreeBSD aarch64 job (dropped 2026-12-07), whose CI VM was emulated,
 timing limits were not enforced and the two timing-only scripts (1,000,000-row
 table, input latency under load) were not run.

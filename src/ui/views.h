@@ -20,6 +20,13 @@ void xrefs(const Document& document, UiState& state);
 void bookmarks(const Document& document, UiState& state);
 /// The defined data ranges (G12-T2): arrays, strings and undefined bytes, with Edit and Remove.
 void data_ranges(const Document& document, UiState& state);
+/// Human-readable summary of one data-range annotation text (shared by Data and Disassembly views).
+[[nodiscard]] std::string describe_data_range(const Document& document, std::uint64_t address,
+                                              const std::string& text);
+/// Bounded hex preview (at most 16 bytes, "..." if longer or clipped) for a data range in the
+/// Disassembly listing. Sets `unmapped` when `address` is outside file-backed bytes.
+[[nodiscard]] std::string data_bytes_preview(const Document& document, std::uint64_t address,
+                                             const std::string& text, bool& unmapped);
 void debugger(const Document& document, UiState& state);
 void diagnostics(const Document& document, UiState& state);
 /// Classes from the image's RTTI (G10-T3): name, kind, direct bases, vtable and slot count.

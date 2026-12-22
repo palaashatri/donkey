@@ -2165,9 +2165,16 @@ out-of-process RPC. So scripting is RPC.
     The desktop decompiler view prints them too: the literals come from the annotation snapshot, travel
     with each lift request, and are part of its cache key; `tests/ui/strings.donkeyui` (Linux x86-64,
     run under Xvfb) defines the string, checks the literal, undoes it and checks the address again.
-    Not done: the listing draws no data rows, so a range shows in the Data window only;
-    a UTF-16 preview for surrogate pairs (they show as two `\uXXXX` escapes); a literal is printed for
-    any NUL-terminated bytes the user defines, which is the user's choice, not a check that they are text.
+    The Disassembly listing renders user-defined data, array, UTF-8/UTF-16 string and undefined
+    ranges inline in address order (merged with instructions only when ranges exist, with a bounded
+    16-byte hex preview, shared `components::badge`/`status_color`, synchronized click selection,
+    Edit/Remove/bookmark/comment context menu, and filter matching; unmapped addresses display
+    `(unmapped)` safely), verified by `tests/ui/data_inline.donkeyui` (`ui.script_data_inline`) and
+    `tests/ui/utf16.donkeyui` (`ui.script_utf16`) on Windows x64 (`dev-windows`, software renderer;
+    Linux/macOS UI legs pending).
+    Not done: a UTF-16 preview for surrogate pairs (they show as two `\uXXXX` escapes); a literal is
+    printed for any NUL-terminated bytes the user defines, which is the user's choice, not a check
+    that they are text.
 - **G12-T3 Rename and type locals in the decompiler.**
   - Stored per function and IR variable, keyed by stack offset or register
     and definition address. They survive re-analysis when the key still
