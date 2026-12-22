@@ -742,6 +742,26 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(types PROJECT ${DONKEY_UI_TYPES_DB})
   set_tests_properties(ui.script_types PROPERTIES DEPENDS ui.types_add FIXTURES_REQUIRED
                                                   ui_types_db)
+  # G05-T4: add/edit/remove types in the Types panel with located parse-error refusal and undo/redo,
+  # using its own project database so it never collides with ui.script_types.
+  set(DONKEY_UI_TYPES_EDIT_DB "${CMAKE_CURRENT_BINARY_DIR}/ui-project-types-edit.db")
+  add_test(NAME ui.types_edit_reset
+           COMMAND ${CMAKE_COMMAND} -E rm -f ${DONKEY_UI_TYPES_EDIT_DB}
+                   ${DONKEY_UI_TYPES_EDIT_DB}-shm ${DONKEY_UI_TYPES_EDIT_DB}-wal)
+  add_test(NAME ui.types_edit_save
+           COMMAND donkey-cli project save ${DONKEY_UI_TYPES_EDIT_DB}
+                   $<TARGET_FILE:donkey_test_debuggee> --clear --json)
+  set_tests_properties(ui.types_edit_reset PROPERTIES FIXTURES_SETUP ui_types_edit_db)
+  set_tests_properties(ui.types_edit_save PROPERTIES DEPENDS ui.types_edit_reset
+                       FIXTURES_SETUP ui_types_edit_db)
+  add_test(NAME ui.types_edit_add
+           COMMAND donkey-cli project type add ${DONKEY_UI_TYPES_EDIT_DB}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/ui-types.h)
+  set_tests_properties(ui.types_edit_add PROPERTIES DEPENDS ui.types_edit_save
+                       FIXTURES_SETUP ui_types_edit_db)
+  donkey_ui_script(types_edit PROJECT ${DONKEY_UI_TYPES_EDIT_DB})
+  set_tests_properties(ui.script_types_edit PROPERTIES DEPENDS ui.types_edit_add
+                       FIXTURES_REQUIRED ui_types_edit_db)
   # The emulation gesture (G27-T3) interprets the selected function's verified IR and
   # keeps the result as a comment. The script presets rdi, so it runs only on x86-64
   # hosts, whose debuggee it emulates there.

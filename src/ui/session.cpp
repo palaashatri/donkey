@@ -8,10 +8,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "donkey/project/cdecl.h"
 
 namespace donkey::ui {
 namespace {
@@ -363,6 +367,7 @@ void Session::publish_project(std::string path, std::int64_t image_id) {
   project_path_ = std::move(path);
   image_id_ = image_id;
   dirty_ = false;
+  types_dirty_ = false;
 }
 
 void Session::open(const std::string& path) {
@@ -451,6 +456,7 @@ void Session::open(const std::string& path) {
       project_path_.clear();
       image_id_ = 0;
       dirty_ = false;
+      types_dirty_ = false;
       annotations_ = std::make_shared<Annotations>();
       status_ = "Loaded " + path;
       busy_.store(false);
@@ -493,6 +499,7 @@ void Session::open_project(const std::string& path) {
     std::vector<LocalName> stored_local_names;
     std::vector<LocalType> stored_local_types;
     std::shared_ptr<const TypeTable> stored_types;
+    std::shared_ptr<const std::vector<TypeApplication>> stored_type_apps;
     std::string failure;
     std::string failure_status;
     {
@@ -533,6 +540,7 @@ void Session::open_project(const std::string& path) {
               stored_local_names = std::move(local_names.value());
               auto local_types = project.value().local_types(image_id);
               auto types = project.value().types();
+              auto type_apps = project.value().type_applications(image_id);
               if (!local_types) {
                 failure =
                     local_types.diagnostic().message + " [" + local_types.diagnostic().code + "]";
@@ -540,9 +548,14 @@ void Session::open_project(const std::string& path) {
               } else if (!types) {
                 failure = types.diagnostic().message + " [" + types.diagnostic().code + "]";
                 failure_status = "Failed to read types";
+              } else if (!type_apps) {
+                failure = type_apps.diagnostic().message + " [" + type_apps.diagnostic().code + "]";
+                failure_status = "Failed to read type applications";
               } else {
                 stored_local_types = std::move(local_types.value());
                 stored_types = std::make_shared<const TypeTable>(std::move(types.value()));
+                stored_type_apps = std::make_shared<const std::vector<TypeApplication>>(
+                    std::move(type_apps.value()));
               }
             }
           }
@@ -589,6 +602,7 @@ void Session::open_project(const std::string& path) {
 
     auto document = std::make_shared<Document>();
     document->types = stored_types;
+    document->type_applications = stored_type_apps;
     document->loaded = std::move(loaded.value());
     document->analysis = std::move(analysis.value());
     document->analysis_options = options;
@@ -612,6 +626,7 @@ void Session::open_project(const std::string& path) {
       project_path_ = path;
       image_id_ = image_id;
       dirty_ = false;
+      types_dirty_ = false;
       status_ = "Opened project " + path;
       busy_.store(false);
     }
@@ -622,10 +637,16 @@ void Session::save_project(const std::string& path) {
   retire_worker();
   std::shared_ptr<const Document> document;
   std::shared_ptr<const Annotations> annotations;
+  bool write_types = false;
+  bool skip_dwarf_attach = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     document = document_;
     annotations = annotations_;
+    if (document && document->types != nullptr && (types_dirty_ || path != project_path_)) {
+      write_types = true;
+      skip_dwarf_attach = true;
+    }
   }
   if (!document) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -646,7 +667,8 @@ void Session::save_project(const std::string& path) {
     std::lock_guard<std::mutex> lock(mutex_);
     current_worker_done_ = done;
   }
-  worker_ = std::thread([this, path, document, annotations, generation, done]() {
+  worker_ = std::thread([this, path, document, annotations, write_types, skip_dwarf_attach,
+                         generation, done]() {
     WorkerDoneGuard done_guard{done};
     // Everything that touches the database happens in this scope so the
     // connection (and its WAL checkpoint) is released before busy_ is cleared.
@@ -661,10 +683,12 @@ void Session::save_project(const std::string& path) {
       if (!project) {
         failure = project.diagnostic().message + " [" + project.diagnostic().code + "]";
       } else {
-        // The document's DWARF types (G05-T1) go into the project's type store with the image.
+        // The document's DWARF types (G05-T1) go into the project's type store with the image,
+        // unless the session is writing its edited/authoritative project type table below (which
+        // prevents re-attaching a DWARF type or clobbering user type-store edits).
         ImportOptions import_options;
         DebugTypeAttach attached_types;
-        if (document->debug_info) {
+        if (document->debug_info && !skip_dwarf_attach) {
           import_options.debug_info = document->debug_info.get();
           import_options.types = &attached_types;
         }
@@ -683,6 +707,9 @@ void Session::save_project(const std::string& path) {
           }
           if (replaced) {
             replaced = project.value().replace_local_types(image_id.value(), types);
+          }
+          if (replaced && write_types && document->types != nullptr) {
+            replaced = project.value().replace_types(*document->types);
           }
           if (!replaced) {
             failure = replaced.diagnostic().message + " [" + replaced.diagnostic().code + "]";
@@ -709,6 +736,7 @@ void Session::save_project(const std::string& path) {
       project_path_ = path;
       image_id_ = saved_image_id;
       dirty_ = false;
+      types_dirty_ = false;
       status_ = "Saved project " + path;
       if (skipped_types != 0) {
         status_ += " (" + std::to_string(skipped_types) + " DWARF types skipped)";
@@ -884,6 +912,7 @@ void Session::restore_project(const std::string& backup_path) {
     std::vector<LocalName> stored_local_names;
     std::vector<LocalType> stored_local_types;
     std::shared_ptr<const TypeTable> stored_types;
+    std::shared_ptr<const std::vector<TypeApplication>> stored_type_apps;
     std::string failure;
     {
       auto project = Project::open(target_path);
@@ -912,14 +941,19 @@ void Session::restore_project(const std::string& backup_path) {
               stored_local_names = std::move(local_names.value());
               auto local_types = project.value().local_types(image_id);
               auto types = project.value().types();
+              auto type_apps = project.value().type_applications(image_id);
               if (!local_types) {
                 failure =
                     local_types.diagnostic().message + " [" + local_types.diagnostic().code + "]";
               } else if (!types) {
                 failure = types.diagnostic().message + " [" + types.diagnostic().code + "]";
+              } else if (!type_apps) {
+                failure = type_apps.diagnostic().message + " [" + type_apps.diagnostic().code + "]";
               } else {
                 stored_local_types = std::move(local_types.value());
                 stored_types = std::make_shared<const TypeTable>(std::move(types.value()));
+                stored_type_apps = std::make_shared<const std::vector<TypeApplication>>(
+                    std::move(type_apps.value()));
               }
             }
           }
@@ -938,6 +972,7 @@ void Session::restore_project(const std::string& backup_path) {
       }
       project_path_ = target_path;
       dirty_ = false;
+      types_dirty_ = false;
       undo_stack_.clear();
       redo_stack_.clear();
       if (!failure.empty()) {
@@ -986,6 +1021,7 @@ void Session::restore_project(const std::string& backup_path) {
     if (analysis.has_value()) {
       document = std::make_shared<Document>();
       document->types = stored_types;
+      document->type_applications = stored_type_apps;
       document->loaded = std::move(loaded.value());
       document->analysis = std::move(*analysis);
       document->analysis_options = document_options;
@@ -1238,6 +1274,300 @@ void Session::apply_local_type_edit_locked(std::uint64_t function_address,
   dirty_ = true;
 }
 
+void Session::apply_type_table_edit_locked(std::shared_ptr<const TypeTable> next_types,
+                                           bool record_undo) {
+  if (!document_) {
+    return;
+  }
+  auto previous = document_->types;
+  if (record_undo) {
+    AnnotationEdit edit;
+    edit.types = true;
+    edit.old_types = previous;
+    edit.new_types = next_types;
+    undo_stack_.push_back(std::move(edit));
+    redo_stack_.clear();
+  }
+  auto next_document = std::make_shared<Document>(*document_);
+  next_document->types = std::move(next_types);
+  document_ = std::move(next_document);
+  dirty_ = true;
+  types_dirty_ = true;
+}
+
+namespace {
+
+std::string type_label(const TypeDefinition& def) {
+  return def.name.empty() ? ("#" + std::to_string(def.id.value())) : def.name;
+}
+
+}  // namespace
+
+bool Session::add_types(const std::string& declarations, TypeId* selected) {
+  if (busy_.load()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "wait for the current operation to finish before editing types";
+    return false;
+  }
+  const auto document_snapshot = document();
+  if (!document_snapshot || !document_snapshot->types) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "open a project to edit its type store [type.no_project]";
+    return false;
+  }
+  const CDeclarationOptions options =
+      cdecl_options_for_image(format_name(document_snapshot->loaded.image.format),
+                              architecture_name(document_snapshot->loaded.image.architecture),
+                              document_snapshot->loaded.image.bits);
+  auto declared = parse_c_declarations(declarations, *document_snapshot->types, options);
+  if (!declared) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = declared.diagnostic().message + " [" + declared.diagnostic().code + "]";
+    return false;
+  }
+  if (declared.value().empty()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "enter at least one C declaration [cdecl.empty]";
+    return false;
+  }
+  auto next = std::make_shared<TypeTable>(*document_snapshot->types);
+  TypeId primary{};
+  bool primary_is_decl = false;
+  for (const TypeDefinition& definition : declared.value()) {
+    next->put(definition);
+    const bool is_decl = !definition.name.empty() && definition.kind != TypeKind::Integer &&
+                         definition.kind != TypeKind::Float &&
+                         definition.kind != TypeKind::Pointer &&
+                         definition.kind != TypeKind::Array && definition.kind != TypeKind::Void;
+    if (is_decl) {
+      primary = definition.id;
+      primary_is_decl = true;
+    } else if (!primary_is_decl && (!definition.name.empty() || !primary.valid())) {
+      primary = definition.id;
+    }
+  }
+  if (auto valid = next->validate(); !valid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = valid.diagnostic().message + " [" + valid.diagnostic().code + "]";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (busy_.load() || document_ != document_snapshot) {
+    error_ = "the document changed while editing types; try again";
+    return false;
+  }
+  apply_type_table_edit_locked(std::move(next), true);
+  if (selected != nullptr) {
+    *selected = primary;
+  }
+  return true;
+}
+
+bool Session::edit_type(TypeId id, const std::string& declarations) {
+  if (busy_.load()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "wait for the current operation to finish before editing types";
+    return false;
+  }
+  if (!id.valid()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "select a type to edit [type.bad_id]";
+    return false;
+  }
+  const auto document_snapshot = document();
+  if (!document_snapshot || !document_snapshot->types) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "open a project to edit its type store [type.no_project]";
+    return false;
+  }
+  const TypeTable& known = *document_snapshot->types;
+  const TypeDefinition* old_def = known.find(id);
+  if (old_def == nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "type id " + std::to_string(id.value()) + " is not in the store [type.unknown_id]";
+    return false;
+  }
+  if (old_def->provenance != TypeProvenance::User) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "only user-defined types can be edited [type.not_user]";
+    return false;
+  }
+  // Keep `id` present in `parse_env` with its names and enumerators cleared so types referencing
+  // `id` (for instance a self-referential pointer) remain valid during parse_c_declarations's
+  // final table validation, while the edited tag/typedef/enumerators can be redeclared freely.
+  TypeTable parse_env = known;
+  TypeDefinition placeholder = *old_def;
+  placeholder.name.clear();
+  placeholder.typedef_named = false;
+  placeholder.enumerators.clear();
+  parse_env.put(std::move(placeholder));
+  const CDeclarationOptions options =
+      cdecl_options_for_image(format_name(document_snapshot->loaded.image.format),
+                              architecture_name(document_snapshot->loaded.image.architecture),
+                              document_snapshot->loaded.image.bits);
+  auto declared = parse_c_declarations(declarations, parse_env, options);
+  if (!declared) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = declared.diagnostic().message + " [" + declared.diagnostic().code + "]";
+    return false;
+  }
+  if (declared.value().empty()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "enter a C declaration [cdecl.empty]";
+    return false;
+  }
+  const auto& defs = declared.value();
+  std::size_t primary_index = defs.size() - 1;
+  bool found_exact = false;
+  bool found_name = false;
+  for (std::size_t i = 0; i < defs.size(); ++i) {
+    if (!old_def->name.empty() && defs[i].name == old_def->name && defs[i].kind == old_def->kind) {
+      primary_index = i;
+      found_exact = true;
+    } else if (!found_exact && !old_def->name.empty() && defs[i].name == old_def->name) {
+      primary_index = i;
+      found_name = true;
+    } else if (!found_exact && !found_name && !defs[i].name.empty()) {
+      primary_index = i;
+    }
+  }
+  // Map newly emitted definitions without colliding with any id in `known`: the primary
+  // replacement keeps `id`, while any extra helper definitions take ids above `known.next_id()`.
+  std::unordered_map<std::uint64_t, TypeId> id_map;
+  std::uint64_t next_fresh = known.next_id().value();
+  for (std::size_t i = 0; i < defs.size(); ++i) {
+    if (i == primary_index) {
+      id_map[defs[i].id.value()] = id;
+    } else {
+      if (next_fresh == 0 || next_fresh == std::numeric_limits<std::uint64_t>::max()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = "type id range exhausted [type.bad_id]";
+        return false;
+      }
+      id_map[defs[i].id.value()] = TypeId{next_fresh++};
+    }
+  }
+  const auto remap = [&id_map](TypeId& value) {
+    if (const auto it = id_map.find(value.value()); it != id_map.end()) {
+      value = it->second;
+    }
+  };
+  auto next = std::make_shared<TypeTable>(known);
+  next->remove(id);
+  for (TypeDefinition def : defs) {
+    remap(def.id);
+    if (def.target.valid()) {
+      remap(def.target);
+    }
+    for (TypeField& field : def.fields) {
+      if (field.type.valid()) {
+        remap(field.type);
+      }
+    }
+    next->put(std::move(def));
+  }
+  if (auto valid = next->validate(); !valid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = valid.diagnostic().message + " [" + valid.diagnostic().code + "]";
+    return false;
+  }
+  if (document_snapshot->type_applications != nullptr) {
+    for (const TypeApplication& app : *document_snapshot->type_applications) {
+      if (app.type_id == id && app.kind == TypeApplicationKind::FunctionPrototype &&
+          !next->names_function(id)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        error_ = "cannot replace '" + type_label(*old_def) +
+                 "': a project function prototype references it [type.in_use]";
+        return false;
+      }
+    }
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (busy_.load() || document_ != document_snapshot) {
+    error_ = "the document changed while editing types; try again";
+    return false;
+  }
+  apply_type_table_edit_locked(std::move(next), true);
+  return true;
+}
+
+bool Session::remove_type(TypeId id) {
+  if (busy_.load()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "wait for the current operation to finish before editing types";
+    return false;
+  }
+  if (!id.valid()) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "select a type to remove [type.bad_id]";
+    return false;
+  }
+  const auto document_snapshot = document();
+  if (!document_snapshot || !document_snapshot->types) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "open a project to edit its type store [type.no_project]";
+    return false;
+  }
+  const TypeTable& known = *document_snapshot->types;
+  const TypeDefinition* target = known.find(id);
+  if (target == nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "type id " + std::to_string(id.value()) + " is not in the store [type.unknown_id]";
+    return false;
+  }
+  if (target->provenance != TypeProvenance::User) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = "only user-defined types can be removed [type.not_user]";
+    return false;
+  }
+  for (const TypeDefinition& other : known.list()) {
+    if (other.id == id) {
+      continue;
+    }
+    bool references = other.target == id;
+    for (const TypeField& field : other.fields) {
+      if (field.type == id) {
+        references = true;
+        break;
+      }
+    }
+    if (references) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      error_ = "cannot remove '" + type_label(*target) + "': referenced by '" + type_label(other) +
+               "' [type.in_use]";
+      return false;
+    }
+  }
+  if (document_snapshot->type_applications != nullptr) {
+    std::size_t applied_count = 0;
+    for (const TypeApplication& app : *document_snapshot->type_applications) {
+      if (app.type_id == id) {
+        ++applied_count;
+      }
+    }
+    if (applied_count != 0) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      error_ = "cannot remove '" + type_label(*target) + "': referenced by " +
+               std::to_string(applied_count) + " project type application(s) [type.applied]";
+      return false;
+    }
+  }
+  auto next = std::make_shared<TypeTable>(known);
+  next->remove(id);
+  if (auto valid = next->validate(); !valid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    error_ = valid.diagnostic().message + " [" + valid.diagnostic().code + "]";
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (busy_.load() || document_ != document_snapshot) {
+    error_ = "the document changed while editing types; try again";
+    return false;
+  }
+  apply_type_table_edit_locked(std::move(next), true);
+  return true;
+}
+
 bool Session::set_local_type(std::uint64_t function_address, const std::string& variable,
                              const std::string& type) {
   if (!local_variable_key_valid(variable)) {
@@ -1465,6 +1795,7 @@ void Session::reanalyze() {
     // The loaded bytes are shared, not copied (ByteBuffer storage).
     auto document = std::make_shared<Document>();
     document->types = current->types;
+    document->type_applications = current->type_applications;
     document->loaded = current->loaded;
     document->analysis = std::move(*analysed);
     document->analysis_options = analysis_options_for(*annotations);
@@ -1504,6 +1835,11 @@ bool Session::undo() {
     redo_stack_.push_back(std::move(edit));
     return true;
   }
+  if (edit.types) {
+    apply_type_table_edit_locked(edit.old_types, false);
+    redo_stack_.push_back(std::move(edit));
+    return true;
+  }
   apply_annotation_edit_locked(edit.kind, edit.address, edit.old_text, false);
   const AnnotationKind kind = edit.kind;
   redo_stack_.push_back(std::move(edit));
@@ -1526,6 +1862,11 @@ bool Session::redo() {
   }
   if (edit.local_type) {
     apply_local_type_edit_locked(edit.address, edit.variable, edit.new_text, false);
+    undo_stack_.push_back(std::move(edit));
+    return true;
+  }
+  if (edit.types) {
+    apply_type_table_edit_locked(edit.new_types, false);
     undo_stack_.push_back(std::move(edit));
     return true;
   }

@@ -858,6 +858,22 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_type_absent") {
+    // assert_type_absent NAME: no type in the Types panel's store has exact name NAME (G05-T4).
+    const std::string name = arg(0);
+    if (workspace.has_type_named(name)) {
+      fail(c, "the type store still has a type named '" + name + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_editor_error") {
+    // assert_type_editor_error TEXT...: the Add/Edit type modal displays an error containing TEXT.
+    const std::string err = workspace.type_editor_error();
+    if (err.find(c.rest) == std::string::npos) {
+      fail(c, "the type editor error '" + err + "' does not contain '" + c.rest + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_rtti_class" || c.name == "assert_rtti_bases") {
     // assert_rtti_class NAME: the Classes panel lists the class. assert_rtti_bases NAME LIST:
     // its direct bases by name, in order, joined with commas; "-" when it has none (G10-T4).

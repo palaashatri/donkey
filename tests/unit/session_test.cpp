@@ -1312,3 +1312,215 @@ TEST(Session, LocalTypesSaveAndReopenWithTheProject) {
   EXPECT_EQ(text_of(session.annotations()->local_type_at(0x400100, "frame:rbp:-8")),
             "int __donkey_local_type__");
 }
+
+namespace {
+
+donkey::TypeId find_type_id(const donkey::TypeTable& table, const std::string& name) {
+  for (const donkey::TypeDefinition& type : table.list()) {
+    if (type.name == name) {
+      return type.id;
+    }
+  }
+  return donkey::TypeId{};
+}
+
+}  // namespace
+
+// G05-T4: adding, editing and removing types in Session updates the immutable document snapshot,
+// records located parse errors without changing the store, supports undo/redo, and persists via
+// save_project().
+TEST(Session, TypeStoreAddEditRemoveUndoRedoAndPersist) {
+  TempPath path("type-store-edit");
+  create_project_with_types(path.str(), "struct point { int x; int y; };\n");
+
+  {
+    Session session;
+    session.open_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value());
+
+    // Empty and invalid C declarations fail with located messages and leave the store unchanged.
+    EXPECT_FALSE(session.add_types("   \n"));
+    auto empty_err = session.take_error();
+    ASSERT_TRUE(empty_err.has_value());
+    EXPECT_NE(empty_err->find("cdecl.empty"), std::string::npos) << *empty_err;
+
+    const auto before_bad = session.document()->types;
+    EXPECT_FALSE(session.add_types("struct broken {\n  int ;\n};\n"));
+    auto parse_err = session.take_error();
+    ASSERT_TRUE(parse_err.has_value());
+    EXPECT_NE(parse_err->find("line 2, column"), std::string::npos) << *parse_err;
+    EXPECT_EQ(session.document()->types, before_bad);
+    EXPECT_FALSE(session.dirty());
+
+    // Add a new struct, then undo and redo.
+    donkey::TypeId pair_id{};
+    ASSERT_TRUE(session.add_types("struct pair { int a; int b; int c; };", &pair_id));
+    ASSERT_TRUE(pair_id.valid());
+    EXPECT_TRUE(session.dirty());
+    ASSERT_EQ(session.document()->types->size_of(pair_id).value(), 12U);
+
+    ASSERT_TRUE(session.undo());
+    EXPECT_FALSE(find_type_id(*session.document()->types, "pair").valid());
+    ASSERT_TRUE(session.redo());
+    pair_id = find_type_id(*session.document()->types, "pair");
+    ASSERT_TRUE(pair_id.valid());
+
+    // Edit in place (keeping id), refusing a parse error unchanged and supporting undo/redo.
+    EXPECT_FALSE(session.edit_type(pair_id, "struct pair { int ; };"));
+    auto edit_err = session.take_error();
+    ASSERT_TRUE(edit_err.has_value());
+    EXPECT_NE(edit_err->find("line 1, column"), std::string::npos) << *edit_err;
+    ASSERT_EQ(session.document()->types->size_of(pair_id).value(), 12U);
+
+    ASSERT_TRUE(session.edit_type(pair_id, "struct pair { int a; long long b; };"));
+    EXPECT_TRUE(session.document()->types->find(pair_id) != nullptr);
+    ASSERT_EQ(session.document()->types->size_of(pair_id).value(), 16U);
+    ASSERT_EQ(session.document()->types->alignment_of(pair_id).value(), 8U);
+
+    ASSERT_TRUE(session.undo());
+    ASSERT_EQ(session.document()->types->size_of(pair_id).value(), 12U);
+    ASSERT_TRUE(session.redo());
+    ASSERT_EQ(session.document()->types->size_of(pair_id).value(), 16U);
+
+    // Self-referential struct editing remaps the pointer target back to the same id.
+    donkey::TypeId node_id{};
+    ASSERT_TRUE(session.add_types("struct node { struct node *next; int value; };", &node_id));
+    ASSERT_TRUE(node_id.valid());
+    ASSERT_EQ(session.document()->types->find(node_id)->name, "node");
+    // Adding a struct that also introduces a new scalar (`long long`) still selects the struct.
+    donkey::TypeId with_ll_id{};
+    ASSERT_TRUE(session.add_types("struct with_ll { int a; long long b; };", &with_ll_id));
+    ASSERT_TRUE(with_ll_id.valid());
+    ASSERT_EQ(session.document()->types->find(with_ll_id)->name, "with_ll");
+    ASSERT_TRUE(session.remove_type(with_ll_id));
+    ASSERT_TRUE(session.edit_type(node_id, "struct node { struct node *next; long long value; };"))
+        << session.take_error().value_or("");
+    const donkey::TypeDefinition* edited_node = session.document()->types->find(node_id);
+    ASSERT_NE(edited_node, nullptr);
+    EXPECT_EQ(session.document()->types->size_of(node_id).value(), 16U);
+    ASSERT_EQ(edited_node->fields.size(), 2U);
+    const donkey::TypeDefinition* next_ptr =
+        session.document()->types->find(edited_node->fields[0].type);
+    ASSERT_NE(next_ptr, nullptr);
+    EXPECT_EQ(next_ptr->target, node_id);
+
+    // Removing a type referenced by another type is refused honestly (`type.in_use`).
+    const donkey::TypeId int_id = find_type_id(*session.document()->types, "int");
+    ASSERT_TRUE(int_id.valid());
+    EXPECT_FALSE(session.remove_type(int_id));
+    auto in_use_err = session.take_error();
+    ASSERT_TRUE(in_use_err.has_value());
+    EXPECT_NE(in_use_err->find("type.in_use"), std::string::npos) << *in_use_err;
+
+    // Removing an unused user type works, and undo/redo restore/remove it.
+    ASSERT_TRUE(session.remove_type(pair_id));
+    EXPECT_FALSE(find_type_id(*session.document()->types, "pair").valid());
+    ASSERT_TRUE(session.undo());
+    EXPECT_TRUE(find_type_id(*session.document()->types, "pair").valid());
+    ASSERT_TRUE(session.redo());
+    EXPECT_FALSE(find_type_id(*session.document()->types, "pair").valid());
+
+    // Persist edits via save_project().
+    session.save_project(path.str());
+    ASSERT_TRUE(wait_idle(session));
+    ASSERT_FALSE(session.take_error().has_value());
+    EXPECT_FALSE(session.dirty());
+  }
+
+  // Reopening sees the saved edits (point kept, node updated, pair removed).
+  Session reopened;
+  reopened.open_project(path.str());
+  ASSERT_TRUE(wait_idle(reopened));
+  ASSERT_FALSE(reopened.take_error().has_value());
+  EXPECT_TRUE(find_type_id(*reopened.document()->types, "point").valid());
+  EXPECT_FALSE(find_type_id(*reopened.document()->types, "pair").valid());
+  const donkey::TypeId node_id = find_type_id(*reopened.document()->types, "node");
+  ASSERT_TRUE(node_id.valid());
+  EXPECT_EQ(reopened.document()->types->size_of(node_id).value(), 16U);
+}
+
+// G05-T4: non-User types and types referenced by project type applications refuse edit/remove
+// honestly instead of silently altering provenance or cascading applications away.
+TEST(Session, TypeStoreRefusesNonUserAndAppliedTypesAndNoProject) {
+  // Plain binary has no type store, so type-store edits refuse cleanly.
+  {
+    Session plain;
+    plain.open(fixture_path("binaries/tiny-elf-x86_64"));
+    ASSERT_TRUE(wait_idle(plain));
+    EXPECT_FALSE(plain.add_types("struct plain_t { int x; };"));
+    auto err = plain.take_error();
+    ASSERT_TRUE(err.has_value());
+    EXPECT_NE(err->find("type.no_project"), std::string::npos) << *err;
+  }
+
+  TempPath path("type-store-refusals");
+  create_project_with_types(path.str(),
+                            "struct applied_pt { int x; int y; };\n"
+                            "long long applied_fn(int a);\n");
+  donkey::TypeId dwarf_id{};
+  donkey::TypeId applied_pt_id{};
+  donkey::TypeId applied_fn_id{};
+  {
+    auto project = Project::open(path.str());
+    ASSERT_TRUE(project.has_value());
+    auto images = project.value().images();
+    ASSERT_TRUE(images.has_value());
+    ASSERT_EQ(images.value().size(), 1U);
+    const std::int64_t image_id = images.value().front().id;
+    auto table = project.value().types();
+    ASSERT_TRUE(table.has_value());
+    applied_pt_id = find_type_id(table.value(), "applied_pt");
+    applied_fn_id = find_type_id(table.value(), "applied_fn");
+    ASSERT_TRUE(applied_pt_id.valid());
+    ASSERT_TRUE(applied_fn_id.valid());
+    // Seed one non-User (Dwarf) type and two project type applications.
+    dwarf_id = table.value().next_id();
+    donkey::TypeDefinition dwarf_type;
+    dwarf_type.id = dwarf_id;
+    dwarf_type.kind = donkey::TypeKind::Integer;
+    dwarf_type.name = "dwarf_i32";
+    dwarf_type.provenance = donkey::TypeProvenance::Dwarf;
+    dwarf_type.size = 4;
+    dwarf_type.is_signed = true;
+    table.value().put(dwarf_type);
+    ASSERT_TRUE(project.value().replace_types(table.value()).has_value());
+    ASSERT_TRUE(project.value()
+                    .set_type_application(image_id, donkey::TypeApplicationKind::DataSlot, 0x400100,
+                                          applied_pt_id)
+                    .has_value());
+    ASSERT_TRUE(project.value()
+                    .set_type_application(image_id, donkey::TypeApplicationKind::FunctionPrototype,
+                                          0x400100, applied_fn_id)
+                    .has_value());
+  }
+
+  Session session;
+  session.open_project(path.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value());
+
+  EXPECT_FALSE(session.edit_type(dwarf_id, "typedef int dwarf_i32;"));
+  auto non_user_edit = session.take_error();
+  ASSERT_TRUE(non_user_edit.has_value());
+  EXPECT_NE(non_user_edit->find("type.not_user"), std::string::npos) << *non_user_edit;
+
+  EXPECT_FALSE(session.remove_type(dwarf_id));
+  auto non_user_rm = session.take_error();
+  ASSERT_TRUE(non_user_rm.has_value());
+  EXPECT_NE(non_user_rm->find("type.not_user"), std::string::npos) << *non_user_rm;
+
+  EXPECT_FALSE(session.remove_type(applied_pt_id));
+  auto applied_rm = session.take_error();
+  ASSERT_TRUE(applied_rm.has_value());
+  EXPECT_NE(applied_rm->find("type.applied"), std::string::npos) << *applied_rm;
+
+  EXPECT_FALSE(session.edit_type(applied_fn_id, "struct applied_fn { int x; };"));
+  auto proto_edit = session.take_error();
+  ASSERT_TRUE(proto_edit.has_value());
+  EXPECT_NE(proto_edit->find("type.in_use"), std::string::npos) << *proto_edit;
+
+  // Editing an applied struct whose layout stays valid succeeds, preserving applications.
+  ASSERT_TRUE(session.edit_type(applied_pt_id, "struct applied_pt { int a; int b; };"));
+  EXPECT_TRUE(session.document()->types->find(applied_pt_id) != nullptr);
+}
