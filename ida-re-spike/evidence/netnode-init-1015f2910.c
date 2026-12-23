@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1015f2910",
+    "address": "1015f2910"
+  },
+  "code": "\r\nundefined8 * FUN_1015f2910(undefined8 *param_1)\r\n\r\n{\r\n  FUN_1015f2710();\r\n  *param_1 = &PTR_FUN_101d617d8;\r\n  param_1[2] = &PTR_FUN_101d617f8;\r\n  netnode_check(param_1 + 8,\"$ PE header\",0,0);\r\n  netnode_check(param_1 + 9,\"$ NE header\",0,0);\r\n  netnode_check(param_1 + 10,\"$ elfnode\",0,0);\r\n  netnode_check(param_1 + 0xb,\"$ tls\",0,0);\r\n  netnode_check(param_1 + 0xc,\"$ arm segflags\",0,0);\r\n  netnode_check(param_1 + 0xd,\"$ COFF secaddr\",0,0);\r\n  param_1[0xe] = 0;\r\n  param_1[0xf] = 0;\r\n  param_1[0x10] = 0;\r\n  netnode_check(param_1 + 0x11,\"$ toc\",0,0);\r\n  netnode_check(param_1 + 0x12,\"$ IDALDR node for unload $\",0,0);\r\n  netnode_check(param_1 + 0x13,\"$ IDALDR node for ids loading $\",0,0);\r\n  netnode_check(param_1 + 0x14,\"$ dwarf mappings lut\",0,0);\r\n  param_1[0x15] = 0;\r\n  param_1[0x16] = 0;\r\n  param_1[0x17] = 0;\r\n  netnode_check(param_1 + 0x18,\"$ dwarf_dfr\",0,0);\r\n  netnode_check(param_1 + 0x19,\"$ dwarf_params\",0,0);\r\n  netnode_check(param_1 + 0x1a,\"$ merge example1\",0,0);\r\n  netnode_check(param_1 + 0x1b,\"$ merge example2\",0,0);\r\n  netnode_check(param_1 + 0x1c,\"$ merge example3\",0,0);\r\n  netnode_check(param_1 + 0x1d,\"$ merge example4\",0,0);\r\n  netnode_check(param_1 + 0x1e,\"$ sample NEC processor extender parameters\",0,0);\r\n  return param_1;\r\n}\r\n\r\n",
+  "truncated": false
+}

@@ -1,0 +1,102 @@
+﻿summary:
+  evidence_id: ev_2801d9207c4b029b44b706fa312c2cac08483fe69f00a6ad60f77027be9ad0a4
+  evidence_format: 2
+  subject:
+    identity:
+      kind: file
+      sha256: c73b7eba74b55b834f5b5aa024c33d6d83009166fffc79c6d83fa3a70da327a1
+      selection: null
+      format: pe
+      architecture: null
+    name: ida.dll
+    local_path: "C:\\Program Files\\IDA Professional 9.3\\ida.dll"
+  provider:
+    id: rea-analysis-view
+    name: REA analysis view projection
+    version: "1"
+  analysis_profile: null
+  predicate_type: rea.analysis-view
+  operation: inspect_analysis_view
+  parameters:
+    parent_evidence_id: ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+    view:
+      kind: summary
+  raw_result: null
+  normalized_result:
+    kind: summary
+    view:
+      kind: summary
+    parent_evidence_id: ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+    parent_digest: 419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+    view_digest: 683ffb35e1eea76c412eaed48c2ece6036124bb1b9205eeebc6f30d95b6f3267
+    artifact:
+      path: "C:\\Program Files\\IDA Professional 9.3\\ida.dll"
+      sha256: c73b7eba74b55b834f5b5aa024c33d6d83009166fffc79c6d83fa3a70da327a1
+    coverage:
+      status: complete-within-view
+      examined: 1897
+      total: 1897
+      next_offset: null
+      exhausted: true
+    limitations[2]: "Forwarded exports resolve in another DLL, which is not opened; ordinal-only exports have no name in this image.","Rows reproduce the PE export directory; they do not establish that an export is reachable, safe to call or loaded at runtime."
+    unknowns: []
+    parent_operation: inspect_native_exports
+    summary:
+      artifact:
+        path: "C:\\Program Files\\IDA Professional 9.3\\ida.dll"
+        sha256: c73b7eba74b55b834f5b5aa024c33d6d83009166fffc79c6d83fa3a70da327a1
+        bytes: 34590720
+      format: pe
+      architecture: amd64
+      bits: 64
+      image_base: 0x100000000
+      export_directory:
+        rva: 32858800
+        size: 49916
+        dll_name: ida.dll
+        ordinal_base: 1
+        timestamp: 3883378989
+      coverage:
+        status: complete
+        reason: null
+        examined_entries: 1897
+        exports: 1897
+      header_anomalies: []
+      export_count: 1897
+      issue_count: 0
+      limitation_count: 2
+  confidence: derived
+  authority: shipped-artifact
+  environment: null
+  limitations[2]: "Forwarded exports resolve in another DLL, which is not opened; ordinal-only exports have no name in this image.","Rows reproduce the PE export directory; they do not establish that an export is reachable, safe to call or loaded at runtime."
+  relationship_coverage: null
+  locations[1]{kind,path}:
+    artifact-path,"C:\\Program Files\\IDA Professional 9.3\\ida.dll"
+  evidence_links[1]: ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+  caller_input_path: "C:\\Program Files\\IDA Professional 9.3\\ida.dll"
+evidence_bundle:
+  path: "C:\\Users\\palaa\\.cache\\rea\\evidence\\0aa5abf7e615d1351e1185d1a688f758ae5d694e7fdf240f2612c4a4250123ad.json"
+  bytes: 185309
+  record_sha256: 2a566f5d52c4caad9f67fbe73884fcafa026f3b97b8836e7a711447fbbd5c207
+delivery:
+  kind: agent-budget-summary
+  setting: delivery.agent_result_budget_bytes
+  budget_bytes: 32768
+  budget_source: default
+  budget_minimum: 4096
+  budget_maximum: 10485760
+  complete_bytes: 184981
+  estimated_complete_tokens: 61661
+  evidence_id: ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+  retained: cache-file
+  next:
+    operation: inspect_analysis_view
+    arguments:
+      source:
+        kind: evidence-file
+        path: "C:\\Users\\palaa\\.cache\\rea\\evidence\\0aa5abf7e615d1351e1185d1a688f758ae5d694e7fdf240f2612c4a4250123ad.json"
+        evidence_id: ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f
+      view:
+        kind: evidence-json
+        offset: 0
+  note: "Complete inspect_native_exports Evidence ev_419efbfaa157987f4aab2d7cdd7dc7087bf22bff17bb286cd6de1c54d381ee2f is 184981 bytes (about 61661 tokens, estimated at 3 bytes per token), over the agent result budget of 32768 bytes (delivery.agent_result_budget_bytes, source default), so its summary was delivered. Nothing was truncated. It was saved to REA's private retained-Evidence cache, named by its Evidence ID: rea inspect-analysis-view with next.arguments pages its exact JSON. The cache keeps at most delivery.cli_retained_evidence_bytes bytes in total and removes records unused for 7 days. Pass --detail complete for all of it inline, --evidence_output <path> to save it elsewhere, or --no-retain to write nothing."

@@ -1,0 +1,23 @@
+{
+  "items": [
+    {
+      "name": "callui",
+      "address": "140609328",
+      "namespace": null
+    },
+    {
+      "name": "tree_sitter_c",
+      "address": "14036aba0",
+      "namespace": null
+    },
+    {
+      "name": "entry",
+      "address": "14036bfa0",
+      "namespace": null
+    }
+  ],
+  "offset": 0,
+  "limit": 100,
+  "total": 3,
+  "has_more": false
+}

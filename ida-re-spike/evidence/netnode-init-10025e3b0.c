@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "get_loader_name",
+    "address": "10025e3b0"
+  },
+  "code": "\r\nsize_t get_loader_name(char *param_1,undefined8 param_2)\r\n\r\n{\r\n  bool bVar1;\r\n  longlong lVar2;\r\n  char *_Str;\r\n  char *pcVar3;\r\n  size_t sVar4;\r\n  bool bVar5;\r\n  longlong local_res18 [2];\r\n  void *local_38;\r\n  undefined8 uStack_30;\r\n  undefined8 local_28;\r\n  \r\n                    /* 0x25e3b0  678  get_loader_name */\r\n  bVar5 = false;\r\n  sVar4 = 0xffffffffffffffff;\r\n  local_res18[0] = -1;\r\n  netnode_check(local_res18,\"$ loader name\",0,1);\r\n  local_38 = (void *)0x0;\r\n  uStack_30 = 0;\r\n  local_28 = 0;\r\n  lVar2 = netnode_qsupstr(local_res18[0],&local_38,0,0x53);\r\n  if (lVar2 < 1) goto LAB_10025e499;\r\n  _Str = (char *)qbasename(local_38);\r\n  if (_Str != (char *)0x0) {\r\n    pcVar3 = strrchr(_Str,0x2e);\r\n    lVar2 = local_res18[0];\r\n    if (pcVar3 == (char *)0x0) {\r\nLAB_10025e461:\r\n      bVar1 = false;\r\n    }\r\n    else {\r\n      lVar2 = find_extlang(pcVar3 + 1,0);\r\n      bVar5 = true;\r\n      if (lVar2 != 0) goto LAB_10025e461;\r\n      bVar1 = true;\r\n    }\r\n    if ((bVar5) && (lVar2 != 0)) {\r\n      *(int *)(lVar2 + 0xc) = *(int *)(lVar2 + 0xc) + -1;\r\n    }\r\n    if (bVar1) {\r\n      *pcVar3 = '\\0';\r\n    }\r\n    qstrlwr(_Str);\r\n  }\r\n  qstrncpy(param_1,_Str,param_2);\r\n  sVar4 = strlen(param_1);\r\nLAB_10025e499:\r\n  if (local_38 != (void *)0x0) {\r\n    uStack_30 = 0;\r\n    qfree(local_38);\r\n  }\r\n  return sVar4;\r\n}\r\n\r\n",
+  "truncated": false
+}

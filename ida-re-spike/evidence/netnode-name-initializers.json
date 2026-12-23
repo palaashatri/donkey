@@ -1,0 +1,193 @@
+{
+ "$ Auto": [
+  "1000ed7d0",
+  "1002ad3d0"
+ ],
+ "$ Auto ready": [
+  "1000eeda0"
+ ],
+ "$ MAX LINK": [],
+ "$ PE header": [
+  "1000589d0",
+  "1001dcd70",
+  "100265920",
+  "1002aeba0",
+  "1015f2910"
+ ],
+ "$ auto tail parents": [
+  "1000ed7d0"
+ ],
+ "$ auto type callees": [
+  "1000ed7d0"
+ ],
+ "$ curlocs": [
+  "1000fc770",
+  "1000fce40",
+  "1000fdd30",
+  "1000fe5c0",
+  "100100620",
+  "100102000",
+  "1015f1800"
+ ],
+ "$ debugger application": [
+  "1001dcd70",
+  "1015f2410"
+ ],
+ "$ debugger configuration": [
+  "1015f2410"
+ ],
+ "$ dirtree/bpts": [
+  "10010f9d0"
+ ],
+ "$ dirtree/funcs": [
+  "10010f010"
+ ],
+ "$ dirtree/imports": [
+  "10010f250"
+ ],
+ "$ dirtree/names": [
+  "10010f140"
+ ],
+ "$ dirtree/tinfos": [
+  "10010eec0"
+ ],
+ "$ eh info": [
+  "1015f2090"
+ ],
+ "$ entry points": [
+  "10024cde0"
+ ],
+ "$ enums": [
+  "1002b0960"
+ ],
+ "$ fileregions": [
+  "100259580",
+  "10025a230"
+ ],
+ "$ fixups": [
+  "100099f10",
+  "100206d30",
+  "1015f5180"
+ ],
+ "$ funcords": [
+  "1002140c0",
+  "10021bc60"
+ ],
+ "$ funcs": [
+  "10021bc60"
+ ],
+ "$ hidden_ranges": [
+  "1000701c0",
+  "1015f5480"
+ ],
+ "$ hindering addrs": [
+  "1000ed7d0"
+ ],
+ "$ ignore micro": [
+  "100127da0",
+  "1002b0960",
+  "1015f54d0"
+ ],
+ "$ imports": [
+  "100206d30",
+  "1002fca60",
+  "1015f5500"
+ ],
+ "$ intermediate updates": [
+  "1002b0960",
+  "1002b17a0"
+ ],
+ "$ libfuncs": [
+  "100224610",
+  "100226bf0",
+  "100227fc0"
+ ],
+ "$ loader name": [
+  "10025afe0",
+  "10025c7d0",
+  "10025c850",
+  "10025e3b0",
+  "1015f5cc0"
+ ],
+ "$ nmSerEA": [
+  "100131fa0",
+  "100206d30"
+ ],
+ "$ nmSerN": [
+  "100131fa0",
+  "100206d30"
+ ],
+ "$ nullsubs": [
+  "1002140c0",
+  "10021bc60"
+ ],
+ "$ original user": [
+  "10003a0d0",
+  "100055b40",
+  "100059670",
+  "1015f5cc0"
+ ],
+ "$ patches": [
+  "100206d30",
+  "1015f5df0"
+ ],
+ "$ postponed lastinsn": [
+  "1000ed7d0"
+ ],
+ "$ refinfo handlers": [
+  "100099f10"
+ ],
+ "$ seen data formats": [
+  "1000a6810"
+ ],
+ "$ seen data types": [
+  "1000a6810"
+ ],
+ "$ segs": [
+  "1002b0430",
+  "1002b0960"
+ ],
+ "$ segstrings": [
+  "10007fd20",
+  "100082f70",
+  "1002b2780"
+ ],
+ "$ signature names": [
+  "100224610",
+  "100226bf0",
+  "100227fc0"
+ ],
+ "$ sourcefiles": [
+  "1000702a0",
+  "1015f62f0"
+ ],
+ "$ srareas": [
+  "100105e60",
+  "100107bc0"
+ ],
+ "$ stkargs propagated": [
+  "1000eeda0"
+ ],
+ "$ strict_bitness": [
+  "100206710",
+  "100207de0"
+ ],
+ "$ tryblks": [
+  "1002a7e20",
+  "1002a7e90",
+  "1002aa4b0"
+ ],
+ "$ upgrade 700": [
+  "1001dcd70",
+  "1001de4a0",
+  "1015f2780",
+  "101604f00"
+ ],
+ "$ vftables": [
+  "1001844b0",
+  "1015f25d0"
+ ],
+ "$ vmm functions": [
+  "100307460"
+ ]
+}

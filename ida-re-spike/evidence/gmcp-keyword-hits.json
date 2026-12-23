@@ -1,0 +1,18 @@
+{
+ "license": 44,
+ "License": 14,
+ "plugin": 20,
+ "Plugin": 6,
+ "decompil": 10,
+ "hexrays": 2,
+ "idapython": 1,
+ "IDAPython": 1,
+ "python": 2,
+ "loader": 12,
+ "processor": 26,
+ "debugger": 89,
+ "database": 52,
+ "tree_sitter": 1,
+ "callui": 2,
+ "Qt6": 6
+}

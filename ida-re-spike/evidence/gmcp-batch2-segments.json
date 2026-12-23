@@ -1,0 +1,72 @@
+{
+  "items": [
+    {
+      "name": "Headers",
+      "start": "140000000",
+      "end": "1400003ff",
+      "size": 1024,
+      "permissions": "r--",
+      "initialized": true
+    },
+    {
+      "name": ".text",
+      "start": "140001000",
+      "end": "1403827ff",
+      "size": 3676160,
+      "permissions": "r-x",
+      "initialized": true
+    },
+    {
+      "name": ".rdata",
+      "start": "140383000",
+      "end": "1406071ff",
+      "size": 2638336,
+      "permissions": "r--",
+      "initialized": true
+    },
+    {
+      "name": ".data",
+      "start": "140608000",
+      "end": "14063d927",
+      "size": 219432,
+      "permissions": "rw-",
+      "initialized": true
+    },
+    {
+      "name": ".pdata",
+      "start": "14063e000",
+      "end": "140666bff",
+      "size": 166912,
+      "permissions": "r--",
+      "initialized": true
+    },
+    {
+      "name": ".rsrc",
+      "start": "140667000",
+      "end": "140677fff",
+      "size": 69632,
+      "permissions": "r--",
+      "initialized": true
+    },
+    {
+      "name": ".reloc",
+      "start": "140678000",
+      "end": "140686dff",
+      "size": 60928,
+      "permissions": "r--",
+      "initialized": true
+    },
+    {
+      "name": "tdb",
+      "start": "ff00000000",
+      "end": "ff0000184f",
+      "size": 6224,
+      "permissions": "rw-",
+      "initialized": true
+    }
+  ],
+  "offset": 0,
+  "limit": 100,
+  "total": 8,
+  "has_more": false
+}

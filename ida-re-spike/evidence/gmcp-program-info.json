@@ -1,0 +1,24 @@
+{
+  "name": "ida.exe",
+  "project_path": "/ida.exe",
+  "executable_path": "/C:/Program Files/IDA Professional 9.3/ida.exe",
+  "executable_format": "Portable Executable (PE)",
+  "language_id": "x86:LE:64:default",
+  "compiler_spec": "windows",
+  "processor": "x86",
+  "endian": "little",
+  "pointer_size": 8,
+  "image_base": "140000000",
+  "min_address": "140000000",
+  "max_address": "ff0000184f",
+  "memory_size": 6838648,
+  "function_count": 13914,
+  "external_function_count": 3981,
+  "entry_points": [
+    "140609328",
+    "14036aba0",
+    "14036bfa0"
+  ],
+  "md5": "fe659af2872949ce0c4ecc2af77e6667",
+  "sha256": "59918c6cc7cd825e2825eeb93f633fb33d162de84047d2f270153e892faddead"
+}

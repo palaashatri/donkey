@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1002fca60",
+    "address": "1002fca60"
+  },
+  "code": "\r\nvoid FUN_1002fca60(undefined8 param_1,longlong param_2,undefined8 param_3,undefined8 param_4)\r\n\r\n{\r\n  undefined **local_88;\r\n  longlong local_80;\r\n  undefined8 local_78;\r\n  undefined8 local_70;\r\n  void *local_68;\r\n  undefined8 uStack_60;\r\n  undefined8 local_58;\r\n  undefined8 local_50;\r\n  void *local_48;\r\n  undefined8 uStack_40;\r\n  undefined8 local_38;\r\n  undefined8 local_30;\r\n  undefined4 local_28;\r\n  undefined8 local_20;\r\n  undefined8 local_18;\r\n  \r\n  FUN_100363aa0(*(longlong *)(param_2 + 0x668) + 0x738,(char)param_2,\"$ imports\",0);\r\n  local_78 = 0;\r\n  local_70 = 0xffffffffffffffff;\r\n  local_68 = (void *)0x0;\r\n  uStack_60 = 0;\r\n  local_58 = 0;\r\n  local_50 = 0xffffffffffffffff;\r\n  local_48 = (void *)0x0;\r\n  uStack_40 = 0;\r\n  local_38 = 0;\r\n  local_30 = 0;\r\n  local_28 = 0;\r\n  local_88 = &PTR_FUN_1019bb758;\r\n  local_80 = param_2;\r\n  local_20 = param_3;\r\n  local_18 = param_4;\r\n  FUN_100302400(&local_88,1);\r\n  local_88 = &PTR_is_control_tty_1019bb730;\r\n  if (local_48 != (void *)0x0) {\r\n    uStack_40 = 0;\r\n    qfree(local_48);\r\n    local_48 = (void *)0x0;\r\n    local_38 = 0;\r\n  }\r\n  if (local_68 != (void *)0x0) {\r\n    uStack_60 = 0;\r\n    qfree(local_68);\r\n  }\r\n  return;\r\n}\r\n\r\n",
+  "truncated": false
+}

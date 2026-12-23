@@ -1,0 +1,38 @@
+== xrefs to id_numbers (0x101d61700) ==
+{
+  "items": [
+    {
+      "from": "1015f2c16",
+      "type": "DATA",
+      "from_function": {
+        "name": "FUN_1015f2b10",
+        "address": "1015f2b10"
+      }
+    }
+  ],
+  "offset": 0,
+  "limit": 100,
+  "total": 1,
+  "has_more": false
+}
+
+decompiled id_numbers xref function 1015f2b10: 5492 bytes
+== xrefs to trusted_idbs (0x1019ba950) ==
+{
+  "items": [
+    {
+      "from": "100001964",
+      "type": "DATA",
+      "from_function": {
+        "name": "FUN_100001960",
+        "address": "100001960"
+      }
+    }
+  ],
+  "offset": 0,
+  "limit": 100,
+  "total": 1,
+  "has_more": false
+}
+
+decompiled trusted_idbs xref function 100001960: 294 bytes

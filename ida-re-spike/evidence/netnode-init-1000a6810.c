@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1000a6810",
+    "address": "1000a6810"
+  },
+  "code": "\r\nundefined8 * FUN_1000a6810(void)\r\n\r\n{\r\n  undefined8 *puVar1;\r\n  longlong lVar2;\r\n  \r\n  puVar1 = (undefined8 *)FUN_1015ef998(0xa8);\r\n  if (puVar1 != (undefined8 *)0x0) {\r\n    *puVar1 = 0;\r\n    puVar1[1] = 0;\r\n    puVar1[2] = 0;\r\n    puVar1[3] = 0;\r\n    puVar1[4] = 0;\r\n    lVar2 = FUN_1015ef998(0x40);\r\n    *(longlong *)lVar2 = lVar2;\r\n    *(longlong *)(lVar2 + 8) = lVar2;\r\n    *(longlong *)(lVar2 + 0x10) = lVar2;\r\n    *(undefined2 *)(lVar2 + 0x18) = 0x101;\r\n    puVar1[3] = lVar2;\r\n    puVar1[5] = 0;\r\n    *(undefined1 *)(puVar1 + 6) = 0;\r\n    puVar1[7] = \"$ seen data types\";\r\n    puVar1[8] = \"custom data types\";\r\n    puVar1[9] = 0;\r\n    puVar1[10] = 0;\r\n    puVar1[0xb] = 0;\r\n    puVar1[0xc] = 0;\r\n    puVar1[0xd] = 0;\r\n    puVar1[0xe] = 0;\r\n    lVar2 = FUN_1015ef998(0x40);\r\n    *(longlong *)lVar2 = lVar2;\r\n    *(longlong *)(lVar2 + 8) = lVar2;\r\n    *(longlong *)(lVar2 + 0x10) = lVar2;\r\n    *(undefined2 *)(lVar2 + 0x18) = 0x101;\r\n    puVar1[0xd] = lVar2;\r\n    puVar1[0xf] = &PTR_s_XMM_16_bytes_1019951e0;\r\n    *(undefined1 *)(puVar1 + 0x10) = 0;\r\n    puVar1[0x11] = \"$ seen data formats\";\r\n    puVar1[0x12] = \"custom data formats\";\r\n    puVar1[0x13] = puVar1 + 0x14;\r\n    *(undefined4 *)(puVar1 + 0x14) = 0;\r\n    return puVar1;\r\n  }\r\n  return (undefined8 *)0x0;\r\n}\r\n\r\n",
+  "truncated": false
+}

@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_100099f10",
+    "address": "100099f10"
+  },
+  "code": "\r\nundefined8 * FUN_100099f10(undefined8 param_1)\r\n\r\n{\r\n  undefined8 *puVar1;\r\n  longlong lVar2;\r\n  \r\n  puVar1 = (undefined8 *)FUN_1015ef998(0xb0);\r\n  if (puVar1 != (undefined8 *)0x0) {\r\n    *puVar1 = param_1;\r\n    puVar1[1] = 0xffffffffffffffff;\r\n    puVar1[2] = 0;\r\n    puVar1[3] = 0;\r\n    puVar1[4] = 0;\r\n    puVar1[5] = 0;\r\n    puVar1[6] = 0;\r\n    lVar2 = FUN_1015ef998(0x40);\r\n    *(longlong *)lVar2 = lVar2;\r\n    *(longlong *)(lVar2 + 8) = lVar2;\r\n    *(longlong *)(lVar2 + 0x10) = lVar2;\r\n    *(undefined2 *)(lVar2 + 0x18) = 0x101;\r\n    puVar1[5] = lVar2;\r\n    puVar1[7] = 0;\r\n    *(undefined1 *)(puVar1 + 8) = 0;\r\n    puVar1[9] = \"$ fixups\";\r\n    puVar1[10] = \"custom fixup handlers\";\r\n    puVar1[0xb] = 0;\r\n    puVar1[0xc] = 0;\r\n    puVar1[0xd] = 0;\r\n    puVar1[0xe] = 0;\r\n    puVar1[0xf] = 0;\r\n    puVar1[0x10] = 0;\r\n    lVar2 = FUN_1015ef998(0x40);\r\n    *(longlong *)lVar2 = lVar2;\r\n    *(longlong *)(lVar2 + 8) = lVar2;\r\n    *(longlong *)(lVar2 + 0x10) = lVar2;\r\n    *(undefined2 *)(lVar2 + 0x18) = 0x101;\r\n    puVar1[0xf] = lVar2;\r\n    puVar1[0x11] = 0;\r\n    *(undefined1 *)(puVar1 + 0x12) = 0;\r\n    puVar1[0x13] = \"$ refinfo handlers\";\r\n    puVar1[0x14] = \"custom refinfo handlers\";\r\n    puVar1[0x15] = 0;\r\n    return puVar1;\r\n  }\r\n  return (undefined8 *)0x0;\r\n}\r\n\r\n",
+  "truncated": false
+}

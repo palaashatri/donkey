@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1015f1800",
+    "address": "1015f1800"
+  },
+  "code": "\r\nvoid FUN_1015f1800(undefined8 *param_1)\r\n\r\n{\r\n  undefined4 uVar1;\r\n  ulonglong uVar2;\r\n  undefined8 uVar3;\r\n  undefined2 uVar4;\r\n  undefined8 local_res8;\r\n  undefined8 local_res18 [2];\r\n  \r\n  FUN_1015f1520();\r\n  uVar2 = FUN_1015f19d0(param_1);\r\n  if (uVar2 < 4) {\r\n    param_1[0x83] = 0xffffffffffffffff;\r\n    param_1[0x84] = 0;\r\n    param_1[0x85] = 0xffffffffffffffff;\r\n    uVar3 = getinf(0x13);\r\n    param_1[0x83] = uVar3;\r\n    uVar4 = 0;\r\n    *(undefined4 *)((longlong)param_1 + 0x422) = 0;\r\n    *(undefined2 *)(param_1 + 0x84) = 0;\r\n    param_1[0x85] = 0xffffffffffffffff;\r\n  }\r\n  else {\r\n    uVar3 = FUN_1015f1920(param_1);\r\n    uVar3 = node2ea(uVar3);\r\n    param_1[0x83] = uVar3;\r\n    uVar3 = FUN_1015f1920(param_1);\r\n    uVar3 = node2ea(uVar3);\r\n    param_1[0x85] = uVar3;\r\n    uVar1 = FUN_1015f1920(param_1);\r\n    *(short *)((longlong)param_1 + 0x422) = (short)uVar1;\r\n    *(short *)(param_1 + 0x84) = (short)((uint)uVar1 >> 0x10);\r\n    uVar1 = FUN_1015f1920(param_1);\r\n    *(short *)((longlong)param_1 + 0x424) = (short)uVar1;\r\n    uVar4 = (undefined2)((uint)uVar1 >> 0x10);\r\n  }\r\n  *(undefined2 *)((longlong)param_1 + 0x426) = uVar4;\r\n  netnode_check(local_res18,\"$ curlocs\",0,1);\r\n  local_res8 = 1;\r\n  netnode_supset(local_res18[0],*param_1,&local_res8,8,0x41);\r\n  return;\r\n}\r\n\r\n",
+  "truncated": false
+}

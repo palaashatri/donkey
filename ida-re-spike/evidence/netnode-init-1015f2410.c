@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1015f2410",
+    "address": "1015f2410"
+  },
+  "code": "\r\nundefined8 * FUN_1015f2410(void)\r\n\r\n{\r\n  undefined8 *puVar1;\r\n  undefined8 *puVar2;\r\n  undefined8 local_18;\r\n  undefined8 uStack_10;\r\n  \r\n  puVar1 = (undefined8 *)FUN_1015ef998(0xb0);\r\n  if (puVar1 == (undefined8 *)0x0) {\r\n    puVar1 = (undefined8 *)0x0;\r\n  }\r\n  else {\r\n    FUN_1015f2710(puVar1);\r\n    *puVar1 = &PTR_FUN_101d61930;\r\n    puVar1[2] = &PTR_FUN_101d61950;\r\n    netnode_check(puVar1 + 8,\"$ pin tracer \",0,0);\r\n    netnode_check(puVar1 + 9,\"$ gdb options\",0,0);\r\n    netnode_check(puVar1 + 10,\"$ xnu options\",0,0);\r\n    netnode_check(puVar1 + 0xb,\"$ ios options\",0,0);\r\n    netnode_check(puVar1 + 0xc,\"$ bxldr_params\",0,0);\r\n    netnode_check(puVar1 + 0xd,\"$ windbg_params\",0,0);\r\n    netnode_check(puVar1 + 0xe,\"$ remote mac arm options\",0,0);\r\n    netnode_check(puVar1 + 0xf,\"$ local mac arm options\",0,0);\r\n    netnode_check(puVar1 + 0x10,\"$ remote mac options\",0,0);\r\n    netnode_check(puVar1 + 0x11,\"$ local mac options\",0,0);\r\n    netnode_check(puVar1 + 0x12,\"$ debugger application\",0,0);\r\n    netnode_check(puVar1 + 0x13,\"$ debugger configuration\",0,0);\r\n    puVar1[0x14] = 0;\r\n    puVar1[0x15] = 0;\r\n    local_18 = 0;\r\n    uStack_10 = 0;\r\n    FUN_1001da150(**(undefined8 **)(puVar1[3] + 0x668),0x1a,&local_18,0x10);\r\n    puVar1[0x14] = local_18;\r\n    puVar1[0x15] = uStack_10;\r\n  }\r\n  puVar2 = puVar1 + 2;\r\n  if (puVar1 == (undefined8 *)0x0) {\r\n    puVar2 = (undefined8 *)0x0;\r\n  }\r\n  return puVar2;\r\n}\r\n\r\n",
+  "truncated": false
+}

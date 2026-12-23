@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "FUN_1015f2090",
+    "address": "1015f2090"
+  },
+  "code": "\r\nundefined8 * FUN_1015f2090(void)\r\n\r\n{\r\n  longlong lVar1;\r\n  undefined8 *puVar2;\r\n  longlong lVar3;\r\n  undefined8 *puVar4;\r\n  undefined **ppuVar5;\r\n  longlong local_res8;\r\n  undefined8 *local_res10;\r\n  \r\n  puVar2 = (undefined8 *)FUN_1015ef998(0x58);\r\n  if (puVar2 == (undefined8 *)0x0) {\r\n    puVar2 = (undefined8 *)0x0;\r\n  }\r\n  else {\r\n    local_res10 = puVar2;\r\n    FUN_1015f2710(puVar2);\r\n    *puVar2 = &PTR_FUN_101d61458;\r\n    puVar2[2] = &PTR_is_get_nlist_demangled_name_supported_101d61478;\r\n    puVar2[8] = 0;\r\n    puVar2[9] = 0;\r\n    puVar2[10] = 0;\r\n    ppuVar5 = &PTR_s___eh_info_101d61488;\r\n    do {\r\n      netnode_check(&local_res8,*ppuVar5,0,0);\r\n      lVar1 = local_res8;\r\n      if (local_res8 != -1) {\r\n        lVar3 = puVar2[8];\r\n        if ((ulonglong)puVar2[10] < puVar2[9] + 1) {\r\n          lVar3 = qvector_reserve(puVar2 + 8);\r\n          puVar2[8] = lVar3;\r\n        }\r\n        *(longlong *)(lVar3 + puVar2[9] * 8) = lVar1;\r\n        puVar2[9] = puVar2[9] + 1;\r\n      }\r\n      ppuVar5 = ppuVar5 + 1;\r\n    } while (ppuVar5 != (undefined **)\"$ eh info\");\r\n  }\r\n  puVar4 = puVar2 + 2;\r\n  if (puVar2 == (undefined8 *)0x0) {\r\n    puVar4 = (undefined8 *)0x0;\r\n  }\r\n  return puVar4;\r\n}\r\n\r\n",
+  "truncated": false
+}

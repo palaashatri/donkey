@@ -1,0 +1,8 @@
+{
+  "function": {
+    "name": "flush_buffers",
+    "address": "10020b500"
+  },
+  "code": "\r\nundefined8 flush_buffers(void)\r\n\r\n{\r\n  int iVar1;\r\n  int iVar2;\r\n  code *pcVar3;\r\n  longlong lVar4;\r\n  char cVar5;\r\n  longlong *plVar6;\r\n  __time64_t _Var7;\r\n  longlong lVar8;\r\n  undefined8 local_res8;\r\n  \r\n                    /* 0x20b500  475  flush_buffers */\r\n  plVar6 = (longlong *)get_license_manager();\r\n  pcVar3 = *(code **)(*plVar6 + 0x58);\r\n  _Var7 = _time64((__time64_t *)0x0);\r\n  cVar5 = (*pcVar3)(plVar6,_Var7,&local_res8);\r\n  if ((cVar5 != '\\0') && (4 < (int)local_res8 - 1U)) {\r\n    cVar5 = FUN_10005ee00();\r\n    if (cVar5 == '\\0') {\r\n      return 0;\r\n    }\r\n  }\r\n  lVar4 = DAT_101fddb40;\r\n  cVar5 = FUN_100365d50(DAT_101fddb40);\r\n  if (cVar5 != '\\0') {\r\n    FUN_10004bc80(\"Flushing buffers, please wait...\");\r\n    cVar5 = is_cvt64();\r\n    if (cVar5 == '\\0') {\r\n      FUN_10006c290(lVar4);\r\n      FUN_1002b2450(lVar4);\r\n      FUN_1001d4e60(lVar4);\r\n    }\r\n    if (errorexit == 0) {\r\n      (*(code *)callui)(0xc);\r\n    }\r\n    FUN_1001da390(lVar4);\r\n    local_res8 = *(undefined8 *)(*(longlong *)(lVar4 + 0x668) + 0x7a8);\r\n    netnode_supset(*(undefined8 *)(*(longlong *)(lVar4 + 0x668) + 0x7a0),0xffffffffffffffff,\r\n                   &local_res8,8,0x41);\r\n    iVar1 = *(int *)(lVar4 + 0x4c);\r\n    iVar2 = *(int *)(lVar4 + 0x50);\r\n    lVar8 = FUN_100057a50();\r\n    FUN_1001dea50(lVar4,0x5a,((longlong)iVar2 - (longlong)iVar1) + lVar8);\r\n    FUN_1001dea50(lVar4,0x5b,(longlong)(*(int *)(lVar4 + 0x54) + 1));\r\n    FUN_10036a9f0(lVar4);\r\n    FUN_10004bc80(&DAT_1019acbb4);\r\n  }\r\n  return 1;\r\n}\r\n\r\n",
+  "truncated": false
+}
