@@ -1446,8 +1446,10 @@ TEST(Session, TypeStoreRefusesNonUserAndAppliedTypesAndNoProject) {
   // Plain binary has no type store, so type-store edits refuse cleanly.
   {
     Session plain;
-    plain.open(fixture_path("binaries/tiny-elf-x86_64"));
+    plain.open(fixture_path("tiny-elf-x86_64"));
     ASSERT_TRUE(wait_idle(plain));
+    ASSERT_FALSE(plain.take_error().has_value());
+    ASSERT_NE(plain.document(), nullptr);
     EXPECT_FALSE(plain.add_types("struct plain_t { int x; };"));
     auto err = plain.take_error();
     ASSERT_TRUE(err.has_value());
@@ -1523,4 +1525,72 @@ TEST(Session, TypeStoreRefusesNonUserAndAppliedTypesAndNoProject) {
   // Editing an applied struct whose layout stays valid succeeds, preserving applications.
   ASSERT_TRUE(session.edit_type(applied_pt_id, "struct applied_pt { int a; int b; };"));
   EXPECT_TRUE(session.document()->types->find(applied_pt_id) != nullptr);
+}
+
+TEST(Session, TypeStoreEditPreservesIdOverScalarHelperAndChecksTypedefChain) {
+  TempPath path("type-store-edit-regressions");
+  create_project_with_types(path.str(),
+                            "struct box_old { int x; };\n"
+                            "typedef int cb_fn(int a);\n"
+                            "typedef cb_fn cb_alias;\n");
+  donkey::TypeId box_id{};
+  donkey::TypeId cb_fn_id{};
+  donkey::TypeId cb_alias_id{};
+  {
+    auto project = Project::open(path.str());
+    ASSERT_TRUE(project.has_value());
+    auto images = project.value().images();
+    ASSERT_TRUE(images.has_value());
+    ASSERT_EQ(images.value().size(), 1U);
+    const std::int64_t image_id = images.value().front().id;
+    auto table = project.value().types();
+    ASSERT_TRUE(table.has_value());
+    box_id = find_type_id(table.value(), "box_old");
+    cb_fn_id = find_type_id(table.value(), "cb_fn");
+    cb_alias_id = find_type_id(table.value(), "cb_alias");
+    ASSERT_TRUE(box_id.valid());
+    ASSERT_TRUE(cb_fn_id.valid());
+    ASSERT_TRUE(cb_alias_id.valid());
+    ASSERT_TRUE(project.value()
+                    .set_type_application(image_id, donkey::TypeApplicationKind::FunctionPrototype,
+                                          0x400200, cb_alias_id)
+                    .has_value());
+  }
+
+  Session session;
+  session.open_project(path.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value());
+
+  // Renaming a struct while introducing a new scalar helper must keep the struct's old TypeId.
+  ASSERT_TRUE(session.edit_type(box_id, "struct box_new { long long x; };"))
+      << session.take_error().value_or("");
+  const donkey::TypeDefinition* renamed = session.document()->types->find(box_id);
+  ASSERT_NE(renamed, nullptr);
+  EXPECT_EQ(renamed->kind, donkey::TypeKind::Struct);
+  EXPECT_EQ(renamed->name, "box_new");
+
+  // Editing an underlying typedef referenced through a typedef chain by a FunctionPrototype
+  // application must be rejected when the alias would stop naming a function.
+  EXPECT_FALSE(session.edit_type(cb_fn_id, "typedef int cb_fn;"));
+  auto err = session.take_error();
+  ASSERT_TRUE(err.has_value());
+  EXPECT_NE(err->find("type.in_use"), std::string::npos) << *err;
+
+  // Save As must persist type applications as well as the type table.
+  TempPath saved_as("type-store-save-as");
+  session.save_project(saved_as.str());
+  ASSERT_TRUE(wait_idle(session));
+  ASSERT_FALSE(session.take_error().has_value());
+  auto reloaded = Project::open(saved_as.str());
+  ASSERT_TRUE(reloaded.has_value());
+  auto imgs = reloaded.value().images();
+  ASSERT_TRUE(imgs.has_value());
+  ASSERT_EQ(imgs.value().size(), 1U);
+  auto apps = reloaded.value().type_applications(imgs.value().front().id);
+  ASSERT_TRUE(apps.has_value());
+  EXPECT_EQ(apps.value().size(), 1U);
+  if (!apps.value().empty()) {
+    EXPECT_EQ(apps.value().front().type_id, cb_alias_id);
+  }
 }

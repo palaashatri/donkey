@@ -47,6 +47,9 @@ struct Document {
   /// The image's persisted type applications (G05-T4), read when a project is opened so removing
   /// or replacing a referenced type can refuse honestly instead of dropping applications silently.
   std::shared_ptr<const std::vector<TypeApplication>> type_applications;
+  /// Monotonic per-Session load identity preserved across type-store and re-analysis snapshots
+  /// sharing the same loaded image, so Hex editor patch state survives non-image edits.
+  std::uint64_t image_load_id = 0;
 };
 
 /// Address-keyed user annotations. Snapshots are immutable and swapped under
@@ -313,6 +316,7 @@ class Session {
   std::shared_ptr<std::atomic<bool>> current_worker_done_;
   std::vector<RetiredWorker> retired_workers_;
   std::atomic<std::uint64_t> generation_{0};
+  std::atomic<std::uint64_t> next_image_load_id_{1};
   std::function<void()> restore_post_commit_hook_;
   std::function<void(const CancellationToken&)> load_hook_;
   std::function<void()> debug_info_hook_;

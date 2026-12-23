@@ -519,6 +519,7 @@ struct UiState {
   // shown on a copy of the bytes and written only by an explicit export to a
   // new file (on a worker thread).
   const Document* patch_document = nullptr;
+  std::uint64_t patch_document_image_id = 0;
   std::string patch_document_sha;
   std::shared_ptr<PatchManager> patches;
   std::vector<std::uint8_t> patched_bytes;

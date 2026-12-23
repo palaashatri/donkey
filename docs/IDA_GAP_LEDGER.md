@@ -1213,9 +1213,11 @@ for Partial functions.
   thread). `Add type...`, `Edit type...`, `Remove type` buttons and matching command-palette entries
   open a multiline C declaration editor modal (`Ctrl+Enter` or `Save`), keeping the modal open on
   parse/validation errors with the located `line L, column C:` message verbatim. Non-`User` types
-  (`type.not_user`), types referenced by other types (`type.in_use`), and types referenced by project
-  type applications (`type.applied`) refuse edits/removals honestly without cascading silently;
-  replacing a `FunctionPrototype`-referenced type with a non-function is refused. Self-referential
+  (`type.not_user`) refuse both edits and removals; types referenced by other types (`type.in_use`)
+  and types referenced by project type applications (`type.applied`) refuse removals honestly
+  without cascading silently. `Session::edit_type` permits compatible edits of referenced or
+  applied types, and rejects a replacement when any `FunctionPrototype` application's type (direct
+  or via typedef chain) stops naming a function. Self-referential
   edits remap pointer targets back to the preserved `TypeId`. Evidence:
   `Session.TypeStoreAddEditRemoveUndoRedoAndPersist`,
   `Session.TypeStoreRefusesNonUserAndAppliedTypesAndNoProject`, and `tests/ui/types_edit.donkeyui`

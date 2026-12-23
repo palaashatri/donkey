@@ -432,6 +432,7 @@ void Session::open(const std::string& path) {
     }
 
     auto document = std::make_shared<Document>();
+    document->image_load_id = next_image_load_id_.fetch_add(1, std::memory_order_relaxed);
     document->loaded = std::move(loaded.value());
     document->analysis = std::move(analysis.value());
     document->analysis_options = options;
@@ -601,6 +602,7 @@ void Session::open_project(const std::string& path) {
     }
 
     auto document = std::make_shared<Document>();
+    document->image_load_id = next_image_load_id_.fetch_add(1, std::memory_order_relaxed);
     document->types = stored_types;
     document->type_applications = stored_type_apps;
     document->loaded = std::move(loaded.value());
@@ -710,6 +712,15 @@ void Session::save_project(const std::string& path) {
           }
           if (replaced && write_types && document->types != nullptr) {
             replaced = project.value().replace_types(*document->types);
+          }
+          if (replaced && write_types && document->type_applications != nullptr) {
+            for (const TypeApplication& app : *document->type_applications) {
+              replaced = project.value().set_type_application(image_id.value(), app.kind,
+                                                              app.address, app.type_id, app.source);
+              if (!replaced) {
+                break;
+              }
+            }
           }
           if (!replaced) {
             failure = replaced.diagnostic().message + " [" + replaced.diagnostic().code + "]";
@@ -979,6 +990,12 @@ void Session::restore_project(const std::string& backup_path) {
         // The in-memory annotations belong to the replaced database; showing
         // them as the restored project's would be wrong.
         annotations_ = std::make_shared<Annotations>();
+        if (document_ != nullptr) {
+          auto cleared = std::make_shared<Document>(*document_);
+          cleared->types.reset();
+          cleared->type_applications.reset();
+          document_ = std::move(cleared);
+        }
         image_id_ = 0;
         error_ = "the project was restored, but reading it back failed: " + failure;
         status_ = restored_status + "; reading it back failed";
@@ -1020,6 +1037,7 @@ void Session::restore_project(const std::string& backup_path) {
     std::shared_ptr<Document> document;
     if (analysis.has_value()) {
       document = std::make_shared<Document>();
+      document->image_load_id = next_image_load_id_.fetch_add(1, std::memory_order_relaxed);
       document->types = stored_types;
       document->type_applications = stored_type_apps;
       document->loaded = std::move(loaded.value());
@@ -1047,6 +1065,13 @@ void Session::restore_project(const std::string& backup_path) {
       if (path_ != image_path) {
         document_.reset();
         path_ = image_path;
+      } else if (document_ != nullptr) {
+        // Install the restored project's type snapshots so pre-restore types
+        // and applications are never retained or written back over the backup.
+        auto refreshed = std::make_shared<Document>(*document_);
+        refreshed->types = stored_types;
+        refreshed->type_applications = stored_type_apps;
+        document_ = std::move(refreshed);
       }
       if (load_failure.empty()) {
         status_ = restored_status + "; image reload cancelled";
@@ -1420,15 +1445,24 @@ bool Session::edit_type(TypeId id, const std::string& declarations) {
   std::size_t primary_index = defs.size() - 1;
   bool found_exact = false;
   bool found_name = false;
+  bool found_decl = false;
   for (std::size_t i = 0; i < defs.size(); ++i) {
+    const bool is_decl = !defs[i].name.empty() && defs[i].kind != TypeKind::Integer &&
+                         defs[i].kind != TypeKind::Float && defs[i].kind != TypeKind::Pointer &&
+                         defs[i].kind != TypeKind::Array && defs[i].kind != TypeKind::Void;
     if (!old_def->name.empty() && defs[i].name == old_def->name && defs[i].kind == old_def->kind) {
       primary_index = i;
       found_exact = true;
     } else if (!found_exact && !old_def->name.empty() && defs[i].name == old_def->name) {
       primary_index = i;
       found_name = true;
-    } else if (!found_exact && !found_name && !defs[i].name.empty()) {
-      primary_index = i;
+    } else if (!found_exact && !found_name) {
+      if (is_decl) {
+        primary_index = i;
+        found_decl = true;
+      } else if (!found_decl && !defs[i].name.empty()) {
+        primary_index = i;
+      }
     }
   }
   // Map newly emitted definitions without colliding with any id in `known`: the primary
@@ -1473,8 +1507,8 @@ bool Session::edit_type(TypeId id, const std::string& declarations) {
   }
   if (document_snapshot->type_applications != nullptr) {
     for (const TypeApplication& app : *document_snapshot->type_applications) {
-      if (app.type_id == id && app.kind == TypeApplicationKind::FunctionPrototype &&
-          !next->names_function(id)) {
+      if (app.kind == TypeApplicationKind::FunctionPrototype &&
+          !next->names_function(app.type_id)) {
         std::lock_guard<std::mutex> lock(mutex_);
         error_ = "cannot replace '" + type_label(*old_def) +
                  "': a project function prototype references it [type.in_use]";
@@ -1794,6 +1828,7 @@ void Session::reanalyze() {
     }
     // The loaded bytes are shared, not copied (ByteBuffer storage).
     auto document = std::make_shared<Document>();
+    document->image_load_id = current->image_load_id;
     document->types = current->types;
     document->type_applications = current->type_applications;
     document->loaded = current->loaded;
@@ -1821,6 +1856,10 @@ void Session::toggle_bookmark(std::uint64_t address, const std::string& note) {
 bool Session::undo() {
   std::unique_lock<std::mutex> lock(mutex_);
   if (undo_stack_.empty()) {
+    return false;
+  }
+  if (undo_stack_.back().types && busy_.load()) {
+    error_ = "wait for the current operation to finish before editing types";
     return false;
   }
   AnnotationEdit edit = std::move(undo_stack_.back());
@@ -1851,6 +1890,10 @@ bool Session::undo() {
 bool Session::redo() {
   std::unique_lock<std::mutex> lock(mutex_);
   if (redo_stack_.empty()) {
+    return false;
+  }
+  if (redo_stack_.back().types && busy_.load()) {
+    error_ = "wait for the current operation to finish before editing types";
     return false;
   }
   AnnotationEdit edit = std::move(redo_stack_.back());
