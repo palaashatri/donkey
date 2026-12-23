@@ -1659,6 +1659,570 @@ TEST(Cfg, AWrappedTableCountIsNotAnEmptySet) {
   EXPECT_TRUE(indirect_call_edges(result.value(), 0x100d).empty());
 }
 
+namespace {
+
+void add_function_symbol(BinaryImage& image, std::uint64_t address) {
+  donkey::Symbol symbol;
+  symbol.name = "target_" + std::to_string(address);
+  symbol.address = address;
+  symbol.kind = donkey::SymbolKind::Function;
+  symbol.exported = true;
+  image.symbols.push_back(symbol);
+}
+
+void put_rip_disp32(std::vector<std::byte>& data, std::size_t at, std::size_t instr_len,
+                    std::uint64_t target_va) {
+  const auto disp = static_cast<std::int32_t>(static_cast<std::int64_t>(target_va) -
+                                              static_cast<std::int64_t>(0x1000 + at + instr_len));
+  const auto raw = static_cast<std::uint32_t>(disp);
+  for (std::size_t i = 0; i < 4; ++i) {
+    data[at + instr_len - 4 + i] = static_cast<std::byte>((raw >> (8U * i)) & 0xffU);
+  }
+}
+
+void put_lea_rip(std::vector<std::byte>& data, std::size_t at, std::uint8_t modrm,
+                 std::uint64_t target_va) {
+  put_bytes(data, at, {0x48, 0x8d, modrm, 0x00, 0x00, 0x00, 0x00});
+  put_rip_disp32(data, at, 7, target_va);
+}
+
+void put_target_stub(std::vector<std::byte>& data, std::uint64_t va, std::uint8_t ret_imm = 1) {
+  put_bytes(data, static_cast<std::size_t>(va - 0x1000), {0xb8, ret_imm, 0x00, 0x00, 0x00, 0xc3});
+}
+
+bool function_is_estimated(const donkey::AnalysisResult& analysis, std::uint64_t address) {
+  for (const donkey::Function& function : analysis.cfg.functions) {
+    if (function.address == address) {
+      return function.estimated;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+// Textbook GCC -O2 `c_call_choice` shape: both arms are rip-relative `lea` targets,
+// `cmovne` joins them into an Agreed complete record with Call edges to both.
+TEST(Cfg, X86IndirectCallThroughCmovBothArmsResolve) {
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, [rip+...] -> 0x1040
+  put_bytes(data, 0x07, {0x85, 0xff});              // test edi, edi
+  put_lea_rip(data, 0x09, 0x0d, 0x1050);            // lea rcx, [rip+...] -> 0x1050
+  put_bytes(data, 0x10, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+  put_bytes(data, 0x14, {0xff, 0xd0, 0xc3});        // call rax; ret
+  put_target_stub(data, 0x1040, 1);
+  put_target_stub(data, 0x1050, 2);
+  BinaryImage image = synthetic_image(data.size());
+  add_function_symbol(image, 0x1040);
+  add_function_symbol(image, 0x1050);
+
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1014);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1014),
+            (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_FALSE(function_is_estimated(result.value(), 0x1000));
+}
+
+// Both arms resolve to the same function start: the record is Single and complete.
+TEST(Cfg, X86IndirectCallThroughCmovSameTargetIsSingle) {
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+  put_lea_rip(data, 0x07, 0x0d, 0x1040);            // lea rcx, 0x1040
+  put_bytes(data, 0x0e, {0x48, 0x0f, 0x44, 0xc1});  // cmove rax, rcx
+  put_bytes(data, 0x12, {0xff, 0xd0, 0xc3});        // call rax; ret
+  put_target_stub(data, 0x1040, 1);
+  BinaryImage image = synthetic_image(data.size());
+  add_function_symbol(image, 0x1040);
+
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1012);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Single);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1012), (std::vector<std::uint64_t>{0x1040}));
+}
+
+// A 32-bit `cmovne eax, ecx` zero-extends both arms even when the condition is false.
+TEST(Cfg, X86IndirectCallThroughCmov32ZeroExtendsBothArms) {
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put_bytes(
+      data, 0x00,
+      {0x48, 0xb8, 0x40, 0x10, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00});  // movabs rax, 0x100001040
+  put_bytes(
+      data, 0x0a,
+      {0x48, 0xb9, 0x50, 0x10, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00});  // movabs rcx, 0x200001050
+  put_bytes(data, 0x14, {0x0f, 0x45, 0xc1});                          // cmovne eax, ecx
+  put_bytes(data, 0x17, {0xff, 0xd0, 0xc3});                          // call rax; ret
+  put_target_stub(data, 0x1040, 1);
+  put_target_stub(data, 0x1050, 2);
+  BinaryImage image = synthetic_image(data.size());
+  add_function_symbol(image, 0x1040);
+  add_function_symbol(image, 0x1050);
+
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1017);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1017),
+            (std::vector<std::uint64_t>{0x1040, 0x1050}));
+}
+
+// If either arm is unknown (source, destination, or both), the record is never complete:
+// one known arm stays a Joined lower bound with no edges, and two unknown arms give NoInformation.
+TEST(Cfg, X86IndirectCallThroughCmovOneArmUnknownIsIncomplete) {
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+    put_bytes(data, 0x07, {0x48, 0x0f, 0x45, 0xc7});  // cmovne rax, rdi (unknown source)
+    put_bytes(data, 0x0b, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x100b);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x100b).empty());
+    EXPECT_TRUE(function_is_estimated(result.value(), 0x1000));
+  }
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x0d, 0x1040);            // lea rcx, 0x1040
+    put_bytes(data, 0x07, {0x48, 0x0f, 0x45, 0xf9});  // cmovne rdi, rcx (unknown destination)
+    put_bytes(data, 0x0b, {0xff, 0xd7, 0xc3});        // call rdi; ret
+    put_target_stub(data, 0x1040, 1);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x100b);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x100b).empty());
+    EXPECT_TRUE(function_is_estimated(result.value(), 0x1000));
+  }
+  {
+    std::vector<std::byte> data(0x40, std::byte{0x90});
+    put_bytes(data, 0x00, {0x48, 0x0f, 0x45, 0xc7});  // cmovne rax, rdi (both unknown)
+    put_bytes(data, 0x04, {0xff, 0xd0, 0xc3});        // call rax; ret
+    BinaryImage image = synthetic_image(data.size());
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1004);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+    EXPECT_FALSE(record->complete());
+    EXPECT_TRUE(record->targets.empty());
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x1004).empty());
+  }
+}
+
+// Partial-width writes (`mov ax, ...` feeding a `cmov`, or a 16-bit `cmovne ax, cx`) never
+// prove a complete target set.
+TEST(Cfg, X86IndirectCallThroughCmovPartialWriteIsIncomplete) {
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_bytes(data, 0x00, {0x66, 0xb8, 0x40, 0x10});  // mov ax, 0x1040 (partial destination)
+    put_lea_rip(data, 0x04, 0x0d, 0x1050);            // lea rcx, 0x1050
+    put_bytes(data, 0x0b, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+    put_bytes(data, 0x0f, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x100f);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1050}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x100f).empty());
+  }
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+    put_lea_rip(data, 0x07, 0x0d, 0x1050);            // lea rcx, 0x1050
+    put_bytes(data, 0x0e, {0x66, 0x0f, 0x45, 0xc1});  // cmovne ax, cx (16-bit partial write)
+    put_bytes(data, 0x12, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1012);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+    EXPECT_FALSE(record->complete());
+    EXPECT_TRUE(record->targets.empty());
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x1012).empty());
+  }
+}
+
+// A non-function-start arm, a writable RIP-relative slot, or a RELRO slot leaves the record
+// incomplete; a truly read-only RIP-relative slot resolves completely.
+TEST(Cfg, X86IndirectCallThroughCmovNonCodeAndMemorySources) {
+  {
+    // One arm lands mid-instruction / not at a function start.
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040 (valid)
+    put_lea_rip(data, 0x07, 0x0d, 0x1041);            // lea rcx, 0x1041 (not a function start)
+    put_bytes(data, 0x0e, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+    put_bytes(data, 0x12, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1012);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x1012).empty());
+  }
+  const auto make_slot_case = [](bool writable, bool relro) {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);  // lea rax, 0x1040
+    put_bytes(data, 0x07,
+              {0x48, 0x0f, 0x45, 0x05, 0x00, 0x00, 0x00, 0x00});  // cmovne rax, [rip+slot]
+    put_rip_disp32(data, 0x07, 8, 0x2000);
+    put_bytes(data, 0x0f, {0xff, 0xd0, 0xc3});  // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    put_qword(data, 0x80, 0x1050);
+    BinaryImage image;
+    image.path = "<synthetic>";
+    image.architecture = Architecture::X86_64;
+    image.format = donkey::BinaryFormat::Raw;
+    image.bits = 64;
+    image.file_size = data.size();
+    image.entry_point = 0x1000;
+    Section text;
+    text.id = donkey::SectionId{1};
+    text.name = ".text";
+    text.type = "synthetic";
+    text.file_offset = 0;
+    text.file_size = 0x80;
+    text.address = 0x1000;
+    text.virtual_size = 0x80;
+    text.readable = true;
+    text.executable = true;
+    text.has_file_data = true;
+    image.sections.push_back(text);
+    Section slot = text;
+    slot.id = donkey::SectionId{2};
+    slot.name = writable ? ".data" : ".rodata";
+    slot.file_offset = 0x80;
+    slot.address = 0x2000;
+    slot.executable = false;
+    slot.writable = writable;
+    slot.read_only_after_relocation = relro;
+    image.sections.push_back(slot);
+    donkey::Segment code_seg;
+    code_seg.index = 0;
+    code_seg.name = ".text";
+    code_seg.file_offset = 0;
+    code_seg.file_size = 0x80;
+    code_seg.virtual_address = 0x1000;
+    code_seg.virtual_size = 0x80;
+    code_seg.readable = true;
+    code_seg.executable = true;
+    image.segments.push_back(code_seg);
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+    return donkey::analyze(image, data);
+  };
+  {
+    auto ro = make_slot_case(false, false);
+    ASSERT_TRUE(ro.has_value()) << ro.diagnostic().message;
+    const auto record = joined_record(ro.value(), 0x100f);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+    EXPECT_TRUE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050}));
+    EXPECT_EQ(indirect_call_edges(ro.value(), 0x100f),
+              (std::vector<std::uint64_t>{0x1040, 0x1050}));
+  }
+  for (const bool relro : {false, true}) {
+    auto rw = make_slot_case(true, relro);
+    ASSERT_TRUE(rw.has_value()) << rw.diagnostic().message;
+    const auto record = joined_record(rw.value(), 0x100f);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(rw.value(), 0x100f).empty());
+  }
+}
+
+// `xadd rbx, rcx` writes its second operand (`rcx`): the `cmov` source arm must stop there
+// rather than seeing the constant written before it. `xchg` stops both arms. A direct call
+// clobbers `rax` (caller-saved) while leaving `rbx` (callee-saved) known.
+TEST(Cfg, X86IndirectCallThroughCmovSecondOperandAndCallClobbers) {
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+    put_lea_rip(data, 0x07, 0x0d, 0x1050);            // lea rcx, 0x1050
+    put_bytes(data, 0x0e, {0x48, 0x0f, 0xc1, 0xcb});  // xadd rbx, rcx
+    put_bytes(data, 0x12, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+    put_bytes(data, 0x16, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1016);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x1016).empty());
+  }
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+    put_lea_rip(data, 0x07, 0x0d, 0x1050);            // lea rcx, 0x1050
+    put_bytes(data, 0x0e, {0x48, 0x87, 0xcb});        // xchg rbx, rcx
+    put_bytes(data, 0x11, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+    put_bytes(data, 0x15, {0xff, 0xd0, 0xc3});        // call rax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1015);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+    EXPECT_TRUE(record->targets.empty());
+  }
+  {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_lea_rip(data, 0x00, 0x05, 0x1040);                  // lea rax, 0x1040
+    put_lea_rip(data, 0x07, 0x1d, 0x1050);                  // lea rbx, 0x1050
+    put_bytes(data, 0x0e, {0xe8, 0x1d, 0x00, 0x00, 0x00});  // call 0x1030 (clobbers rax, keeps rbx)
+    put_bytes(data, 0x13, {0x48, 0x0f, 0x45, 0xc3});        // cmovne rax, rbx
+    put_bytes(data, 0x17, {0xff, 0xd0, 0xc3});              // call rax; ret
+    put_bytes(data, 0x30, {0xc3});                          // 0x1030: ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), 0x1017);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1050}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), 0x1017).empty());
+  }
+}
+
+// Chained `cmov`s (plus a register copy before the call) collect every arm conservatively
+// without assuming mutually exclusive conditions.
+TEST(Cfg, X86IndirectCallThroughCmovChained) {
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put_lea_rip(data, 0x00, 0x05, 0x1040);            // lea rax, 0x1040
+  put_lea_rip(data, 0x07, 0x0d, 0x1050);            // lea rcx, 0x1050
+  put_lea_rip(data, 0x0e, 0x15, 0x1060);            // lea rdx, 0x1060
+  put_bytes(data, 0x15, {0x48, 0x0f, 0x44, 0xc1});  // cmove rax, rcx
+  put_bytes(data, 0x19, {0x48, 0x0f, 0x45, 0xc2});  // cmovne rax, rdx
+  put_bytes(data, 0x1d, {0x49, 0x89, 0xc0});        // mov r8, rax
+  put_bytes(data, 0x20, {0x41, 0xff, 0xd0, 0xc3});  // call r8; ret
+  put_target_stub(data, 0x1040, 1);
+  put_target_stub(data, 0x1050, 2);
+  put_target_stub(data, 0x1060, 3);
+  BinaryImage image = synthetic_image(data.size());
+  add_function_symbol(image, 0x1040);
+  add_function_symbol(image, 0x1050);
+  add_function_symbol(image, 0x1060);
+
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x1020);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+  EXPECT_TRUE(record->complete());
+  EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050, 0x1060}));
+  EXPECT_EQ(indirect_call_edges(result.value(), 0x1020),
+            (std::vector<std::uint64_t>{0x1040, 0x1050, 0x1060}));
+}
+
+// A `cmov` whose memory source reads a bounded read-only table joins the table's entries with
+// the destination arm; clobbering the index register between `cmp` and `cmov` invalidates it.
+TEST(Cfg, X86IndirectCallThroughCmovBoundedTableSource) {
+  const auto run_case = [](bool clobber_index) {
+    std::vector<std::byte> data(0x100, std::byte{0x90});
+    put_bytes(data, 0x00, {0x83, 0xff, 0x01});  // cmp edi, 1
+    put_bytes(data, 0x03, {0x77, 0x2b});        // ja 0x1030
+    put_lea_rip(data, 0x05, 0x1d, 0x1080);      // lea rbx, [rip+...] -> table
+    put_lea_rip(data, 0x0c, 0x05, 0x1040);      // lea rax, 0x1040
+    std::size_t at = 0x13;
+    if (clobber_index) {
+      put_bytes(data, at, {0x0f, 0x44, 0xfe});  // cmove edi, esi
+      at += 3;
+    }
+    put_bytes(data, at, {0x48, 0x0f, 0x45, 0x04, 0xfb});  // cmovne rax, [rbx+rdi*8]
+    const std::uint64_t call_va = 0x1000 + at + 5;
+    put_bytes(data, at + 5, {0xff, 0xd0, 0xc3});  // call rax; ret
+    put_bytes(data, 0x30, {0x31, 0xc0, 0xc3});    // out: xor eax, eax; ret
+    put_target_stub(data, 0x1040, 1);
+    put_target_stub(data, 0x1050, 2);
+    put_target_stub(data, 0x1060, 3);
+    put_qword(data, 0x80, 0x1050);
+    put_qword(data, 0x88, 0x1060);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1040);
+    add_function_symbol(image, 0x1050);
+    add_function_symbol(image, 0x1060);
+    return std::make_pair(call_va, donkey::analyze(image, data));
+  };
+  {
+    auto [call_va, result] = run_case(false);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), call_va);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+    EXPECT_TRUE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040, 0x1050, 0x1060}));
+    EXPECT_EQ(indirect_call_edges(result.value(), call_va),
+              (std::vector<std::uint64_t>{0x1040, 0x1050, 0x1060}));
+  }
+  {
+    auto [call_va, result] = run_case(true);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), call_va);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1040}));
+    EXPECT_TRUE(indirect_call_edges(result.value(), call_va).empty());
+  }
+}
+
+// A non-zero displacement in `call [rax+rdi*8+8]` is not read as if displacement were zero.
+TEST(Cfg, X86IndirectCallThroughDisplacedTableIsUnresolved) {
+  std::vector<std::byte> data(0x100, std::byte{0x90});
+  put_bytes(data, 0x00, {0x83, 0xff, 0x01});        // cmp edi, 1
+  put_bytes(data, 0x03, {0x77, 0x2b});              // ja 0x1030
+  put_lea_rip(data, 0x05, 0x05, 0x1080);            // lea rax, 0x1080
+  put_bytes(data, 0x0c, {0xff, 0x54, 0xf8, 0x08});  // call [rax+rdi*8+8]
+  put_bytes(data, 0x10, {0xc3});                    // ret
+  put_bytes(data, 0x30, {0x31, 0xc0, 0xc3});        // xor eax, eax; ret
+  put_target_stub(data, 0x1040, 1);
+  put_target_stub(data, 0x1050, 2);
+  put_qword(data, 0x80, 0x1040);
+  put_qword(data, 0x88, 0x1050);
+  BinaryImage image = synthetic_image(data.size());
+  add_function_symbol(image, 0x1040);
+  add_function_symbol(image, 0x1050);
+
+  auto result = donkey::analyze(image, data);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  const auto record = joined_record(result.value(), 0x100c);
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::NoInformation);
+  EXPECT_FALSE(record->complete());
+  EXPECT_TRUE(record->targets.empty());
+}
+
+// Alternating `cmov`s between two registers memoize cleanly instead of blowing up exponentially,
+// and chaining more than 16 distinct targets caps the set as incomplete.
+TEST(Cfg, X86IndirectCallThroughCmovChainIsBoundedAndCapped) {
+  {
+    std::vector<std::byte> data(0x180, std::byte{0x90});
+    std::size_t at = 0x00;
+    put_lea_rip(data, at, 0x05, 0x1100);  // lea rax, 0x1100
+    at += 7;
+    put_lea_rip(data, at, 0x1d, 0x1110);  // lea rbx, 0x1110
+    at += 7;
+    for (int i = 0; i < 20; ++i) {
+      put_bytes(data, at, {0x48, 0x0f, 0x44, 0xc3});  // cmove rax, rbx
+      at += 4;
+      put_bytes(data, at, {0x48, 0x0f, 0x45, 0xd8});  // cmovne rbx, rax
+      at += 4;
+    }
+    const std::uint64_t call_va = 0x1000 + at;
+    put_bytes(data, at, {0xff, 0xd0, 0xc3});  // call rax; ret
+    put_target_stub(data, 0x1100, 1);
+    put_target_stub(data, 0x1110, 2);
+    BinaryImage image = synthetic_image(data.size());
+    add_function_symbol(image, 0x1100);
+    add_function_symbol(image, 0x1110);
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), call_va);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Agreed);
+    EXPECT_TRUE(record->complete());
+    EXPECT_EQ(record->targets, (std::vector<std::uint64_t>{0x1100, 0x1110}));
+  }
+  {
+    std::vector<std::byte> data(0x280, std::byte{0x90});
+    BinaryImage image = synthetic_image(data.size());
+    std::size_t at = 0x00;
+    const std::uint64_t first_target = 0x1140;
+    put_lea_rip(data, at, 0x05, first_target);  // lea rax, target 0
+    at += 7;
+    put_target_stub(data, first_target, 0);
+    add_function_symbol(image, first_target);
+    for (int i = 1; i <= 16; ++i) {
+      const std::uint64_t target_va = first_target + static_cast<std::uint64_t>(i) * 0x10;
+      put_target_stub(data, target_va, static_cast<std::uint8_t>(i));
+      add_function_symbol(image, target_va);
+      put_lea_rip(data, at, 0x0d, target_va);  // lea rcx, target i
+      at += 7;
+      put_bytes(data, at, {0x48, 0x0f, 0x45, 0xc1});  // cmovne rax, rcx
+      at += 4;
+    }
+    const std::uint64_t call_va = 0x1000 + at;
+    put_bytes(data, at, {0xff, 0xd0, 0xc3});  // call rax; ret
+
+    auto result = donkey::analyze(image, data);
+    ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+    const auto record = joined_record(result.value(), call_va);
+    ASSERT_TRUE(record.has_value());
+    EXPECT_EQ(record->state, donkey::IndirectCallTargets::State::Joined);
+    EXPECT_FALSE(record->complete());
+    EXPECT_EQ(record->targets.size(), 16U);
+    EXPECT_TRUE(indirect_call_edges(result.value(), call_va).empty());
+  }
+}
+
 // A straight-line path longer than the join's instruction cap keeps the record incomplete
 // (the walk stops extending the path instead of resolving past the cap).
 TEST(Cfg, APathLongerThanTheCapStaysIncomplete) {

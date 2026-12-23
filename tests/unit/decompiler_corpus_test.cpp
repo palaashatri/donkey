@@ -1427,14 +1427,20 @@ TEST(DecompilerCorpus, IndirectCallsAgreeWithTheCompiledCode) {
         EXPECT_EQ(executed, proven)
             << library.level << " " << entry.name << ": a target of the proven set never ran";
       }
-      // Measured on Windows x86-64 with MinGW GCC 16.2: at -O2 and -O3 the bounded table
-      // dispatch of c_call_table is proven (three targets), claimed and Complete. Recorded,
-      // not required: another host or compiler may keep it a lower bound until T6-S2's
-      // abstract interpretation lands.
+      // Measured on Windows x86-64 with MinGW GCC 16.2: at -O2, -O3 and -O3-x86-64-v2 the bounded
+      // table dispatch of c_call_table (three targets) and the cmov dispatch of c_call_choice
+      // (two targets) are proven, claimed and Complete. Recorded, not required on other hosts or
+      // compilers until their resolvers and measurements land.
 #if defined(_WIN32) && (defined(__x86_64__) || defined(_M_X64))
       if (std::strcmp(entry.name, "c_call_table") == 0 &&
           std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
         EXPECT_EQ(proven.size(), 3U) << library.level;
+        EXPECT_EQ(claimed, proven) << library.level;
+        EXPECT_FALSE(lifted.value().partial) << library.level;
+      }
+      if (std::strcmp(entry.name, "c_call_choice") == 0 &&
+          std::strstr(DONKEY_CORPUS_COMPILER, "GNU") != nullptr && library.level[1] != '0') {
+        EXPECT_EQ(proven.size(), 2U) << library.level;
         EXPECT_EQ(claimed, proven) << library.level;
         EXPECT_FALSE(lifted.value().partial) << library.level;
       }
