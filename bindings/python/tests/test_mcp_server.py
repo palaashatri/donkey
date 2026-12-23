@@ -158,7 +158,23 @@ def test_read_only_tools_end_to_end_and_preserve_honesty_fields():
             ("donkey_patch_export", {"path": "out.bin"}),
         ]
         assert len(write_calls) == 14
-        for idx, (tool_name, args) in enumerate(write_calls, start=100):
+
+        class RefusingIfCalledClient:
+            def call(self, method: str, **_params):
+                raise AssertionError(f"backend must not receive {method}")
+
+            def close(self) -> None:
+                pass
+
+        with McpServer(client_factory=RefusingIfCalledClient) as gated:
+            for idx, (tool_name, args) in enumerate(write_calls, start=100):
+                res = _call_tool(gated, idx, tool_name, args)["result"]
+                assert res["isError"] is True, tool_name
+                text = res["content"][0]["text"]
+                assert json.loads(text)["error"]["donkey_code"] == "rpc.write_disabled"
+                assert "--allow-write" in text
+
+        for idx, (tool_name, args) in enumerate(write_calls, start=200):
             res = _call_tool(server, idx, tool_name, args)["result"]
             assert res["isError"] is True, tool_name
             assert json.loads(res["content"][0]["text"])["error"]["donkey_code"] == "rpc.write_disabled"
@@ -210,7 +226,60 @@ def test_write_opt_in_persists_with_project_and_allow_write(tmp_path):
         text=True,
     )
     data = json.loads(persisted.stdout)
-    assert any(a["kind"] == "comment" and a["text"] == "mcp note" for a in data["annotations"])
+    persisted_kinds = {(a["kind"], a["address"], a["text"]) for a in data["annotations"]}
+    assert ("rename", "0x400109", "helper") in persisted_kinds
+    assert ("comment", "0x400100", "mcp note") in persisted_kinds
+    assert ("bookmark", "0x400100", "entry") in persisted_kinds
+
+
+def test_backend_failure_discards_client_and_lone_surrogate_id_does_not_crash():
+    calls = 0
+
+    class FlakyClient:
+        def __init__(self, fail_once: bool) -> None:
+            self.fail_once = fail_once
+            self.closed = False
+
+        def call(self, _method: str, **_params):
+            if self.fail_once:
+                raise RuntimeError("backend exited")
+            return {"ok": True}
+
+        def close(self) -> None:
+            self.closed = True
+
+    created: list[FlakyClient] = []
+
+    def factory() -> FlakyClient:
+        nonlocal calls
+        calls += 1
+        client = FlakyClient(fail_once=(calls == 1))
+        created.append(client)
+        return client
+
+    with McpServer(client_factory=factory) as server:
+        first = _call_tool(server, 1, "donkey_hello")["result"]
+        assert first["isError"] is True
+        assert json.loads(first["content"][0]["text"])["error"]["donkey_code"] == "mcp.backend_error"
+        assert created[0].closed is True
+        second = _call_tool(server, 2, "donkey_hello")["result"]
+        assert second["isError"] is False
+        assert calls == 2
+
+    # Escaped lone surrogate in id must serialize cleanly instead of terminating serve_streams.
+    import io
+
+    stdin = io.BytesIO(
+        b'{"jsonrpc":"2.0","id":"\\ud800","method":"ping"}\n'
+        b'{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+    )
+    stdout = io.BytesIO()
+    with McpServer() as server:
+        assert server.serve_streams(stdin, stdout) == 0
+    lines = stdout.getvalue().decode("ascii").strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["id"] == "\ud800"
+    assert json.loads(lines[1])["id"] == 9
 
 
 def test_stdio_subprocess_entrypoint_and_cli_flag_refusal(tmp_path):

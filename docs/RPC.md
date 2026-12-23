@@ -385,8 +385,10 @@ refuses writes as above. It is not part of the core build; CTest runs its pytest
 third-party packages, Python stays optional):
 
 ```bash
-python3 -m donkey.mcp_server [--cli <donkey-cli>] [--project <database>] [--allow-write]
+PYTHONPATH=bindings/python python3 -m donkey.mcp_server [--cli <donkey-cli>] [--project <database>] [--allow-write]
 ```
+
+(Or run from `bindings/python` without `PYTHONPATH`; on Windows use `python`.)
 
 - Exposes all 34 `donkey-cli serve` methods as snake-case MCP tools (20 read-only, 14 write-gated;
   `donkey_open`, `donkey_decompile`, `donkey_ir`, `donkey_search_bytes`, etc.). Live-only `ui.*`

@@ -34,10 +34,13 @@ CTest runs the same tests as `python.rpc_client` when Python and pytest are avai
 dependency-free (stdlib Python 3 only) Model Context Protocol (MCP) stdio server:
 
 ```bash
-python3 -m donkey.mcp_server [--cli /path/to/donkey-cli] [--project project.db] [--allow-write]
+PYTHONPATH=bindings/python python3 -m donkey.mcp_server [--cli /path/to/donkey-cli] [--project project.db] [--allow-write]
 ```
 
-(On Windows, use `python` instead of `python3`.)
+(Run from `bindings/python` without `PYTHONPATH`, or pass `PYTHONPATH=/path/to/donkey/bindings/python`.
+On Windows, use `python` instead of `python3`. If the backend subprocess exits unexpectedly, the
+adapter discards the cached client so the next tool call starts a fresh backend session; callers
+must reopen their binary and any staged patches from the failed session are lost.)
 
 Example MCP client configuration (read-only by default):
 

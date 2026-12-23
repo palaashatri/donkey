@@ -694,6 +694,15 @@ class McpServer:
             msg_id, METHOD_NOT_FOUND, "mcp.method_not_found", f"unknown MCP method: {method}"
         )
 
+    def _discard_client(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except (OSError, ValueError):
+                pass
+
     def _handle_tool_call(self, msg_id: Any, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         if not isinstance(name, str) or not name:
@@ -722,11 +731,17 @@ class McpServer:
         except RpcError as exc:
             return _result_response(msg_id, _tool_error(exc.donkey_code, exc.message, code=exc.code))
         except (OSError, RuntimeError, ValueError) as exc:
+            self._discard_client()
             return _result_response(msg_id, _tool_error("mcp.backend_error", str(exc)))
         return _result_response(msg_id, _tool_success(result))
 
     def _write_response(self, stdout: BinaryIO, payload: dict[str, Any]) -> None:
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        try:
+            encoded = text.encode("utf-8") + b"\n"
+        except UnicodeEncodeError:
+            # Escape lone surrogates (e.g. "\ud800" echoed in a request id) instead of crashing.
+            encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii") + b"\n"
         stdout.write(encoded)
         stdout.flush()
 
@@ -800,6 +815,10 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _StopRequested(BaseException):
+    """Raised from signal handlers to interrupt blocking stdin reads and trigger cleanup."""
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -812,12 +831,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with McpServer(cli=args.cli, project=args.project, allow_write=args.allow_write) as server:
         def _handle_signal(_signum: int, _frame: Any) -> None:
             server.request_stop()
+            raise _StopRequested()
 
         for sig_name in ("SIGTERM", "SIGINT"):
             sig = getattr(signal, sig_name, None)
             if sig is not None:
                 signal.signal(sig, _handle_signal)
-        return server.serve_streams(sys.stdin.buffer, sys.stdout.buffer)
+        try:
+            return server.serve_streams(sys.stdin.buffer, sys.stdout.buffer)
+        except _StopRequested:
+            return 0
 
 
 if __name__ == "__main__":
