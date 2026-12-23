@@ -255,7 +255,8 @@ TEST(IrJson, GoldenForTinyFunction) {
 // renumbering the schema.
 TEST(IrJson, EveryOpHasAStableName) {
   std::set<std::string> op_names;
-  for (int value = static_cast<int>(IrOp::Nop); value <= static_cast<int>(IrOp::FMulSub); ++value) {
+  for (int value = static_cast<int>(IrOp::Nop); value <= static_cast<int>(IrOp::PackedUnpackHigh);
+       ++value) {
     const std::string name = donkey::ir_op_name(static_cast<IrOp>(value));
     ASSERT_FALSE(name.empty());
     ASSERT_NE(name, "unknown");

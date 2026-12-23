@@ -115,6 +115,9 @@ std::string statement_json(const IrStatement& statement) {
   if (statement.merged_width != 0) {
     fields.push_back("\"merged_width\": " + std::to_string(statement.merged_width));
   }
+  if (statement.lane_width != 0) {
+    fields.push_back("\"lane_width\": " + std::to_string(statement.lane_width));
+  }
   if (statement.op == IrOp::Unsupported) {
     fields.push_back("\"text\": " + json_quote_utf8(statement.text));
   }

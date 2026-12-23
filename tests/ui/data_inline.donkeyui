@@ -1,0 +1,50 @@
+# G12-T2: inline data, array, string and undefined rows appear in the Disassembly listing when
+# defined and disappear cleanly on Undo. Uses the cross-platform hello-x86_64 fixture:
+# "hello, donkey" (14 bytes with NUL) sits at 0x402004, and main starts at 0x401130.
+wait_idle
+frames 5
+assert_no_error
+
+key g
+assert_focus Go to
+text 0x402004
+key enter
+assert_selected 0x402004
+assert_disasm_data_absent 0x402004
+
+# String range appears inline, then disappears on Undo.
+key a
+assert_annotation data 0x402004 string:14
+frames 5
+assert_disasm_data_row 0x402004 string, 14 bytes: "hello, donkey"
+key shortcut+z
+frames 5
+assert_disasm_data_absent 0x402004
+
+# Huge array summary stays bounded and appears inline, then disappears on Undo.
+key shift+d
+assert_focus Annotate
+text 4:1024
+key enter
+assert_annotation data 0x402004 4:1024
+frames 5
+assert_disasm_data_row 0x402004 array, 1024 elements of 4 bytes
+key shortcut+z
+frames 5
+assert_disasm_data_absent 0x402004
+
+# Undefined range at a code address appears inline, then disappears on Undo.
+key g
+assert_focus Go to
+text 0x401130
+key enter
+assert_selected 0x401130
+key u
+wait_idle
+frames 5
+assert_disasm_data_row 0x401130 undefined,
+key shortcut+z
+wait_idle
+frames 5
+assert_disasm_data_absent 0x401130
+assert_no_error

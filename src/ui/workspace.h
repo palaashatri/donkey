@@ -301,6 +301,9 @@ struct UiState {
   /// Current annotation snapshot for this frame, owned by the caller. Views
   /// only read it; edits go through Workspace's modal into the session.
   const Annotations* annotations = nullptr;
+  /// Owner token for `annotations` so Disassembly caches can detect changes without ABA pointer
+  /// reuse (G12-T2).
+  std::shared_ptr<const Annotations> annotations_owner;
 
   // --- annotation editor ----------------------------------------------------
   // Views set a request; Workspace owns the modal and forwards the result to
@@ -683,6 +686,9 @@ class Workspace {
   /// The name the views show for the function containing `address`, or false when none does.
   [[nodiscard]] bool function_containing_name(std::uint64_t address, std::string& shown);
   [[nodiscard]] bool symbol_kind(const std::string& raw, std::string& kind);
+  /// Inline data row summary for `address` in the Disassembly listing (G12-T2), or false when no
+  /// data range is defined there.
+  [[nodiscard]] bool disasm_data_summary(std::uint64_t address, std::string& summary) const;
   /// Blocks until the search that is running has finished (UI scripts only).
   void wait_search();
   /// True when the decompiler has finished the function containing the selection (UI scripts).

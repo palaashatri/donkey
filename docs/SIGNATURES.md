@@ -1,16 +1,18 @@
 # Library function signatures (G09)
 
-Status: **G09-T1 partial, G09-T2 partial, G09-T3 partial.** The format, the reader and writer, and the
-matcher are implemented and tested (`include/donkey/analysis/signatures.h`,
-`src/analysis/signatures.cpp`). The generator (G09-T2, `include/donkey/analysis/signature_gen.h`,
-`src/analysis/signature_gen.cpp`, `donkey-cli sig make`) makes a set from ELF relocatable objects and
-shared objects (x86-64 and AArch64), PE COFF objects (x86-64), and static archives of them, PE import
-libraries included. One set is shipped: musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT), identified in a
-static program by `Signatures.IdentifyMuslFunctionsInAStaticBinary`; see "Shipped set: musl 1.2.4".
-Not yet: Mach-O objects, 32-bit objects, COFF for machines other than x86-64, signatures for import
-stubs, a CLI command that matches a set against a binary, the other libraries of the plan
-(compiler-rt, libc++, MinGW CRT, FreeBSD libc), and the owner's decision on the naming bar (see below).
-Nothing is named from signatures unless a user loads a set.
+Status: **G09-T1 partial, G09-T2 partial, G09-T3 partial.** The format, the reader and writer, the
+matcher (`include/donkey/analysis/signatures.h`, `src/analysis/signatures.cpp`), and the CLI matcher
+(`donkey-cli sig match`) are implemented and tested. The generator (G09-T2,
+`include/donkey/analysis/signature_gen.h`, `src/analysis/signature_gen.cpp`, `donkey-cli sig make`)
+makes a set from ELF relocatable objects and shared objects (x86-64 and AArch64), PE COFF objects
+(x86-64), and static archives of them, PE import libraries included. One set is shipped: musl 1.2.4
+(`signatures/musl-1.2.4.json`, MIT), identified in a static program by
+`Signatures.IdentifyMuslFunctionsInAStaticBinary` and `cli.sig_match_musl_json`; see "Shipped set:
+musl 1.2.4". Not yet: Mach-O objects, 32-bit objects, COFF for machines other than x86-64,
+signatures for import stubs, passing project user names to `donkey-cli sig match`, desktop UI
+integration, the other libraries of the plan (compiler-rt, libc++, MinGW CRT, FreeBSD libc), and the
+owner's decision on the naming bar (see below). Nothing is named from signatures unless a user loads
+a set.
 
 ## The format: `donkey.signatures.v1`
 
@@ -70,6 +72,40 @@ different function.
 - **Unreadable functions are skipped**: a function whose bytes are outside the file, or whose length is
   zero, is not matched and is not reported.
 - A function with no matching signature gets no entry at all.
+
+## Matching from the CLI (G09-T1)
+
+    donkey-cli sig match <binary> <sigfile> [--json] [--help]
+
+Reads `<sigfile>` (regular file, capped at 16 MiB matching `JsonLimits::max_bytes`) with
+`parse_signature_set`, loads `<binary>` (the common load flags such as `--raw`, `--isolate` and
+`--dyld-image` are accepted), refuses an architecture mismatch before running analysis, and runs
+`identify_at_starts` over every analyzed function start plus every 16-byte boundary inside
+executable sections that have file bytes (overflow-safe bounds, capped at 1,000,000 candidate
+starts). `donkey-cli sig --help` and `donkey-cli sig match --help` print usage and exit 0.
+
+- **Text output:** one summary line (`matched <lib> <version> (<license>, <arch>) against <binary>:
+  <named> named, <ambiguous> ambiguous, <unmatched> unmatched (<functions> analyzed functions,
+  <matched_functions> matched; <candidate_starts> candidate starts)`), then one line per match
+  sorted by address, plus a note when the image or its analysis is partial.
+- **JSON output (`--json`):** versioned envelope (`schema_version`, `tool`, `tool_version`),
+  `binary` (`path`, `sha256`, `format`, `architecture`, `bits`), `signatures` (`path`, `format`,
+  `library`, `version`, `license`, `architecture`, `count`), `mode` (`"starts"`), `partial`,
+  `summary` (`functions`, `candidate_starts`, `named`, `ambiguous`, `matched_functions`,
+  `unmatched`, `matches`), and `matches` (each with `address`, `length`, `status` (`"named"` or
+  `"ambiguous"`), `name`, `provenance`, `candidates`). Because candidate starts include 16-byte
+  boundaries not in `analysis.functions`, `named + ambiguous == matches` while
+  `matched_functions + unmatched == functions` (analyzed functions with and without a match).
+- **Refusals:** invalid flags or wrong argument count exit 2. Missing, unreadable, non-regular or
+  directory signature paths (`sig.read`), files larger than 16 MiB (`sig.file_too_large`), invalid
+  or truncated JSON (`json.*`), bad format/fields/values (`sig.format`, `sig.field`, `sig.value`),
+  architecture mismatches (`sig.architecture`), and exceeding the candidate-start cap (`sig.limit`)
+  exit 1 with a diagnostic on stderr.
+- **Not wired yet:** project user-named addresses (`--project` is not accepted; `user_named` is
+  empty in the CLI) and desktop UI integration.
+
+Tests: `cli.sig_match_musl_json`, `cli.sig_match_refuses_wrong_arch`, and
+`cli.sig_match_refuses_bad_inputs` (`tests/cli/sig_match.cmake`).
 
 ## Generating a set (G09-T2)
 

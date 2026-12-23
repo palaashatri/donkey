@@ -9,6 +9,7 @@
 #include "donkey/debug/gdb_remote.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -330,6 +332,33 @@ struct GdbRemoteAdapter::Impl {
   static constexpr std::size_t kMaxXfer = 1024 * 1024;
   static constexpr std::size_t kMaxXferFiles = 32;
   static constexpr int kMaxXferDepth = 8;
+  static constexpr std::size_t kMaxWatchpoints = 64;
+
+  using WatchKey = std::tuple<std::uint8_t, std::uint64_t, std::uint8_t>;
+
+  static std::optional<char> watch_packet_type(WatchKind kind) noexcept {
+    switch (kind) {
+      case WatchKind::Write:
+        return '2';
+      case WatchKind::Read:
+        return '3';
+      case WatchKind::ReadWrite:
+        return '4';
+    }
+    return std::nullopt;
+  }
+
+  static std::size_t watch_kind_index(WatchKind kind) noexcept {
+    switch (kind) {
+      case WatchKind::Write:
+        return 0;
+      case WatchKind::Read:
+        return 1;
+      case WatchKind::ReadWrite:
+        return 2;
+    }
+    return 0;
+  }
 
   GdbRemoteEndpoint endpoint;
   SessionState state = SessionState::Disconnected;
@@ -347,7 +376,57 @@ struct GdbRemoteAdapter::Impl {
   std::uint64_t next_breakpoint_id = 1;
   std::map<std::uint64_t, std::uint64_t> breakpoint_ids;        // id -> address
   std::map<std::uint64_t, std::uint64_t> breakpoint_addresses;  // address -> id
+  std::uint64_t next_watchpoint_id = 1;
+  std::map<std::uint64_t, Watchpoint> watchpoints;  // id -> watchpoint
+  std::map<WatchKey, std::uint64_t> watchpoint_keys;
+  // Tracks whether Z2 (write), Z3 (read) or Z4 (access) has been accepted by
+  // the current server with "OK". Stays false until proven supported, and
+  // resets to false if that packet later gets an empty reply or on close.
+  std::array<bool, 3> watchpoint_supported{};
   bool pending_step = false;
+
+  void reset_watchpoints() {
+    // Keep `next_watchpoint_id` monotonically increasing across reconnections so a stale
+    // removal handle from an earlier connection can never match a watch on the new one.
+    watchpoints.clear();
+    watchpoint_keys.clear();
+    watchpoint_supported.fill(false);
+  }
+
+  void invalidate_connection() {
+    if (client) {
+      client->close();
+      client.reset();
+    }
+    reset_watchpoints();
+    state = SessionState::Error;
+  }
+
+  bool disarm_watchpoints_for_close() {
+    bool synced = true;
+    if (client && state == SessionState::Stopped) {
+      for (const auto& [id, watch] : watchpoints) {
+        (void)id;
+        if (const auto type = watch_packet_type(watch.kind)) {
+          const std::string packet = std::string("z") + *type + "," +
+                                     remote::hex_encode(watch.address) + "," +
+                                     remote::hex_encode(watch.length);
+          if (auto reply = client->request(packet); !reply) {
+            // Stop immediately on timeout/transport failure so cleanup is bounded and a
+            // delayed reply can never be consumed by a subsequent `D` command.
+            client->close();
+            client.reset();
+            synced = false;
+            break;
+          }
+        }
+      }
+    }
+    watchpoints.clear();
+    watchpoint_keys.clear();
+    watchpoint_supported.fill(false);
+    return synced;
+  }
 
   [[nodiscard]] bool connected() const noexcept { return client != nullptr; }
 
@@ -649,11 +728,16 @@ struct GdbRemoteAdapter::Impl {
       case remote::StopReply::Kind::Signal: {
         info.address = reply.address;
         const bool trap = reply.signal == 5;
-        const bool watch = !reply.field("watch").empty() || !reply.field("rwatch").empty() ||
-                           !reply.field("awatch").empty();
-        if (watch) {
+        const std::string write_watch = reply.field("watch");
+        const std::string read_watch = reply.field("rwatch");
+        const std::string access_watch = reply.field("awatch");
+        if (!write_watch.empty() || !read_watch.empty() || !access_watch.empty()) {
           info.reason = StopReason::Watchpoint;
-          info.description = "watchpoint hit at 0x" + remote::hex_encode(info.address);
+          const char* kind = !write_watch.empty()  ? "write"
+                             : !read_watch.empty() ? "read"
+                                                   : "access";
+          info.description =
+              std::string(kind) + " watchpoint hit at 0x" + remote::hex_encode(info.address);
         } else if (trap && pending_step) {
           info.reason = StopReason::SingleStep;
         } else if (trap) {
@@ -750,7 +834,10 @@ DebugCapabilities GdbRemoteAdapter::capabilities() const noexcept {
   caps.can_write_memory = true;
   caps.can_software_breakpoints = true;
   caps.can_hardware_breakpoints = false;
-  caps.can_hardware_watchpoints = false;
+  caps.can_hardware_watchpoints =
+      impl_ && impl_->connected() &&
+      std::any_of(impl_->watchpoint_supported.begin(), impl_->watchpoint_supported.end(),
+                  [](bool supported) { return supported; });
   return caps;
 }
 
@@ -771,6 +858,7 @@ Result<bool> GdbRemoteAdapter::connect(const GdbRemoteEndpoint& endpoint) {
   d.features = remote::ServerFeatures{};
   d.breakpoint_ids.clear();
   d.breakpoint_addresses.clear();
+  d.reset_watchpoints();
   d.stop = StopInfo{};
   d.current_thread = 0;
   d.little_endian = true;
@@ -891,14 +979,16 @@ Result<bool> GdbRemoteAdapter::detach() {
   Impl& d = *impl_;
   Result<bool> outcome = true;
   if (d.client) {
-    auto reply = d.client->request("D");
-    if (!reply) {
-      outcome = Result<bool>(reply.diagnostic());
-    } else if (reply.value() != "OK") {
-      outcome = Impl::unexpected_reply("detach", reply.value());
+    if (d.disarm_watchpoints_for_close() && d.client) {
+      auto reply = d.client->request("D");
+      if (!reply) {
+        outcome = Result<bool>(reply.diagnostic());
+      } else if (reply.value() != "OK") {
+        outcome = Impl::unexpected_reply("detach", reply.value());
+      }
+      d.client->close();
+      d.client.reset();
     }
-    d.client->close();
-    d.client.reset();
   }
   d.state = SessionState::Detached;
   d.stop = StopInfo{};
@@ -908,9 +998,11 @@ Result<bool> GdbRemoteAdapter::detach() {
 Result<bool> GdbRemoteAdapter::terminate() {
   Impl& d = *impl_;
   if (d.client) {
-    (void)d.client->send("k");  // the kill packet has no reply
-    d.client->close();
-    d.client.reset();
+    if (d.disarm_watchpoints_for_close() && d.client) {
+      (void)d.client->send("k");  // the kill packet has no reply
+      d.client->close();
+      d.client.reset();
+    }
   }
   d.state = SessionState::Exited;
   return true;
@@ -1096,6 +1188,102 @@ Result<bool> GdbRemoteAdapter::remove_breakpoint(std::uint64_t id_or_address) {
     d.breakpoint_ids.erase(id->second);
     d.breakpoint_addresses.erase(id);
   }
+  return true;
+}
+
+Result<Watchpoint> GdbRemoteAdapter::set_watchpoint(std::uint64_t address, std::uint8_t length,
+                                                    WatchKind kind) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("set a watchpoint"); !ok) {
+    return Result<Watchpoint>(ok.diagnostic());
+  }
+  const auto type = Impl::watch_packet_type(kind);
+  if (!type) {
+    return make_error<Watchpoint>(Status::InvalidInput, "debug.watch_kind",
+                                  "unknown watchpoint kind");
+  }
+  if (length != 1 && length != 2 && length != 4 && length != 8) {
+    return make_error<Watchpoint>(Status::InvalidInput, "debug.watch_length",
+                                  "a watchpoint covers 1, 2, 4 or 8 bytes");
+  }
+  if (address > std::numeric_limits<std::uint64_t>::max() - (length - 1)) {
+    return make_error<Watchpoint>(Status::InvalidInput, "debug.bad_address",
+                                  "the watchpoint range overflows the address space");
+  }
+  const Impl::WatchKey key{static_cast<std::uint8_t>(kind), address, length};
+  if (d.watchpoint_keys.contains(key)) {
+    return make_error<Watchpoint>(Status::InvalidInput, "debug.duplicate_watchpoint",
+                                  "an identical watchpoint is already set");
+  }
+  if (d.watchpoints.size() >= Impl::kMaxWatchpoints) {
+    return make_error<Watchpoint>(Status::ResourceLimit, "debug.watch_slots",
+                                  "too many hardware watchpoints are active");
+  }
+  const std::string packet = std::string("Z") + *type + "," + remote::hex_encode(address) + "," +
+                             remote::hex_encode(length);
+  auto reply = d.client->request(packet);
+  if (!reply) {
+    // An indeterminate `Z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
+    return Result<Watchpoint>(reply.diagnostic());
+  }
+  const std::size_t index = Impl::watch_kind_index(kind);
+  if (reply.value().empty()) {
+    d.watchpoint_supported[index] = false;
+    return make_error<Watchpoint>(
+        Status::Unsupported, "debug.watchpoints_unsupported",
+        std::string("the GDB server does not support watchpoint packet Z") + *type);
+  }
+  if (reply.value() != "OK") {
+    auto refusal = Impl::unexpected_reply("insert watchpoint", reply.value());
+    return Result<Watchpoint>(refusal.diagnostic());
+  }
+  d.watchpoint_supported[index] = true;
+  Watchpoint watch;
+  watch.id = d.next_watchpoint_id++;
+  watch.address = address;
+  watch.length = length;
+  watch.kind = kind;
+  d.watchpoints[watch.id] = watch;
+  d.watchpoint_keys[key] = watch.id;
+  return watch;
+}
+
+Result<bool> GdbRemoteAdapter::remove_watchpoint(std::uint64_t id) {
+  Impl& d = *impl_;
+  if (auto ok = d.require_stopped("remove a watchpoint"); !ok) {
+    return ok;
+  }
+  const auto found = d.watchpoints.find(id);
+  if (found == d.watchpoints.end()) {
+    return make_error<bool>(Status::InvalidInput, "debug.no_watchpoint",
+                            "no hardware watchpoint has that id");
+  }
+  const Watchpoint watch = found->second;
+  const auto type = Impl::watch_packet_type(watch.kind);
+  if (!type) {
+    return make_error<bool>(Status::InvalidInput, "debug.watch_kind", "unknown watchpoint kind");
+  }
+  const std::string packet = std::string("z") + *type + "," + remote::hex_encode(watch.address) +
+                             "," + remote::hex_encode(watch.length);
+  auto reply = d.client->request(packet);
+  if (!reply) {
+    // An indeterminate `z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
+    return Result<bool>(reply.diagnostic());
+  }
+  if (reply.value().empty()) {
+    d.watchpoint_supported[Impl::watch_kind_index(watch.kind)] = false;
+    return make_error<bool>(
+        Status::Unsupported, "debug.watchpoints_unsupported",
+        std::string("the GDB server does not support watchpoint packet z") + *type);
+  }
+  if (reply.value() != "OK") {
+    return Impl::unexpected_reply("remove watchpoint", reply.value());
+  }
+  const Impl::WatchKey key{static_cast<std::uint8_t>(watch.kind), watch.address, watch.length};
+  d.watchpoint_keys.erase(key);
+  d.watchpoints.erase(found);
   return true;
 }
 
@@ -1380,6 +1568,8 @@ Result<bool> GdbRemoteAdapter::write_registers(std::span<const RegisterValue> va
   }
   auto reply = d.client->request(packet);
   if (!reply) {
+    // An indeterminate `z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
     return Result<bool>(reply.diagnostic());
   }
   if (reply.value() != "OK") {

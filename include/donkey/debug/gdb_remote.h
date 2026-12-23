@@ -53,6 +53,13 @@ class GdbRemoteAdapter : public DebugAdapter {
   [[nodiscard]] Result<bool> step_out() override;
   [[nodiscard]] Result<Breakpoint> set_breakpoint(std::uint64_t address) override;
   [[nodiscard]] Result<bool> remove_breakpoint(std::uint64_t id_or_address) override;
+  /// Hardware watchpoints over RSP `Z2`/`z2` (write), `Z3`/`z3` (read) and
+  /// `Z4`/`z4` (read/write access). Only allowed while stopped; an empty reply
+  /// from the server reports `Status::Unsupported`
+  /// (`debug.watchpoints_unsupported`).
+  [[nodiscard]] Result<Watchpoint> set_watchpoint(std::uint64_t address, std::uint8_t length,
+                                                  WatchKind kind) override;
+  [[nodiscard]] Result<bool> remove_watchpoint(std::uint64_t id) override;
   [[nodiscard]] Result<std::vector<std::byte>> read_memory(std::uint64_t address,
                                                            std::size_t size) override;
   [[nodiscard]] Result<std::size_t> write_memory(std::uint64_t address,
