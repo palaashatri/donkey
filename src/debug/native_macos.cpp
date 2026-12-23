@@ -31,6 +31,9 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <mach/vm_region.h>
+#if defined(__arm64__) || defined(__aarch64__)
+#include <mach/arm/thread_status.h>
+#endif
 #include <signal.h>
 #include <sys/ptrace.h>
 #include <sys/types.h>
@@ -442,6 +445,33 @@ struct LocalDebugAdapter::Impl {
     return reg_pc(regs);
   }
 
+  /// Explicitly write back ARM_DEBUG_STATE64 with MDSCR_EL1.SS (bit 0) cleared
+  /// after a stop. On macOS 15 arm64, relying on ptrace(PT_STEP) and hardware
+  /// auto-clear alone leaves XNU's cached debug state out of sync (#244),
+  /// intermittently dropping PT_STEP or delivering a duplicate SIGTRAP at
+  /// before_pc+4 on the following PT_CONTINUE. Best-effort: if reading the
+  /// state fails (e.g. exiting thread or unset current_thread during
+  /// attach_pending), nothing is written, matching suspend_task()/resume_task().
+  static void clear_single_step_state(mach_port_t thread) {
+#if defined(__arm64__) || defined(__aarch64__)
+    if (thread == MACH_PORT_NULL) {
+      return;
+    }
+    arm_debug_state64_t dbg{};
+    mach_msg_type_number_t count = ARM_DEBUG_STATE64_COUNT;
+    if (::thread_get_state(thread, ARM_DEBUG_STATE64, reinterpret_cast<thread_state_t>(&dbg),
+                           &count) != KERN_SUCCESS ||
+        count != ARM_DEBUG_STATE64_COUNT) {
+      return;
+    }
+    dbg.__mdscr_el1 &= ~std::uint64_t{1};
+    (void)::thread_set_state(thread, ARM_DEBUG_STATE64, reinterpret_cast<thread_state_t>(&dbg),
+                             ARM_DEBUG_STATE64_COUNT);
+#else
+    (void)thread;
+#endif
+  }
+
   // ---- mappings --------------------------------------------------------------
 
   /// Every VM region of the target, in address order, with the file behind it
@@ -822,16 +852,12 @@ struct LocalDebugAdapter::Impl {
   }
 
   // The breakpoint a trap at program counter `pc_value` belongs to. An x86-64
-  // int3 leaves the pc one byte past it. On AArch64 the pc is normally the BRK
-  // itself, but a stop can report the instruction after it (the BRK plus four),
-  // so either candidate that holds an armed breakpoint is the trap address.
+  // int3 leaves the pc one byte past it. On AArch64, BRK reports the BRK
+  // address itself (ARM DDI 0487); checking pc - 4 misclassified stray
+  // post-step SIGTRAPs as breakpoint hits (#248).
   std::uint64_t trap_address_for_pc(std::uint64_t pc_value) {
     if (kTrap.size() == 1) {
       return pc_value > 0 ? pc_value - 1 : 0;
-    }
-    if (breakpoint_at(pc_value) == nullptr && pc_value >= kTrap.size() &&
-        breakpoint_at(pc_value - kTrap.size()) != nullptr) {
-      return pc_value - kTrap.size();
     }
     return pc_value;
   }
@@ -1104,6 +1130,7 @@ struct LocalDebugAdapter::Impl {
           }
         }
       }
+      clear_single_step_state(current_thread);
       NativeRegs regs{};
       const bool have_regs = get_regs(regs);
       std::uint64_t at = have_regs ? reg_pc(regs) : 0;
@@ -1181,6 +1208,7 @@ struct LocalDebugAdapter::Impl {
       return true;
     }
     const auto at = pc().value_or(0);
+    clear_single_step_state(current_thread);
     if (sig == SIGSTOP && pause_stops_outstanding > 0) {
       --pause_stops_outstanding;
       stop = StopInfo{StopReason::UserPause, thread_public_id(current_thread), at, "paused", 0};
