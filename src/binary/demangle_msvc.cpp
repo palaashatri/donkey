@@ -90,6 +90,7 @@ std::string render(const Ty& type) {
 struct Name {
   std::string text;
   std::vector<std::string> scope;
+  bool is_vtable = false;
 };
 
 std::string qualified(const Name& name) {
@@ -101,7 +102,15 @@ std::string qualified(const Name& name) {
   return out + name.text;
 }
 
-enum class Kind : std::uint8_t { Operator, Constructor, Destructor };
+enum class Kind : std::uint8_t {
+  Operator,
+  Constructor,
+  Destructor,
+  Vftable,
+  Vbtable,
+  DynamicInit,
+  DynamicAtexit,
+};
 
 struct OperatorCode {
   std::string_view code;
@@ -154,6 +163,13 @@ constexpr OperatorCode kOperators[] = {
     {"_6", "operator^=", Kind::Operator},
     {"_U", "operator new[]", Kind::Operator},
     {"_V", "operator delete[]", Kind::Operator},
+    {"_G", "`scalar deleting destructor'", Kind::Operator},
+    {"_E", "`vector deleting destructor'", Kind::Operator},
+    {"_D", "`vbase destructor'", Kind::Operator},
+    {"_7", "`vftable'", Kind::Vftable},
+    {"_8", "`vbtable'", Kind::Vbtable},
+    {"__E", "dynamic initializer for ", Kind::DynamicInit},
+    {"__F", "dynamic atexit destructor for ", Kind::DynamicAtexit},
 };
 
 enum class Access : std::uint8_t { None, Public, Protected, Private };
@@ -208,8 +224,12 @@ class MsvcParser {
       ok = syntax("the name ends before its encoding");
     }
     if (ok) {
-      ok = (peek() >= '0' && peek() <= '3') ? parse_variable(name, text)
-                                            : parse_function(name, text);
+      if (name.is_vtable) {
+        ok = parse_vtable(name, text);
+      } else {
+        ok = (peek() >= '0' && peek() <= '3') ? parse_variable(name, text)
+                                              : parse_function(name, text);
+      }
     }
     if (ok && pos_ != in_.size()) {
       ok = syntax("the name has text after its encoding");
@@ -265,7 +285,10 @@ class MsvcParser {
         return syntax("a nested name cannot be a special name");
       }
       ++pos_;
-      const std::size_t length = (peek() == '_') ? 2 : 1;
+      std::size_t length = 1;
+      if (peek() == '_') {
+        length = (peek(1) == '_' && pos_ + 3 <= in_.size()) ? 3 : 2;
+      }
       const std::string_view code = in_.substr(pos_, length);
       const OperatorCode* found = nullptr;
       for (const OperatorCode& entry : kOperators) {
@@ -281,7 +304,7 @@ class MsvcParser {
       is_operator = true;
       operator_text = found->text;
       kind = found->kind;
-      class_member = kind != Kind::Operator;
+      class_member = (kind == Kind::Constructor || kind == Kind::Destructor);
     }
     while (true) {
       if (at_end()) {
@@ -324,10 +347,25 @@ class MsvcParser {
           return syntax("a constructor or destructor has no class");
         }
         name.text = kind == Kind::Destructor ? "~" + parts.front() : parts.front();
+        name.scope = std::move(parts);
+      } else if (kind == Kind::DynamicInit || kind == Kind::DynamicAtexit) {
+        if (parts.empty()) {
+          return syntax("a dynamic initializer or destructor has no entity name");
+        }
+        Name entity;
+        entity.text = parts.front();
+        entity.scope.assign(parts.begin() + 1, parts.end());
+        name.text = "`" + std::string(operator_text) + "'" + qualified(entity) + "''";
       } else {
         name.text = std::string(operator_text);
+        name.scope = std::move(parts);
+        if (kind == Kind::Vftable || kind == Kind::Vbtable) {
+          if (name.scope.empty()) {
+            return syntax("a vtable or vbtable has no class");
+          }
+          name.is_vtable = true;
+        }
       }
-      name.scope = std::move(parts);
       return true;
     }
     if (parts.empty()) {
@@ -335,6 +373,58 @@ class MsvcParser {
     }
     name.text = parts.front();
     name.scope.assign(parts.begin() + 1, parts.end());
+    return true;
+  }
+
+  bool parse_vtable(const Name& name, std::string& out) {
+    if (at_end() || (peek() != '6' && peek() != '7')) {
+      return syntax("a vtable or vbtable needs storage class 6 or 7");
+    }
+    ++pos_;
+    unsigned cv = 0;
+    switch (peek()) {
+      case 'A':
+        cv = 0;
+        break;
+      case 'B':
+        cv = kConst;
+        break;
+      case 'C':
+        cv = kVolatile;
+        break;
+      case 'D':
+        cv = kConst | kVolatile;
+        break;
+      default:
+        return syntax("a vtable or vbtable needs a valid cv-qualifier");
+    }
+    ++pos_;
+    std::vector<std::string> for_scopes;
+    while (!at_end() && !at('@')) {
+      Name base;
+      if (!parse_name(base, /*allow_special=*/false)) {
+        return false;
+      }
+      for_scopes.push_back(qualified(base));
+    }
+    if (!at('@')) {
+      return syntax("a vtable or vbtable is not terminated");
+    }
+    ++pos_;
+    if (cv != 0) {
+      out = cv_text(cv) + " ";
+    }
+    out += qualified(name);
+    if (!for_scopes.empty()) {
+      out += "{for ";
+      for (std::size_t i = 0; i < for_scopes.size(); ++i) {
+        if (i != 0) {
+          out += "s ";
+        }
+        out += "`" + for_scopes[i] + "'";
+      }
+      out += "}";
+    }
     return true;
   }
 
