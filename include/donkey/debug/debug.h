@@ -78,9 +78,9 @@ struct Breakpoint {
   std::string condition;
 };
 
-/// The access a hardware watchpoint traps on. x86 debug registers have no read-only
-/// trap, so a read watch is a read-or-write watch on native Linux; RSP `Z3` encodes
-/// a read-only watchpoint when a remote stub supports it.
+/// The access a hardware watchpoint traps on. Native Linux x86-64 currently accepts Write and
+/// ReadWrite only (rejecting Read with `debug.watch_kind`); RSP `Z3` encodes a read-only
+/// watchpoint when a remote stub supports it.
 enum class WatchKind : std::uint8_t {
   Write = 0,
   ReadWrite = 1,

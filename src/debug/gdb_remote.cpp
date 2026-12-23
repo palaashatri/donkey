@@ -386,13 +386,24 @@ struct GdbRemoteAdapter::Impl {
   bool pending_step = false;
 
   void reset_watchpoints() {
-    next_watchpoint_id = 1;
+    // Keep `next_watchpoint_id` monotonically increasing across reconnections so a stale
+    // removal handle from an earlier connection can never match a watch on the new one.
     watchpoints.clear();
     watchpoint_keys.clear();
     watchpoint_supported.fill(false);
   }
 
-  void disarm_watchpoints_for_close() {
+  void invalidate_connection() {
+    if (client) {
+      client->close();
+      client.reset();
+    }
+    reset_watchpoints();
+    state = SessionState::Error;
+  }
+
+  bool disarm_watchpoints_for_close() {
+    bool synced = true;
     if (client && state == SessionState::Stopped) {
       for (const auto& [id, watch] : watchpoints) {
         (void)id;
@@ -400,13 +411,21 @@ struct GdbRemoteAdapter::Impl {
           const std::string packet = std::string("z") + *type + "," +
                                      remote::hex_encode(watch.address) + "," +
                                      remote::hex_encode(watch.length);
-          (void)client->request(packet);
+          if (auto reply = client->request(packet); !reply) {
+            // Stop immediately on timeout/transport failure so cleanup is bounded and a
+            // delayed reply can never be consumed by a subsequent `D` command.
+            client->close();
+            client.reset();
+            synced = false;
+            break;
+          }
         }
       }
     }
     watchpoints.clear();
     watchpoint_keys.clear();
     watchpoint_supported.fill(false);
+    return synced;
   }
 
   [[nodiscard]] bool connected() const noexcept { return client != nullptr; }
@@ -960,15 +979,16 @@ Result<bool> GdbRemoteAdapter::detach() {
   Impl& d = *impl_;
   Result<bool> outcome = true;
   if (d.client) {
-    d.disarm_watchpoints_for_close();
-    auto reply = d.client->request("D");
-    if (!reply) {
-      outcome = Result<bool>(reply.diagnostic());
-    } else if (reply.value() != "OK") {
-      outcome = Impl::unexpected_reply("detach", reply.value());
+    if (d.disarm_watchpoints_for_close() && d.client) {
+      auto reply = d.client->request("D");
+      if (!reply) {
+        outcome = Result<bool>(reply.diagnostic());
+      } else if (reply.value() != "OK") {
+        outcome = Impl::unexpected_reply("detach", reply.value());
+      }
+      d.client->close();
+      d.client.reset();
     }
-    d.client->close();
-    d.client.reset();
   }
   d.state = SessionState::Detached;
   d.stop = StopInfo{};
@@ -978,10 +998,11 @@ Result<bool> GdbRemoteAdapter::detach() {
 Result<bool> GdbRemoteAdapter::terminate() {
   Impl& d = *impl_;
   if (d.client) {
-    d.disarm_watchpoints_for_close();
-    (void)d.client->send("k");  // the kill packet has no reply
-    d.client->close();
-    d.client.reset();
+    if (d.disarm_watchpoints_for_close() && d.client) {
+      (void)d.client->send("k");  // the kill packet has no reply
+      d.client->close();
+      d.client.reset();
+    }
   }
   d.state = SessionState::Exited;
   return true;
@@ -1202,6 +1223,8 @@ Result<Watchpoint> GdbRemoteAdapter::set_watchpoint(std::uint64_t address, std::
                              remote::hex_encode(length);
   auto reply = d.client->request(packet);
   if (!reply) {
+    // An indeterminate `Z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
     return Result<Watchpoint>(reply.diagnostic());
   }
   const std::size_t index = Impl::watch_kind_index(kind);
@@ -1245,6 +1268,8 @@ Result<bool> GdbRemoteAdapter::remove_watchpoint(std::uint64_t id) {
                              "," + remote::hex_encode(watch.length);
   auto reply = d.client->request(packet);
   if (!reply) {
+    // An indeterminate `z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
     return Result<bool>(reply.diagnostic());
   }
   if (reply.value().empty()) {
@@ -1543,6 +1568,8 @@ Result<bool> GdbRemoteAdapter::write_registers(std::span<const RegisterValue> va
   }
   auto reply = d.client->request(packet);
   if (!reply) {
+    // An indeterminate `z` exchange leaves the RSP response stream unsynchronized.
+    d.invalidate_connection();
     return Result<bool>(reply.diagnostic());
   }
   if (reply.value() != "OK") {
