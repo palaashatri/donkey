@@ -1,0 +1,78 @@
+# `donkey-cli export c` (#262 Slice 1). Run as a script:
+#   cmake -DDONKEY_CLI=<path> -DWORK_DIR=<dir> -DBINARY=<path> -P <this file>
+
+if(NOT DEFINED DONKEY_CLI OR NOT DEFINED WORK_DIR OR NOT DEFINED BINARY)
+  message(FATAL_ERROR "DONKEY_CLI, WORK_DIR and BINARY must be set")
+endif()
+
+set(DIR "${WORK_DIR}/export-c-test")
+file(REMOVE_RECURSE "${DIR}")
+file(MAKE_DIRECTORY "${DIR}")
+
+macro(run_ok description)
+  execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "${description} failed (${rc}): ${out}${err}")
+  endif()
+endmacro()
+
+# 1. Single-file export twice -> identical deterministic output + JSON manifest.
+set(OUT_A "${DIR}/out_a.c")
+set(OUT_B "${DIR}/out_b.c")
+run_ok("export c single A" "${DONKEY_CLI}" export c "${BINARY}" --out "${OUT_A}" --skip-stubs --json)
+set(MANIFEST_A "${out}")
+run_ok("export c single B" "${DONKEY_CLI}" export c "${BINARY}" --out "${OUT_B}" --skip-stubs --json)
+
+if(NOT EXISTS "${OUT_A}" OR NOT EXISTS "${OUT_B}")
+  message(FATAL_ERROR "expected exported C files to exist")
+endif()
+file(READ "${OUT_A}" TEXT_A)
+file(READ "${OUT_B}" TEXT_B)
+if(NOT TEXT_A STREQUAL TEXT_B)
+  message(FATAL_ERROR "single-file export c output is not deterministic")
+endif()
+string(FIND "${TEXT_A}" "Status:" STATUS_POS)
+if(STATUS_POS EQUAL -1)
+  message(FATAL_ERROR "exported C file is missing Status banner comments")
+endif()
+string(FIND "${MANIFEST_A}" "\"format\": \"c\"" FMT_POS)
+if(FMT_POS EQUAL -1)
+  message(FATAL_ERROR "JSON manifest missing format field: ${MANIFEST_A}")
+endif()
+string(REGEX MATCH "\"exported\": ([0-9]+)" _m "${MANIFEST_A}")
+set(EXPORTED_COUNT "${CMAKE_MATCH_1}")
+if("${EXPORTED_COUNT}" STREQUAL "" OR EXPORTED_COUNT EQUAL 0)
+  message(FATAL_ERROR "expected exported > 0 in manifest: ${MANIFEST_A}")
+endif()
+
+# 2. Split-directory export creates functions.h and at least one per-function .c file.
+set(SPLIT_DIR "${DIR}/split")
+run_ok("export c split" "${DONKEY_CLI}" export c "${BINARY}" --out "${SPLIT_DIR}" --split --json)
+if(NOT EXISTS "${SPLIT_DIR}/functions.h")
+  message(FATAL_ERROR "split export did not create functions.h")
+endif()
+file(GLOB SPLIT_FILES "${SPLIT_DIR}/*.c")
+list(LENGTH SPLIT_FILES SPLIT_COUNT)
+if(SPLIT_COUNT EQUAL 0)
+  message(FATAL_ERROR "split export produced no .c files")
+endif()
+
+# 3. Project rename propagates into exported C banner.
+set(DB "${DIR}/export.db")
+run_ok("project save" "${DONKEY_CLI}" project save "${DB}" "${BINARY}" --json)
+string(REGEX MATCH "\"image_id\": ([0-9]+)" _m "${out}")
+set(IMG_ID "${CMAKE_MATCH_1}")
+string(REGEX MATCH "Address:  (0x[0-9a-f]+)" _m "${TEXT_A}")
+set(FIRST_ADDR "${CMAKE_MATCH_1}")
+if(NOT "${IMG_ID}" STREQUAL "" AND NOT "${FIRST_ADDR}" STREQUAL "")
+  run_ok("project rename" "${DONKEY_CLI}" project rename "${DB}" "${IMG_ID}" "${FIRST_ADDR}"
+         "donkey_exported_name")
+  set(OUT_PROJ "${DIR}/out_proj.c")
+  run_ok("export c with project" "${DONKEY_CLI}" export c "${BINARY}" --project "${DB}"
+         --out "${OUT_PROJ}" --skip-stubs --json)
+  file(READ "${OUT_PROJ}" TEXT_PROJ)
+  string(FIND "${TEXT_PROJ}" "donkey_exported_name" RENAME_POS)
+  if(RENAME_POS EQUAL -1)
+    message(FATAL_ERROR "project rename did not appear in exported C banner")
+  endif()
+endif()

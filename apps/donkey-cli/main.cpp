@@ -63,6 +63,9 @@ int main(int argc, char** argv) {
   if (command == "decompile") {
     return donkey::cli::command_decompile(rest);
   }
+  if (command == "export") {
+    return donkey::cli::command_export(rest);
+  }
   if (command == "emulate") {
     return donkey::cli::command_emulate(rest);
   }

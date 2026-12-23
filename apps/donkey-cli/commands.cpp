@@ -1423,6 +1423,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli cfg <binary> [--json] [--function A] [--max-instructions N]\n"
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
+      "  donkey-cli export c <binary> --out PATH [--project DB] [--split] [--skip-stubs] "
+      "[--max-instructions N] [--max-functions N] [--json]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
       "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
       "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
@@ -4084,6 +4086,458 @@ int command_typelib(const std::vector<std::string_view>& arguments) {
   }
   std::printf("wrote %s: %zu declarations kept, %zu skipped\n", out.c_str(), made.value().kept,
               made.value().skipped.size());
+  return kExitOk;
+}
+
+static std::string sanitize_comment_text(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (ch == '\r' || ch == '\n') {
+      out.push_back(' ');
+    } else if (ch == '*' && i + 1 < text.size() && text[i + 1] == '/') {
+      out += "* /";
+      ++i;
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
+static std::string sanitize_export_filename(std::string_view name) {
+  std::string out;
+  out.reserve(std::min<std::size_t>(name.size(), 64));
+  for (char ch : name) {
+    if (out.size() >= 64) {
+      break;
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+        ch == '_') {
+      out.push_back(ch);
+    } else {
+      out.push_back('_');
+    }
+  }
+  return out.empty() ? std::string("fn") : out;
+}
+
+static bool write_file_atomic(const std::string& destination, const std::string& text,
+                              std::string& error_out) {
+  const std::string temporary = write_new_file_beside(destination, text);
+  if (temporary.empty()) {
+    error_out = "cannot create temporary file beside " + destination;
+    return false;
+  }
+  std::error_code renamed;
+  std::filesystem::rename(temporary, destination, renamed);
+  if (renamed) {
+    std::error_code ignored;
+    std::filesystem::remove(temporary, ignored);
+    error_out = "cannot replace " + destination + ": " + renamed.message();
+    return false;
+  }
+  return true;
+}
+
+int command_export(const std::vector<std::string_view>& arguments) {
+  if (arguments.empty()) {
+    return usage_error("export needs a format subcommand (c)");
+  }
+  const std::string_view format = arguments[0];
+  if (format != "c") {
+    return usage_error("unsupported export format (expected c)");
+  }
+
+  AnalysisRequest request;
+  std::string out_path;
+  bool split = false;
+  bool skip_stubs = false;
+  for (std::size_t i = 1; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      request.json = true;
+    } else if (argument == "--split") {
+      split = true;
+    } else if (argument == "--skip-stubs") {
+      skip_stubs = true;
+    } else if (argument == "--out") {
+      std::string_view value;
+      if (!take_value(arguments, i, value) || value.empty()) {
+        return usage_error("--out needs a path");
+      }
+      out_path = std::string(value);
+    } else if (argument == "--project") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--project needs a database path");
+      }
+      request.project_path = std::string(value);
+    } else if (argument == "--max-instructions") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+        return usage_error("invalid --max-instructions value");
+      }
+      request.max_instructions = static_cast<std::size_t>(parsed);
+    } else if (argument == "--max-functions") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+        return usage_error("--max-functions needs a positive value");
+      }
+      request.max_functions = static_cast<std::size_t>(parsed);
+    } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for export c");
+    } else if (request.path.empty()) {
+      request.path = std::string(argument);
+    } else {
+      return usage_error("export c accepts exactly one file");
+    }
+  }
+  if (request.path.empty()) {
+    return usage_error("export c needs a binary path");
+  }
+  if (out_path.empty()) {
+    return usage_error("export c needs --out <path>");
+  }
+
+  LoadedBinary loaded;
+  if (!load(request.path, loaded, request.load_options)) {
+    return kExitFailure;
+  }
+  AnalysisOptions options = analysis_options();
+  options.max_instructions = request.max_instructions;
+  auto analysis = analyze(loaded.image, loaded.data, options);
+  if (!analysis) {
+    return fail(analysis.diagnostic());
+  }
+
+  std::vector<const Function*> ordered;
+  ordered.reserve(analysis.value().functions.size());
+  for (const Function& function : analysis.value().functions) {
+    ordered.push_back(&function);
+  }
+  std::sort(ordered.begin(), ordered.end(),
+            [](const Function* a, const Function* b) { return a->address < b->address; });
+
+  std::vector<std::uint64_t> function_starts;
+  function_starts.reserve(ordered.size());
+  for (const Function* function : ordered) {
+    function_starts.push_back(function->address);
+  }
+  function_starts.erase(std::unique(function_starts.begin(), function_starts.end()),
+                        function_starts.end());
+
+  std::vector<const Function*> selected;
+  selected.reserve(ordered.size());
+  std::size_t skipped_stubs = 0;
+  for (const Function* function : ordered) {
+    const bool is_stub =
+        !function->import_name.empty() || !function->stub_target.empty() || function->thunk;
+    if (skip_stubs && is_stub) {
+      ++skipped_stubs;
+      continue;
+    }
+    selected.push_back(function);
+  }
+
+  std::map<std::uint64_t, std::string> renamed_functions;
+  std::map<std::uint64_t, std::vector<UserLocalName>> user_names;
+  std::map<std::uint64_t, std::vector<UserLocalType>> user_types;
+  std::map<std::uint64_t, std::string> library_prototype_notes;
+  std::map<std::uint64_t, donkey::CallPrototype> call_prototypes;
+  PseudocodeOptions pseudo_options;
+  pseudo_options.function_starts = &function_starts;
+
+  if (!request.project_path.empty()) {
+    auto project = Project::open(request.project_path);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    auto images = project.value().images();
+    if (!images) {
+      return fail(images.diagnostic());
+    }
+    std::optional<std::int64_t> image_id;
+    for (const ProjectImage& image : images.value()) {
+      if (image.sha256 == loaded.image.sha256) {
+        image_id = image.id;
+        break;
+      }
+    }
+    if (!image_id) {
+      return fail(Diagnostic::make(
+          Status::InvalidInput, "cli.project_image_missing",
+          "the project has no image of this binary; save it with project save first"));
+    }
+    auto names = project.value().local_names(*image_id);
+    if (!names) {
+      return fail(names.diagnostic());
+    }
+    for (const LocalName& entry : names.value()) {
+      user_names[entry.function_address].push_back(UserLocalName{entry.variable, entry.name});
+    }
+    auto types = project.value().local_types(*image_id);
+    if (!types) {
+      return fail(types.diagnostic());
+    }
+    for (const LocalType& entry : types.value()) {
+      user_types[entry.function_address].push_back(UserLocalType{entry.variable, entry.type});
+    }
+    auto rows = project.value().annotations(*image_id);
+    if (!rows) {
+      return fail(rows.diagnostic());
+    }
+    for (const Annotation& row : rows.value()) {
+      if (row.kind == AnnotationKind::Rename && !row.text.empty()) {
+        renamed_functions[row.address] = row.text;
+      }
+    }
+    pseudo_options.string_literals = string_literals(rows.value(), loaded.image, loaded.data);
+    auto applications = project.value().type_applications(*image_id);
+    if (!applications) {
+      return fail(applications.diagnostic());
+    }
+    auto table = project.value().types();
+    if (!table) {
+      return fail(table.diagnostic());
+    }
+    auto libraries = project.value().type_libraries();
+    if (!libraries) {
+      return fail(libraries.diagnostic());
+    }
+    std::map<std::int64_t, std::string> library_names;
+    for (const donkey::TypeLibraryRecord& library : libraries.value()) {
+      library_names[library.id] = library.library + " " + library.library_version;
+    }
+    for (const donkey::TypeApplication& application : applications.value()) {
+      const donkey::TypeDefinition* type = table.value().find(application.type_id);
+      if (application.kind != donkey::TypeApplicationKind::FunctionPrototype ||
+          application.source != donkey::TypeProvenance::Library || type == nullptr) {
+        continue;
+      }
+      const auto library = library_names.find(type->library);
+      library_prototype_notes[application.address] =
+          (library == library_names.end() ? std::string("library prototype")
+                                          : "library prototype (" + library->second + ")") +
+          ": " + donkey::c_declaration(table.value(), application.type_id, type->name);
+      if (type->kind == donkey::TypeKind::Function && library != library_names.end()) {
+        if (auto prototype = call_prototype_of(table.value(), *type, library->second)) {
+          call_prototypes[application.address] = std::move(*prototype);
+        }
+      }
+    }
+  }
+
+  std::optional<DebugInfo> debug;
+  if (auto read = read_debug_info(loaded.image, loaded.data); read.has_value()) {
+    debug = std::move(read.value());
+  }
+  LiftOptions lift_options;
+  lift_options.call_summaries = std::make_shared<CallSummaryCache>();
+  lift_options.file_bytes = loaded.data;
+  lift_options.call_prototypes =
+      std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(
+          std::move(call_prototypes));
+  if (auto rtti = read_rtti(loaded.image, loaded.data); rtti.has_value()) {
+    lift_options.rtti = std::make_shared<const donkey::RttiInfo>(std::move(rtti.value()));
+  }
+
+  if (split) {
+    std::error_code mk_ec;
+    std::filesystem::create_directories(out_path, mk_ec);
+    if (mk_ec) {
+      return fail(Diagnostic::make(Status::InvalidInput, "cli.export_mkdir",
+                                   "cannot create output directory: " + mk_ec.message()));
+    }
+  } else {
+    const std::filesystem::path parent = std::filesystem::path(out_path).parent_path();
+    if (!parent.empty()) {
+      std::error_code mk_ec;
+      std::filesystem::create_directories(parent, mk_ec);
+      if (mk_ec) {
+        return fail(Diagnostic::make(Status::InvalidInput, "cli.export_mkdir",
+                                     "cannot create parent directory: " + mk_ec.message()));
+      }
+    }
+  }
+
+  const std::string source_name =
+      sanitize_comment_text(std::filesystem::path(request.path).filename().string());
+  std::string file_header;
+  file_header += "/* Generated by donkey-cli " + sanitize_comment_text(version()) + "\n";
+  file_header += " * Source: " + source_name + "\n";
+  file_header += " * SHA-256: " + sanitize_comment_text(loaded.image.sha256) + "\n";
+  file_header +=
+      " * Architecture: " + sanitize_comment_text(architecture_name(loaded.image.architecture)) +
+      "\n";
+  if (analysis.value().partial) {
+    file_header += " * Analysis: Partial (resource limit reached; functions may be missing)\n";
+  }
+  file_header += " * Note: Only functions marked Complete were lifted without unmodelled forms.\n";
+  file_header += " */\n\n";
+
+  const std::size_t export_limit = std::min(selected.size(), request.max_functions);
+  const bool truncated = export_limit < selected.size();
+  std::size_t exported = 0;
+  std::size_t complete = 0;
+  std::size_t partial = 0;
+  std::size_t unsupported = 0;
+  std::size_t invalid_ir = 0;
+
+  std::string combined = file_header;
+  std::string header_index = file_header;
+  header_index += "#pragma once\n\n";
+
+  for (std::size_t idx = 0; idx < export_limit; ++idx) {
+    const Function* function = selected[idx];
+    const auto renamed = renamed_functions.find(function->address);
+    const std::string fn_name =
+        renamed != renamed_functions.end() ? renamed->second : display_name(function->name);
+
+    auto lifted = lift_function(loaded.image, analysis.value(), *function, lift_options);
+    if (lifted && debug) {
+      if (const DebugFunction* named = debug->function_at(function->address)) {
+        (void)apply_debug_parameter_names(lifted.value(), *named, *debug);
+        (void)apply_debug_stack_names(lifted.value(), *named, *debug, loaded.image.architecture);
+      }
+    }
+    if (lifted) {
+      if (const auto note = library_prototype_notes.find(function->address);
+          note != library_prototype_notes.end()) {
+        lifted.value().notes.push_back(note->second);
+      }
+      if (const auto found = user_names.find(function->address); found != user_names.end()) {
+        auto applied = apply_user_local_names(lifted.value(), found->second);
+        if (!applied) {
+          return fail(applied.diagnostic());
+        }
+      }
+      if (const auto found = user_types.find(function->address); found != user_types.end()) {
+        auto applied = apply_user_local_types(lifted.value(), found->second);
+        if (!applied) {
+          return fail(applied.diagnostic());
+        }
+      }
+    }
+
+    std::string status;
+    std::string body;
+    std::string banner_notes;
+    if (!lifted) {
+      status = "Unsupported";
+      ++unsupported;
+      banner_notes += " * Diagnostic: " + sanitize_comment_text(lifted.diagnostic().code) + "\n";
+      body =
+          "/* decompilation failed: " + sanitize_comment_text(lifted.diagnostic().code) + " */\n";
+    } else {
+      auto pseudo_res = format_pseudocode_lines(lifted.value(), pseudo_options);
+      if (!pseudo_res) {
+        status = "InvalidIR";
+        ++invalid_ir;
+        banner_notes +=
+            " * Diagnostic: " + sanitize_comment_text(pseudo_res.diagnostic().code) + "\n";
+        body = "/* invalid IR: " + sanitize_comment_text(pseudo_res.diagnostic().code) + " */\n";
+      } else {
+        if (lifted.value().partial) {
+          status = "Partial";
+          ++partial;
+        } else {
+          status = "Complete";
+          ++complete;
+        }
+        for (const std::string& note : lifted.value().notes) {
+          banner_notes += " * Note: " + sanitize_comment_text(note) + "\n";
+        }
+        std::set<std::string> unsupported_seen;
+        for (const IrBlock& block : lifted.value().blocks) {
+          for (const IrStatement& statement : block.statements) {
+            if (statement.op == IrOp::Unsupported &&
+                unsupported_seen.insert(statement.text).second) {
+              banner_notes += " * Unsupported: " + sanitize_comment_text(statement.text) + "\n";
+            }
+          }
+        }
+        body = pseudo_res.value().full_text;
+        if (body.empty() || body.back() != '\n') {
+          body.push_back('\n');
+        }
+      }
+    }
+
+    std::string chunk;
+    chunk += "/* --------------------------------------------------------------------------\n";
+    chunk += " * Function: " + sanitize_comment_text(fn_name) + "\n";
+    chunk += " * Address:  " + hex(function->address) + "\n";
+    chunk += " * Status:   " + status + "\n";
+    chunk += banner_notes;
+    chunk += " * -------------------------------------------------------------------------- */\n";
+    chunk += body;
+    chunk += "\n";
+
+    ++exported;
+    if (split) {
+      const std::string leaf =
+          hex(function->address) + "_" + sanitize_export_filename(fn_name) + ".c";
+      const std::string dest = (std::filesystem::path(out_path) / leaf).string();
+      std::string write_err;
+      if (!write_file_atomic(dest, file_header + "#include \"functions.h\"\n\n" + chunk,
+                             write_err)) {
+        return fail(Diagnostic::make(Status::InvalidInput, "cli.export_write", write_err));
+      }
+      header_index += "/* " + hex(function->address) + " [" + status + "] " +
+                      sanitize_comment_text(fn_name) + " -> " + leaf + " */\n";
+    } else {
+      combined += chunk;
+    }
+  }
+
+  if (split) {
+    const std::string header_path = (std::filesystem::path(out_path) / "functions.h").string();
+    std::string write_err;
+    if (!write_file_atomic(header_path, header_index, write_err)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "cli.export_write", write_err));
+    }
+  } else {
+    std::string write_err;
+    if (!write_file_atomic(out_path, combined, write_err)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "cli.export_write", write_err));
+    }
+  }
+
+  if (request.json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"tool\": \"donkey-cli\",\n";
+    out += "  \"tool_version\": " + quote(version()) + ",\n";
+    out += "  \"format\": \"c\",\n";
+    out += "  \"out\": " + quote(out_path) + ",\n";
+    out += std::string("  \"split\": ") + (split ? "true" : "false") + ",\n";
+    out += "  \"total_functions\": " + std::to_string(ordered.size()) + ",\n";
+    out += "  \"exported\": " + std::to_string(exported) + ",\n";
+    out += "  \"skipped_stubs\": " + std::to_string(skipped_stubs) + ",\n";
+    out += "  \"complete\": " + std::to_string(complete) + ",\n";
+    out += "  \"partial\": " + std::to_string(partial) + ",\n";
+    out += "  \"unsupported\": " + std::to_string(unsupported) + ",\n";
+    out += "  \"invalid_ir\": " + std::to_string(invalid_ir) + ",\n";
+    out += std::string("  \"truncated\": ") + (truncated ? "true" : "false") + ",\n";
+    out += std::string("  \"analysis_partial\": ") + (analysis.value().partial ? "true" : "false") +
+           "\n";
+    out += "}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+  } else {
+    std::printf(
+        "exported %zu functions to %s (%zu complete, %zu partial, %zu unsupported, %zu invalid IR, "
+        "%zu stubs skipped)\n",
+        exported, out_path.c_str(), complete, partial, unsupported, invalid_ir, skipped_stubs);
+  }
   return kExitOk;
 }
 
