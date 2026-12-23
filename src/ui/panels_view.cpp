@@ -825,6 +825,60 @@ std::string type_summary(const TypeTable& table, const TypeDefinition& type) {
   return out;
 }
 
+std::string type_definition_text(const TypeTable& table, const TypeDefinition& type) {
+  auto append_fields = [&table, &type](std::string& out) {
+    for (const TypeField& field : type.fields) {
+      const std::string member = field.padding ? std::string() : field.name;
+      out += "  " + c_declaration(table, field.type, member);
+      if (field.bit_size != 0) {
+        out += " : " + std::to_string(static_cast<unsigned>(field.bit_size));
+      } else if (field.padding) {
+        out += " : 0";
+      }
+      out += ";\n";
+    }
+  };
+  switch (type.kind) {
+    case TypeKind::Struct:
+    case TypeKind::Union: {
+      const char* keyword = type.kind == TypeKind::Struct ? "struct" : "union";
+      if (!type.complete) {
+        return std::string(keyword) + (type.name.empty() ? "" : " " + type.name) + ";";
+      }
+      std::string out;
+      if (type.typedef_named && !type.name.empty()) {
+        out = std::string("typedef ") + keyword + " {\n";
+        append_fields(out);
+        out += "} " + type.name + ";";
+        return out;
+      }
+      out = std::string(keyword) + (type.name.empty() ? "" : " " + type.name) + " {\n";
+      append_fields(out);
+      out += "};";
+      return out;
+    }
+    case TypeKind::Enum: {
+      std::string out;
+      if (type.typedef_named && !type.name.empty()) {
+        out = "typedef enum {\n";
+      } else {
+        out = "enum" + (type.name.empty() ? "" : " " + type.name) + " {\n";
+      }
+      for (const TypeEnumerator& enumerator : type.enumerators) {
+        out += "  " + enumerator.name + " = " + std::to_string(enumerator.value) + ",\n";
+      }
+      out += type.typedef_named && !type.name.empty() ? "} " + type.name + ";" : "};";
+      return out;
+    }
+    case TypeKind::Typedef:
+      return "typedef " + c_declaration(table, type.target, type.name) + ";";
+    case TypeKind::Function:
+      return c_declaration(table, type.id, type.name) + ";";
+    default:
+      return c_declaration(table, type.id, "") + ";";
+  }
+}
+
 std::vector<TypeDefinition> type_listing(const TypeTable& table, const std::string& filter) {
   std::vector<TypeDefinition> shown;
   for (const TypeDefinition& type : table.list()) {
@@ -943,6 +997,38 @@ void types(const Document& document, UiState& state) {
     for (const TypeEnumerator& enumerator : selected->enumerators) {
       ImGui::Text("%s = %lld", enumerator.name.c_str(), static_cast<long long>(enumerator.value));
     }
+  }
+
+  // Type-store edits (G05-T4): add, edit or remove user-defined types in the project snapshot.
+  if (components::toolbar_button("Add type...", "Add C declarations to the project type store")) {
+    state.request_add_type();
+  }
+  ImGui::SameLine();
+  const bool can_modify_type = selected != nullptr && selected->provenance == TypeProvenance::User;
+  if (!can_modify_type) {
+    ImGui::BeginDisabled();
+  }
+  if (components::toolbar_button("Edit type...", "Replace the selected user-defined type") &&
+      can_modify_type) {
+    state.request_edit_type(selected->id, type_definition_text(table, *selected));
+  }
+  ImGui::SameLine();
+  if (components::toolbar_button("Remove type", "Remove the selected unused user-defined type") &&
+      can_modify_type) {
+    state.type_remove_target = selected->id;
+    state.type_remove_requested = true;
+  }
+  if (!can_modify_type) {
+    ImGui::EndDisabled();
+  }
+  if (selected != nullptr && selected->provenance != TypeProvenance::User) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(read-only: %s)", type_provenance_name(selected->provenance));
+  }
+  if (!state.type_panel_error.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
+    ImGui::TextWrapped("%s", state.type_panel_error.c_str());
+    ImGui::PopStyleColor();
   }
 
   // "Set type..." types the local the Decompiler's rename gesture would act on, with the type

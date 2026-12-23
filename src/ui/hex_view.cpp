@@ -40,12 +40,17 @@ std::string ascii_column(const std::uint8_t* bytes, std::size_t count) {
 void sync_patch_state(const Document& document, UiState& state) {
   // Pointer identity alone is not enough: a new document can be allocated
   // where a freed one lived.
-  if (state.patch_document == &document && state.patches != nullptr &&
+  const bool same_image =
+      state.patch_document_image_id != 0 && state.patch_document_image_id == document.image_load_id;
+  if ((same_image || state.patch_document == &document) && state.patches != nullptr &&
       state.patch_document_sha == document.loaded.image.sha256 &&
       state.patched_bytes.size() == document.loaded.data.size()) {
+    state.patch_document = &document;
+    state.patches->rebind_image(&document.loaded.image);
     return;
   }
   state.patch_document = &document;
+  state.patch_document_image_id = document.image_load_id;
   state.patch_document_sha = document.loaded.image.sha256;
   state.patches = std::make_shared<PatchManager>(&document.loaded.image);
   state.patched_bytes.resize(document.loaded.data.size());

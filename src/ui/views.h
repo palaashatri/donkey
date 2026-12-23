@@ -80,6 +80,9 @@ void types(const Document& document, UiState& state);
 /// declaration, and its ABI size and alignment ("size 8, alignment 4"). The UI test asserts
 /// that what it reads is what the panel draws.
 [[nodiscard]] std::string type_summary(const TypeTable& table, const TypeDefinition& type);
+/// Editable C declaration text for one type (structs/unions expanded with fields, enums with
+/// enumerators, typedefs with target), used to pre-fill the Types panel's Edit modal (G05-T4).
+[[nodiscard]] std::string type_definition_text(const TypeTable& table, const TypeDefinition& type);
 /// The types the Types window lists under `filter`, in store order; an empty filter lists all.
 /// An unnamed type is matched by its declaration.
 [[nodiscard]] std::vector<TypeDefinition> type_listing(const TypeTable& table,

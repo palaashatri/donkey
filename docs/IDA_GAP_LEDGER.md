@@ -1231,11 +1231,24 @@ for Partial functions.
   `struct ui_point a0` in the Locals list and the pseudocode before undo, redo and undo. The
   script passed on Windows x64 (dev-windows, software renderer); the Linux and macOS UI legs
   have not run it.
-- Not done: the panel cannot add, replace or remove types (the store is edited by
-  `donkey-cli project type add` today), so a type-store edit has no UI or undo; the decompiler
-  still does not read the stored applications, so `apply` changes no output (the conversion
-  from a `TypeTable` to the `IrPrototype` of G05-T3 is still written by hand, in the test); and
-  the AArch64 spilled-parameter case of T3 remains.
+- Not done: the decompiler still does not read the stored applications, so `apply` changes no output
+  (the conversion from a `TypeTable` to the `IrPrototype` of G05-T3 is still written by hand, in the
+  test); and the AArch64 spilled-parameter case of T3 remains.
+- Done: type-store editing in the desktop Types panel and `Session` (add, edit, remove user-defined
+  types with undo/redo and save/reopen persistence via `Project::replace_types` off the render
+  thread). `Add type...`, `Edit type...`, `Remove type` buttons and matching command-palette entries
+  open a multiline C declaration editor modal (`Ctrl+Enter` or `Save`), keeping the modal open on
+  parse/validation errors with the located `line L, column C:` message verbatim. Non-`User` types
+  (`type.not_user`) refuse both edits and removals; types referenced by other types (`type.in_use`)
+  and types referenced by project type applications (`type.applied`) refuse removals honestly
+  without cascading silently. `Session::edit_type` permits compatible edits of referenced or
+  applied types, and rejects a replacement when any `FunctionPrototype` application's type (direct
+  or via typedef chain) stops naming a function. Self-referential
+  edits remap pointer targets back to the preserved `TypeId`. Evidence:
+  `Session.TypeStoreAddEditRemoveUndoRedoAndPersist`,
+  `Session.TypeStoreRefusesNonUserAndAppliedTypesAndNoProject`, and `tests/ui/types_edit.donkeyui`
+  (`ui.script_types_edit`, passed on Windows x64 `dev-windows`, software renderer; Linux and macOS
+  UI legs pending).
 
 ### G06 PDB
 
