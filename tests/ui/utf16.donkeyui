@@ -13,6 +13,10 @@ assert_selected 0x2001a8
 
 key w
 assert_annotation data 0x2001a8 string16:14
+frames 5
+assert_disasm_data_row 0x2001a8 UTF-16 string, 14 bytes: "Donkey"
 key shortcut+z
 assert_annotation data 0x2001a8 -
+frames 5
+assert_disasm_data_absent 0x2001a8
 assert_no_error

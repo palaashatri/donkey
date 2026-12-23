@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -573,6 +574,8 @@ std::string string16_preview(const Document& document, std::uint64_t address, st
   return out;
 }
 
+}  // namespace
+
 std::string describe_data_range(const Document& document, std::uint64_t address,
                                 const std::string& text) {
   std::uint64_t element_size = 0;
@@ -600,7 +603,44 @@ std::string describe_data_range(const Document& document, std::uint64_t address,
          " bytes";
 }
 
-}  // namespace
+std::string data_bytes_preview(const Document& document, std::uint64_t address,
+                               const std::string& text, bool& unmapped) {
+  unmapped = false;
+  std::uint64_t element_size = 0;
+  std::uint64_t count = 0;
+  StringEncoding encoding = StringEncoding::None;
+  if (!parse_data_extent(text, element_size, count, encoding)) {
+    return "";
+  }
+  const std::optional<FileLocation> location = file_location_of(document.loaded.image, address);
+  const std::span<const std::byte> file = document.loaded.data.span();
+  if (!location || location->offset >= file.size()) {
+    unmapped = true;
+    return "(unmapped)";
+  }
+  const std::uint64_t stride = element_size == 0 ? 1 : element_size;
+  const std::uint64_t total_bytes = count > std::numeric_limits<std::uint64_t>::max() / stride
+                                        ? std::numeric_limits<std::uint64_t>::max()
+                                        : count * stride;
+  constexpr std::uint64_t kMaxPreviewBytes = 16;
+  const std::uint64_t available = std::min(location->remaining, file.size() - location->offset);
+  const std::uint64_t shown = std::min({total_bytes, kMaxPreviewBytes, available});
+  std::string out;
+  out.reserve(static_cast<std::size_t>(shown) * 3 + 4);
+  for (std::uint64_t i = 0; i < shown; ++i) {
+    if (i != 0) {
+      out.push_back(' ');
+    }
+    char byte[4];
+    std::snprintf(byte, sizeof(byte), "%02x",
+                  std::to_integer<unsigned>(file[location->offset + i]));
+    out += byte;
+  }
+  if (shown < total_bytes) {
+    out += " ...";
+  }
+  return out;
+}
 
 void data_ranges(const Document& document, UiState& state) {
   if (state.annotations == nullptr || state.annotations->data_ranges.empty()) {
