@@ -2012,7 +2012,15 @@ TEST_F(GdbRemoteTest, WatchpointsAreDisarmedOnTerminate) {
   ASSERT_TRUE(adapter->terminate());
   EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
   EXPECT_TRUE(target_.watchpoints.empty());
-  const auto packets = server_.packets();
+  std::vector<std::string> packets;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  do {
+    packets = server_.packets();
+    if (std::find(packets.begin(), packets.end(), "k") != packets.end()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  } while (std::chrono::steady_clock::now() < deadline);
   const auto z3 = std::find(packets.begin(), packets.end(), "z3,1008,2");
   const auto k = std::find(packets.begin(), packets.end(), "k");
   ASSERT_NE(z3, packets.end());
