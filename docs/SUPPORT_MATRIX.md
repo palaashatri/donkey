@@ -151,9 +151,14 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   through its operand (`Ir.IndirectTailJumpCallsItsOperand`).
 - Indirect call target records (G21-T6-S2): `ControlFlowGraph::indirect_calls` carries one
   `IndirectCallTargets` record per indirect call site (x86, x86-64 and AArch64), sorted by site, joined
-  over the bounded paths from the owning function's entry: a register set by a full-width
-  immediate or rip-relative `lea`, or a bounded table (`cmp` + `ja`/`jae`) whose base is such
-  a constant and whose entries are read from a non-writable section. Only a complete record
+  over the bounded paths from the owning function's entry: on x86/x86-64, a register followed
+  backward (memoized, 128-step cap, 16-target `cmov` cap) through `mov`/`movabs` (full-width
+  immediate, register copy, non-writable RIP-relative slot, or bounded read-only table load with
+  displacement 0), RIP-relative `lea`, and `cmovcc` (unioning both arms without assuming the
+  condition; 32-bit `cmov` zero-extends both arms; any unknown, partial-width, writable/RELRO,
+  non-code, or capped arm stays incomplete), or a direct `call [base+index*scale]` through a
+  bounded table (`cmp` + `ja`/`jae`, displacement 0) whose base is such a constant and whose
+  entries are read from a non-writable section. Only a complete record
   (`Single`/`Agreed`) resolves `Call` edges, and only to function starts; an incomplete one
   (`Joined`/`NoInformation`/`Empty`) keeps its lower-bound targets and no edges, and every
   owning function is estimated. Writable sections are never trusted, including PT_GNU_RELRO
@@ -666,8 +671,10 @@ results) on every vector, and that every proven target is executed by some
 vector; a dispatch whose set is not proven must stay Partial. Measured on
 Windows x86-64 with MinGW GCC 16.2.0: `c_call_table` is Complete and verified
 at -O2, -O3 and -O3-x86-64-v2 with its three targets all executed, and Partial
-at -O0 (the pointer comes from a stack slot); `c_call_choice`,
-`c_call_unbounded` and `c_call_mixed` are Partial at every level.
+at -O0 (the pointer comes from a stack slot); `c_call_choice` is Complete and
+verified at -O2, -O3 and -O3-x86-64-v2 with both targets executed (via `cmov*`,
+G21-T6-S2), and Partial at -O0 (stack slot); `c_call_unbounded` and
+`c_call_mixed` are Partial at every level.
 
 `tests/corpus/jump_table.c` is a separate library, so the counts above stay as
 they are. It has one function, `jt_dispatch16`, a 16-case switch built at -O2
