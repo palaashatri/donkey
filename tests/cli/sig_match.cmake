@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.25)
+
 # `donkey-cli sig match` (G09-T1), exercised against the shipped musl 1.2.4 set
 # and its ground-truth stripped fixture (tests/fixtures/sig/musl/). Run as a script:
 #   cmake -DDONKEY_CLI=<path> -DWORK_DIR=<dir> -DMUSL_BIN=<path> -DMUSL_SIG=<path>
@@ -12,15 +14,15 @@ set(DIR "${WORK_DIR}/sig-match-${MODE}")
 file(REMOVE_RECURSE "${DIR}")
 file(MAKE_DIRECTORY "${DIR}")
 
-macro(expect_refused description expected_re)
+macro(expect_refused description expected_rc expected_re)
   execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err
                   TIMEOUT 300)
   set(all "${out}${err}")
   if(NOT rc MATCHES "^[0-9]+$")
     message(FATAL_ERROR "${description}: did not exit normally (${rc}):\n${all}")
   endif()
-  if(rc EQUAL 0)
-    message(FATAL_ERROR "${description}: expected non-zero exit, got 0:\n${all}")
+  if(NOT rc EQUAL "${expected_rc}")
+    message(FATAL_ERROR "${description}: expected exit ${expected_rc}, got ${rc}:\n${all}")
   endif()
   if(NOT all MATCHES "${expected_re}")
     message(FATAL_ERROR "${description}: expected '${expected_re}' (exit ${rc}):\n${all}")
@@ -30,23 +32,23 @@ endmacro()
 if(MODE STREQUAL "refusals")
   set(BAD_JSON "${DIR}/bad.json")
   file(WRITE "${BAD_JSON}" "{not valid json")
-  expect_refused("malformed json" "json\\.syntax"
+  expect_refused("malformed json" 1 "json\\.syntax"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${BAD_JSON}")
 
   set(TRUNCATED_JSON "${DIR}/truncated.json")
   file(WRITE "${TRUNCATED_JSON}" "{\"format\": \"donkey.signatures.v1\", \"signatures\": [")
-  expect_refused("truncated json" "json\\.syntax"
+  expect_refused("truncated json" 1 "json\\.syntax"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${TRUNCATED_JSON}")
 
   set(WRONG_FORMAT "${DIR}/wrong_format.json")
   file(WRITE "${WRONG_FORMAT}" "{\"format\": \"donkey.signatures.v0\", \"signatures\": []}")
-  expect_refused("wrong format" "sig\\.format"
+  expect_refused("wrong format" 1 "sig\\.format"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${WRONG_FORMAT}")
 
   set(MISSING_FIELD "${DIR}/missing_field.json")
   file(WRITE "${MISSING_FIELD}"
        "{\"format\": \"donkey.signatures.v1\", \"version\": \"1\", \"license\": \"MIT\", \"architecture\": \"x86_64\", \"signatures\": []}")
-  expect_refused("missing library field" "sig\\.field"
+  expect_refused("missing library field" 1 "sig\\.field"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${MISSING_FIELD}")
 
   # Larger than the 16 MiB signature file cap (16 * 1024 * 1024 + 1 bytes).
@@ -57,26 +59,26 @@ if(MODE STREQUAL "refusals")
     file(APPEND "${OVERSIZED}" "${SPACES_1M}")
   endforeach()
   file(APPEND "${OVERSIZED}" "x")
-  expect_refused("oversized signature file" "sig\\.file_too_large"
+  expect_refused("oversized signature file" 1 "sig\\.file_too_large"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${OVERSIZED}")
   file(REMOVE "${OVERSIZED}")
 
-  expect_refused("directory as sigfile" "sig\\.read"
+  expect_refused("directory as sigfile" 1 "sig\\.read"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${DIR}")
 
-  expect_refused("missing sigfile" "sig\\.read"
+  expect_refused("missing sigfile" 1 "sig\\.read"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${DIR}/does-not-exist.json")
 
-  expect_refused("missing binary" "."
+  expect_refused("missing binary" 1 "."
                  "${DONKEY_CLI}" sig match "${DIR}/missing-bin" "${MUSL_SIG}")
 
-  expect_refused("too few arguments" "sig match needs a binary and a signature file"
+  expect_refused("too few arguments" 2 "sig match needs a binary and a signature file"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}")
 
-  expect_refused("too many arguments" "sig match needs a binary and a signature file"
+  expect_refused("too many arguments" 2 "sig match needs a binary and a signature file"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${MUSL_SIG}" extra)
 
-  expect_refused("unknown flag" "unknown option for sig match"
+  expect_refused("unknown flag" 2 "unknown option for sig match"
                  "${DONKEY_CLI}" sig match "${MUSL_BIN}" "${MUSL_SIG}" --nope)
 
   message(STATUS "sig match refusals: ok")
@@ -183,6 +185,8 @@ if(NOT known_count EQUAL 67)
 endif()
 
 # Compare every CLI match against ground truth and schema invariants.
+set(all_named 0)
+set(all_ambiguous 0)
 set(known_named 0)
 set(known_ambiguous 0)
 set(wrong 0)
@@ -206,6 +210,7 @@ if(match_len GREATER 0)
       list(APPEND identified_addrs "${addr_lc}")
     endif()
     if(m_status STREQUAL "ambiguous")
+      math(EXPR all_ambiguous "${all_ambiguous} + 1")
       if(NOT m_name STREQUAL "" OR NOT m_prov STREQUAL "" OR m_cand LESS 2)
         message(FATAL_ERROR "invalid ambiguous match ${i} at ${m_addr}: name='${m_name}' prov='${m_prov}' candidates=${m_cand}")
       endif()
@@ -213,6 +218,7 @@ if(match_len GREATER 0)
         math(EXPR known_ambiguous "${known_ambiguous} + 1")
       endif()
     elseif(m_status STREQUAL "named")
+      math(EXPR all_named "${all_named} + 1")
       if(m_name STREQUAL "" OR NOT m_prov STREQUAL "signature musl 1.2.4" OR m_cand LESS 1)
         message(FATAL_ERROR "invalid named match ${i} at ${m_addr}: name='${m_name}' prov='${m_prov}' candidates=${m_cand}")
       endif()
@@ -228,9 +234,15 @@ if(match_len GREATER 0)
     endif()
   endforeach()
 endif()
+if(NOT all_named EQUAL sum_named OR NOT all_ambiguous EQUAL sum_ambiguous)
+  message(FATAL_ERROR "summary named/ambiguous mismatch: summary=${sum_named}/${sum_ambiguous} array=${all_named}/${all_ambiguous}")
+endif()
 list(REMOVE_DUPLICATES identified_addrs)
 list(LENGTH identified_addrs identified_count)
 math(EXPR known_unmatched "${known_count} - ${identified_count}")
+if(sum_matched_fns GREATER match_len)
+  message(FATAL_ERROR "summary matched_functions (${sum_matched_fns}) exceeds total matches (${match_len})")
+endif()
 
 if(NOT wrong EQUAL 0)
   message(FATAL_ERROR "expected 0 wrong matches, got ${wrong}")

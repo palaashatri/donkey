@@ -3902,15 +3902,23 @@ int command_sig_match(const std::vector<std::string_view>& arguments) {
 
   // Match the start-mode rule used by Signatures.IdentifyMuslFunctionsInAStaticBinary:
   // every analyzed function start plus every 16-byte boundary inside executable sections
-  // backed by file bytes, with overflow-safe bounds and a hard candidate cap.
-  std::vector<std::uint64_t> candidates;
-  candidates.reserve(analyzed.functions.size());
+  // backed by file bytes, with overflow-safe bounds and a hard cap on unique candidates.
+  std::set<std::uint64_t> candidate_set;
+  auto add_candidate = [&](std::uint64_t addr) -> bool {
+    if (candidate_set.contains(addr)) {
+      return true;
+    }
+    if (candidate_set.size() >= kMaxSignatureCandidateStarts) {
+      return false;
+    }
+    candidate_set.insert(addr);
+    return true;
+  };
   for (const donkey::Function& function : analyzed.functions) {
-    if (candidates.size() >= kMaxSignatureCandidateStarts) {
+    if (!add_candidate(function.address)) {
       return fail(Diagnostic::make(Status::ResourceLimit, "sig.limit",
                                    "the binary exceeds the candidate start limit"));
     }
-    candidates.push_back(function.address);
   }
   const std::uint64_t file_size = loaded.data.size();
   for (const donkey::Section& section : loaded.image.sections) {
@@ -3933,19 +3941,17 @@ int command_sig_match(const std::vector<std::string_view>& arguments) {
       address += pad;
     }
     while (address < end) {
-      if (candidates.size() >= kMaxSignatureCandidateStarts) {
+      if (!add_candidate(address)) {
         return fail(Diagnostic::make(Status::ResourceLimit, "sig.limit",
                                      "the binary exceeds the candidate start limit"));
       }
-      candidates.push_back(address);
       if (end - address <= 16U) {
         break;
       }
       address += 16U;
     }
   }
-  std::sort(candidates.begin(), candidates.end());
-  candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
+  const std::vector<std::uint64_t> candidates(candidate_set.begin(), candidate_set.end());
 
   auto matched = donkey::identify_at_starts(set, loaded.image, loaded.data, candidates, {});
   if (!matched) {
