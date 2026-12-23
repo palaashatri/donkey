@@ -446,7 +446,9 @@ TEST(Interchange, RejectsUnloadedTypeLibraryMetadataAndClearsDanglingLibraryId) 
   ASSERT_EQ(report.value().rejected.size(), 1U);
   EXPECT_EQ(report.value().rejected[0].kind, "type_library");
   EXPECT_EQ(report.value().rejected[0].reason, "type_library_not_loaded");
-  const TypeDefinition* imported = dst.value().types().value().find(TypeId(1));
+  auto dst_types = dst.value().types();
+  ASSERT_TRUE(dst_types.has_value()) << dst_types.diagnostic().message;
+  const TypeDefinition* imported = dst_types.value().find(TypeId(1));
   ASSERT_NE(imported, nullptr);
   EXPECT_EQ(imported->provenance, TypeProvenance::Library);
   EXPECT_EQ(imported->library, 0);
