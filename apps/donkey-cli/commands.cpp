@@ -5499,22 +5499,10 @@ int command_project(const std::vector<std::string_view>& arguments) {
     if (!exported) {
       return fail(exported.diagnostic());
     }
-    const std::filesystem::path temp_path = output_path.string() + ".tmp";
-    {
-      std::ofstream out_file(temp_path, std::ios::binary | std::ios::trunc);
-      if (!out_file) {
-        return fail(Diagnostic::make(Status::InternalError, "interchange.write_failed",
-                                     "could not open temporary export file"));
-      }
-      out_file.write(exported.value().data(),
-                     static_cast<std::streamsize>(exported.value().size()));
-      out_file.flush();
-      if (!out_file) {
-        out_file.close();
-        std::filesystem::remove(temp_path, ec);
-        return fail(Diagnostic::make(Status::InternalError, "interchange.write_failed",
-                                     "could not write exported annotations JSON"));
-      }
+    const std::string temp_path = write_new_file_beside(output_path.string(), exported.value());
+    if (temp_path.empty()) {
+      return fail(Diagnostic::make(Status::InternalError, "interchange.write_failed",
+                                   "could not write temporary exported annotations file"));
     }
     std::filesystem::rename(temp_path, output_path, ec);
     if (ec) {
@@ -5568,7 +5556,9 @@ int command_project(const std::vector<std::string_view>& arguments) {
                                 "annotations")) {
       return fail(read_diag);
     }
-    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    const std::string_view text =
+        bytes.empty() ? std::string_view{}
+                      : std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     auto project = Project::open(database);
     if (!project) {
       return fail(project.diagnostic());

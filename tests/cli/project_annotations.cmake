@@ -136,6 +136,15 @@ if(NOT rc EQUAL 1 OR NOT err MATCHES "interchange.sha256_mismatch")
   message(FATAL_ERROR "expected interchange.sha256_mismatch, got ${rc}: ${out}${err}")
 endif()
 
+# Empty (0-byte) input is refused cleanly without UB.
+set(EMPTY_JSON "${DIR}/empty.json")
+file(WRITE "${EMPTY_JSON}" "")
+execute_process(COMMAND "${DONKEY_CLI}" project import-annotations "${DST_DB}" "${DST_ID}" "${EMPTY_JSON}" --apply
+                RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(NOT rc EQUAL 1)
+  message(FATAL_ERROR "expected empty JSON refusal, got ${rc}: ${out}${err}")
+endif()
+
 # Malformed JSON is refused.
 file(WRITE "${BAD_JSON}" "{not valid json")
 execute_process(COMMAND "${DONKEY_CLI}" project import-annotations "${DST_DB}" "${DST_ID}" "${BAD_JSON}" --apply

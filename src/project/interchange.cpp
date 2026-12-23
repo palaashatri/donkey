@@ -422,15 +422,17 @@ class CrossTableTypeComparer {
   bool same(TypeId a, TypeId b) {
     seen_.clear();
     budget_ = kMaxShapePairs;
-    return compare(a, b);
+    return compare(a, b, 0);
   }
 
  private:
-  bool compare(TypeId a, TypeId b) {
+  static constexpr std::size_t kMaxCompareDepth = 128;
+
+  bool compare(TypeId a, TypeId b, std::size_t depth) {
     if (!a.valid() || !b.valid()) {
       return a.valid() == b.valid();
     }
-    if (budget_ == 0) {
+    if (depth >= kMaxCompareDepth || budget_ == 0) {
       return false;
     }
     --budget_;
@@ -448,7 +450,7 @@ class CrossTableTypeComparer {
         x->local != y->local || x->typedef_named != y->typedef_named) {
       return false;
     }
-    if (!compare(x->target, y->target)) {
+    if (!compare(x->target, y->target, depth + 1)) {
       return false;
     }
     if (x->enumerators.size() != y->enumerators.size()) {
@@ -467,7 +469,8 @@ class CrossTableTypeComparer {
       const TypeField& f = x->fields[i];
       const TypeField& g = y->fields[i];
       if (f.name != g.name || f.offset != g.offset || f.bit_offset != g.bit_offset ||
-          f.bit_size != g.bit_size || f.padding != g.padding || !compare(f.type, g.type)) {
+          f.bit_size != g.bit_size || f.padding != g.padding ||
+          !compare(f.type, g.type, depth + 1)) {
         return false;
       }
     }
