@@ -187,6 +187,18 @@ struct LineTag {
   BlockId second = kNoBlock;
   bool second_negated = false;
   bool second_or = false;
+  /// ForOpen recovered from a guarded do-while loop (G04-T3): `block` is the latch whose test
+  /// prints as the loop condition, `follow` is the loop exit, and `negated` complements the latch
+  /// condition so true repeats the loop. `guard` is the entry guard block (kNoBlock for ordinary
+  /// while-based `for` loops). When `guard_folded` is true, the `if (guard)` itself was folded
+  /// into this `for`, so the control-flow check lowers `CJump(guard, guard_negated)` at entry to
+  /// `guard_preheader` (when not kNoBlock) then the loop body, or to `follow` on false. When
+  /// `guard_folded` is false, the `if (guard)` stays outside this `for`, so the loop lowers as a
+  /// bottom-tested `do-while` whose entry condition is proved true by `guard`.
+  BlockId guard = kNoBlock;
+  BlockId guard_preheader = kNoBlock;
+  bool guard_negated = false;
+  bool guard_folded = false;
 };
 
 inline LineTag make_tag(LineKind kind, BlockId block = kNoBlock, BlockId follow = kNoBlock,
@@ -292,6 +304,10 @@ StructureResult structure_function(const IrFunction& function,
 std::optional<std::string> check_structured_control_flow(
     const IrFunction& function, const std::vector<StructuredLine>& lines,
     const std::map<std::uint64_t, std::string>* string_literals = nullptr);
+
+/// Whether any non-control-flow statement touches a 64-bit general-purpose register (width 8),
+/// ignoring memory and vector/floating-point operands.
+bool is_64bit_gpr_function(const IrFunction& function);
 
 /// Structured rendering of the function body, or `nullopt` when the control-flow
 /// graph does not match a shape this structurer models. Callers must fall back

@@ -633,10 +633,19 @@ the rest call an unresolved import or through a register.
 Loop structuring (G04-T3, partial): a loop whose body is one block that repeats
 itself is printed as `do { ... } while (...)`, and a branch to the next block is a
 fall-through. A function with an early return therefore prints an if/else around the
-loop instead of labelled blocks with `goto`. Not done: the `for (init; cond; step)`
-form (a bottom-tested loop cannot be rewritten into it without a proof from the entry
-guard). `break` and `continue` are done. Shapes the structurer does not recognise are
-printed with `goto` for the edges that have no structured form (G04-T5), with a note
+loop instead of labelled blocks with `goto`. Counted `while` loops (including `-O0`
+counters in memory) and guarded `do-while` loops from `-O2`/`-O3` print as
+`for (init; cond; step)` when the entry guard matches the latch test (folded into
+the `for`) or provably implies it on entry (guard kept outside), with a constant
+non-zero `add`/`sub` step, no `continue` skipping the step, and no body write to
+the counter outside the step. On Windows MinGW GCC 16.2 (`donkey_corpus_O0`/`O2`/`O3`,
+exported `c_*` functions), `for` counts move 4→4 at `-O0`, 0→7 (of 10 `do-while`
+loops, including `c_sum_array`) at `-O2`, and 0→3 (of 5 `do-while` loops) at `-O3`,
+with 0 `oracle_rejections`; `-O3` auto-vectorised `while (1)` loops with `goto`
+scalar tails, `c_lib_memcpy_sum` (step read in body), `c_popcount` and
+`c_lib_count_words` stay non-`for`. `break` and `continue` are done (the 1,986-function
+Ubuntu sample was not re-measured on Windows). Shapes the structurer does not recognise
+are printed with `goto` for the edges that have no structured form (G04-T5), with a note
 that counts them; a structured function with no goto has no note. The printed control
 flow of every corpus function is checked against the IR (`DecompilerCorpus.EveryPrintedFunctionPassesTheControlFlowCheck`).
 

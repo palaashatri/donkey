@@ -1,4 +1,5 @@
 #include "ir_internal.h"
+#include "registers.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -398,16 +399,755 @@ struct Loop {
   bool negate_condition = false;
 };
 
-/// A while loop that prints as `for (init; test; step)`: the init is statement `init_index`
-/// of the block before the header; the step is statements `step_first` to `step_last` of the
-/// latch. A register step is one statement; a counter in memory is three (G04-T3).
+/// A loop that prints as `for (init; test; step)`: either a while loop whose init is in the
+/// block before the header (step is one statement for a register or three for a counter in memory),
+/// or a guarded do-while loop (G04-T3) whose entry guard proves the latch condition holds on entry
+/// (`guard != kNoBlock`). When `guard_folded` is true, the `if (guard)` itself is replaced by the
+/// `for` header; otherwise the `if (guard)` stays outside.
 struct ForPlan {
+  bool is_guarded_do_while = false;
+  bool has_init = true;
+  bool init_is_zero_idiom = false;
   BlockId preheader = 0;
   std::size_t init_index = 0;
   BlockId latch = 0;
   std::size_t step_first = 0;
   std::size_t step_last = 0;
+  BlockId guard = kNoBlock;
+  BlockId guard_preheader = kNoBlock;
+  bool guard_negated = false;
+  bool guard_folded = false;
 };
+
+// ---- Guarded do-while -> for helpers (G04-T3) ------------------------------------------------
+
+std::uint64_t width_mask_u64(std::uint8_t width) {
+  return width >= 8 ? ~std::uint64_t{0} : ((std::uint64_t{1} << (8U * width)) - 1U);
+}
+
+std::uint64_t signed_max_u64(std::uint8_t width) {
+  return width_mask_u64(width) >> 1U;
+}
+
+bool is_64bit_gpr(const std::string& name) {
+  static const char* const kNamed[] = {"rax", "rbx", "rcx", "rdx", "rsi",
+                                       "rdi", "rbp", "rsp", "sp"};
+  for (const char* gpr : kNamed) {
+    if (name == gpr) {
+      return true;
+    }
+  }
+  if (name.size() >= 2 && (name[0] == 'r' || name[0] == 'x')) {
+    unsigned index = 0;
+    for (std::size_t i = 1; i < name.size(); ++i) {
+      if (name[i] < '0' || name[i] > '9') {
+        return false;
+      }
+      index = index * 10U + static_cast<unsigned>(name[i] - '0');
+    }
+    return name[0] == 'r' ? (index >= 8U && index <= 15U) : (index <= 30U);
+  }
+  return false;
+}
+
+bool is_counter_register_family(const std::string& fam) {
+  return !fam.empty() && fam.rfind("var_", 0) != 0 && fam != "rsp" && fam != "sp" && fam != "rbp" &&
+         fam != "xzr";
+}
+
+bool is_zeroing_self(const IrStatement& statement) {
+  return (statement.op == IrOp::Xor || statement.op == IrOp::Sub) &&
+         (statement.width == 4 || statement.width == 8) &&
+         statement.dest.kind == IrOperandKind::Register &&
+         statement.a.kind == IrOperandKind::Register &&
+         statement.b.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
+         statement.dest.reg == statement.a.reg && statement.a.reg == statement.b.reg &&
+         statement.dest.width == statement.width && statement.a.width == statement.width &&
+         statement.b.width == statement.width;
+}
+
+bool is_pure_non_flag_reading_reg_stmt(const IrStatement& statement) {
+  if (statement.condition != IrCondition::None || statement.width == 0 || statement.width > 8 ||
+      statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
+    return false;
+  }
+  switch (statement.op) {
+    case IrOp::Lea:
+      return statement.a.kind == IrOperandKind::Memory && statement.b.kind == IrOperandKind::None &&
+             statement.c.kind == IrOperandKind::None;
+    case IrOp::Assign:
+    case IrOp::Add:
+    case IrOp::Sub:
+    case IrOp::Mul:
+    case IrOp::And:
+    case IrOp::Or:
+    case IrOp::Xor:
+    case IrOp::Shl:
+    case IrOp::Shr:
+    case IrOp::Sar:
+    case IrOp::ZeroExtend:
+    case IrOp::SignExtend:
+      for (const IrOperand* operand : {&statement.a, &statement.b, &statement.c}) {
+        if (operand->kind != IrOperandKind::None && operand->kind != IrOperandKind::Register &&
+            operand->kind != IrOperandKind::Constant) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool operand_reads_family(const IrOperand& operand, const std::string& fam) {
+  if (operand.kind == IrOperandKind::Register) {
+    return !operand.reg.empty() && internal::register_family(operand.reg) == fam;
+  }
+  if (operand.kind == IrOperandKind::Memory) {
+    return (!operand.reg.empty() && internal::register_family(operand.reg) == fam) ||
+           (!operand.index.empty() && internal::register_family(operand.index) == fam);
+  }
+  return false;
+}
+
+bool stmt_reads_family(const IrStatement& statement, const std::string& fam) {
+  if (statement.op == IrOp::Unsupported) {
+    return true;
+  }
+  if (statement.op == IrOp::Call) {
+    if (!statement.signature_inferred || !statement.call_model.empty()) {
+      return true;
+    }
+    for (const IrOperand& argument : statement.call_arguments) {
+      if (operand_reads_family(argument, fam)) {
+        return true;
+      }
+    }
+    return operand_reads_family(statement.a, fam);
+  }
+  if (operand_reads_family(statement.a, fam) || operand_reads_family(statement.b, fam) ||
+      operand_reads_family(statement.c, fam)) {
+    return true;
+  }
+  if (statement.dest.kind == IrOperandKind::Memory && operand_reads_family(statement.dest, fam)) {
+    return true;
+  }
+  if ((statement.op == IrOp::CondAssign || statement.op == IrOp::Switch) &&
+      operand_reads_family(statement.dest, fam)) {
+    return true;
+  }
+  return false;
+}
+
+bool stmt_writes_family(const IrStatement& statement, const std::string& fam) {
+  if (statement.op == IrOp::Unsupported) {
+    return true;
+  }
+  if (statement.op == IrOp::Call) {
+    if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
+        internal::register_family(statement.dest.reg) == fam) {
+      return true;
+    }
+    if (!statement.signature_inferred || !statement.call_model.empty()) {
+      return true;
+    }
+    return std::find(statement.call_writes.begin(), statement.call_writes.end(), fam) !=
+           statement.call_writes.end();
+  }
+  return statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
+         internal::register_family(statement.dest.reg) == fam;
+}
+
+std::optional<IrCondition> complement_ir_condition(IrCondition condition) {
+  switch (condition) {
+    case IrCondition::Equal:
+      return IrCondition::NotEqual;
+    case IrCondition::NotEqual:
+      return IrCondition::Equal;
+    case IrCondition::UnsignedLess:
+      return IrCondition::UnsignedGreaterEqual;
+    case IrCondition::UnsignedGreaterEqual:
+      return IrCondition::UnsignedLess;
+    case IrCondition::UnsignedGreater:
+      return IrCondition::UnsignedLessEqual;
+    case IrCondition::UnsignedLessEqual:
+      return IrCondition::UnsignedGreater;
+    case IrCondition::SignedLess:
+      return IrCondition::SignedGreaterEqual;
+    case IrCondition::SignedGreaterEqual:
+      return IrCondition::SignedLess;
+    case IrCondition::SignedGreater:
+      return IrCondition::SignedLessEqual;
+    case IrCondition::SignedLessEqual:
+      return IrCondition::SignedGreater;
+    case IrCondition::Zero:
+      return IrCondition::NonZero;
+    case IrCondition::NonZero:
+      return IrCondition::Zero;
+    case IrCondition::Carry:
+      return IrCondition::NoCarry;
+    case IrCondition::NoCarry:
+      return IrCondition::Carry;
+    case IrCondition::Parity:
+      return IrCondition::NoParity;
+    case IrCondition::NoParity:
+      return IrCondition::Parity;
+    case IrCondition::Overflow:
+      return IrCondition::NoOverflow;
+    case IrCondition::NoOverflow:
+      return IrCondition::Overflow;
+    default:
+      return std::nullopt;
+  }
+}
+
+std::optional<IrCondition> flip_ir_condition(IrCondition condition) {
+  switch (condition) {
+    case IrCondition::Equal:
+    case IrCondition::NotEqual:
+      return condition;
+    case IrCondition::SignedLess:
+      return IrCondition::SignedGreater;
+    case IrCondition::SignedGreater:
+      return IrCondition::SignedLess;
+    case IrCondition::SignedLessEqual:
+      return IrCondition::SignedGreaterEqual;
+    case IrCondition::SignedGreaterEqual:
+      return IrCondition::SignedLessEqual;
+    case IrCondition::UnsignedLess:
+      return IrCondition::UnsignedGreater;
+    case IrCondition::UnsignedGreater:
+      return IrCondition::UnsignedLess;
+    case IrCondition::UnsignedLessEqual:
+      return IrCondition::UnsignedGreaterEqual;
+    case IrCondition::UnsignedGreaterEqual:
+      return IrCondition::UnsignedLessEqual;
+    default:
+      return std::nullopt;
+  }
+}
+
+IrCondition normalize_compare_condition(IrOp op, IrCondition condition) {
+  if (op == IrOp::Compare || op == IrOp::Test) {
+    if (condition == IrCondition::Zero) {
+      return IrCondition::Equal;
+    }
+    if (condition == IrCondition::NonZero) {
+      return IrCondition::NotEqual;
+    }
+  }
+  return condition;
+}
+
+struct BranchTest {
+  const IrStatement* producer = nullptr;
+  std::size_t producer_index = 0;
+  IrCondition cond = IrCondition::None;
+};
+
+std::optional<BranchTest> extract_branch_test(const IrBlock& block, bool negate) {
+  if (block.statements.size() < 2) {
+    return std::nullopt;
+  }
+  const IrStatement& branch = block.statements.back();
+  if (branch.op != IrOp::CondBranch || branch.condition == IrCondition::None) {
+    return std::nullopt;
+  }
+  const std::size_t producer_index = block.statements.size() - 2;
+  const IrStatement& producer = block.statements[producer_index];
+  if (producer.op != IrOp::Compare && producer.op != IrOp::Test) {
+    return std::nullopt;
+  }
+  if (producer.width != 1 && producer.width != 2 && producer.width != 4 && producer.width != 8) {
+    return std::nullopt;
+  }
+  IrCondition cond = branch.condition;
+  if (negate) {
+    const auto complement = complement_ir_condition(cond);
+    if (!complement) {
+      return std::nullopt;
+    }
+    cond = *complement;
+  }
+  return BranchTest{&producer, producer_index, normalize_compare_condition(producer.op, cond)};
+}
+
+bool same_operand_exact(const IrOperand& a, const IrOperand& b, bool allow_memory) {
+  if (a.kind != b.kind || a.width != b.width) {
+    return false;
+  }
+  switch (a.kind) {
+    case IrOperandKind::Register:
+      return !a.reg.empty() && a.reg == b.reg;
+    case IrOperandKind::Constant: {
+      const std::uint64_t mask = width_mask_u64(a.width);
+      return (a.constant & mask) == (b.constant & mask);
+    }
+    case IrOperandKind::Memory:
+      return allow_memory && a.reg == b.reg && a.index == b.index && a.scale == b.scale &&
+             a.constant == b.constant;
+    default:
+      return false;
+  }
+}
+
+bool same_branch_test(const BranchTest& g, const BranchTest& l, bool allow_memory) {
+  if (g.producer->op != l.producer->op || g.producer->width != l.producer->width) {
+    return false;
+  }
+  if (same_operand_exact(g.producer->a, l.producer->a, allow_memory) &&
+      same_operand_exact(g.producer->b, l.producer->b, allow_memory) && g.cond == l.cond) {
+    return true;
+  }
+  if (g.producer->op == IrOp::Test) {
+    // Test computes bitwise `a & b` (commutative): swapping operands never reverses the condition.
+    return same_operand_exact(g.producer->a, l.producer->b, allow_memory) &&
+           same_operand_exact(g.producer->b, l.producer->a, allow_memory) && g.cond == l.cond;
+  }
+  if (g.producer->op == IrOp::Compare) {
+    if (const auto flipped = flip_ir_condition(l.cond);
+        flipped && same_operand_exact(g.producer->a, l.producer->b, allow_memory) &&
+        same_operand_exact(g.producer->b, l.producer->a, allow_memory) && g.cond == *flipped) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_branch_only_preheader(const IrBlock& block, BlockId target) {
+  if (block.statements.size() != 1) {
+    return false;
+  }
+  const IrStatement& back = block.statements.back();
+  return back.op == IrOp::Branch && back.a.kind == IrOperandKind::Block && back.a.block == target;
+}
+
+struct ValueFact {
+  std::uint8_t width = 0;
+  bool zero_ext_8 = false;  // true when a 4-byte write zero-extends to 8 bytes on this 64-bit fn
+  bool is_const = false;
+  std::uint64_t const_val = 0;
+  bool known_nonzero = false;
+  bool has_bounds = false;
+  std::uint64_t min_unsigned = 0;
+  std::uint64_t max_unsigned = 0;
+  std::string base_reg;
+  std::uint8_t base_width = 0;
+  bool offset_nonzero = false;
+
+  [[nodiscard]] bool matches_width(std::uint8_t w) const {
+    return width == w || (width == 4 && w == 8 && zero_ext_8);
+  }
+};
+
+void invalidate_fact_reg(std::unordered_map<std::string, ValueFact>& facts,
+                         const std::string& fam) {
+  facts.erase(fam);
+  for (auto& [key, fact] : facts) {
+    if (fact.base_reg == fam) {
+      fact.base_reg.clear();
+      fact.base_width = 0;
+      fact.offset_nonzero = false;
+    }
+  }
+}
+
+void seed_guard_facts(const IrBlock& guard_block, const BranchTest& guard_test,
+                      std::unordered_map<std::string, ValueFact>& facts) {
+  // Track simple register-to-register aliases inside the guard block (e.g. `r8 = (u32)rcx` before
+  // `test rcx, rcx`).
+  std::unordered_map<std::string, std::pair<std::string, std::uint8_t>> aliases;
+  for (std::size_t i = 0; i < guard_test.producer_index; ++i) {
+    const IrStatement& s = guard_block.statements[i];
+    if (s.op == IrOp::Call || s.op == IrOp::Unsupported) {
+      aliases.clear();
+      continue;
+    }
+    if (s.dest.kind != IrOperandKind::Register || s.dest.reg.empty()) {
+      continue;
+    }
+    const std::string dst = internal::register_family(s.dest.reg);
+    for (auto it = aliases.begin(); it != aliases.end();) {
+      if (it->first == dst || it->second.first == dst) {
+        it = aliases.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (s.op == IrOp::Assign && (s.width == 4 || s.width == 8) &&
+        s.a.kind == IrOperandKind::Register && !s.a.reg.empty() && s.dest.width == s.width &&
+        s.a.width == s.width) {
+      const std::string src = internal::register_family(s.a.reg);
+      if (src != dst) {
+        aliases[dst] = {src, s.width};
+      }
+    }
+  }
+
+  const IrStatement& p = *guard_test.producer;
+  const std::uint8_t w = p.width;
+  if (w != 4 && w != 8) {
+    return;
+  }
+  const std::uint64_t mask = width_mask_u64(w);
+  const std::uint64_t smax = signed_max_u64(w);
+  std::string reg;
+  ValueFact fact;
+  fact.width = w;
+  bool have_fact = false;
+
+  if (p.op == IrOp::Test && p.a.kind == IrOperandKind::Register &&
+      p.b.kind == IrOperandKind::Register && same_operand_exact(p.a, p.b, false)) {
+    reg = internal::register_family(p.a.reg);
+    switch (guard_test.cond) {
+      case IrCondition::NotEqual:
+        fact.known_nonzero = true;
+        fact.has_bounds = true;
+        fact.min_unsigned = 1;
+        fact.max_unsigned = mask;
+        have_fact = true;
+        break;
+      case IrCondition::SignedGreater:
+        fact.known_nonzero = true;
+        fact.has_bounds = true;
+        fact.min_unsigned = 1;
+        fact.max_unsigned = smax;
+        have_fact = true;
+        break;
+      case IrCondition::SignedGreaterEqual:
+        fact.has_bounds = true;
+        fact.min_unsigned = 0;
+        fact.max_unsigned = smax;
+        have_fact = true;
+        break;
+      default:
+        break;
+    }
+  } else if (p.op == IrOp::Compare &&
+             ((p.a.kind == IrOperandKind::Register && p.b.kind == IrOperandKind::Constant) ||
+              (p.a.kind == IrOperandKind::Constant && p.b.kind == IrOperandKind::Register)) &&
+             p.a.width == w && p.b.width == w) {
+    const bool reg_lhs = p.a.kind == IrOperandKind::Register;
+    IrCondition cond = guard_test.cond;
+    if (!reg_lhs) {
+      const auto flipped = flip_ir_condition(cond);
+      if (!flipped) {
+        return;
+      }
+      cond = *flipped;
+    }
+    reg = internal::register_family((reg_lhs ? p.a : p.b).reg);
+    const std::uint64_t c = (reg_lhs ? p.b : p.a).constant & mask;
+    switch (cond) {
+      case IrCondition::NotEqual:
+        if (c == 0) {
+          fact.known_nonzero = true;
+          fact.has_bounds = true;
+          fact.min_unsigned = 1;
+          fact.max_unsigned = mask;
+          have_fact = true;
+        }
+        break;
+      case IrCondition::SignedGreater:
+        if (c < smax) {  // non-negative and won't overflow c + 1
+          fact.known_nonzero = true;
+          fact.has_bounds = true;
+          fact.min_unsigned = c + 1;
+          fact.max_unsigned = smax;
+          have_fact = true;
+        }
+        break;
+      case IrCondition::SignedGreaterEqual:
+        if (c <= smax) {
+          fact.known_nonzero = c >= 1;
+          fact.has_bounds = true;
+          fact.min_unsigned = c;
+          fact.max_unsigned = smax;
+          have_fact = true;
+        }
+        break;
+      case IrCondition::UnsignedGreater:
+        if (c < mask) {
+          fact.known_nonzero = true;
+          fact.has_bounds = true;
+          fact.min_unsigned = c + 1;
+          fact.max_unsigned = mask;
+          have_fact = true;
+        }
+        break;
+      case IrCondition::UnsignedGreaterEqual:
+        fact.known_nonzero = c >= 1;
+        fact.has_bounds = true;
+        fact.min_unsigned = c;
+        fact.max_unsigned = mask;
+        have_fact = true;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (!have_fact || reg.empty()) {
+    return;
+  }
+  facts[reg] = fact;
+  for (const auto& [alias, target] : aliases) {
+    if (target.first == reg && target.second == w) {
+      facts[alias] = fact;
+    }
+  }
+}
+
+void apply_stmt_to_facts(std::unordered_map<std::string, ValueFact>& facts,
+                         const IrStatement& statement, bool is_64bit) {
+  if (statement.op == IrOp::Compare || statement.op == IrOp::Test ||
+      statement.op == IrOp::FCompare || statement.op == IrOp::Nop || statement.op == IrOp::Store ||
+      statement.op == IrOp::Branch) {
+    return;
+  }
+  if (statement.op == IrOp::Call || statement.op == IrOp::Unsupported) {
+    facts.clear();
+    return;
+  }
+  if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
+    return;
+  }
+  const std::string dst = internal::register_family(statement.dest.reg);
+  std::optional<ValueFact> next;
+
+  if (is_zeroing_self(statement)) {
+    ValueFact fact;
+    fact.width = statement.width;
+    fact.zero_ext_8 = is_64bit && statement.width == 4;
+    fact.is_const = true;
+    fact.const_val = 0;
+    fact.has_bounds = true;
+    fact.min_unsigned = 0;
+    fact.max_unsigned = 0;
+    next = fact;
+  } else if (statement.op == IrOp::Assign && (statement.width == 4 || statement.width == 8) &&
+             statement.dest.width == statement.width && statement.a.width == statement.width) {
+    if (statement.a.kind == IrOperandKind::Constant) {
+      const std::uint64_t c = statement.a.constant & width_mask_u64(statement.width);
+      ValueFact fact;
+      fact.width = statement.width;
+      fact.zero_ext_8 = is_64bit && statement.width == 4;
+      fact.is_const = true;
+      fact.const_val = c;
+      fact.known_nonzero = c != 0;
+      fact.has_bounds = true;
+      fact.min_unsigned = c;
+      fact.max_unsigned = c;
+      next = fact;
+    } else if (statement.a.kind == IrOperandKind::Register && !statement.a.reg.empty()) {
+      const std::string src = internal::register_family(statement.a.reg);
+      if (const auto found = facts.find(src);
+          found != facts.end() && found->second.matches_width(statement.width)) {
+        ValueFact fact = found->second;
+        fact.width = statement.width;
+        fact.zero_ext_8 = is_64bit && statement.width == 4;
+        if (fact.base_reg == dst) {
+          fact.base_reg.clear();
+          fact.base_width = 0;
+          fact.offset_nonzero = false;
+        }
+        next = fact;
+      }
+    }
+  } else if (statement.op == IrOp::ZeroExtend && statement.width == 8 &&
+             statement.dest.width == 8 && statement.a.kind == IrOperandKind::Register &&
+             statement.a.width == 4 && !statement.a.reg.empty()) {
+    const std::string src = internal::register_family(statement.a.reg);
+    if (const auto found = facts.find(src); found != facts.end() && found->second.width == 4) {
+      ValueFact fact = found->second;
+      fact.width = 8;
+      fact.zero_ext_8 = false;
+      fact.base_reg.clear();
+      fact.base_width = 0;
+      fact.offset_nonzero = false;
+      next = fact;
+    }
+  } else if (statement.op == IrOp::Shl && (statement.width == 4 || statement.width == 8) &&
+             statement.dest.width == statement.width &&
+             statement.a.kind == IrOperandKind::Register && statement.a.width == statement.width &&
+             !statement.a.reg.empty() && statement.b.kind == IrOperandKind::Constant) {
+    const std::uint64_t shift = statement.b.constant;
+    const std::string src = internal::register_family(statement.a.reg);
+    if (shift >= 1 && shift < static_cast<std::uint64_t>(statement.width) * 8U) {
+      if (const auto found = facts.find(src); found != facts.end() &&
+                                              found->second.matches_width(statement.width) &&
+                                              found->second.has_bounds) {
+        const std::uint64_t mask = width_mask_u64(statement.width);
+        if (found->second.max_unsigned <= (mask >> shift)) {
+          ValueFact fact;
+          fact.width = statement.width;
+          fact.zero_ext_8 = is_64bit && statement.width == 4;
+          fact.has_bounds = true;
+          fact.min_unsigned = found->second.min_unsigned << shift;
+          fact.max_unsigned = found->second.max_unsigned << shift;
+          fact.known_nonzero = fact.min_unsigned >= 1;
+          next = fact;
+        }
+      }
+    }
+  } else if (statement.op == IrOp::Lea && statement.width == 8 && statement.dest.width == 8 &&
+             statement.a.kind == IrOperandKind::Memory && !statement.a.reg.empty() &&
+             !statement.a.index.empty() && statement.a.constant == 0 &&
+             (statement.a.scale == 1 || statement.a.scale == 2 || statement.a.scale == 4 ||
+              statement.a.scale == 8)) {
+    const std::string base = internal::register_family(statement.a.reg);
+    const std::string index = internal::register_family(statement.a.index);
+    if (base != index && dst != base) {
+      if (const auto found = facts.find(index);
+          found != facts.end() && found->second.matches_width(8) && found->second.has_bounds &&
+          found->second.min_unsigned >= 1 &&
+          found->second.max_unsigned <= (~std::uint64_t{0} / statement.a.scale)) {
+        ValueFact fact;
+        fact.width = 8;
+        fact.base_reg = base;
+        fact.base_width = 8;
+        fact.offset_nonzero = true;
+        next = fact;
+      }
+    }
+  } else if (statement.op == IrOp::Add && (statement.width == 4 || statement.width == 8) &&
+             statement.dest.width == statement.width &&
+             statement.a.kind == IrOperandKind::Register &&
+             statement.b.kind == IrOperandKind::Register && statement.a.width == statement.width &&
+             statement.b.width == statement.width && !statement.a.reg.empty() &&
+             !statement.b.reg.empty()) {
+    const std::string lhs = internal::register_family(statement.a.reg);
+    const std::string rhs = internal::register_family(statement.b.reg);
+    if (lhs != rhs) {
+      const auto lf = facts.find(lhs);
+      const auto rf = facts.find(rhs);
+      if (lf != facts.end() && lf->second.matches_width(statement.width) &&
+          lf->second.known_nonzero && dst != rhs) {
+        ValueFact fact;
+        fact.width = statement.width;
+        fact.zero_ext_8 = is_64bit && statement.width == 4;
+        fact.base_reg = rhs;
+        fact.base_width = statement.width;
+        fact.offset_nonzero = true;
+        next = fact;
+      } else if (rf != facts.end() && rf->second.matches_width(statement.width) &&
+                 rf->second.known_nonzero && dst != lhs) {
+        ValueFact fact;
+        fact.width = statement.width;
+        fact.zero_ext_8 = is_64bit && statement.width == 4;
+        fact.base_reg = lhs;
+        fact.base_width = statement.width;
+        fact.offset_nonzero = true;
+        next = fact;
+      }
+    }
+  }
+
+  invalidate_fact_reg(facts, dst);
+  if (next) {
+    facts[dst] = std::move(*next);
+  }
+}
+
+bool facts_imply_latch(const std::unordered_map<std::string, ValueFact>& facts,
+                       const BranchTest& latch_test) {
+  const IrStatement& p = *latch_test.producer;
+  const std::uint8_t w = p.width;
+  if (p.op != IrOp::Compare || (w != 4 && w != 8) || p.a.width != w || p.b.width != w) {
+    return false;
+  }
+  const std::uint64_t mask = width_mask_u64(w);
+  const std::uint64_t smax = signed_max_u64(w);
+
+  const auto check_order = [&](IrCondition cond, const IrOperand& lhs, const IrOperand& rhs) {
+    if (cond == IrCondition::NotEqual && lhs.kind == IrOperandKind::Register &&
+        rhs.kind == IrOperandKind::Register && !lhs.reg.empty() && !rhs.reg.empty()) {
+      const std::string lf = internal::register_family(lhs.reg);
+      const std::string rf = internal::register_family(rhs.reg);
+      const auto lit = facts.find(lf);
+      const auto rit = facts.find(rf);
+      if (lit != facts.end() && lit->second.matches_width(w) && lit->second.offset_nonzero &&
+          lit->second.base_reg == rf && lit->second.base_width == w) {
+        return true;
+      }
+      if (rit != facts.end() && rit->second.matches_width(w) && rit->second.offset_nonzero &&
+          rit->second.base_reg == lf && rit->second.base_width == w) {
+        return true;
+      }
+      if (lit != facts.end() && rit != facts.end() && lit->second.matches_width(w) &&
+          rit->second.matches_width(w)) {
+        if (lit->second.is_const && lit->second.const_val == 0 && rit->second.known_nonzero) {
+          return true;
+        }
+        if (rit->second.is_const && rit->second.const_val == 0 && lit->second.known_nonzero) {
+          return true;
+        }
+        if (lit->second.is_const && rit->second.has_bounds &&
+            (lit->second.const_val < rit->second.min_unsigned ||
+             lit->second.const_val > rit->second.max_unsigned)) {
+          return true;
+        }
+        if (rit->second.is_const && lit->second.has_bounds &&
+            (rit->second.const_val < lit->second.min_unsigned ||
+             rit->second.const_val > lit->second.max_unsigned)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (cond == IrCondition::NotEqual && lhs.kind == IrOperandKind::Register &&
+        rhs.kind == IrOperandKind::Constant && !lhs.reg.empty()) {
+      const auto lit = facts.find(internal::register_family(lhs.reg));
+      const std::uint64_t c = rhs.constant & mask;
+      if (lit != facts.end() && lit->second.matches_width(w)) {
+        if (c == 0 && lit->second.known_nonzero) {
+          return true;
+        }
+        if (lit->second.has_bounds &&
+            (c < lit->second.min_unsigned || c > lit->second.max_unsigned)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if ((cond == IrCondition::SignedLess || cond == IrCondition::SignedLessEqual) &&
+        lhs.kind == IrOperandKind::Register && rhs.kind == IrOperandKind::Register &&
+        !lhs.reg.empty() && !rhs.reg.empty()) {
+      const auto lit = facts.find(internal::register_family(lhs.reg));
+      const auto rit = facts.find(internal::register_family(rhs.reg));
+      if (lit != facts.end() && rit != facts.end() && lit->second.matches_width(w) &&
+          rit->second.matches_width(w) && lit->second.is_const && lit->second.const_val <= smax &&
+          rit->second.has_bounds && rit->second.max_unsigned <= smax) {
+        return cond == IrCondition::SignedLess ? lit->second.const_val < rit->second.min_unsigned
+                                               : lit->second.const_val <= rit->second.min_unsigned;
+      }
+      return false;
+    }
+    if ((cond == IrCondition::UnsignedLess || cond == IrCondition::UnsignedLessEqual) &&
+        lhs.kind == IrOperandKind::Register && rhs.kind == IrOperandKind::Register &&
+        !lhs.reg.empty() && !rhs.reg.empty()) {
+      const auto lit = facts.find(internal::register_family(lhs.reg));
+      const auto rit = facts.find(internal::register_family(rhs.reg));
+      if (lit != facts.end() && rit != facts.end() && lit->second.matches_width(w) &&
+          rit->second.matches_width(w) && lit->second.is_const && rit->second.has_bounds) {
+        return cond == IrCondition::UnsignedLess
+                   ? lit->second.const_val < rit->second.min_unsigned
+                   : lit->second.const_val <= rit->second.min_unsigned;
+      }
+      return false;
+    }
+    return false;
+  };
+
+  if (check_order(latch_test.cond, p.a, p.b)) {
+    return true;
+  }
+  if (const auto flipped = flip_ir_condition(latch_test.cond);
+      flipped && check_order(*flipped, p.b, p.a)) {
+    return true;
+  }
+  return false;
+}
 
 /// True when the depth-first search from block 0 finds a retreating edge (one into a block on the
 /// current path) whose target does not dominate its source. Such a graph is irreducible: no loop
@@ -1490,8 +2230,301 @@ struct Structurer {
       if (flags_producer(header_block, header_block.statements.size() - 1) == nullptr) {
         continue;
       }
-      for_plans_.emplace(header, ForPlan{header - 1, init_index, latch, *step_first, step_last});
+      for_plans_.emplace(header, ForPlan{false, true, false, header - 1, init_index, latch,
+                                         *step_first, step_last, kNoBlock, kNoBlock, false, false});
     }
+    plan_guarded_for_loops();
+  }
+
+  /// Finds the guarded `do-while` loops that can print as `for (init; cond; step)` (G04-T3).
+  /// Mode 1 (`guard_folded = true`): the entry guard's false edge goes straight to `loop.exit` and
+  /// its condition is identical to the latch's loop-back condition (with at most a branch-only
+  /// preheader between them), so the `if (guard)` itself folds into the `for` header.
+  /// Mode 2 (`guard_folded = false`): the entry guard stays outside (preserving early returns and
+  /// preheader setup), and `ValueFact` proves the latch condition holds on the first iteration.
+  void plan_guarded_for_loops() {
+    const bool is_64bit = is_64bit_gpr_function(function_);
+    for (const auto& [header, loop] : loops_) {
+      if (!loop.is_do_while || for_plans_.count(header) != 0 || loop.exit <= header ||
+          loop.exit > function_.blocks.size()) {
+        continue;
+      }
+      const BlockId latch = loop.exit - 1;
+      if (!has_no_continue_edge(loop)) {
+        continue;
+      }
+      const IrBlock& latch_block = function_.blocks[latch];
+      const auto latch_test = extract_branch_test(latch_block, loop.negate_condition);
+      if (!latch_test) {
+        continue;
+      }
+      const auto step_idx = find_guarded_step(latch_block, latch_test->producer_index, *latch_test);
+      if (!step_idx) {
+        continue;
+      }
+      const IrStatement& step = latch_block.statements[*step_idx];
+      const std::string counter_family = internal::register_family(step.dest.reg);
+      if (!has_no_body_write_to_counter(loop, latch, *step_idx, counter_family)) {
+        continue;
+      }
+
+      // The unique external predecessor of `header` is either the guard itself (`P == kNoBlock`)
+      // or a single-entry preheader `P` whose only predecessor is the guard `G`.
+      BlockId entry_pred = kNoBlock;
+      for (const BlockId pred : graph_.predecessors[header]) {
+        if (pred != latch) {
+          entry_pred = pred;
+          break;
+        }
+      }
+      if (entry_pred == kNoBlock || entry_pred >= function_.blocks.size()) {
+        continue;
+      }
+      const IrBlock& entry_block = function_.blocks[entry_pred];
+      BlockId guard = kNoBlock;
+      BlockId preheader = kNoBlock;
+      bool guard_negated = false;
+      const auto match_guard_edge = [&](BlockId candidate_guard, BlockId true_target) {
+        if (candidate_guard >= function_.blocks.size() || loops_.count(candidate_guard) != 0) {
+          return false;
+        }
+        const IrBlock& gblock = function_.blocks[candidate_guard];
+        if (gblock.statements.size() < 2 || gblock.statements.back().op != IrOp::CondBranch) {
+          return false;
+        }
+        const BlockId taken = gblock.statements.back().b.block;
+        const BlockId fall = candidate_guard + 1;
+        if (taken == true_target && fall != true_target) {
+          guard = candidate_guard;
+          guard_negated = false;
+          return true;
+        }
+        if (fall == true_target && taken != true_target) {
+          guard = candidate_guard;
+          guard_negated = true;
+          return true;
+        }
+        return false;
+      };
+
+      if (match_guard_edge(entry_pred, header)) {
+        preheader = kNoBlock;
+      } else if (entry_block.statements.size() >= 1 &&
+                 entry_block.statements.back().op == IrOp::Branch &&
+                 entry_block.statements.back().a.kind == IrOperandKind::Block &&
+                 entry_block.statements.back().a.block == header &&
+                 graph_.predecessors[entry_pred].size() == 1 &&
+                 match_guard_edge(graph_.predecessors[entry_pred].front(), entry_pred)) {
+        preheader = entry_pred;
+      } else {
+        continue;
+      }
+
+      const IrBlock& guard_block = function_.blocks[guard];
+      const auto guard_test = extract_branch_test(guard_block, guard_negated);
+      if (!guard_test) {
+        continue;
+      }
+      const BlockId guard_false = guard_negated ? guard_block.statements.back().b.block : guard + 1;
+
+      // Mode 1: fold the outer `if (guard)` directly into `for (init; cond; step)`.
+      const bool layout_for_fold =
+          guard_negated && guard_false == loop.exit &&
+          immediate_post_dominator_[guard] == loop.exit && guard_for_plans_.count(guard) == 0 &&
+          ((preheader == kNoBlock && guard + 1 == header) ||
+           (preheader == guard + 1 && preheader + 1 == header &&
+            is_branch_only_preheader(function_.blocks[preheader], header)));
+      if (layout_for_fold &&
+          same_branch_test(*guard_test, *latch_test, /*allow_memory=*/preheader == kNoBlock)) {
+        const auto init_idx = find_init_in_block(guard_block, guard_test->producer_index,
+                                                 counter_family, step.width, is_64bit,
+                                                 /*allow_reg_source=*/true, /*allow_sink=*/false);
+        ForPlan plan;
+        plan.is_guarded_do_while = true;
+        plan.has_init = init_idx.has_value();
+        plan.preheader = guard;
+        plan.init_index = init_idx.value_or(0);
+        plan.init_is_zero_idiom =
+            init_idx.has_value() && is_zeroing_self(guard_block.statements[*init_idx]);
+        plan.latch = latch;
+        plan.step_first = *step_idx;
+        plan.step_last = *step_idx;
+        plan.guard = guard;
+        plan.guard_preheader = preheader;
+        plan.guard_negated = guard_negated;
+        plan.guard_folded = true;
+        for_plans_.emplace(header, plan);
+        guard_for_plans_.emplace(guard, header);
+        continue;
+      }
+
+      // Mode 2: keep the outer `if (guard)` and prove the latch test holds on entry to `header`.
+      std::unordered_map<std::string, ValueFact> facts;
+      seed_guard_facts(guard_block, *guard_test, facts);
+      if (preheader != kNoBlock) {
+        const IrBlock& pblock = function_.blocks[preheader];
+        for (std::size_t i = 0; i + 1 < pblock.statements.size(); ++i) {
+          apply_stmt_to_facts(facts, pblock.statements[i], is_64bit);
+        }
+      }
+      if (!facts_imply_latch(facts, *latch_test)) {
+        continue;
+      }
+      std::optional<std::size_t> init_idx;
+      if (preheader != kNoBlock) {
+        const IrBlock& pblock = function_.blocks[preheader];
+        init_idx = find_init_in_block(pblock, pblock.statements.size() - 1, counter_family,
+                                      step.width, is_64bit, /*allow_reg_source=*/false,
+                                      /*allow_sink=*/true);
+      }
+      ForPlan plan;
+      plan.is_guarded_do_while = true;
+      plan.has_init = init_idx.has_value();
+      plan.preheader = preheader;
+      plan.init_index = init_idx.value_or(0);
+      plan.init_is_zero_idiom = init_idx.has_value() &&
+                                is_zeroing_self(function_.blocks[preheader].statements[*init_idx]);
+      plan.latch = latch;
+      plan.step_first = *step_idx;
+      plan.step_last = *step_idx;
+      plan.guard = guard;
+      plan.guard_preheader = kNoBlock;
+      plan.guard_negated = guard_negated;
+      plan.guard_folded = false;
+      for_plans_.emplace(header, plan);
+    }
+  }
+
+  /// True when the loop header has exactly one external entry and no block inside the body jumps
+  /// back to the header (a `continue` in a do-while skips the latch's step, whereas a `for`'s
+  /// `continue` runs the step).
+  [[nodiscard]] bool has_no_continue_edge(const Loop& loop) const {
+    const BlockId latch = loop.exit - 1;
+    const auto& preds = graph_.predecessors[loop.header];
+    if (preds.size() != 2 || std::find(preds.begin(), preds.end(), latch) == preds.end()) {
+      return false;
+    }
+    for (BlockId block = loop.header; block < latch; ++block) {
+      const auto& succs = graph_.successors[block];
+      if (std::find(succs.begin(), succs.end(), loop.header) != succs.end()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Finds a constant `add`/`sub` step statement in `latch` before `cmp_idx` whose counter
+  /// register appears in `latch_test`, such that every statement between the step and `cmp_idx`
+  /// is a pure register op that neither reads nor writes the counter register or flags.
+  [[nodiscard]] static std::optional<std::size_t> find_guarded_step(const IrBlock& latch,
+                                                                    std::size_t cmp_idx,
+                                                                    const BranchTest& latch_test) {
+    if (cmp_idx == 0) {
+      return std::nullopt;
+    }
+    constexpr std::size_t kMaxLookback = 8;
+    const std::size_t floor = cmp_idx > kMaxLookback ? cmp_idx - kMaxLookback : 0;
+    for (std::size_t i = cmp_idx; i-- > floor;) {
+      const IrStatement& candidate = latch.statements[i];
+      if ((candidate.op == IrOp::Add || candidate.op == IrOp::Sub) &&
+          (candidate.width == 1 || candidate.width == 2 || candidate.width == 4 ||
+           candidate.width == 8) &&
+          candidate.width == latch_test.producer->width &&
+          candidate.dest.kind == IrOperandKind::Register &&
+          candidate.a.kind == IrOperandKind::Register &&
+          candidate.b.kind == IrOperandKind::Constant && candidate.dest.reg == candidate.a.reg &&
+          candidate.dest.width == candidate.width && candidate.a.width == candidate.width &&
+          candidate.b.width == candidate.width &&
+          (candidate.b.constant & width_mask_u64(candidate.width)) != 0) {
+        const std::string fam = internal::register_family(candidate.dest.reg);
+        if (!is_counter_register_family(fam)) {
+          return std::nullopt;
+        }
+        const bool in_test = operand_reads_family(latch_test.producer->a, fam) ||
+                             operand_reads_family(latch_test.producer->b, fam);
+        if (in_test) {
+          for (std::size_t j = i + 1; j < cmp_idx; ++j) {
+            const IrStatement& later = latch.statements[j];
+            if (!is_pure_non_flag_reading_reg_stmt(later) || stmt_reads_family(later, fam) ||
+                stmt_writes_family(later, fam)) {
+              return std::nullopt;
+            }
+          }
+          return i;
+        }
+      }
+      if (!is_pure_non_flag_reading_reg_stmt(candidate)) {
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
+  /// True when no statement in the loop body outside the step itself writes the counter family.
+  [[nodiscard]] bool has_no_body_write_to_counter(const Loop& loop, BlockId latch,
+                                                  std::size_t step_idx,
+                                                  const std::string& counter_family) const {
+    for (BlockId block = loop.header; block < latch; ++block) {
+      for (const IrStatement& statement : function_.blocks[block].statements) {
+        if (stmt_writes_family(statement, counter_family)) {
+          return false;
+        }
+      }
+    }
+    const IrBlock& latch_block = function_.blocks[latch];
+    for (std::size_t i = 0; i < step_idx; ++i) {
+      if (stmt_writes_family(latch_block.statements[i], counter_family)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Finds a pure init for `counter_family` in `block[0, end_index)`. When `allow_sink` is false,
+  /// only `end_index - 1` qualifies; when true, pure non-interfering register statements may sit
+  /// between the init and `end_index`.
+  [[nodiscard]] static std::optional<std::size_t> find_init_in_block(
+      const IrBlock& block, std::size_t end_index, const std::string& counter_family,
+      std::uint8_t step_width, bool is_64bit, bool allow_reg_source, bool allow_sink) {
+    if (end_index == 0) {
+      return std::nullopt;
+    }
+    const std::size_t first = allow_sink ? 0 : end_index - 1;
+    for (std::size_t i = end_index; i-- > first;) {
+      const IrStatement& s = block.statements[i];
+      if (!stmt_writes_family(s, counter_family)) {
+        if (allow_sink &&
+            (!is_pure_non_flag_reading_reg_stmt(s) || stmt_reads_family(s, counter_family))) {
+          return std::nullopt;
+        }
+        continue;
+      }
+      const bool width_ok =
+          s.dest.width == step_width || (is_64bit && s.dest.width == 4 && step_width == 8);
+      if (!width_ok) {
+        return std::nullopt;
+      }
+      if (is_zeroing_self(s)) {
+        return i;
+      }
+      if (s.op == IrOp::Assign && s.dest.kind == IrOperandKind::Register &&
+          internal::register_family(s.dest.reg) == counter_family && s.dest.width == s.width &&
+          s.a.width == s.width &&
+          (s.a.kind == IrOperandKind::Constant ||
+           (allow_reg_source && s.a.kind == IrOperandKind::Register && !s.a.reg.empty()))) {
+        if (allow_sink && s.a.kind == IrOperandKind::Register) {
+          const std::string src = internal::register_family(s.a.reg);
+          for (std::size_t j = i + 1; j < end_index; ++j) {
+            if (stmt_writes_family(block.statements[j], src)) {
+              return std::nullopt;
+            }
+          }
+        }
+        return i;
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
   }
 
   /// The first statement of the step of a `for` loop whose step ends at statement `last` of
@@ -1567,6 +2600,184 @@ struct Structurer {
       }
     }
     return uses;
+  }
+
+  std::string init_text_of(const IrBlock& preheader, const ForPlan& plan) const {
+    if (!plan.has_init) {
+      return std::string();
+    }
+    const IrStatement& init = preheader.statements[plan.init_index];
+    if (plan.init_is_zero_idiom) {
+      IrStatement assign;
+      assign.op = IrOp::Assign;
+      assign.dest = init.dest;
+      assign.a = IrOperand::constant_value(0, init.width);
+      assign.width = init.width;
+      assign.source_address = init.source_address;
+      return render_statement(function_, assign, nullptr, string_literals_);
+    }
+    return render_statement(function_, init, flags_producer(preheader, plan.init_index),
+                            string_literals_);
+  }
+
+  LineTag guarded_for_tag(const Loop& loop, const ForPlan& plan) const {
+    LineTag tag = make_tag(LineKind::ForOpen, plan.latch, loop.exit, loop.negate_condition, true);
+    tag.guard = plan.guard;
+    tag.guard_preheader = plan.guard_preheader;
+    tag.guard_negated = plan.guard_negated;
+    tag.guard_folded = plan.guard_folded;
+    return tag;
+  }
+
+  /// Emits a guarded do-while loop whose entry guard itself folds into `for (init; cond; step)`.
+  bool try_emit_guarded_for(BlockId& index, BlockId last) {
+    const auto guarded = guard_for_plans_.find(index);
+    if (guarded == guard_for_plans_.end()) {
+      return false;
+    }
+    const BlockId header = guarded->second;
+    const auto loop_it = loops_.find(header);
+    const auto plan_it = for_plans_.find(header);
+    if (loop_it == loops_.end() || plan_it == for_plans_.end()) {
+      return false;
+    }
+    const Loop& loop = loop_it->second;
+    const ForPlan& plan = plan_it->second;
+    if (!plan.guard_folded || loop.exit > last || !region_closed(loop.header, loop.exit)) {
+      return false;
+    }
+    if (!frames_.empty() && loop.exit == frames_.back().exit) {
+      return false;
+    }
+    const IrBlock& guard_block = function_.blocks[index];
+    const IrBlock& latch_block = function_.blocks[plan.latch];
+    std::string init_text;
+    std::uint64_t init_address = 0;
+    if (plan.has_init) {
+      init_text = init_text_of(guard_block, plan);
+      if (init_text.size() < 2 || init_text.back() != ';') {
+        return false;
+      }
+      init_text.pop_back();
+      init_address = guard_block.statements[plan.init_index].source_address;
+    }
+    std::string step_text = step_text_of(latch_block, plan);
+    if (step_text.size() < 2 || step_text.back() != ';') {
+      return false;
+    }
+    step_text.pop_back();
+
+    if (plan.has_init) {
+      in_header_.insert(statement_key(index, plan.init_index));
+    }
+    emit_statements(index, false, /*fold_flags=*/true);
+    if (plan.has_init) {
+      in_header_.erase(statement_key(index, plan.init_index));
+    }
+    const std::string condition = condition_of(plan.latch, loop.negate_condition);
+    std::vector<std::uint64_t> step_addresses;
+    for (std::size_t i = plan.step_first; i <= plan.step_last; ++i) {
+      in_header_.insert(statement_key(plan.latch, i));
+      step_addresses.push_back(latch_block.statements[i].source_address);
+    }
+    line("for (" + init_text + "; " + condition + "; " + step_text + ") {", init_address,
+         guarded_for_tag(loop, plan), std::move(step_addresses));
+    ++indent_;
+    frames_.push_back(LoopFrame{loop.exit, 0});
+    if (plan.latch == loop.header) {
+      emit_statements(loop.header, false);
+    } else {
+      emit_statements(loop.header, false);
+      emit_range(loop.header + 1, plan.latch, loop.header);
+      emit_statements(plan.latch, false);
+    }
+    frames_.pop_back();
+    --indent_;
+    line("}", 0, make_tag(LineKind::Close));
+    for (std::size_t i = plan.step_first; i <= plan.step_last; ++i) {
+      in_header_.erase(statement_key(plan.latch, i));
+    }
+    index = loop.exit;
+    return true;
+  }
+
+  /// Emits a guarded do-while loop as `for (init; cond; step)` while keeping the outer `if` guard.
+  bool emit_guarded_dowhile_as_for(const Loop& loop, const ForPlan& plan) {
+    const IrBlock& latch_block = function_.blocks[plan.latch];
+    std::string init_text;
+    std::uint64_t init_address = 0;
+    std::optional<std::size_t> erase_pos;
+    if (plan.has_init) {
+      const auto init_line = line_of_.find(statement_key(plan.preheader, plan.init_index));
+      if (init_line == line_of_.end() || !lines_[init_line->second].folded_addresses.empty()) {
+        return false;
+      }
+      for (std::size_t pos = init_line->second + 1; pos < lines_.size(); ++pos) {
+        const LineTag& tag = lines_[pos].tag;
+        if ((tag.kind != LineKind::Plain && tag.kind != LineKind::Marker) ||
+            tag.block != plan.preheader) {
+          return false;
+        }
+      }
+      const IrBlock& preheader = function_.blocks[plan.preheader];
+      init_text = init_text_of(preheader, plan);
+      if (init_text.size() < 2 || init_text.back() != ';') {
+        return false;
+      }
+      init_text.pop_back();
+      init_address = preheader.statements[plan.init_index].source_address;
+      erase_pos = init_line->second;
+    }
+    std::string step_text = step_text_of(latch_block, plan);
+    if (step_text.size() < 2 || step_text.back() != ';') {
+      return false;
+    }
+    step_text.pop_back();
+    const std::string condition = condition_of(plan.latch, loop.negate_condition);
+
+    if (erase_pos) {
+      lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(*erase_pos));
+      for (auto it = line_of_.begin(); it != line_of_.end();) {
+        if (it->second == *erase_pos) {
+          it = line_of_.erase(it);
+        } else {
+          if (it->second > *erase_pos) {
+            --it->second;
+          }
+          ++it;
+        }
+      }
+      out_.clear();
+      for (const StructuredLine& emitted : lines_) {
+        if (!emitted.text.empty()) {
+          out_ += emitted.text;
+          out_ += '\n';
+        }
+      }
+    }
+    std::vector<std::uint64_t> step_addresses;
+    for (std::size_t i = plan.step_first; i <= plan.step_last; ++i) {
+      in_header_.insert(statement_key(plan.latch, i));
+      step_addresses.push_back(latch_block.statements[i].source_address);
+    }
+    line("for (" + init_text + "; " + condition + "; " + step_text + ") {", init_address,
+         guarded_for_tag(loop, plan), std::move(step_addresses));
+    ++indent_;
+    frames_.push_back(LoopFrame{loop.exit, 0});
+    if (plan.latch == loop.header) {
+      emit_statements(loop.header, false);
+    } else {
+      emit_statements(loop.header, false);
+      emit_range(loop.header + 1, plan.latch, loop.header);
+      emit_statements(plan.latch, false);
+    }
+    frames_.pop_back();
+    --indent_;
+    line("}", 0, make_tag(LineKind::Close));
+    for (std::size_t i = plan.step_first; i <= plan.step_last; ++i) {
+      in_header_.erase(statement_key(plan.latch, i));
+    }
+    return true;
   }
 
   /// Prints a planned `for` loop, or returns false when the init is not the last line
@@ -1960,6 +3171,9 @@ struct Structurer {
         index = loop->second.exit;
         continue;
       }
+      if (try_emit_guarded_for(index, last)) {
+        continue;
+      }
 
       const IrBlock& block = function_.blocks[index];
       const IrStatement& terminator = block.statements.back();
@@ -2288,6 +3502,11 @@ struct Structurer {
         }
       }
     }
+    if (const auto plan = for_plans_.find(loop.header);
+        plan != for_plans_.end() && plan->second.is_guarded_do_while &&
+        !plan->second.guard_folded && emit_guarded_dowhile_as_for(loop, plan->second)) {
+      return true;
+    }
     line("do {", 0, make_tag(LineKind::DoOpen, loop.header, loop.exit));
     ++indent_;
     frames_.push_back(LoopFrame{loop.exit, 0});
@@ -2311,8 +3530,10 @@ struct Structurer {
   Dominators dominators_;
   std::vector<BlockId> immediate_post_dominator_;
   std::unordered_map<BlockId, Loop> loops_;
-  /// A while loop's `for` form, keyed by its header (see plan_for_loops).
+  /// A while or guarded do-while loop's `for` form, keyed by its header (see plan_for_loops).
   std::unordered_map<BlockId, ForPlan> for_plans_;
+  /// Maps a folded entry guard block to the guarded do-while loop header it folds into.
+  std::unordered_map<BlockId, BlockId> guard_for_plans_;
   /// Statements printed in a `for` header rather than in the body (statement_key).
   std::unordered_set<std::uint64_t> in_header_;
   /// The index in lines_ of the line each statement was printed on (statement_key).
@@ -2470,6 +3691,25 @@ StructureResult structure_function(const IrFunction& function,
   result.lines.clear();
   result.outcome = StructureOutcome::Labelled;
   return result;
+}
+
+bool is_64bit_gpr_function(const IrFunction& function) {
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.op == IrOp::Branch || statement.op == IrOp::CondBranch ||
+          statement.op == IrOp::Return || statement.op == IrOp::Switch ||
+          statement.op == IrOp::Call) {
+        continue;
+      }
+      for (const IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+        if (operand->kind == IrOperandKind::Register && operand->width == 8 &&
+            is_64bit_gpr(operand->reg)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 std::vector<BlockId> immediate_post_dominators(const IrFunction& function) {
