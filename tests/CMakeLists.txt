@@ -237,6 +237,7 @@ add_executable(donkey_unit_tests
   unit/init_fini_test.cpp
   unit/data_pointers_test.cpp
   unit/objc_test.cpp
+  unit/overrides_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
   unit/debug_test.cpp
