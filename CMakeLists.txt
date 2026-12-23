@@ -87,6 +87,7 @@ add_library(donkey_binary STATIC
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
+  src/binary/dwarf_line.cpp
   src/binary/eh_frame.cpp
   src/binary/gopclntab.cpp
   src/binary/gobuildinfo.cpp
@@ -413,6 +414,12 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_drcov PRIVATE cxx_std_20)
   target_compile_options(fuzz_drcov PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_drcov PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_dwarf_line fuzz/fuzz_dwarf_line.cpp)
+  target_link_libraries(fuzz_dwarf_line PRIVATE donkey::binary)
+  target_compile_features(fuzz_dwarf_line PRIVATE cxx_std_20)
+  target_compile_options(fuzz_dwarf_line PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_dwarf_line PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_rpc fuzz/fuzz_rpc.cpp apps/donkey-cli/serve.cpp apps/donkey-cli/commands.cpp)
   target_include_directories(fuzz_rpc PRIVATE ${PROJECT_SOURCE_DIR}/apps/donkey-cli)
   target_link_libraries(fuzz_rpc PRIVATE donkey::rpc donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)

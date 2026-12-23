@@ -243,6 +243,7 @@ add_executable(donkey_unit_tests
   unit/decode_test.cpp
   unit/decode_isa_test.cpp
   unit/user_ranges_test.cpp
+  unit/dwarf_line_test.cpp
   unit/incremental_test.cpp
   unit/analysis_cache_test.cpp
   unit/foundation_test.cpp
