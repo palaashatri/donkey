@@ -13516,6 +13516,38 @@ TEST(Ir, GuardedDoWhileWithGuardMismatchStaysDoWhile) {
   }
 }
 
+TEST(Ir, GuardedDoWhileWithFlippedSelfTestStaysDoWhile) {
+  // Swapping Test operands (`a & b`) never reverses its relational condition:
+  // guard checks `test rax, rax; jle exit` (SignedGreater to enter) while latch
+  // checks `test rax, rax; jl loop` (SignedLess to continue).
+  IrFunction function = guarded_dowhile_counter_function();
+  IrStatement guard_test;
+  guard_test.op = IrOp::Test;
+  guard_test.a = IrOperand::register_ref("rax", 8);
+  guard_test.b = IrOperand::register_ref("rax", 8);
+  guard_test.condition = IrCondition::SignedLessEqual;
+  guard_test.width = 8;
+  guard_test.source_address = function.blocks[0].statements[1].source_address;
+  function.blocks[0].statements[1] = guard_test;
+  function.blocks[0].statements[2].condition = IrCondition::SignedLessEqual;
+
+  for (IrStatement& s : function.blocks[1].statements) {
+    if (s.op == IrOp::Compare) {
+      s.op = IrOp::Test;
+      s.a = IrOperand::register_ref("rax", 8);
+      s.b = IrOperand::register_ref("rax", 8);
+      s.condition = IrCondition::SignedLess;
+    } else if (s.op == IrOp::CondBranch) {
+      s.condition = IrCondition::SignedLess;
+    }
+  }
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  auto text = donkey::format_pseudocode(function);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_EQ(text.value().find("for ("), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("do {"), std::string::npos) << text.value();
+}
+
 TEST(Ir, GuardedDoWhileWithSignedUnsignedMismatchStaysDoWhile) {
   // Mode 1: guard uses unsigned comparison while latch uses signed comparison.
   {

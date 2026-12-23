@@ -699,10 +699,17 @@ bool same_branch_test(const BranchTest& g, const BranchTest& l, bool allow_memor
       same_operand_exact(g.producer->b, l.producer->b, allow_memory) && g.cond == l.cond) {
     return true;
   }
-  if (const auto flipped = flip_ir_condition(l.cond);
-      flipped && same_operand_exact(g.producer->a, l.producer->b, allow_memory) &&
-      same_operand_exact(g.producer->b, l.producer->a, allow_memory) && g.cond == *flipped) {
-    return true;
+  if (g.producer->op == IrOp::Test) {
+    // Test computes bitwise `a & b` (commutative): swapping operands never reverses the condition.
+    return same_operand_exact(g.producer->a, l.producer->b, allow_memory) &&
+           same_operand_exact(g.producer->b, l.producer->a, allow_memory) && g.cond == l.cond;
+  }
+  if (g.producer->op == IrOp::Compare) {
+    if (const auto flipped = flip_ir_condition(l.cond);
+        flipped && same_operand_exact(g.producer->a, l.producer->b, allow_memory) &&
+        same_operand_exact(g.producer->b, l.producer->a, allow_memory) && g.cond == *flipped) {
+      return true;
+    }
   }
   return false;
 }
