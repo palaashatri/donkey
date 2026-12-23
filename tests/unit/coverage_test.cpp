@@ -53,6 +53,7 @@ std::string make_text_drcov() {
          "0, 0x000055aa00000000, 0x000055aa00010000, 0x000055aa00001000, 0x12345678, 0x00000000, "
          "/tmp/target.exe\n"
          "BB Table: 2 bbs\n"
+         "module id, start, size:\n"
          "module[  0]: 0x00001000,   8\n"
          "module[  0]: 0x00001010,   4\n";
 }
@@ -203,4 +204,64 @@ TEST(Coverage, RefusesMalformedTruncatedAndCappedDrcov) {
   donkey::DrcovLimits limits;
   limits.max_blocks = 1;
   EXPECT_FALSE(donkey::parse_drcov(make_binary_drcov(), limits).has_value());
+}
+
+TEST(Coverage, HandlesUnixV2CommaPathBadFieldsOutOfSpanAndOverlappingRanges) {
+  // Unix v2 (5 columns) with a comma in the module path and native BB header.
+  const std::string unix_v2 =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 1\n"
+      "0, 0x1000, 0x2000, 0x1000, /tmp/dir,with,comma/app\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x00000010,   4\n";
+  auto parsed = donkey::parse_drcov(unix_v2);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().modules[0].path, "/tmp/dir,with,comma/app");
+
+  // Invalid checksum must fail rather than defaulting to 0.
+  const std::string bad_csum =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 1\n"
+      "Columns: id, base, end, entry, checksum, timestamp, path\n"
+      "0, 0x1000, 0x2000, 0x1000, not_hex, 0x0, /tmp/app\n"
+      "BB Table: 0 bbs\n";
+  EXPECT_FALSE(donkey::parse_drcov(bad_csum).has_value());
+
+  // Out-of-span BB record must be rejected.
+  const std::string out_of_span =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 1\n"
+      "0, 0x1000, 0x1100, 0x1000, 0x0, 0x0, /tmp/app\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x000000fe,   8\n";
+  EXPECT_FALSE(donkey::parse_drcov(out_of_span).has_value());
+
+  // Overlapping ranges must merge so binary search finds instructions covered by the wider range.
+  const std::string overlap =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 1\n"
+      "0, 0x1000, 0x2000, 0x1000, 0x0, 0x0, /tmp/target.exe\n"
+      "BB Table: 3 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x00000100, 256\n"
+      "module[  0]: 0x00000110,  16\n"
+      "module[  0]: 0x00000130,  16\n";
+  auto ov = donkey::parse_drcov(overlap);
+  ASSERT_TRUE(ov.has_value()) << ov.diagnostic().message;
+  donkey::BinaryImage image;
+  image.path = "target.exe";
+  image.image_base = 0x400000ULL;
+  donkey::AnalysisResult analysis;
+  donkey::Instruction insn;
+  insn.address = 0x400180ULL;
+  insn.length = 4;
+  analysis.instructions.push_back(insn);
+  const donkey::ImageCoverage cov = donkey::map_drcov_to_analysis(ov.value(), image, analysis);
+  EXPECT_EQ(cov.hit_instructions, 1U);
 }

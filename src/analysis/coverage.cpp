@@ -78,10 +78,32 @@ bool parse_u32_base(std::string_view raw, int base, std::uint32_t& out) {
   return true;
 }
 
-std::vector<std::string_view> split_csv(std::string_view line) {
-  std::vector<std::string_view> parts;
+/// Splits at most `max_fields` comma-separated tokens from `line` into `fields`, leaving the
+/// unsplit suffix (e.g. a path that may contain commas) in `remainder`.
+bool split_prefix_fields(std::string_view line, std::size_t max_fields,
+                         std::vector<std::string_view>& fields, std::string_view& remainder) {
+  fields.clear();
+  fields.reserve(max_fields);
   std::size_t start = 0;
-  while (start <= line.size()) {
+  for (std::size_t i = 0; i < max_fields; ++i) {
+    const std::size_t comma = line.find(',', start);
+    if (comma == std::string_view::npos) {
+      remainder = {};
+      return false;
+    }
+    fields.push_back(trim_sv(line.substr(start, comma - start)));
+    start = comma + 1;
+  }
+  remainder = trim_sv(line.substr(start));
+  return true;
+}
+
+/// Bounded CSV split for short header lines (stops once `max_parts` tokens are collected).
+std::vector<std::string_view> split_csv_bounded(std::string_view line, std::size_t max_parts) {
+  std::vector<std::string_view> parts;
+  parts.reserve(std::min<std::size_t>(max_parts, 16));
+  std::size_t start = 0;
+  while (start <= line.size() && parts.size() < max_parts) {
     const std::size_t comma = line.find(',', start);
     if (comma == std::string_view::npos) {
       parts.push_back(trim_sv(line.substr(start)));
@@ -151,8 +173,9 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
   std::string_view mod_header = trim_sv(line.substr(14));
   std::uint32_t mod_table_version = 2;
   std::uint32_t mod_count = 0;
+  std::vector<std::string_view> header_columns;
   if (starts_with(mod_header, "version ")) {
-    const auto parts = split_csv(mod_header);
+    const auto parts = split_csv_bounded(mod_header, 4);
     if (parts.size() < 2 || !parse_u32_base(parts[0].substr(8), 10, mod_table_version) ||
         !starts_with(parts[1], "count ") || !parse_u32_base(parts[1].substr(6), 10, mod_count)) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
@@ -164,8 +187,12 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
     }
     // Consume optional "Columns: ..." line.
     const std::size_t saved = pos;
-    if (read_line(bytes, pos, line) && !starts_with(line, "Columns:")) {
-      pos = saved;
+    if (read_line(bytes, pos, line)) {
+      if (starts_with(line, "Columns:")) {
+        header_columns = split_csv_bounded(line.substr(8), 16);
+      } else {
+        pos = saved;
+      }
     }
   } else {
     if (!parse_u32_base(mod_header, 10, mod_count)) {
@@ -178,49 +205,115 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
                                   "Module Table count exceeds max_modules limit");
   }
 
-  std::unordered_set<std::uint32_t> module_ids;
+  // Determine fixed numeric column count from version (and Columns: header when present).
+  std::size_t path_col = (mod_table_version == 2) ? 6 : (mod_table_version == 3 ? 7 : 8);
+  bool has_containing_id = (mod_table_version >= 3);
+  bool has_checksum = true;
+  bool has_timestamp = true;
+  std::size_t base_col = has_containing_id ? 2 : 1;
+  std::size_t checksum_col = (mod_table_version == 4) ? 6 : (base_col + 3);
+  std::size_t timestamp_col = checksum_col + 1;
+  if (!header_columns.empty()) {
+    has_containing_id = false;
+    has_checksum = false;
+    has_timestamp = false;
+    std::size_t detected_path = 0;
+    for (std::size_t ci = 0; ci < header_columns.size(); ++ci) {
+      const std::string col = to_lower_ascii(header_columns[ci]);
+      if (col == "containing_id") {
+        has_containing_id = true;
+      } else if (col == "base" || col == "start") {
+        base_col = ci;
+      } else if (col == "checksum") {
+        has_checksum = true;
+        checksum_col = ci;
+      } else if (col == "timestamp") {
+        has_timestamp = true;
+        timestamp_col = ci;
+      } else if (col == "path") {
+        detected_path = ci;
+      }
+    }
+    if (detected_path > 0) {
+      path_col = detected_path;
+    }
+  }
+
+  std::unordered_map<std::uint32_t, std::size_t> module_index_by_id;
   trace.modules.reserve(mod_count);
+  std::vector<std::string_view> fields;
   for (std::uint32_t i = 0; i < mod_count; ++i) {
     if (!read_line(bytes, pos, line)) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.truncated",
                                     "truncated Module Table");
     }
-    const auto parts = split_csv(line);
-    // Minimum columns: v2 = id, base, end, entry, checksum, timestamp, path (7)
-    // v3/v4 add containing_id / preferred_base / etc.; path is always the last field.
-    const std::size_t min_cols = (mod_table_version == 2) ? 7 : 6;
-    if (parts.size() < min_cols) {
+    // Parse only the fixed numeric prefix as fields; keep the entire remaining suffix as `path`
+    // (preserves commas in paths and bounds allocation strictly by `path_col`).
+    std::string_view path_suffix;
+    std::size_t prefix_count = path_col;
+    bool ok_split = split_prefix_fields(line, prefix_count, fields, path_suffix);
+    // Support Unix v2 rows (5 columns: id, base, end, entry, path) when no Columns: forced more.
+    if (!ok_split && header_columns.empty() && mod_table_version == 2) {
+      prefix_count = 4;
+      ok_split = split_prefix_fields(line, prefix_count, fields, path_suffix);
+    }
+    if (!ok_split || path_suffix.empty() || fields.size() < base_col + 3) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                     "malformed Module Table row");
     }
     DrcovModule mod;
-    if (!parse_u32_base(parts[0], 10, mod.id)) {
+    if (!parse_u32_base(fields[0], 10, mod.id)) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "invalid module id");
     }
-    if (!module_ids.insert(mod.id).second) {
+    if (!module_index_by_id.emplace(mod.id, trace.modules.size()).second) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "duplicate module id");
     }
-    const std::size_t base_col = (mod_table_version >= 3 && parts.size() >= 8) ? 2 : 1;
-    if (base_col + 2 >= parts.size() || !parse_u64_base(parts[base_col], 16, mod.base) ||
-        !parse_u64_base(parts[base_col + 1], 16, mod.end) || mod.end < mod.base) {
+    if (has_containing_id) {
+      std::uint32_t cid = 0;
+      if (fields.size() <= 1 || !parse_u32_base(fields[1], 10, cid)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "invalid module containing_id");
+      }
+      mod.containing_id = cid;
+    }
+    if (!parse_u64_base(fields[base_col], 16, mod.base) ||
+        !parse_u64_base(fields[base_col + 1], 16, mod.end) || mod.end < mod.base) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                     "invalid module base/end range");
     }
-    if (!parse_u64_base(parts[base_col + 2], 16, mod.entry)) {
+    if (!parse_u64_base(fields[base_col + 2], 16, mod.entry)) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                     "invalid module entry address");
     }
-    if (base_col + 4 < parts.size()) {
-      std::uint32_t csum = 0;
-      std::uint32_t ts = 0;
-      if (parse_u32_base(parts[base_col + 3], 16, csum)) {
-        mod.checksum = csum;
-      }
-      if (parse_u32_base(parts[base_col + 4], 16, ts)) {
-        mod.timestamp = ts;
+    bool row_has_checksum = has_checksum;
+    bool row_has_timestamp = has_timestamp;
+    if (header_columns.empty() && mod_table_version == 2 && prefix_count == 6) {
+      std::uint32_t probe_csum = 0;
+      std::uint32_t probe_ts = 0;
+      if (!parse_u32_base(fields[checksum_col], 16, probe_csum) ||
+          !parse_u32_base(fields[timestamp_col], 16, probe_ts)) {
+        // Unheadered v2 row whose path contains commas (Unix 5-column layout).
+        if (!split_prefix_fields(line, 4, fields, path_suffix) || path_suffix.empty()) {
+          return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                        "malformed Module Table row");
+        }
+        row_has_checksum = false;
+        row_has_timestamp = false;
       }
     }
-    mod.path = std::string(parts.back());
+    if (row_has_checksum && checksum_col < fields.size()) {
+      if (!parse_u32_base(fields[checksum_col], 16, mod.checksum)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "invalid module checksum");
+      }
+    }
+    if (row_has_timestamp && timestamp_col < fields.size()) {
+      if (!parse_u32_base(fields[timestamp_col], 16, mod.timestamp)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "invalid module timestamp");
+      }
+    }
+    mod.path = std::string(path_suffix);
     trace.modules.push_back(std::move(mod));
   }
 
@@ -244,13 +337,47 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
                                   "BB Table count exceeds max_blocks limit");
   }
 
-  // Peek whether the BB table is text (`module[  0]: 0x...,   N`) or binary (8 bytes per entry).
+  // Peek whether the BB table is text (`module id, start, size:` and/or `module[  0]: ...`)
+  // or binary (8 bytes per entry).
   std::size_t peek_pos = pos;
   std::string_view peek_line;
-  const bool looks_text =
-      bb_count > 0 && read_line(bytes, peek_pos, peek_line) && starts_with(peek_line, "module[");
+  bool looks_text = false;
+  if (read_line(bytes, peek_pos, peek_line)) {
+    const std::string_view trimmed_peek = trim_sv(peek_line);
+    if (starts_with(trimmed_peek, "module id, start, size:")) {
+      looks_text = true;
+      pos = peek_pos;  // consume DynamoRIO's native text BB-table column header
+    } else if (bb_count > 0 && starts_with(trimmed_peek, "module[")) {
+      looks_text = true;
+    }
+  }
   trace.text_table = looks_text;
-  trace.blocks.reserve(bb_count);
+  const std::size_t remaining_bytes = bytes.size() - pos;
+  const std::size_t min_entry_bytes = looks_text ? 14U : 8U;
+  trace.blocks.reserve(std::min<std::size_t>(bb_count, remaining_bytes / min_entry_bytes));
+
+  auto validate_block_span = [&](const DrcovBlock& block) -> bool {
+    const auto it = module_index_by_id.find(block.module_id);
+    if (it == module_index_by_id.end()) {
+      return false;
+    }
+    const DrcovModule* mod = &trace.modules[it->second];
+    // For v3/v4 segments, block offsets are relative to the containing module when present.
+    if (mod->containing_id.has_value()) {
+      const auto cit = module_index_by_id.find(*mod->containing_id);
+      if (cit != module_index_by_id.end()) {
+        mod = &trace.modules[cit->second];
+      }
+    }
+    std::uint64_t rt_start = 0;
+    std::uint64_t rt_end = 0;
+    if (checked::add_overflow(mod->base, static_cast<std::uint64_t>(block.start_offset),
+                              rt_start) ||
+        checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end)) {
+      return false;
+    }
+    return rt_start >= mod->base && rt_end <= mod->end;
+  };
 
   if (looks_text) {
     for (std::uint32_t i = 0; i < bb_count; ++i) {
@@ -270,7 +397,7 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
       std::uint32_t mod_id = 0;
       if (!parse_u32_base(line.substr(7, close_br - 7), 10, mod_id) ||
           mod_id > std::numeric_limits<std::uint16_t>::max() ||
-          module_ids.find(mod_id) == module_ids.end()) {
+          module_index_by_id.find(mod_id) == module_index_by_id.end()) {
         return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                       "unknown module id in text BB entry");
       }
@@ -293,6 +420,10 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
                                       "invalid size in text BB entry");
       }
       block.size = static_cast<std::uint16_t>(size32);
+      if (!validate_block_span(block)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "text BB entry range overflows or exceeds module span");
+      }
       trace.blocks.push_back(block);
     }
   } else {
@@ -308,9 +439,13 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
       block.start_offset = read_le32(p);
       block.size = read_le16(p + 4);
       block.module_id = read_le16(p + 6);
-      if (module_ids.find(block.module_id) == module_ids.end()) {
+      if (module_index_by_id.find(block.module_id) == module_index_by_id.end()) {
         return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                       "unknown module id in binary BB entry");
+      }
+      if (!validate_block_span(block)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "binary BB entry range overflows or exceeds module span");
       }
       trace.blocks.push_back(block);
     }
@@ -355,16 +490,46 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
   result.matched_module = trace.modules[*matched_idx];
   result.rebased_from = result.matched_module->base;
   const std::uint32_t matched_id = result.matched_module->id;
+  const std::uint32_t matched_containing_id =
+      result.matched_module->containing_id.value_or(matched_id);
+  std::unordered_set<std::uint32_t> matched_ids;
+  matched_ids.insert(matched_id);
+  std::unordered_map<std::uint32_t, const DrcovModule*> module_by_id;
+  module_by_id.reserve(trace.modules.size());
   for (std::size_t i = 0; i < trace.modules.size(); ++i) {
-    if (i != *matched_idx) {
+    module_by_id.emplace(trace.modules[i].id, &trace.modules[i]);
+    const bool same_container = trace.modules[i].containing_id.has_value() &&
+                                *trace.modules[i].containing_id == matched_containing_id;
+    if (same_container) {
+      matched_ids.insert(trace.modules[i].id);
+    } else if (i != *matched_idx) {
       result.unmatched_modules.push_back(trace.modules[i]);
     }
   }
 
-  // Collect rebased [start, end) ranges for the matched module.
+  // Collect rebased [start, end) ranges for the matched module (and any v3/v4 sibling segments).
   std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
   for (const DrcovBlock& block : trace.blocks) {
-    if (block.module_id != matched_id || block.size == 0) {
+    if (matched_ids.count(block.module_id) == 0 || block.size == 0) {
+      continue;
+    }
+    const auto mod_it = module_by_id.find(block.module_id);
+    if (mod_it == module_by_id.end()) {
+      continue;
+    }
+    const DrcovModule* span_mod = mod_it->second;
+    if (span_mod->containing_id.has_value()) {
+      const auto cit = module_by_id.find(*span_mod->containing_id);
+      if (cit != module_by_id.end()) {
+        span_mod = cit->second;
+      }
+    }
+    std::uint64_t rt_start = 0;
+    std::uint64_t rt_end = 0;
+    if (checked::add_overflow(span_mod->base, static_cast<std::uint64_t>(block.start_offset),
+                              rt_start) ||
+        checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end) ||
+        rt_start < span_mod->base || rt_end > span_mod->end) {
       continue;
     }
     std::uint64_t start = 0;
@@ -377,6 +542,16 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
     ranges.emplace_back(start, end);
   }
   std::sort(ranges.begin(), ranges.end());
+  // Merge overlapping/duplicate intervals so std::lower_bound's end-based predicate is partitioned.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+  for (const auto& r : ranges) {
+    if (merged.empty() || r.first > merged.back().second) {
+      merged.push_back(r);
+    } else if (r.second > merged.back().second) {
+      merged.back().second = r.second;
+    }
+  }
+  ranges.swap(merged);
 
   auto range_hits = [&](std::uint64_t start, std::uint64_t end) {
     const auto it =

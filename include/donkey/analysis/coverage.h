@@ -16,6 +16,8 @@ namespace donkey {
 /// One module entry from a DynamoRIO `drcov` log.
 struct DrcovModule {
   std::uint32_t id = 0;
+  /// Module-table v3/v4 containing module ID when present.
+  std::optional<std::uint32_t> containing_id;
   std::uint64_t base = 0;
   std::uint64_t end = 0;
   std::uint64_t entry = 0;
