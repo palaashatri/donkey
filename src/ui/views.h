@@ -20,6 +20,13 @@ void xrefs(const Document& document, UiState& state);
 void bookmarks(const Document& document, UiState& state);
 /// The defined data ranges (G12-T2): arrays, strings and undefined bytes, with Edit and Remove.
 void data_ranges(const Document& document, UiState& state);
+/// Human-readable summary of one data-range annotation text (shared by Data and Disassembly views).
+[[nodiscard]] std::string describe_data_range(const Document& document, std::uint64_t address,
+                                              const std::string& text);
+/// Bounded hex preview (at most 16 bytes, "..." if longer or clipped) for a data range in the
+/// Disassembly listing. Sets `unmapped` when `address` is outside file-backed bytes.
+[[nodiscard]] std::string data_bytes_preview(const Document& document, std::uint64_t address,
+                                             const std::string& text, bool& unmapped);
 void debugger(const Document& document, UiState& state);
 void diagnostics(const Document& document, UiState& state);
 /// Classes from the image's RTTI (G10-T3): name, kind, direct bases, vtable and slot count.
@@ -73,6 +80,9 @@ void types(const Document& document, UiState& state);
 /// declaration, and its ABI size and alignment ("size 8, alignment 4"). The UI test asserts
 /// that what it reads is what the panel draws.
 [[nodiscard]] std::string type_summary(const TypeTable& table, const TypeDefinition& type);
+/// Editable C declaration text for one type (structs/unions expanded with fields, enums with
+/// enumerators, typedefs with target), used to pre-fill the Types panel's Edit modal (G05-T4).
+[[nodiscard]] std::string type_definition_text(const TypeTable& table, const TypeDefinition& type);
 /// The types the Types window lists under `filter`, in store order; an empty filter lists all.
 /// An unnamed type is matched by its declaration.
 [[nodiscard]] std::vector<TypeDefinition> type_listing(const TypeTable& table,
@@ -80,5 +90,9 @@ void types(const Document& document, UiState& state);
 /// The Script Console window (G31-T2): one JSON-RPC request per line against
 /// the live session, run on the runner's worker thread.
 void script_console(UiState& state);
+/// Looks up an inline data row at `address` in the Disassembly view's current filtered cache
+/// snapshot (G12-T2). Off-screen rows remain queryable.
+[[nodiscard]] bool disasm_data_row_summary(const Document& document, const UiState& state,
+                                           std::uint64_t address, std::string& summary);
 
 }  // namespace donkey::ui::views

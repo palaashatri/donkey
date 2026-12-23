@@ -301,6 +301,9 @@ struct UiState {
   /// Current annotation snapshot for this frame, owned by the caller. Views
   /// only read it; edits go through Workspace's modal into the session.
   const Annotations* annotations = nullptr;
+  /// Owner token for `annotations` so Disassembly caches can detect changes without ABA pointer
+  /// reuse (G12-T2).
+  std::shared_ptr<const Annotations> annotations_owner;
 
   // --- annotation editor ----------------------------------------------------
   // Views set a request; Workspace owns the modal and forwards the result to
@@ -356,6 +359,40 @@ struct UiState {
     // field still counts as unedited.
     local_type_initial = local_type_buffer;
     local_type_modal_requested = true;
+  }
+
+  // --- type store editor (G05-T4) -------------------------------------------
+  // The Types panel and palette request Add, Edit or Remove; Workspace owns the modal and forwards
+  // mutations to Session::add_types / edit_type / remove_type. Refusals stay visible verbatim.
+  bool type_editor_modal_requested = false;
+  bool type_editor_is_edit = false;
+  bool type_editor_refocus = false;
+  TypeId type_editor_target{};
+  char type_editor_buffer[16384] = {};
+  std::string type_editor_error;
+  bool type_remove_requested = false;
+  TypeId type_remove_target{};
+  std::string type_panel_error;
+  void request_add_type() {
+    type_editor_is_edit = false;
+    type_editor_refocus = false;
+    type_editor_target = TypeId{};
+    type_editor_error.clear();
+    type_editor_buffer[0] = '\0';
+    type_editor_modal_requested = true;
+  }
+  bool request_edit_type(TypeId id, const std::string& definition_text) {
+    if (definition_text.size() >= sizeof(type_editor_buffer)) {
+      type_panel_error = "type declaration is too large for the inline editor";
+      return false;
+    }
+    type_editor_is_edit = true;
+    type_editor_refocus = false;
+    type_editor_target = id;
+    type_editor_error.clear();
+    std::snprintf(type_editor_buffer, sizeof(type_editor_buffer), "%s", definition_text.c_str());
+    type_editor_modal_requested = true;
+    return true;
   }
 
   /// The local the rename gesture acts on: the selected row, or the first one. The type
@@ -485,6 +522,7 @@ struct UiState {
   // shown on a copy of the bytes and written only by an explicit export to a
   // new file (on a worker thread).
   const Document* patch_document = nullptr;
+  std::uint64_t patch_document_image_id = 0;
   std::string patch_document_sha;
   std::shared_ptr<PatchManager> patches;
   std::vector<std::uint8_t> patched_bytes;
@@ -636,6 +674,8 @@ class Workspace {
   bool select_type(const std::string& selector);
   [[nodiscard]] std::string selected_type_name() const;
   [[nodiscard]] std::string selected_type_summary() const;
+  [[nodiscard]] bool has_type_named(const std::string& name) const;
+  [[nodiscard]] std::string type_editor_error() const;
   /// The cross-reference graph of the selected function: its node and edge counts and the readable
   /// names of its nodes. False when no function is selected.
   [[nodiscard]] bool xref_graph_snapshot(std::size_t& nodes, std::size_t& edges,
@@ -646,6 +686,9 @@ class Workspace {
   /// The name the views show for the function containing `address`, or false when none does.
   [[nodiscard]] bool function_containing_name(std::uint64_t address, std::string& shown);
   [[nodiscard]] bool symbol_kind(const std::string& raw, std::string& kind);
+  /// Inline data row summary for `address` in the Disassembly listing (G12-T2), or false when no
+  /// data range is defined there.
+  [[nodiscard]] bool disasm_data_summary(std::uint64_t address, std::string& summary) const;
   /// Blocks until the search that is running has finished (UI scripts only).
   void wait_search();
   /// True when the decompiler has finished the function containing the selection (UI scripts).

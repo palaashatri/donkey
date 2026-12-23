@@ -266,6 +266,11 @@ class Project {
   /// this connection, it runs `work` in that one.
   [[nodiscard]] Result<void> write_transaction(const std::function<Result<void>()>& work);
 
+  /// Runs `work` in one read transaction (BEGIN DEFERRED), so every read inside `work` observes
+  /// the same database snapshot regardless of concurrent writers. Inside a transaction already
+  /// open on this connection, it runs `work` in that one.
+  [[nodiscard]] Result<void> read_transaction(const std::function<Result<void>()>& work) const;
+
   /// Reads the type store, gives it to `update`, and stores what it returns, all in one write
   /// transaction: an addition made from the types as they are now, not from an earlier read that a
   /// concurrent library load may have changed. A refusal from `update` changes nothing.

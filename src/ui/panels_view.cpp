@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -573,6 +574,8 @@ std::string string16_preview(const Document& document, std::uint64_t address, st
   return out;
 }
 
+}  // namespace
+
 std::string describe_data_range(const Document& document, std::uint64_t address,
                                 const std::string& text) {
   std::uint64_t element_size = 0;
@@ -600,7 +603,44 @@ std::string describe_data_range(const Document& document, std::uint64_t address,
          " bytes";
 }
 
-}  // namespace
+std::string data_bytes_preview(const Document& document, std::uint64_t address,
+                               const std::string& text, bool& unmapped) {
+  unmapped = false;
+  std::uint64_t element_size = 0;
+  std::uint64_t count = 0;
+  StringEncoding encoding = StringEncoding::None;
+  if (!parse_data_extent(text, element_size, count, encoding)) {
+    return "";
+  }
+  const std::optional<FileLocation> location = file_location_of(document.loaded.image, address);
+  const std::span<const std::byte> file = document.loaded.data.span();
+  if (!location || location->offset >= file.size()) {
+    unmapped = true;
+    return "(unmapped)";
+  }
+  const std::uint64_t stride = element_size == 0 ? 1 : element_size;
+  const std::uint64_t total_bytes = count > std::numeric_limits<std::uint64_t>::max() / stride
+                                        ? std::numeric_limits<std::uint64_t>::max()
+                                        : count * stride;
+  constexpr std::uint64_t kMaxPreviewBytes = 16;
+  const std::uint64_t available = std::min(location->remaining, file.size() - location->offset);
+  const std::uint64_t shown = std::min({total_bytes, kMaxPreviewBytes, available});
+  std::string out;
+  out.reserve(static_cast<std::size_t>(shown) * 3 + 4);
+  for (std::uint64_t i = 0; i < shown; ++i) {
+    if (i != 0) {
+      out.push_back(' ');
+    }
+    char byte[4];
+    std::snprintf(byte, sizeof(byte), "%02x",
+                  std::to_integer<unsigned>(file[location->offset + i]));
+    out += byte;
+  }
+  if (shown < total_bytes) {
+    out += " ...";
+  }
+  return out;
+}
 
 void data_ranges(const Document& document, UiState& state) {
   if (state.annotations == nullptr || state.annotations->data_ranges.empty()) {
@@ -785,6 +825,60 @@ std::string type_summary(const TypeTable& table, const TypeDefinition& type) {
   return out;
 }
 
+std::string type_definition_text(const TypeTable& table, const TypeDefinition& type) {
+  auto append_fields = [&table, &type](std::string& out) {
+    for (const TypeField& field : type.fields) {
+      const std::string member = field.padding ? std::string() : field.name;
+      out += "  " + c_declaration(table, field.type, member);
+      if (field.bit_size != 0) {
+        out += " : " + std::to_string(static_cast<unsigned>(field.bit_size));
+      } else if (field.padding) {
+        out += " : 0";
+      }
+      out += ";\n";
+    }
+  };
+  switch (type.kind) {
+    case TypeKind::Struct:
+    case TypeKind::Union: {
+      const char* keyword = type.kind == TypeKind::Struct ? "struct" : "union";
+      if (!type.complete) {
+        return std::string(keyword) + (type.name.empty() ? "" : " " + type.name) + ";";
+      }
+      std::string out;
+      if (type.typedef_named && !type.name.empty()) {
+        out = std::string("typedef ") + keyword + " {\n";
+        append_fields(out);
+        out += "} " + type.name + ";";
+        return out;
+      }
+      out = std::string(keyword) + (type.name.empty() ? "" : " " + type.name) + " {\n";
+      append_fields(out);
+      out += "};";
+      return out;
+    }
+    case TypeKind::Enum: {
+      std::string out;
+      if (type.typedef_named && !type.name.empty()) {
+        out = "typedef enum {\n";
+      } else {
+        out = "enum" + (type.name.empty() ? "" : " " + type.name) + " {\n";
+      }
+      for (const TypeEnumerator& enumerator : type.enumerators) {
+        out += "  " + enumerator.name + " = " + std::to_string(enumerator.value) + ",\n";
+      }
+      out += type.typedef_named && !type.name.empty() ? "} " + type.name + ";" : "};";
+      return out;
+    }
+    case TypeKind::Typedef:
+      return "typedef " + c_declaration(table, type.target, type.name) + ";";
+    case TypeKind::Function:
+      return c_declaration(table, type.id, type.name) + ";";
+    default:
+      return c_declaration(table, type.id, "") + ";";
+  }
+}
+
 std::vector<TypeDefinition> type_listing(const TypeTable& table, const std::string& filter) {
   std::vector<TypeDefinition> shown;
   for (const TypeDefinition& type : table.list()) {
@@ -903,6 +997,38 @@ void types(const Document& document, UiState& state) {
     for (const TypeEnumerator& enumerator : selected->enumerators) {
       ImGui::Text("%s = %lld", enumerator.name.c_str(), static_cast<long long>(enumerator.value));
     }
+  }
+
+  // Type-store edits (G05-T4): add, edit or remove user-defined types in the project snapshot.
+  if (components::toolbar_button("Add type...", "Add C declarations to the project type store")) {
+    state.request_add_type();
+  }
+  ImGui::SameLine();
+  const bool can_modify_type = selected != nullptr && selected->provenance == TypeProvenance::User;
+  if (!can_modify_type) {
+    ImGui::BeginDisabled();
+  }
+  if (components::toolbar_button("Edit type...", "Replace the selected user-defined type") &&
+      can_modify_type) {
+    state.request_edit_type(selected->id, type_definition_text(table, *selected));
+  }
+  ImGui::SameLine();
+  if (components::toolbar_button("Remove type", "Remove the selected unused user-defined type") &&
+      can_modify_type) {
+    state.type_remove_target = selected->id;
+    state.type_remove_requested = true;
+  }
+  if (!can_modify_type) {
+    ImGui::EndDisabled();
+  }
+  if (selected != nullptr && selected->provenance != TypeProvenance::User) {
+    ImGui::SameLine();
+    ImGui::TextDisabled("(read-only: %s)", type_provenance_name(selected->provenance));
+  }
+  if (!state.type_panel_error.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
+    ImGui::TextWrapped("%s", state.type_panel_error.c_str());
+    ImGui::PopStyleColor();
   }
 
   // "Set type..." types the local the Decompiler's rename gesture would act on, with the type

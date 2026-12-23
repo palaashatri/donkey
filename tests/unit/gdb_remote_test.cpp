@@ -477,11 +477,14 @@ struct FakeTarget {
   bool flood_output_on_continue = false;
   int exit_code = 0;
   bool watch_on_continue = false;
-  /// One-shot reply payload overrides for the register packets, so tests can
-  /// hand the adapter malformed, short or refused replies.
+  std::string watch_stop_payload = "T05watch:1000;thread:1;";
+  /// One-shot reply payload overrides for the register and watchpoint packets,
+  /// so tests can hand the adapter malformed, empty, or refused replies.
   std::optional<std::string> next_p_reply;
   std::optional<std::string> next_g_reply;
   std::optional<std::string> next_G_reply;
+  std::optional<std::string> next_Z_reply;
+  std::optional<std::string> next_z_reply;
   std::string last_g_write_payload;  ///< hex after `G`, as received
   MemoryFault next_memory_fault = MemoryFault::None;
   std::uint64_t rip = 0x1010;
@@ -491,6 +494,7 @@ struct FakeTarget {
   std::uint32_t eflags = 0x202;
   std::vector<std::byte> memory = std::vector<std::byte>(0x1000);
   std::map<std::uint64_t, std::uint64_t> breakpoints;
+  std::map<std::string, bool> watchpoints;  ///< "<type>,<addr>,<len>" -> active
 
   FakeTarget() {
     for (std::size_t i = 0; i < memory.size(); ++i) {
@@ -863,6 +867,24 @@ struct FakeTarget {
       reply.payload = "OK";
       return reply;
     }
+    if (packet.rfind("Z2,", 0) == 0 || packet.rfind("Z3,", 0) == 0 || packet.rfind("Z4,", 0) == 0 ||
+        packet.rfind("z2,", 0) == 0 || packet.rfind("z3,", 0) == 0 || packet.rfind("z4,", 0) == 0) {
+      const bool insert = packet[0] == 'Z';
+      auto& override_reply = insert ? next_Z_reply : next_z_reply;
+      if (override_reply) {
+        reply.payload = std::move(override_reply.value());
+        override_reply.reset();
+        return reply;
+      }
+      const std::string key = packet.substr(1);
+      if (insert) {
+        watchpoints[key] = true;
+      } else {
+        watchpoints.erase(key);
+      }
+      reply.payload = "OK";
+      return reply;
+    }
     if (packet == "c" || packet == "vCont;c") {
       if (flood_output_on_continue) {
         reply.flood_raw = remote::encode_packet("Ohello");
@@ -881,10 +903,10 @@ struct FakeTarget {
         reply.raw = true;
         reply.payload =
             remote::encode_packet("Ohello") +
-            remote::encode_packet(watch_on_continue ? "T05watch:1000;thread:1;" : "T05thread:1;");
+            remote::encode_packet(watch_on_continue ? watch_stop_payload : "T05thread:1;");
         return reply;
       }
-      reply.payload = watch_on_continue ? "T05watch:1000;thread:1;" : "T05thread:1;";
+      reply.payload = watch_on_continue ? watch_stop_payload : "T05thread:1;";
       return reply;
     }
     if (packet == "s" || packet.rfind("vCont;s", 0) == 0) {
@@ -1172,8 +1194,40 @@ TEST(GdbRemote, MalformedStopRepliesAreRejected) {
   EXPECT_FALSE(remote::parse_stop_reply("T"));
   EXPECT_FALSE(remote::parse_stop_reply("T05thread"));
   EXPECT_FALSE(remote::parse_stop_reply("T05thread:zz;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05watch:;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05rwatch:;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05awatch:;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05watch:zzzz;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05rwatch:0x1000;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05awatch:10000000000000000;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05watch:1000;rwatch:2000;"));
+  EXPECT_FALSE(remote::parse_stop_reply("T05watch:1000;watch:1000;"));
   EXPECT_FALSE(remote::parse_stop_reply("Ohello"));
   EXPECT_FALSE(remote::parse_stop_reply("E01"));
+}
+
+TEST(GdbRemote, WatchpointStopRepliesKeepExactAddress) {
+  auto write = remote::parse_stop_reply("T05watch:1000;10:2000;");
+  ASSERT_TRUE(write);
+  EXPECT_EQ(write.value().address, 0x1000U);
+  EXPECT_EQ(write.value().field("watch"), "1000");
+
+  auto read = remote::parse_stop_reply("T05rwatch:2008;thread:3;");
+  ASSERT_TRUE(read);
+  EXPECT_EQ(read.value().address, 0x2008U);
+  EXPECT_EQ(read.value().field("rwatch"), "2008");
+  EXPECT_EQ(read.value().thread_id, 3U);
+
+  auto access = remote::parse_stop_reply("T05awatch:fffffffffffffff8;");
+  ASSERT_TRUE(access);
+  EXPECT_EQ(access.value().address, 0xfffffffffffffff8ULL);
+  EXPECT_EQ(access.value().field("awatch"), "fffffffffffffff8");
+
+  // Watchpoint at address 0 must not be overwritten by the PC register (16 = 0x10).
+  auto zero = remote::parse_stop_reply("T05watch:0;10:2000;");
+  ASSERT_TRUE(zero);
+  EXPECT_EQ(zero.value().address, 0U);
+  EXPECT_EQ(zero.value().field("watch"), "0");
 }
 
 TEST(GdbRemote, ThreadListsAreParsed) {
@@ -1745,6 +1799,233 @@ TEST_F(GdbRemoteTest, WatchpointStopIsReported) {
   ASSERT_TRUE(event);
   EXPECT_EQ(event.value().reason, StopReason::Watchpoint);
   EXPECT_EQ(event.value().address, 0x1000U);
+  EXPECT_NE(event.value().description.find("write watchpoint"), std::string::npos);
+}
+
+TEST_F(GdbRemoteTest, WatchpointStopKindsReportReadAndAccess) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  target_.watch_on_continue = true;
+
+  target_.watch_stop_payload = "T05rwatch:1008;thread:1;";
+  ASSERT_TRUE(adapter->resume());
+  auto read_event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(read_event);
+  EXPECT_EQ(read_event.value().reason, StopReason::Watchpoint);
+  EXPECT_EQ(read_event.value().address, 0x1008U);
+  EXPECT_NE(read_event.value().description.find("read watchpoint"), std::string::npos);
+
+  target_.watch_stop_payload = "T05awatch:1010;thread:1;";
+  ASSERT_TRUE(adapter->resume());
+  auto access_event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(access_event);
+  EXPECT_EQ(access_event.value().reason, StopReason::Watchpoint);
+  EXPECT_EQ(access_event.value().address, 0x1010U);
+  EXPECT_NE(access_event.value().description.find("access watchpoint"), std::string::npos);
+}
+
+TEST_F(GdbRemoteTest, WatchpointsInsertAndRemoveAllKinds) {
+  using donkey::debug::WatchKind;
+  GdbRemoteAdapter disconnected;
+  EXPECT_FALSE(disconnected.capabilities().can_hardware_watchpoints);
+
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
+
+  auto w = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_TRUE(w) << w.diagnostic().message;
+  EXPECT_EQ(w.value().id, 1U);
+  EXPECT_EQ(w.value().address, 0x1000U);
+  EXPECT_EQ(w.value().length, 4U);
+  EXPECT_EQ(w.value().kind, WatchKind::Write);
+  EXPECT_TRUE(adapter->capabilities().can_hardware_watchpoints);
+
+  auto r = adapter->set_watchpoint(0x1008, 2, WatchKind::Read);
+  ASSERT_TRUE(r) << r.diagnostic().message;
+  EXPECT_EQ(r.value().id, 2U);
+  EXPECT_EQ(r.value().kind, WatchKind::Read);
+
+  auto rw = adapter->set_watchpoint(0x1010, 8, WatchKind::ReadWrite);
+  ASSERT_TRUE(rw) << rw.diagnostic().message;
+  EXPECT_EQ(rw.value().id, 3U);
+  EXPECT_EQ(rw.value().kind, WatchKind::ReadWrite);
+
+  auto top = adapter->set_watchpoint(0xfffffffffffffff8ULL, 8, WatchKind::Write);
+  ASSERT_TRUE(top) << top.diagnostic().message;
+
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z2,1000,4"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z3,1008,2"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z4,1010,8"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z2,fffffffffffffff8,8"), 1);
+
+  ASSERT_TRUE(adapter->remove_watchpoint(w.value().id));
+  ASSERT_TRUE(adapter->remove_watchpoint(r.value().id));
+  ASSERT_TRUE(adapter->remove_watchpoint(rw.value().id));
+  ASSERT_TRUE(adapter->remove_watchpoint(top.value().id));
+
+  const auto after = server_.packets();
+  EXPECT_EQ(std::count(after.begin(), after.end(), "z2,1000,4"), 1);
+  EXPECT_EQ(std::count(after.begin(), after.end(), "z3,1008,2"), 1);
+  EXPECT_EQ(std::count(after.begin(), after.end(), "z4,1010,8"), 1);
+  EXPECT_EQ(std::count(after.begin(), after.end(), "z2,fffffffffffffff8,8"), 1);
+  EXPECT_TRUE(target_.watchpoints.empty());
+
+  auto missing = adapter->remove_watchpoint(w.value().id);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.diagnostic().code, "debug.no_watchpoint");
+}
+
+TEST_F(GdbRemoteTest, WatchpointsValidateOperandsDuplicatesAndState) {
+  using donkey::debug::WatchKind;
+  GdbRemoteAdapter disconnected;
+  auto off = disconnected.set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_FALSE(off);
+  EXPECT_EQ(off.diagnostic().code, "debug.rsp_not_connected");
+
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+
+  auto bad_kind = adapter->set_watchpoint(0x1000, 4, static_cast<WatchKind>(7));
+  ASSERT_FALSE(bad_kind);
+  EXPECT_EQ(bad_kind.diagnostic().code, "debug.watch_kind");
+
+  for (std::uint8_t bad_len : {std::uint8_t{0}, std::uint8_t{3}, std::uint8_t{16}}) {
+    auto bad = adapter->set_watchpoint(0x1000, bad_len, WatchKind::Write);
+    ASSERT_FALSE(bad);
+    EXPECT_EQ(bad.diagnostic().code, "debug.watch_length");
+  }
+
+  auto overflow = adapter->set_watchpoint(0xfffffffffffffff9ULL, 8, WatchKind::Write);
+  ASSERT_FALSE(overflow);
+  EXPECT_EQ(overflow.diagnostic().code, "debug.bad_address");
+
+  auto first = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_TRUE(first);
+  auto dup = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_FALSE(dup);
+  EXPECT_EQ(dup.diagnostic().code, "debug.duplicate_watchpoint");
+  auto same_addr_read = adapter->set_watchpoint(0x1000, 4, WatchKind::Read);
+  ASSERT_TRUE(same_addr_read);
+
+  auto missing = adapter->remove_watchpoint(999);
+  ASSERT_FALSE(missing);
+  EXPECT_EQ(missing.diagnostic().code, "debug.no_watchpoint");
+
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z2,1000,4"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z3,1000,4"), 1);
+
+  target_.hold_continue = true;
+  ASSERT_TRUE(adapter->resume());
+  auto running_set = adapter->set_watchpoint(0x1020, 4, WatchKind::Write);
+  ASSERT_FALSE(running_set);
+  EXPECT_EQ(running_set.diagnostic().code, "debug.not_stopped");
+  auto running_rm = adapter->remove_watchpoint(first.value().id);
+  ASSERT_FALSE(running_rm);
+  EXPECT_EQ(running_rm.diagnostic().code, "debug.not_stopped");
+  ASSERT_TRUE(adapter->terminate());
+}
+
+TEST_F(GdbRemoteTest, WatchpointsHandleUnsupportedErrorAndUnexpectedReplies) {
+  using donkey::debug::WatchKind;
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+
+  target_.next_Z_reply = "";
+  auto unsupported = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_FALSE(unsupported);
+  EXPECT_EQ(unsupported.diagnostic().status, donkey::Status::Unsupported);
+  EXPECT_EQ(unsupported.diagnostic().code, "debug.watchpoints_unsupported");
+  EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
+
+  target_.next_Z_reply = "E01";
+  auto remote_error = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_FALSE(remote_error);
+  EXPECT_EQ(remote_error.diagnostic().status, donkey::Status::InternalError);
+  EXPECT_EQ(remote_error.diagnostic().code, "debug.rsp_remote_error");
+
+  target_.next_Z_reply = "BAD";
+  auto unexpected = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_FALSE(unexpected);
+  EXPECT_EQ(unexpected.diagnostic().code, "debug.rsp_unexpected_reply");
+  EXPECT_TRUE(target_.watchpoints.empty());
+
+  auto ok = adapter->set_watchpoint(0x1000, 4, WatchKind::Write);
+  ASSERT_TRUE(ok);
+  EXPECT_TRUE(adapter->capabilities().can_hardware_watchpoints);
+
+  // Refusing Z3 with "" does not revoke Z2's observed support.
+  target_.next_Z_reply = "";
+  auto read_unsupported = adapter->set_watchpoint(0x1008, 4, WatchKind::Read);
+  ASSERT_FALSE(read_unsupported);
+  EXPECT_EQ(read_unsupported.diagnostic().status, donkey::Status::Unsupported);
+  EXPECT_TRUE(adapter->capabilities().can_hardware_watchpoints);
+
+  target_.next_z_reply = "E02";
+  auto rm_err = adapter->remove_watchpoint(ok.value().id);
+  ASSERT_FALSE(rm_err);
+  EXPECT_EQ(rm_err.diagnostic().code, "debug.rsp_remote_error");
+
+  target_.next_z_reply = "";
+  auto rm_empty = adapter->remove_watchpoint(ok.value().id);
+  ASSERT_FALSE(rm_empty);
+  EXPECT_EQ(rm_empty.diagnostic().status, donkey::Status::Unsupported);
+  EXPECT_EQ(rm_empty.diagnostic().code, "debug.watchpoints_unsupported");
+  EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
+
+  target_.next_z_reply = "NOPE";
+  auto rm_bad = adapter->remove_watchpoint(ok.value().id);
+  ASSERT_FALSE(rm_bad);
+  EXPECT_EQ(rm_bad.diagnostic().code, "debug.rsp_unexpected_reply");
+
+  // Entry stayed tracked across failed removals and clears once OK arrives.
+  ASSERT_TRUE(adapter->remove_watchpoint(ok.value().id));
+}
+
+TEST_F(GdbRemoteTest, WatchpointsAreDisarmedOnDetach) {
+  using donkey::debug::WatchKind;
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_watchpoint(0x1000, 4, WatchKind::Write));
+  ASSERT_TRUE(adapter->set_watchpoint(0x1010, 8, WatchKind::ReadWrite));
+  ASSERT_TRUE(adapter->detach());
+  EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
+  EXPECT_TRUE(target_.watchpoints.empty());
+  const auto packets = server_.packets();
+  const auto z2 = std::find(packets.begin(), packets.end(), "z2,1000,4");
+  const auto z4 = std::find(packets.begin(), packets.end(), "z4,1010,8");
+  const auto d = std::find(packets.begin(), packets.end(), "D");
+  ASSERT_NE(z2, packets.end());
+  ASSERT_NE(z4, packets.end());
+  ASSERT_NE(d, packets.end());
+  EXPECT_LT(z2, d);
+  EXPECT_LT(z4, d);
+}
+
+TEST_F(GdbRemoteTest, WatchpointsAreDisarmedOnTerminate) {
+  using donkey::debug::WatchKind;
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_watchpoint(0x1008, 2, WatchKind::Read));
+  ASSERT_TRUE(adapter->terminate());
+  EXPECT_FALSE(adapter->capabilities().can_hardware_watchpoints);
+  EXPECT_TRUE(target_.watchpoints.empty());
+  std::vector<std::string> packets;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  do {
+    packets = server_.packets();
+    if (std::find(packets.begin(), packets.end(), "k") != packets.end()) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  } while (std::chrono::steady_clock::now() < deadline);
+  const auto z3 = std::find(packets.begin(), packets.end(), "z3,1008,2");
+  const auto k = std::find(packets.begin(), packets.end(), "k");
+  ASSERT_NE(z3, packets.end());
+  ASSERT_NE(k, packets.end());
+  EXPECT_LT(z3, k);
 }
 
 TEST_F(GdbRemoteTest, ThreadsAreListedWithTheirNames) {

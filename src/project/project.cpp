@@ -2929,6 +2929,31 @@ Result<void> Project::write_transaction(const std::function<Result<void>()>& wor
   return Result<void>();
 }
 
+Result<void> Project::read_transaction(const std::function<Result<void>()>& work) const {
+  if (!is_open()) {
+    return make_void_error(Status::InvalidInput, "project.not_open", "no project database is open");
+  }
+  sqlite3* db = impl_->db;
+  if (sqlite3_get_autocommit(db) == 0) {
+    return work();
+  }
+  if (!execute(db, "BEGIN DEFERRED")) {
+    return make_void_error(
+        Status::InternalError, "project.transaction_failed",
+        storage_error(db, "project.transaction_failed", "begin a read transaction").message);
+  }
+  WriteTransaction transaction(db);
+  if (auto done = work(); !done) {
+    return done;
+  }
+  if (!transaction.commit()) {
+    return make_void_error(
+        Status::InternalError, "project.transaction_failed",
+        storage_error(db, "project.transaction_failed", "finish a read transaction").message);
+  }
+  return Result<void>();
+}
+
 Result<void> Project::update_types(
     const std::function<Result<TypeTable>(const TypeTable& types)>& update) {
   if (!is_open()) {

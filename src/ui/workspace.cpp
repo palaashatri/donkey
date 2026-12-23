@@ -570,6 +570,72 @@ void Workspace::draw(bool& quit) {
     ImGui::EndPopup();
   }
 
+  if (state_.type_remove_requested) {
+    state_.type_remove_requested = false;
+    if (session_.remove_type(state_.type_remove_target)) {
+      state_.type_panel_error.clear();
+      sync_selected_type();
+    } else if (auto error = session_.take_error(); error.has_value()) {
+      state_.type_panel_error = *error;
+    }
+  }
+
+  if (state_.type_editor_modal_requested) {
+    ImGui::OpenPopup(state_.type_editor_is_edit ? "Edit type" : "Add type");
+    state_.type_editor_modal_requested = false;
+  }
+  const auto draw_type_editor_modal = [this](const char* popup_title, bool is_edit) {
+    if (!ImGui::BeginPopupModal(popup_title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      return;
+    }
+    ImGui::TextDisabled("Enter C declarations (Ctrl+Enter or Save to commit).");
+    if (ImGui::IsWindowAppearing() || state_.type_editor_refocus) {
+      ImGui::SetKeyboardFocusHere();
+      state_.type_editor_refocus = false;
+    }
+    ImGui::InputTextMultiline("##typedecl", state_.type_editor_buffer,
+                              sizeof(state_.type_editor_buffer), ImVec2(520.0f, 180.0f));
+    if (!state_.type_editor_error.empty()) {
+      ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 520.0f);
+      ImGui::TextUnformatted(state_.type_editor_error.c_str());
+      ImGui::PopTextWrapPos();
+      ImGui::PopStyleColor();
+    }
+    const bool shortcut_submit = ImGui::IsKeyPressed(ImGuiKey_Enter, false) &&
+                                 (ImGui::GetIO().KeyMods & ImGuiMod_Shortcut) != 0;
+    if (shortcut_submit || ImGui::Button("Save")) {
+      TypeId keep_selected = state_.type_editor_target;
+      const bool saved =
+          is_edit ? session_.edit_type(state_.type_editor_target, state_.type_editor_buffer)
+                  : session_.add_types(state_.type_editor_buffer, &keep_selected);
+      if (saved) {
+        state_.type_editor_error.clear();
+        state_.type_panel_error.clear();
+        state_.type_editor_refocus = false;
+        if (const auto doc = session_.document(); doc && doc->types && keep_selected.valid()) {
+          state_.selected_type = keep_selected;
+          state_.selected_type_store = doc->types.get();
+        }
+        ImGui::CloseCurrentPopup();
+      } else {
+        state_.type_editor_refocus = true;
+        if (auto error = session_.take_error(); error.has_value()) {
+          state_.type_editor_error = *error;
+        }
+      }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      state_.type_editor_error.clear();
+      state_.type_editor_refocus = false;
+      ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+  };
+  draw_type_editor_modal("Add type", false);
+  draw_type_editor_modal("Edit type", true);
+
   draw_component_gallery(gallery_);
   draw_theme_editor(theme_editor_, [this](const theme::Theme& candidate, bool persist) {
     commit_theme(candidate, persist);
@@ -760,6 +826,33 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
             type->name.empty() ? c_declaration(*doc->types, type->id, "") : type->name;
         state_.request_local_type(state_.pseudocode_address, target->variable, text, type->id);
       }});
+  const auto palette_doc = session_.document();
+  const bool has_type_store = palette_doc != nullptr && palette_doc->types != nullptr;
+  const TypeDefinition* palette_type =
+      has_type_store ? palette_doc->types->find(state_.selected_type) : nullptr;
+  const bool can_edit_selected_type = has_type_store && idle && palette_type != nullptr &&
+                                      palette_type->provenance == TypeProvenance::User;
+  entries.push_back(PaletteEntry{"Add Type…", "", has_type_store && idle, [this] {
+                                   show_types_ = true;
+                                   state_.request_add_type();
+                                 }});
+  entries.push_back(PaletteEntry{
+      "Edit Type…", "", can_edit_selected_type, [this] {
+        const auto doc = session_.document();
+        if (!doc || !doc->types) {
+          return;
+        }
+        const TypeDefinition* type = doc->types->find(state_.selected_type);
+        if (type == nullptr || type->provenance != TypeProvenance::User) {
+          return;
+        }
+        show_types_ = true;
+        state_.request_edit_type(type->id, views::type_definition_text(*doc->types, *type));
+      }});
+  entries.push_back(PaletteEntry{"Remove Type", "", can_edit_selected_type, [this] {
+                                   state_.type_remove_target = state_.selected_type;
+                                   state_.type_remove_requested = true;
+                                 }});
   entries.push_back(PaletteEntry{"Comment…", ";", selected && document, [this] {
                                    open_annotation_editor(AnnotationKind::Comment,
                                                           state_.selected_address);
@@ -1247,6 +1340,23 @@ std::string Workspace::selected_type_summary() const {
   return type != nullptr ? views::type_summary(*document->types, *type) : std::string();
 }
 
+bool Workspace::has_type_named(const std::string& name) const {
+  const auto document = session_.document();
+  if (!document || !document->types) {
+    return false;
+  }
+  for (const TypeDefinition& type : document->types->list()) {
+    if (type.name == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string Workspace::type_editor_error() const {
+  return state_.type_editor_error;
+}
+
 bool Workspace::symbol_shown(const std::string& raw, std::string& shown) {
   const auto document = session_.document();
   if (!document) {
@@ -1273,6 +1383,14 @@ bool Workspace::symbol_kind(const std::string& raw, std::string& kind) {
     }
   }
   return false;
+}
+
+bool Workspace::disasm_data_summary(std::uint64_t address, std::string& summary) const {
+  const auto document = session_.document();
+  if (!document) {
+    return false;
+  }
+  return views::disasm_data_row_summary(*document, state_, address, summary);
 }
 
 bool Workspace::function_containing_name(std::uint64_t address, std::string& shown) {
@@ -1694,6 +1812,7 @@ void Workspace::draw_panels() {
   // the raw pointer in UiState.
   const auto annotations = session_.annotations();
   state_.annotations = annotations.get();
+  state_.annotations_owner = annotations;
 
   if (document && document.get() != last_document_) {
     const BinaryImage& image = document->loaded.image;

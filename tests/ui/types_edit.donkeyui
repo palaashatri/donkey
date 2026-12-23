@@ -1,0 +1,94 @@
+# G05-T4: the Types panel adds, edits and removes user-defined types in the project's type store,
+# keeps the Add/Edit modal open with the located `line L, column C:` parse error on bad input, and
+# supports undo/redo through the existing history.
+wait_idle
+frames 10
+assert_no_error
+
+# Open the Types panel from the command palette and check the CLI-seeded type.
+key shortcut+shift+p
+assert_command_palette 1
+text show types
+key enter
+assert_command_palette 0
+assert_focus Types
+assert_type_rows_min 2
+select_type ui_point
+assert_type_selected ui_point
+assert_type_detail size 8, alignment 4
+
+# Add Type... refuses invalid C with a located error and keeps the modal open.
+key shortcut+shift+p
+assert_command_palette 1
+text add type
+key enter
+assert_command_palette 0
+assert_focus Add type
+text struct broken { int ; };
+key shortcut+enter
+frames 5
+assert_focus Add type
+assert_type_editor_error line 1, column
+assert_type_absent broken
+
+# Replace the invalid text with a valid struct and save.
+key shortcut+a
+key backspace
+text struct ui_pair { int a; int b; int c; };
+key shortcut+enter
+frames 10
+assert_focus Types
+assert_type_selected ui_pair
+assert_type_detail size 12, alignment 4
+
+# Undo removes ui_pair; redo brings it back.
+key shortcut+z
+frames 5
+assert_type_absent ui_pair
+key shortcut+shift+z
+frames 5
+select_type ui_pair
+assert_type_selected ui_pair
+assert_type_detail size 12, alignment 4
+
+# Edit Type... replaces ui_pair in place and updates ABI size/alignment.
+select_type ui_pair
+key shortcut+shift+p
+assert_command_palette 1
+text edit type
+key enter
+assert_command_palette 0
+assert_focus Edit type
+key shortcut+a
+key backspace
+text struct ui_pair { int a; long long b; };
+key shortcut+enter
+frames 10
+assert_focus Types
+assert_type_selected ui_pair
+assert_type_detail size 16, alignment 8
+
+# Undo restores the previous layout; redo restores the edit.
+key shortcut+z
+frames 5
+select_type ui_pair
+assert_type_detail size 12, alignment 4
+key shortcut+shift+z
+frames 5
+select_type ui_pair
+assert_type_detail size 16, alignment 8
+
+# Remove Type deletes ui_pair, and Undo restores it.
+key shortcut+shift+p
+assert_command_palette 1
+text remove type
+key enter
+assert_command_palette 0
+frames 5
+assert_type_absent ui_pair
+key shortcut+z
+frames 5
+select_type ui_pair
+assert_type_selected ui_pair
+assert_type_detail size 16, alignment 8
+assert_no_error

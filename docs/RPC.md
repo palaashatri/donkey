@@ -377,3 +377,33 @@ starts the server with `--project` and `--allow-write`, so the write wrappers (`
 `make_code`, `patch_stage` and the rest) work against that project; without them the server
 refuses writes as above. It is not part of the core build; CTest runs its pytest suite
 (`python.rpc_client`) only when Python and pytest are installed.
+
+## Optional MCP stdio server adapter (`G37`, #259)
+
+`bindings/python/donkey/mcp_server.py` adapts `donkey-cli serve` to the Model Context Protocol
+(MCP) over newline-delimited UTF-8 JSON-RPC 2.0 stdio using Python 3's standard library only (zero
+third-party packages, Python stays optional):
+
+```bash
+PYTHONPATH=bindings/python python3 -m donkey.mcp_server [--cli <donkey-cli>] [--project <database>] [--allow-write]
+```
+
+(Or run from `bindings/python` without `PYTHONPATH`; on Windows use `python`.)
+
+- Exposes all 34 `donkey-cli serve` methods as snake-case MCP tools (20 read-only, 14 write-gated;
+  `donkey_open`, `donkey_decompile`, `donkey_ir`, `donkey_search_bytes`, etc.). Live-only `ui.*`
+  and `debug.*` methods are intentionally excluded, as is `emulate` (no `serve` method yet).
+- Read-only by default: `--allow-write` requires an existing `--project <database>` (exit 2
+  otherwise), and every mutating tool refuses with `rpc.write_disabled` (`isError: true`) when
+  writes are disabled. Both the adapter and `donkey-cli serve` enforce this gate.
+- Supports `initialize` (`2025-03-26` and `2024-11-05`), silent notifications
+  (`notifications/initialized`, etc.), `ping`, `tools/list`, and `tools/call`. Enforces a 16 MiB
+  input line cap (`mcp.too_large`), iterative 64-level JSON nesting cap, strict UTF-8, RFC 8259
+  constants, duplicate-key rejection, batch rejection, and a 16 MiB serialized tool-result cap
+  (`mcp.response_too_large`).
+- Preserves Donkey's `status`, `partial`, `notes`, `diagnostics`, `truncated`, `schema`, and
+  `signature_inferred` fields verbatim inside `structuredContent` and the JSON text content block.
+- Uses `Client` (`subprocess.Popen` without `shell=True`), shuts down cleanly on EOF/SIGTERM, and
+  is tested end-to-end against `donkey-cli serve` by `bindings/python/tests/test_mcp_server.py`
+  (run via CTest `python.rpc_client` when Python and pytest are installed). See
+  `bindings/python/README.md` for client configuration.

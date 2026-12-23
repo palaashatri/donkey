@@ -41,9 +41,15 @@ struct Document {
   std::shared_ptr<const RttiInfo> rtti;
   std::string rtti_note;
   /// The project's type store (G12-T3), read when a project is opened; types of locals are
-  /// resolved to stored templates against it. Null (no types) for a plain binary. Snapshot:
-  /// types added to the project afterwards are seen on the next open, not here.
+  /// resolved to stored templates against it. Null (no types) for a plain binary. Immutable once
+  /// published; type-store edits swap in a new Document snapshot (G05-T4).
   std::shared_ptr<const TypeTable> types;
+  /// The image's persisted type applications (G05-T4), read when a project is opened so removing
+  /// or replacing a referenced type can refuse honestly instead of dropping applications silently.
+  std::shared_ptr<const std::vector<TypeApplication>> type_applications;
+  /// Monotonic per-Session load identity preserved across type-store and re-analysis snapshots
+  /// sharing the same loaded image, so Hex editor patch state survives non-image edits.
+  std::uint64_t image_load_id = 0;
 };
 
 /// Address-keyed user annotations. Snapshots are immutable and swapped under
@@ -106,6 +112,7 @@ struct Annotations {
 
 /// One undoable edit. For a local name edit (`local` true) or a local type edit (`local_type`
 /// true) `address` is the function's entry and `variable` the local key; `kind` is then unused.
+/// For a type-store edit (`types` true), `old_types` and `new_types` hold the immutable snapshots.
 struct AnnotationEdit {
   AnnotationKind kind = AnnotationKind::Rename;
   std::uint64_t address = 0;
@@ -113,7 +120,10 @@ struct AnnotationEdit {
   std::string new_text;
   bool local = false;
   bool local_type = false;
+  bool types = false;
   std::string variable;
+  std::shared_ptr<const TypeTable> old_types;
+  std::shared_ptr<const TypeTable> new_types;
 };
 
 /// Loads, analyses and persists files on a worker thread. The render thread
@@ -234,6 +244,27 @@ class Session {
   bool set_local_type_id(std::uint64_t function_address, const std::string& variable,
                          TypeId type_id);
 
+  /// Add one or more C declarations to the open project's type store (G05-T4). Returns false,
+  /// with the located `line L, column C:` parse error or refusal in take_error(), and leaves the
+  /// store unchanged when no project type store is open, the session is busy, the text is empty
+  /// or invalid, or validation fails. On success, `selected` (when given) receives the primary
+  /// added type's id. One call is one undo step; persistence happens on save_project().
+  bool add_types(const std::string& declarations, TypeId* selected = nullptr);
+
+  /// Replace one user-defined type in the open project's type store (G05-T4), keeping `id` for
+  /// the primary replacement declaration and remapping any newly emitted helper types to fresh
+  /// ids. Refuses non-User types (`type.not_user`), missing ids, parse errors, validation errors,
+  /// and replacing a type referenced by a function-prototype application with a non-function.
+  /// One call is one undo step; persistence happens on save_project().
+  bool edit_type(TypeId id, const std::string& declarations);
+
+  /// Remove one user-defined type from the open project's type store (G05-T4). Refuses non-User
+  /// types (`type.not_user`), types referenced by other types (`type.in_use`), and types
+  /// referenced by project type applications (`type.applied`). Existing local-type annotations
+  /// hold self-contained declaration templates and are unaffected. One call is one undo step;
+  /// persistence happens on save_project().
+  bool remove_type(TypeId id);
+
   /// True when a function-boundary edit is waiting for the worker to be free.
   [[nodiscard]] bool reanalysis_pending() const;
   /// Re-analyse the open document with the current function edits. Deferred
@@ -268,6 +299,7 @@ class Session {
                                     const std::string& text, bool record_undo);
   void apply_local_type_edit_locked(std::uint64_t function_address, const std::string& variable,
                                     const std::string& text, bool record_undo);
+  void apply_type_table_edit_locked(std::shared_ptr<const TypeTable> next_types, bool record_undo);
 
   mutable std::mutex mutex_;
   std::shared_ptr<const Document> document_;
@@ -278,11 +310,13 @@ class Session {
   std::string project_path_;
   std::int64_t image_id_ = 0;
   bool dirty_ = false;
+  bool types_dirty_ = false;
   std::atomic<bool> busy_{false};
   std::thread worker_;
   std::shared_ptr<std::atomic<bool>> current_worker_done_;
   std::vector<RetiredWorker> retired_workers_;
   std::atomic<std::uint64_t> generation_{0};
+  std::atomic<std::uint64_t> next_image_load_id_{1};
   std::function<void()> restore_post_commit_hook_;
   std::function<void(const CancellationToken&)> load_hook_;
   std::function<void()> debug_info_hook_;

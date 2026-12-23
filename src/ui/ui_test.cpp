@@ -858,6 +858,55 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_type_absent") {
+    // assert_type_absent NAME: no type in the Types panel's store has exact name NAME (G05-T4).
+    const std::string name = arg(0);
+    if (workspace.has_type_named(name)) {
+      fail(c, "the type store still has a type named '" + name + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_type_editor_error") {
+    // assert_type_editor_error TEXT...: the Add/Edit type modal displays an error containing TEXT.
+    const std::string err = workspace.type_editor_error();
+    if (err.find(c.rest) == std::string::npos) {
+      fail(c, "the type editor error '" + err + "' does not contain '" + c.rest + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_disasm_data_row") {
+    // assert_disasm_data_row ADDRESS TEXT...: the Disassembly listing shows an inline data row at
+    // ADDRESS whose summary contains TEXT (G12-T2).
+    const std::size_t space = c.rest.find(' ');
+    const std::string addr_text = c.rest.substr(0, space);
+    const std::string expected =
+        space == std::string::npos ? std::string() : c.rest.substr(space + 1);
+    const std::uint64_t address = workspace.resolve_location(addr_text);
+    std::string summary;
+    if (address == 0 || !workspace.disasm_data_summary(address, summary)) {
+      fail(c, "no inline data row at '" + addr_text + "'");
+      return true;
+    }
+    if (!expected.empty() && summary.find(expected) == std::string::npos) {
+      fail(c, "inline data row at '" + addr_text + "' is '" + summary + "', expected '" + expected +
+                  "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_disasm_data_absent") {
+    // assert_disasm_data_absent ADDRESS: no inline data row is defined at ADDRESS (G12-T2).
+    const std::string addr_text = arg(0);
+    const std::uint64_t address = workspace.resolve_location(addr_text);
+    if (address == 0) {
+      fail(c, "cannot resolve address '" + addr_text + "'");
+      return true;
+    }
+    std::string summary;
+    if (workspace.disasm_data_summary(address, summary)) {
+      fail(c, "unexpected inline data row at '" + addr_text + "': '" + summary + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_rtti_class" || c.name == "assert_rtti_bases") {
     // assert_rtti_class NAME: the Classes panel lists the class. assert_rtti_bases NAME LIST:
     // its direct bases by name, in order, joined with commas; "-" when it has none (G10-T4).

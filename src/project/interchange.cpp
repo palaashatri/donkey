@@ -422,61 +422,66 @@ class CrossTableTypeComparer {
   bool same(TypeId a, TypeId b) {
     seen_.clear();
     budget_ = kMaxShapePairs;
-    return compare(a, b, 0);
-  }
-
- private:
-  static constexpr std::size_t kMaxCompareDepth = 128;
-
-  bool compare(TypeId a, TypeId b, std::size_t depth) {
-    if (!a.valid() || !b.valid()) {
-      return a.valid() == b.valid();
-    }
-    if (depth >= kMaxCompareDepth || budget_ == 0) {
-      return false;
-    }
-    --budget_;
-    if (!seen_.insert({a.value(), b.value()}).second) {
-      return true;
-    }
-    const TypeDefinition* x = left_.find(a);
-    const TypeDefinition* y = right_.find(b);
-    if (x == nullptr || y == nullptr) {
-      return x == y;
-    }
-    if (x->kind != y->kind || x->name != y->name || x->size != y->size ||
-        x->is_signed != y->is_signed || x->count != y->count || x->count_known != y->count_known ||
-        x->variadic != y->variadic || x->alignment != y->alignment || x->complete != y->complete ||
-        x->local != y->local || x->typedef_named != y->typedef_named) {
-      return false;
-    }
-    if (!compare(x->target, y->target, depth + 1)) {
-      return false;
-    }
-    if (x->enumerators.size() != y->enumerators.size()) {
-      return false;
-    }
-    for (std::size_t i = 0; i < x->enumerators.size(); ++i) {
-      if (x->enumerators[i].name != y->enumerators[i].name ||
-          x->enumerators[i].value != y->enumerators[i].value) {
+    std::vector<std::pair<TypeId, TypeId>> stack;
+    stack.emplace_back(a, b);
+    while (!stack.empty()) {
+      const auto [cur_a, cur_b] = stack.back();
+      stack.pop_back();
+      if (!cur_a.valid() || !cur_b.valid()) {
+        if (cur_a.valid() != cur_b.valid()) {
+          return false;
+        }
+        continue;
+      }
+      if (!seen_.insert({cur_a.value(), cur_b.value()}).second) {
+        continue;
+      }
+      if (budget_ == 0) {
         return false;
       }
-    }
-    if (x->fields.size() != y->fields.size()) {
-      return false;
-    }
-    for (std::size_t i = 0; i < x->fields.size(); ++i) {
-      const TypeField& f = x->fields[i];
-      const TypeField& g = y->fields[i];
-      if (f.name != g.name || f.offset != g.offset || f.bit_offset != g.bit_offset ||
-          f.bit_size != g.bit_size || f.padding != g.padding ||
-          !compare(f.type, g.type, depth + 1)) {
+      --budget_;
+      const TypeDefinition* x = left_.find(cur_a);
+      const TypeDefinition* y = right_.find(cur_b);
+      if (x == nullptr || y == nullptr) {
+        if (x != y) {
+          return false;
+        }
+        continue;
+      }
+      if (x->kind != y->kind || x->name != y->name || x->size != y->size ||
+          x->is_signed != y->is_signed || x->count != y->count ||
+          x->count_known != y->count_known || x->variadic != y->variadic ||
+          x->alignment != y->alignment || x->complete != y->complete || x->local != y->local ||
+          x->typedef_named != y->typedef_named) {
         return false;
       }
+      if (x->enumerators.size() != y->enumerators.size()) {
+        return false;
+      }
+      for (std::size_t i = 0; i < x->enumerators.size(); ++i) {
+        if (x->enumerators[i].name != y->enumerators[i].name ||
+            x->enumerators[i].value != y->enumerators[i].value) {
+          return false;
+        }
+      }
+      if (x->fields.size() != y->fields.size()) {
+        return false;
+      }
+      for (std::size_t i = 0; i < x->fields.size(); ++i) {
+        const TypeField& f = x->fields[i];
+        const TypeField& g = y->fields[i];
+        if (f.name != g.name || f.offset != g.offset || f.bit_offset != g.bit_offset ||
+            f.bit_size != g.bit_size || f.padding != g.padding) {
+          return false;
+        }
+        stack.emplace_back(f.type, g.type);
+      }
+      stack.emplace_back(x->target, y->target);
     }
     return true;
   }
 
+ private:
   const TypeTable& left_;
   const TypeTable& right_;
   std::set<std::pair<std::uint64_t, std::uint64_t>> seen_;
@@ -727,8 +732,37 @@ Result<AnnotationImportReport> plan_and_apply_import(Project& project, std::int6
   for (const Annotation& ann : existing_annotations.value()) {
     existing_ann_map.emplace(std::make_pair(ann.kind, ann.address), ann.text);
   }
+  std::set<std::pair<AnnotationKind, std::uint64_t>> seen_bundle_annotations;
   std::vector<Annotation> annotations_to_add;
   for (const Annotation& ann : bundle.annotations) {
+    if (ann.text.empty()) {
+      return invalid<AnnotationImportReport>("interchange.invalid_annotation",
+                                             "annotation text must not be empty");
+    }
+    if (ann.kind == AnnotationKind::FunctionStart && ann.text != "define" && ann.text != "remove") {
+      return invalid<AnnotationImportReport>(
+          "interchange.invalid_annotation",
+          "function annotation text must be 'define' or 'remove'");
+    }
+    if (ann.kind == AnnotationKind::CodeStart && ann.text != "code") {
+      return invalid<AnnotationImportReport>("interchange.invalid_annotation",
+                                             "code annotation text must be 'code'");
+    }
+    if (ann.kind == AnnotationKind::DataRange) {
+      std::uint64_t element_size = 0;
+      std::uint64_t count = 0;
+      StringEncoding encoding = StringEncoding::None;
+      if (!parse_data_extent(ann.text, element_size, count, encoding)) {
+        return invalid<AnnotationImportReport>(
+            "interchange.invalid_annotation", "data annotation text '" + ann.text + "' is invalid");
+      }
+    }
+    if (!seen_bundle_annotations.emplace(ann.kind, ann.address).second) {
+      return invalid<AnnotationImportReport>("interchange.duplicate_annotation",
+                                             "duplicate annotation for kind '" +
+                                                 std::string(annotation_kind_name(ann.kind)) +
+                                                 "' at " + format_hex(ann.address));
+    }
     AnnotationImportItem item;
     item.kind = annotation_kind_name(ann.kind);
     item.address = ann.address;
@@ -914,71 +948,75 @@ const char* annotation_import_outcome_name(AnnotationImportOutcome outcome) noex
 }
 
 Result<AnnotationBundle> export_annotations_bundle(const Project& project, std::int64_t image_id) {
-  auto images = project.images();
-  if (!images) {
-    return Result<AnnotationBundle>(images.diagnostic());
-  }
-  const ProjectImage* target = nullptr;
-  for (const ProjectImage& image : images.value()) {
-    if (image.id == image_id) {
-      target = &image;
-      break;
-    }
-  }
-  if (target == nullptr) {
-    return invalid<AnnotationBundle>("project.image_not_found",
-                                     "no image with id " + format_i64(image_id));
-  }
-  if (!is_lower_hex_sha256(target->sha256)) {
-    return invalid<AnnotationBundle>("interchange.invalid_image",
-                                     "project image sha256 is not a 64-character lowercase hex "
-                                     "digest");
-  }
-
-  auto annotations = project.annotations(image_id);
-  if (!annotations) {
-    return Result<AnnotationBundle>(annotations.diagnostic());
-  }
-  auto local_names = project.local_names(image_id);
-  if (!local_names) {
-    return Result<AnnotationBundle>(local_names.diagnostic());
-  }
-  auto local_types = project.local_types(image_id);
-  if (!local_types) {
-    return Result<AnnotationBundle>(local_types.diagnostic());
-  }
-  auto type_libraries = project.type_libraries();
-  if (!type_libraries) {
-    return Result<AnnotationBundle>(type_libraries.diagnostic());
-  }
-  auto types = project.types();
-  if (!types) {
-    return Result<AnnotationBundle>(types.diagnostic());
-  }
-  auto type_applications = project.type_applications(image_id);
-  if (!type_applications) {
-    return Result<AnnotationBundle>(type_applications.diagnostic());
-  }
-
   AnnotationBundle bundle;
-  bundle.schema = std::string(kAnnotationInterchangeSchema);
-  bundle.tool = std::string(kInterchangeToolName);
-  bundle.tool_version = std::string(version());
-  bundle.project_schema_version = project.schema_version();
-  bundle.image.path = target->path;
-  bundle.image.sha256 = target->sha256;
-  bundle.image.format = target->format;
-  bundle.image.architecture = target->architecture;
-  bundle.image.bits = target->bits;
-  bundle.image.image_base = target->image_base;
-  bundle.image.entry_point = target->entry_point;
-  bundle.image.file_size = target->file_size;
-  bundle.annotations = std::move(annotations.value());
-  bundle.local_names = std::move(local_names.value());
-  bundle.local_types = std::move(local_types.value());
-  bundle.type_libraries = std::move(type_libraries.value());
-  bundle.types = std::move(types.value());
-  bundle.type_applications = std::move(type_applications.value());
+  Result<void> tx = project.read_transaction([&]() -> Result<void> {
+    auto images = project.images();
+    if (!images) {
+      return Result<void>(images.diagnostic());
+    }
+    const ProjectImage* target = nullptr;
+    for (const ProjectImage& image : images.value()) {
+      if (image.id == image_id) {
+        target = &image;
+        break;
+      }
+    }
+    if (target == nullptr) {
+      return invalid<void>("project.image_not_found", "no image with id " + format_i64(image_id));
+    }
+    if (!is_lower_hex_sha256(target->sha256)) {
+      return invalid<void>("interchange.invalid_image",
+                           "project image sha256 is not a 64-character lowercase hex digest");
+    }
+
+    auto annotations = project.annotations(image_id);
+    if (!annotations) {
+      return Result<void>(annotations.diagnostic());
+    }
+    auto local_names = project.local_names(image_id);
+    if (!local_names) {
+      return Result<void>(local_names.diagnostic());
+    }
+    auto local_types = project.local_types(image_id);
+    if (!local_types) {
+      return Result<void>(local_types.diagnostic());
+    }
+    auto type_libraries = project.type_libraries();
+    if (!type_libraries) {
+      return Result<void>(type_libraries.diagnostic());
+    }
+    auto types = project.types();
+    if (!types) {
+      return Result<void>(types.diagnostic());
+    }
+    auto type_applications = project.type_applications(image_id);
+    if (!type_applications) {
+      return Result<void>(type_applications.diagnostic());
+    }
+
+    bundle.schema = std::string(kAnnotationInterchangeSchema);
+    bundle.tool = std::string(kInterchangeToolName);
+    bundle.tool_version = std::string(version());
+    bundle.project_schema_version = project.schema_version();
+    bundle.image.path = target->path;
+    bundle.image.sha256 = target->sha256;
+    bundle.image.format = target->format;
+    bundle.image.architecture = target->architecture;
+    bundle.image.bits = target->bits;
+    bundle.image.image_base = target->image_base;
+    bundle.image.entry_point = target->entry_point;
+    bundle.image.file_size = target->file_size;
+    bundle.annotations = std::move(annotations.value());
+    bundle.local_names = std::move(local_names.value());
+    bundle.local_types = std::move(local_types.value());
+    bundle.type_libraries = std::move(type_libraries.value());
+    bundle.types = std::move(types.value());
+    bundle.type_applications = std::move(type_applications.value());
+    return Result<void>();
+  });
+  if (!tx) {
+    return Result<AnnotationBundle>(tx.diagnostic());
+  }
 
   sort_bundle(bundle);
   return bundle;
@@ -1151,11 +1189,76 @@ Result<std::string> export_annotations_json(const Project& project, std::int64_t
   return format_annotations_json(bundle.value());
 }
 
+static bool is_valid_utf8_bytes(std::string_view text) noexcept {
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    if (b0 <= 0x7FU) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xC2U && b0 <= 0xDFU) {
+      if (i + 1 >= text.size()) {
+        return false;
+      }
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      if ((b1 & 0xC0U) != 0x80U) {
+        return false;
+      }
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xE0U && b0 <= 0xEFU) {
+      if (i + 2 >= text.size()) {
+        return false;
+      }
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+        return false;
+      }
+      if (b0 == 0xE0U && b1 < 0xA0U) {
+        return false;  // overlong
+      }
+      if (b0 == 0xEDU && b1 >= 0xA0U) {
+        return false;  // UTF-16 surrogate
+      }
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xF0U && b0 <= 0xF4U) {
+      if (i + 3 >= text.size()) {
+        return false;
+      }
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      const auto b3 = static_cast<unsigned char>(text[i + 3]);
+      if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+        return false;
+      }
+      if (b0 == 0xF0U && b1 < 0x90U) {
+        return false;  // overlong
+      }
+      if (b0 == 0xF4U && b1 >= 0x90U) {
+        return false;  // > U+10FFFF
+      }
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 Result<AnnotationBundle> parse_annotations_json(std::string_view json,
                                                 const AnnotationImportLimits& limits) {
   if (json.size() > limits.max_bytes) {
     return limit_error<AnnotationBundle>("interchange.too_large",
                                          "annotations JSON exceeds maximum byte size");
+  }
+  if (!is_valid_utf8_bytes(json)) {
+    return invalid<AnnotationBundle>("interchange.invalid_utf8",
+                                     "annotations JSON is not valid UTF-8");
   }
   JsonLimits json_limits;
   json_limits.max_bytes = limits.max_bytes;

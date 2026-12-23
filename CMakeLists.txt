@@ -148,6 +148,7 @@ add_library(donkey_analysis STATIC
   src/analysis/analysis.cpp
   src/analysis/analysis_cache.cpp
   src/analysis/cfg.cpp
+  src/analysis/coverage.cpp
   src/analysis/diff.cpp
   src/analysis/no_return.cpp
   src/analysis/signatures.cpp
@@ -407,6 +408,12 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_inflate PRIVATE cxx_std_20)
   target_compile_options(fuzz_inflate PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_inflate PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_drcov fuzz/fuzz_drcov.cpp)
+  target_link_libraries(fuzz_drcov PRIVATE donkey::analysis)
+  target_compile_features(fuzz_drcov PRIVATE cxx_std_20)
+  target_compile_options(fuzz_drcov PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_drcov PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_rpc fuzz/fuzz_rpc.cpp apps/donkey-cli/serve.cpp apps/donkey-cli/commands.cpp)
   target_include_directories(fuzz_rpc PRIVATE ${PROJECT_SOURCE_DIR}/apps/donkey-cli)
   target_link_libraries(fuzz_rpc PRIVATE donkey::rpc donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)

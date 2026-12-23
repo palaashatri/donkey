@@ -49,6 +49,9 @@ class PatchManager {
   PatchManager() = default;
   explicit PatchManager(const BinaryImage* image) : image_(image) {}
 
+  /// Update the image pointer when a new Document snapshot shares the same loaded binary bytes.
+  void rebind_image(const BinaryImage* image) noexcept { image_ = image; }
+
   /// Stage a new patch entry without applying it yet.
   Result<uint64_t> stage_patch(uint64_t file_offset, std::span<const uint8_t> original,
                                std::span<const uint8_t> replacement, std::string comment = "",

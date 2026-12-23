@@ -122,19 +122,76 @@ TEST(Xdata, ReadsTheFuncInfoOfTheCppFixture) {
   EXPECT_EQ(function->exception.ip_states[0].state, 0);
 }
 
-// __CxxFrameHandler4 is recognised by its handler and named, but its XFG-encoded tables are not
-// decoded: it is counted as an undecoded handler, never shown as try blocks.
-TEST(Xdata, CxxFrameHandler4IsRecognisedButNotDecoded) {
+// G23-T5: the FH4 C++ fixture's compressed FuncInfo4. catcher is at 0x140001000; one try block
+// holds the call to thrower (IP 0x140001004, state 0), with a catch of MyError and a catch-all.
+// Both catch handlers are .pdata function starts.
+TEST(Xdata, ReadsTheFuncInfo4OfTheCppFh4Fixture) {
   auto loaded = donkey::load_binary(fixture("windows-exceptions-cpp-fh4-x64.exe"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
   auto read = donkey::read_xdata_of_image(loaded.value().image, loaded.value().data);
   ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  EXPECT_EQ(read.value().malformed, 0U);
+  EXPECT_FALSE(read.value().truncated);
   const donkey::XdataFunction* function = find_start(read.value(), 0x140001000ULL);
   ASSERT_NE(function, nullptr);
+  EXPECT_EQ(function->flags, 3U);  // UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER
   EXPECT_EQ(function->exception.kind, donkey::ExceptionData::Kind::CxxFrameInfo4);
   EXPECT_EQ(function->exception.handler_name, "__CxxFrameHandler4");
-  EXPECT_TRUE(function->exception.try_blocks.empty());
-  EXPECT_GE(read.value().undecoded_handlers, 1U);
+  EXPECT_FALSE(function->exception.incomplete);
+  EXPECT_EQ(function->exception.invalid_records, 0U);
+  ASSERT_EQ(function->exception.try_blocks.size(), 1U);
+  const donkey::CxxTryBlock& block = function->exception.try_blocks[0];
+  EXPECT_EQ(block.try_low, 0U);
+  EXPECT_EQ(block.try_high, 0U);
+  EXPECT_EQ(block.catch_high, 1U);
+  ASSERT_EQ(block.catches.size(), 2U);
+  EXPECT_EQ(block.catches[0].adjectives, 9U);  // HT_IsConst | HT_IsReference
+  EXPECT_EQ(block.catches[0].type_descriptor, 0x140003098ULL);
+  EXPECT_EQ(block.catches[0].type_name, ".?AUMyError@@");
+  EXPECT_EQ(block.catches[0].catch_object_offset, 0x20U);
+  EXPECT_EQ(block.catches[0].handler, 0x140001ca6ULL);
+  EXPECT_EQ(block.catches[0].frame_offset, 0U);
+  EXPECT_EQ(block.catches[1].adjectives, 0x40U);
+  EXPECT_EQ(block.catches[1].type_descriptor, 0ULL);  // catch(...)
+  EXPECT_TRUE(block.catches[1].type_name.empty());
+  EXPECT_EQ(block.catches[1].handler, 0x140001ccdULL);
+  EXPECT_EQ(block.catches[1].frame_offset, 0U);
+  ASSERT_EQ(function->exception.ip_states.size(), 1U);
+  EXPECT_EQ(function->exception.ip_states[0].ip, 0x140001004ULL);
+  EXPECT_EQ(function->exception.ip_states[0].state, 0);
+  // Every handler target is a .pdata function start in this image.
+  for (const std::uint64_t target : donkey::handler_targets(*function)) {
+    EXPECT_NE(find_start(read.value(), target), nullptr) << std::hex << target;
+  }
+  EXPECT_GE(read.value().exception_data, 1U);
+}
+
+// The FH4 fixture's protected call (0x140001004) gets ExceptionHandler edges to both catch
+// handlers, and no other call in the image receives edges to catcher's catches.
+TEST(Xdata, AnalysisLinksFh4CatchHandlersAsEdges) {
+  auto loaded = donkey::load_binary(fixture("windows-exceptions-cpp-fh4-x64.exe"));
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analyzed = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  EXPECT_TRUE(analyzed.value().partial);
+  EXPECT_TRUE(has_diagnostic(analyzed.value(), "analysis.exception_handling_not_modelled"));
+  EXPECT_TRUE(has_edge(analyzed.value().cfg, 0x140001004ULL, 0x140001ca6ULL));
+  EXPECT_TRUE(has_edge(analyzed.value().cfg, 0x140001004ULL, 0x140001ccdULL));
+  auto read = donkey::read_xdata_of_image(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  const donkey::XdataFunction* catcher = find_start(read.value(), 0x140001000ULL);
+  ASSERT_NE(catcher, nullptr);
+  std::size_t catch_edges = 0;
+  for (const donkey::CfgEdge& edge : analyzed.value().cfg.edges) {
+    if (edge.kind != donkey::CfgEdgeKind::ExceptionHandler ||
+        (edge.to != 0x140001ca6ULL && edge.to != 0x140001ccdULL)) {
+      continue;
+    }
+    ++catch_edges;
+    EXPECT_GE(edge.from, catcher->start);
+    EXPECT_LT(edge.from, catcher->start + catcher->size);
+  }
+  EXPECT_EQ(catch_edges, 2U);
 }
 
 TEST(Xdata, NonPeImageYieldsNothing) {
@@ -386,4 +443,259 @@ TEST(Xdata, UnnamedMagic20FuncInfoStillDecodes) {
   EXPECT_FALSE(function.exception.incomplete);
   EXPECT_EQ(read.value().exception_data, 1U);
   EXPECT_EQ(read.value().undecoded_handlers, 0U);
+}
+
+namespace {
+
+donkey::BinaryImage synthetic_fh4_image() {
+  donkey::BinaryImage image = synthetic_image();
+  donkey::Symbol handler;
+  handler.name = "__CxxFrameHandler4";
+  handler.address = kImageBase + 0x2000;
+  handler.kind = donkey::SymbolKind::Function;
+  image.symbols.push_back(handler);
+  return image;
+}
+
+std::vector<std::byte> synthetic_fh4_base(std::uint32_t func_info_rva = 0x6020) {
+  std::vector<std::byte> file = synthetic_pe();
+  file[kXdata] = std::byte{0x09};  // version 1, EHANDLER, no unwind codes
+  put_u32(file, kXdata + 4, 0x2000);
+  put_u32(file, kXdata + 8, func_info_rva);
+  return file;
+}
+
+}  // namespace
+
+// Exercises FH4 optional fields not present in the small fixture: BBT flags, separated IP-to-state
+// map (`isSeparated`), `contIsRVA` with two continuation RVAs (`contAddr == 2`), and multi-byte
+// compressed unsigned integers (2-byte, 3-byte, 4-byte, and 5-byte encodings).
+TEST(Xdata, Fh4HandlesSeparatedIpMapAndContinuationModes) {
+  std::vector<std::byte> file = synthetic_fh4_base(0x6020);
+  // FuncInfo4 at 0x6020: isSeparated(0x02) | BBT(0x04) | UnwindMap(0x08) | TryBlockMap(0x10)
+  std::size_t p = kXdata + 0x20;
+  file[p++] = std::byte{0x1E};
+  // bbtFlags (2-byte encoded: value 0x100 -> (0x100 << 2) | 1 = 0x401)
+  file[p++] = std::byte{0x01};
+  file[p++] = std::byte{0x04};
+  put_u32(file, p, 0x6040);  // dispUnwindMap (mapped)
+  p += 4;
+  put_u32(file, p, 0x6050);  // dispTryBlockMap
+  p += 4;
+  put_u32(file, p, 0x6090);  // dispIPtoStateMap (SepIPtoStateMap4)
+  p += 4;
+
+  // TryBlockMap4 at 0x6050: 1 try block, tryLow=0, tryHigh=0, catchHigh=1, handlerArray=0x6060
+  p = kXdata + 0x50;
+  file[p++] = std::byte{0x02};  // count = 1
+  file[p++] = std::byte{0x00};  // tryLow = 0
+  file[p++] = std::byte{0x00};  // tryHigh = 0
+  file[p++] = std::byte{0x02};  // catchHigh = 1
+  put_u32(file, p, 0x6060);
+
+  // HandlerMap4 at 0x6060: 1 handler with adjectives(0x01) | catchObj(0x04) | contIsRVA(0x08) |
+  // contAddr=2 (0x20) = 0x2D.
+  p = kXdata + 0x60;
+  file[p++] = std::byte{0x02};  // count = 1
+  file[p++] = std::byte{0x2D};  // header
+  // adjectives (3-byte encoded: value 0x40 -> (0x40 << 3) | 3 = 0x203)
+  file[p++] = std::byte{0x03};
+  file[p++] = std::byte{0x02};
+  file[p++] = std::byte{0x00};
+  // catchObj (4-byte encoded: value 0x20 -> (0x20 << 4) | 7 = 0x207)
+  file[p++] = std::byte{0x07};
+  file[p++] = std::byte{0x02};
+  file[p++] = std::byte{0x00};
+  file[p++] = std::byte{0x00};
+  put_u32(file, p, 0x2080);  // handler RVA (in .text)
+  p += 4;
+  put_u32(file, p, 0x2020);  // continuation RVA 0
+  p += 4;
+  put_u32(file, p, 0x2030);  // continuation RVA 1
+
+  // SepIPtoStateMap4 at 0x6090: 1 segment starting at 0x2000 (matching function_start) with map at
+  // 0x60a0
+  p = kXdata + 0x90;
+  file[p++] = std::byte{0x02};  // seg count = 1
+  put_u32(file, p, 0x2000);
+  p += 4;
+  put_u32(file, p, 0x60a0);
+
+  // IPtoStateMap4 at 0x60a0: 2 entries: (+4, state -1 -> enc 0), (+0x10, state 0 -> enc 1)
+  p = kXdata + 0xa0;
+  file[p++] = std::byte{0x04};  // count = 2
+  file[p++] = std::byte{0x08};  // delta = 4
+  file[p++] = std::byte{0x00};  // state + 1 = 0 -> state -1
+  // delta = 0x10 (5-byte encoded: 0x0f, u32(0x10))
+  file[p++] = std::byte{0x0f};
+  put_u32(file, p, 0x10);
+  p += 4;
+  file[p++] = std::byte{0x02};  // state + 1 = 1 -> state 0
+
+  auto read = donkey::read_xdata_of_image(synthetic_fh4_image(), file, 1000);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  ASSERT_EQ(read.value().functions.size(), 1U);
+  const donkey::XdataFunction& function = read.value().functions[0];
+  EXPECT_EQ(function.exception.kind, donkey::ExceptionData::Kind::CxxFrameInfo4);
+  EXPECT_FALSE(function.exception.incomplete);
+  EXPECT_EQ(function.exception.invalid_records, 0U);
+  EXPECT_EQ(read.value().exception_data, 1U);
+  EXPECT_EQ(read.value().undecoded_handlers, 0U);
+  ASSERT_EQ(function.exception.try_blocks.size(), 1U);
+  ASSERT_EQ(function.exception.try_blocks[0].catches.size(), 1U);
+  const donkey::CxxCatch& c = function.exception.try_blocks[0].catches[0];
+  EXPECT_EQ(c.adjectives, 0x40U);
+  EXPECT_EQ(c.catch_object_offset, 0x20U);
+  EXPECT_EQ(c.handler, kImageBase + 0x2080);
+  ASSERT_EQ(function.exception.ip_states.size(), 2U);
+  EXPECT_EQ(function.exception.ip_states[0].ip, kImageBase + 0x2004);
+  EXPECT_EQ(function.exception.ip_states[0].state, -1);
+  EXPECT_EQ(function.exception.ip_states[1].ip, kImageBase + 0x2014);
+  EXPECT_EQ(function.exception.ip_states[1].state, 0);
+}
+
+// Malformed, reserved, truncated, overflowing, and capped FH4 tables fail deterministically and
+// never report complete exception_data.
+TEST(Xdata, Fh4RefusesMalformedTruncatedAndReservedInputs) {
+  const auto read_case = [](const std::vector<std::byte>& file) {
+    auto read = donkey::read_xdata_of_image(synthetic_fh4_image(), file, 1000);
+    EXPECT_TRUE(read.has_value());
+    return read.value();
+  };
+
+  // Null FuncInfo4 pointer.
+  {
+    auto r = read_case(synthetic_fh4_base(0));
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+    EXPECT_EQ(r.exception_data, 0U);
+  }
+  // Reserved FuncInfoHeader bit 7.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x80};
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // Null dispIPtoStateMap.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x00};
+    put_u32(file, kXdata + 0x21, 0);
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // Truncated 5-byte compressed unsigned int at end of .xdata.
+  {
+    auto file = synthetic_fh4_base(0x60fd);
+    file[kXdata + 0xfd] = std::byte{0x04};  // BBT
+    file[kXdata + 0xfe] = std::byte{0x0f};  // needs 5 bytes, only 2 remain
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // TryBlockMap4 count past kMaxTryBlocks (65536 via 5-byte encoding).
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x10};  // TryBlockMap only
+    put_u32(file, kXdata + 0x21, 0x6050);
+    put_u32(file, kXdata + 0x25, 0x6090);
+    file[kXdata + 0x50] = std::byte{0x0f};
+    put_u32(file, kXdata + 0x51, 0x10000);
+    file[kXdata + 0x90] = std::byte{0x00};  // 0 IP entries
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_TRUE(r.functions[0].exception.try_blocks.empty());
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // Reserved contAddr == 3 in HandlerTypeHeader.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x10};
+    put_u32(file, kXdata + 0x21, 0x6050);
+    put_u32(file, kXdata + 0x25, 0x6090);
+    file[kXdata + 0x50] = std::byte{0x02};  // 1 try block
+    file[kXdata + 0x51] = std::byte{0x00};
+    file[kXdata + 0x52] = std::byte{0x00};
+    file[kXdata + 0x53] = std::byte{0x02};
+    put_u32(file, kXdata + 0x54, 0x6060);
+    file[kXdata + 0x60] = std::byte{0x02};  // 1 handler
+    file[kXdata + 0x61] = std::byte{0x30};  // contAddr = 3 (reserved)
+    put_u32(file, kXdata + 0x62, 0x2080);
+    file[kXdata + 0x90] = std::byte{0x00};
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+    ASSERT_EQ(r.functions[0].exception.try_blocks.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.try_blocks[0].catches.empty());
+  }
+  // Invalid records: try_low > try_high, non-code catch handler, and out-of-function IP entry.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x10};
+    put_u32(file, kXdata + 0x21, 0x6050);
+    put_u32(file, kXdata + 0x25, 0x6090);
+    file[kXdata + 0x50] = std::byte{0x04};  // 2 try blocks
+    // Try block 0: try_low=2 > try_high=1 (invalid)
+    file[kXdata + 0x51] = std::byte{0x04};
+    file[kXdata + 0x52] = std::byte{0x02};
+    file[kXdata + 0x53] = std::byte{0x06};
+    put_u32(file, kXdata + 0x54, 0x6060);
+    // Try block 1: valid range, catch handler points into .rdata (non-code)
+    file[kXdata + 0x58] = std::byte{0x00};
+    file[kXdata + 0x59] = std::byte{0x00};
+    file[kXdata + 0x5a] = std::byte{0x02};
+    put_u32(file, kXdata + 0x5b, 0x6060);
+    file[kXdata + 0x60] = std::byte{0x02};  // 1 catch
+    file[kXdata + 0x61] = std::byte{0x00};
+    put_u32(file, kXdata + 0x62, 0x6000);  // .xdata, not executable
+    // IP map: 1 entry with delta 0x200 (past function end 0x2100)
+    file[kXdata + 0x90] = std::byte{0x02};
+    file[kXdata + 0x91] = std::byte{0x01};  // 2-byte encoded 0x200: (0x200 << 2) | 1 = 0x801
+    file[kXdata + 0x92] = std::byte{0x08};
+    file[kXdata + 0x93] = std::byte{0x02};  // state 0
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_FALSE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.functions[0].exception.invalid_records, 3U);
+    EXPECT_TRUE(r.functions[0].exception.ip_states.empty());
+    ASSERT_EQ(r.functions[0].exception.try_blocks.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.try_blocks[0].catches.empty());
+  }
+  // isCatch header missing required trailing dispFrame.
+  {
+    auto file = synthetic_fh4_base(0x60fb);
+    file[kXdata + 0xfb] = std::byte{0x01};  // isCatch only
+    put_u32(file, kXdata + 0xfc, 0x6090);   // final 4 bytes: no room for dispFrame
+    file[kXdata + 0x90] = std::byte{0x00};
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.exception_data, 0U);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // Separated map whose only contribution belongs to a different functionStart yields no states.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x02};  // isSeparated
+    put_u32(file, kXdata + 0x21, 0x6090);
+    file[kXdata + 0x90] = std::byte{0x02};  // 1 segment
+    put_u32(file, kXdata + 0x91, 0x2010);   // != function_start (0x2000)
+    put_u32(file, kXdata + 0x95, 0x60a0);
+    file[kXdata + 0xa0] = std::byte{0x02};  // 1 IP entry
+    file[kXdata + 0xa1] = std::byte{0x08};  // delta = 4
+    file[kXdata + 0xa2] = std::byte{0x02};  // state = 0
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_FALSE(r.functions[0].exception.incomplete);
+    EXPECT_TRUE(r.functions[0].exception.ip_states.empty());
+  }
 }

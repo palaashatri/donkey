@@ -43,17 +43,24 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 - PE x64 exception data (G23-T5): `read_xdata_of_image` reads each RUNTIME_FUNCTION's
   `UNWIND_INFO` (every unwind code with its extra slots, frame register, chained records followed
   up to 32 links with loop detection, handler flags), the SEH scope tables of
-  `__C_specific_handler` and the `FuncInfo` of `__CxxFrameHandler3` (try blocks, catches with the
-  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 12 tests).
-  `__CxxFrameHandler4` is recognised by its handler and counted as undecoded, not shown as try
-  blocks, and a FuncInfo found only by its magic `0x19930522` (handler unnamed) is likewise not
-  decoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
-  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
-  funclets, and stays Partial (`analysis.exception_handling_not_modelled`; an unreadable table is
-  `analysis.xdata_incomplete`). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC
-  19.44 and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
-  installed). Fuzzed (`fuzz_xdata`: the harness body ran 200,004 mutated inputs clean; libFuzzer
-  itself is not installed on the Windows host).
+  `__C_specific_handler`, the `FuncInfo` of `__CxxFrameHandler3`, and the compressed `FuncInfo4`
+  of `__CxxFrameHandler4` when named by its handler (try blocks, catches with the RTTI
+  TypeDescriptor names G10 reads, optional `bbtFlags`, `contIsRVA`/0..2 continuation modes, and
+  contiguous or separated IP-to-state maps, bounds-checked with `donkey/core/checked.h`;
+  `Xdata.*`, 15 tests). A FuncInfo found only by its magic `0x19930522` (handler unnamed) stays
+  undecoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
+  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler funclets
+  (for SEH, FH3, and named FH4), and stays Partial (`analysis.exception_handling_not_modelled`; an
+  unreadable table is `analysis.xdata_incomplete`). Cross-checked on Windows System32 DLLs:
+  `10,806/10,806` named `__CxxFrameHandler4` functions decoded cleanly with 0 malformed, 0
+  incomplete, and 0 invalid records (`1,091` try blocks, `1,251` catches, `17,259` IP-to-state
+  entries across `msvcp140`, `msvcp140_atomic_wait`, `concrt140`, `d3d11`, `combase`, `shell32`,
+  and `windows.storage`; `ucrtbase`'s 8 unnamed `0x19930522` handlers and `ntdll`'s 1,001 unnamed
+  handlers stay undecoded). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC 19.44
+  and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
+  installed). Fuzzed (`fuzz_xdata`: local mutation loop ran 200,004 inputs before FH4 and 50,000
+  after, clean; libFuzzer itself is not installed on the Windows host, so Clang CI runs
+  `fuzz_xdata`).
 - Mach-O `LC_FUNCTION_STARTS` (G23-T3): the linker's table of function starts seeds functions in a
   stripped image, marked `from_function_starts` (`FunctionStarts.*`, 5 tests, both stripped fixtures
   match `llvm-objdump --macho --function-starts`; `Analysis.MachOFunctionStartsSeedAStrippedBinary`,
@@ -315,7 +322,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 |---|---|---|---|---|
 | Linux x86_64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
 | Linux arm64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
-| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — macos-15 CI runs the applicable test subset under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root: `NativeDebug.*`, `DebugController.*`, `cli.debug_native*` and the screenshot script's debugger section. The headless job passes it; the package job runs the same two passes, with that run's evidence pending). **Known gap:** a breakpoint hit on a worker thread is not reported on macOS (no ptrace stop arrives), so `NativeDebug.BreakpointInACreatedThreadStopsTheProcessOnThatThread` and `DebugController.RunsARealTargetWithoutBlockingTheCaller` (the controller runs the target on its worker thread) are skipped; `RefusedAttach...` skips as root, and `AttachAndDetachLeaveTheProcessRunning` is registered on Linux only. The CLI `--break` JSON test uses the fixture's default main-thread loop and runs in that pass. Main-thread breakpoints are the supported path. |
+| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — macos-15 CI runs the applicable test subset under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root: `NativeDebug.*`, `DebugController.*`, `cli.debug_native*` and the screenshot script's debugger section. The headless job passes it; the package job runs the same two passes, with that run's evidence pending). **Known gap:** a breakpoint hit in a created thread of the target process is not reported on macOS (no ptrace stop arrives), so `NativeDebug.BreakpointInACreatedThreadStopsTheProcessOnThatThread` (which runs `debuggee thread`) is skipped. Separately, `DebugController.RunsARealTargetWithoutBlockingTheCaller` runs the default main-thread `debuggee` fixture (not a created target thread) while driving the adapter on the debugger's `DebugController` worker thread instead of the caller thread; it is also skipped on macOS (its comment cites no breakpoint stop while the controller runs the target from that worker thread, which is distinct from a breakpoint in a created target thread; `DebugController.NeverPublishesRegistersWhileTheTargetRuns`, which sets no breakpoints, is not skipped). `RefusedAttach...` skips as root, and `AttachAndDetachLeaveTheProcessRunning` is registered on Linux only. The CLI `--break` JSON test uses the fixture's default main-thread loop and runs in that pass. Main-thread breakpoints driven directly through the adapter or CLI are the supported path. |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
 | Windows arm64 | setup .exe, .zip | yes | yes | partial (Win32 debug API, ARM64 `CONTEXT`; G14-T4 - the `package.yml` windows arm64 job on windows-11-arm builds and runs the `NativeDebug` suite; evidence pending that run) |
 
@@ -627,10 +634,19 @@ the rest call an unresolved import or through a register.
 Loop structuring (G04-T3, partial): a loop whose body is one block that repeats
 itself is printed as `do { ... } while (...)`, and a branch to the next block is a
 fall-through. A function with an early return therefore prints an if/else around the
-loop instead of labelled blocks with `goto`. Not done: the `for (init; cond; step)`
-form (a bottom-tested loop cannot be rewritten into it without a proof from the entry
-guard). `break` and `continue` are done. Shapes the structurer does not recognise are
-printed with `goto` for the edges that have no structured form (G04-T5), with a note
+loop instead of labelled blocks with `goto`. Counted `while` loops (including `-O0`
+counters in memory) and guarded `do-while` loops from `-O2`/`-O3` print as
+`for (init; cond; step)` when the entry guard matches the latch test (folded into
+the `for`) or provably implies it on entry (guard kept outside), with a constant
+non-zero `add`/`sub` step, no `continue` skipping the step, and no body write to
+the counter outside the step. On Windows MinGW GCC 16.2 (`donkey_corpus_O0`/`O2`/`O3`,
+exported `c_*` functions), `for` counts move 4→4 at `-O0`, 0→7 (of 10 `do-while`
+loops, including `c_sum_array`) at `-O2`, and 0→3 (of 5 `do-while` loops) at `-O3`,
+with 0 `oracle_rejections`; `-O3` auto-vectorised `while (1)` loops with `goto`
+scalar tails, `c_lib_memcpy_sum` (step read in body), `c_popcount` and
+`c_lib_count_words` stay non-`for`. `break` and `continue` are done (the 1,986-function
+Ubuntu sample was not re-measured on Windows). Shapes the structurer does not recognise
+are printed with `goto` for the edges that have no structured form (G04-T5), with a note
 that counts them; a structured function with no goto has no note. The printed control
 flow of every corpus function is checked against the IR (`DecompilerCorpus.EveryPrintedFunctionPassesTheControlFlowCheck`).
 
@@ -713,6 +729,7 @@ listed where the per-function report was read.
 | Clang 18.1, x86-64 Linux, `-march=x86-64-v2` | locally, after G02-T3 (59 functions) | not built | not built | 52/59 | SIMD vectorisation, `bsr`, `shld` (`c_rotl5`, not lifted) |
 | MinGW-w64 GCC 14.2, x64 Windows | CI windows-2022 | 39/39 | 36/39 | 30/39 | not itemised |
 | MinGW-w64 GCC 16.2, x64 Windows | locally, after G21-T2 for Win64 (86 functions per level) | 80/86 | 74/86 | 69/86 | SIMD forms not lifted (`pshufd`, `punpckhbw`, `psrldq`, `pmulld`, ...), sign-only comparison results used beyond their sign, `c_popcount64` and `c_clz64_guarded` (inferred signature); at -O3-x86-64-v2, 70/86. Every `c_call_*` function is Complete and verified at every level |
+| MinGW-w64 GCC 16.2, x64 Windows | locally, after G08-T2 shuffle slice (`pshufd`, `punpckl*`/`punpckh*`, 90 functions per level) | 80/90 | 75/90 | 70/90 | Complete unchanged vs `10ff667`; `Partial/not-evaluated` drops O2 5->4 (`c_bytes_sum`), O3 10->4 (zero `ir.eval_unsupported` left; remaining 4 are `ir.eval_call`), O3-x86-64-v2 8->4 (`c_bytes_sum` blocked on `pmovzxbw`); at -O3-x86-64-v2, 71/90 Complete. All 26 static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270 insns) lift |
 | GCC 13.3, AArch64 Linux | CI ubuntu-24.04-arm | 39/39 | 36/39 | 30/39 | SIMD, `ccmp` |
 | GCC 13.3, AArch64 Linux | locally, after G02-T1 (42 functions), under qemu-aarch64 | 40/42 | 36/42 | 30/42 | SIMD, `ccmp`, `adc`/`sbc`/`cmn` (not lifted yet) |
 | GCC 13.3, AArch64 Linux | locally, after G02-T2 (53 functions), under qemu-aarch64 | 40/53 | 36/53 | 30/53 | SIMD, `ccmp`, `adc`/`sbc`/`cmn`, `umulh`/`smulh`, `udiv`/`sdiv` (not lifted yet) |
@@ -953,10 +970,23 @@ compare, because GCC's table code overwrites `x0`.
   still contains its 19 packed shifts (`psrldq` 13, `psrlq` 5, `psrld` 1)
   and now all of them lift; its five vectorised loops have no Unsupported
   instruction left and stay Partial only for their undetermined return
-  register.
+  register. The G08-T2 shuffle slice lifts legacy SSE2 `pshufd` and
+  `punpcklbw`/`punpcklwd`/`punpckldq`/`punpcklqdq`,
+  `punpckhbw`/`punpckhwd`/`punpckhdq`/`punpckhqdq` as whole 16-byte values
+  (`PackedShuffleDwords` at lane width 4 with a 1-byte immediate,
+  `PackedUnpackLow`/`PackedUnpackHigh` at lane widths 1/2/4/8; printing
+  `v_shuffle_epi32`, `v_unpacklo_epi*`, `v_unpackhi_epi*`; width 16 only,
+  VEX forms `vpshufd`/`vpunpck*`, MMX forms and NEON remain unimplemented),
+  checked bit-for-bit against Intel SDM formulas and compiled SSE2 intrinsics
+  on MinGW-w64 GCC 16.2.0 (`SimdShuffle.*`). Re-counted on this host, all 26
+  static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270
+  instructions: `pshufd` 12, `punpcklwd` 6, `punpcklbw` 3, `punpckhwd` 2,
+  `punpckldq` 2, `punpckhbw` 1) now lift, moving `Partial/not-evaluated` from
+  5->4 at O2, 10->4 at O3 (zero `ir.eval_unsupported` left), and 8->4 at
+  O3-x86-64-v2 (Complete counts unchanged: 80/75/70/71).
   being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).  Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, the VEX forms
-  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
+  stage 4 does not lift (shuffles, unpacks, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (a
   width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument  by value is not seeded above its low lane by the evaluator, so a packed store of an  unwritten high lane is Partial. The scalar view of a  SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against
@@ -1151,7 +1181,7 @@ library-level `IrImportHook`s), and the heap has no free.
 | Hardware watchpoints in the CLI (`donkey-cli debug launch --watch`) | yes (`cli.debug_native_watch_json`) | not implemented | not implemented | Unsupported |
 | Conditional hardware watchpoints (`set_conditional_watchpoint`, `--watch-if`) | yes: a hit stops only where `<operand> <op> <value>` holds, evaluated after the access; a passed-over hit is not counted (`NativeDebug.ConditionalWatchpoint*`, `cli.debug_native_watch_if_json`). Not done: more than one comparison, a condition on a register of another thread | not implemented | not implemented | Unsupported |
 | Conditional software breakpoints (`set_conditional_breakpoint`, `--break-if`) | yes (`NativeDebug.Conditional*`) | yes (`NativeDebug.Conditional*` ran on `ubuntu-24.04-arm` in CI, run 42468469673) | not implemented | Unsupported |
-| GDB remote targets (`GdbRemoteAdapter`: gdbserver, qemu -g or lldb-server over TCP; library API only, not in the CLI or GUI) | not run | not run | yes: mock-server tests (including `p`/`G` register packets and acknowledgement/output flood deadlines) and `GdbRemote.RealGdbserverSession` against the Mingw gdbserver (`GdbRemote.*`); the socket code has POSIX and Windows paths | not run |
+| GDB remote targets (`GdbRemoteAdapter`: gdbserver, qemu -g or lldb-server over TCP; library API only, not in the CLI or GUI) | not run | not run | yes: mock-server tests (including `p`/`G` register packets, `Z2`-`Z4`/`z2`-`z4` hardware watchpoints with validated `watch:`/`rwatch:`/`awatch:` stop replies and best-effort disarm on detach/terminate, and acknowledgement/output flood deadlines) and `GdbRemote.RealGdbserverSession` against the Mingw gdbserver (`GdbRemote.*`); watchpoints verified on loopback mock only (no live `gdbserver`/`qemu -g`/`lldb-server` watchpoint trap test yet); `can_hardware_watchpoints` stays false until the stub accepts a watchpoint packet with `OK`; the socket code has POSIX and Windows paths | not run |
 | Hardware watchpoints in the GUI | not yet | not yet | not yet | not yet |
 
 ## Library function signatures (G09)
@@ -1159,8 +1189,8 @@ library-level `IrImportHook`s), and the heap has no free.
 | Capability | Status | Evidence |
 |---|---|---|
 | Generate a set from x86-64 and AArch64 ELF relocatable and shared objects, x86-64 PE COFF objects, and archives of them, PE import libraries included (`donkey-cli sig make`) | Done for functions with an extent, global, weak and local. An import library's stubs are reported, not signed. Mach-O, 32-bit objects and COFF for other machines are not read | `SignatureGen.*`, `cli.sig_make_*`, `fuzz_sig_object` |
-| Match a set against a binary (`identify_functions`, `identify_at_starts`) | Library API only: no CLI command matches a set yet. Byte-identical aliases are reported ambiguous and named nothing | `Signatures.*`, `SignatureGen.AMatchInTheLinkedProgram*` |
-| Shipped signature sets | musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT). On a static musl program, 34 of 67 known functions are named, 28 are ambiguous aliases, 5 are not matched, and none is named wrongly | `Signatures.IdentifyMuslFunctionsInAStaticBinary` |
+| Match a set against a binary (`identify_functions`, `identify_at_starts`, `donkey-cli sig match`) | Partial: CLI runs `identify_at_starts` over analyzed function starts and 16-byte executable boundaries (16 MiB JSON cap, 1,000,000 candidate-start cap, refuses architecture mismatch before analysis). Byte-identical aliases are reported ambiguous and named nothing. No `--project` user-name filter in the CLI and no desktop UI yet | `Signatures.*`, `SignatureGen.AMatchInTheLinkedProgram*`, `cli.sig_match_musl_json`, `cli.sig_match_refuses_wrong_arch`, `cli.sig_match_refuses_bad_inputs` |
+| Shipped signature sets | musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT). On a static musl program, 34 of 67 known functions are named, 28 are ambiguous aliases, 5 are not matched, and none is named wrongly | `Signatures.IdentifyMuslFunctionsInAStaticBinary`, `cli.sig_match_musl_json` |
 
 ## Automation
 
@@ -1171,8 +1201,9 @@ library-level `IrImportHook`s), and the heap has no free.
 | `donkey-cli batch <script.json>` | Implemented | Runs a JSON array of the same requests in one session (`cli.batch_script`) |
 | `donkey-cli batch <directory> --before <requests.json> --after <requests.json>` (G31-T4) | Partial | Per file, in sorted path order over at most 10,000 files: fresh session, `open`, before script, forced analysis, after script, through the same `donkey_rpc` dispatch; one JSON object per file (`path`, `sha256`, `before`, `after`, first `error`) in a single array, a bad file or script error recorded and continued, exit 1 if any file errored. Writes need `--project --allow-write` and persist to that project (`cli.batch_script`). Not done: per-file timeouts (the sequential dispatch runs to completion; bounds are the file count, the loader size limit and the 16 MiB script cap) and any desktop surface |
 | `donkey-cli project local-name` / `local-names` and `decompile --project` (local names, G12-T3) | Partial | Names a parameter (`arg:<index>`), a frame slot (`frame:<base>:<offset>`) or a register (`reg:<register>`: the whole register family, wherever it appears as a value operand; memory bases and indexes keep the register name) in a project, lists them, and shows them in the decompiler output (`cli.local_names`; over RPC the `local_rename` write method and `decompile`, `cli.serve_project`, G31-T1). A slot the decompiler did not recover gets a local from its accesses. The desktop Decompiler lists the lifted function's parameters and frame slots and renames them with F2, a row menu or a double click, undoable through the session (`ui.script_rename`). A register cannot be typed (`project.local_type_unsupported`). Not done: a per-live-range key (the variable number is allocation order and a defining address is not unique, so neither is sound), and DWARF register variables (GCC -O2 emits `.debug_loclists`, which no reader handles) |
-| `donkey-cli project local-type` / `local-types`, `serve` `local_type` / `local_types.list` and `decompile --project` (local types, G12-T3) | Partial | Types a parameter or frame slot in a project (schema v10), by a type-store name or a declaration snippet (`char *`, `struct point *`) resolved through the type store and the bounded C declaration parser; unknown, function, `void` and incomplete-by-value types are refused. The decompiler prints the type in the signature and declaration lines with the local's final name (`cli.local_types`, `cli.serve_project`); untyped locals are unchanged. A slot the decompiler did not recover gets a local. The desktop Decompiler shows a Type column and types a local from the palette or a row menu, undoable through the session (`ui.script_localtype`); the Types panel lists a project's type store with declarations and ABI sizes, and its Set type… (or the palette) applies a chosen type to a local by id, also undoable (`ui.script_types`); snippet-declared types are stored by the CLI and RPC, not from the desktop, and the desktop does not edit the type store. Not done: register locals, the definition address in the key, snippet syntax for array/function-pointer declarators |
+| `donkey-cli project local-type` / `local-types`, `serve` `local_type` / `local_types.list` and `decompile --project` (local types, G12-T3) | Partial | Types a parameter or frame slot in a project (schema v10), by a type-store name or a declaration snippet (`char *`, `struct point *`) resolved through the type store and the bounded C declaration parser; unknown, function, `void` and incomplete-by-value types are refused. The decompiler prints the type in the signature and declaration lines with the local's final name (`cli.local_types`, `cli.serve_project`); untyped locals are unchanged. A slot the decompiler did not recover gets a local. The desktop Decompiler shows a Type column and types a local from the palette or a row menu, undoable through the session (`ui.script_localtype`); the Types panel lists a project's type store with declarations and ABI sizes, sets a chosen type on a local by id (`ui.script_types`), and adds/edits/removes user-defined types with located parse-error refusal, undo/redo and `save_project()` persistence via `Project::replace_types` (`Session.TypeStoreAddEditRemoveUndoRedoAndPersist`, `Session.TypeStoreRefusesNonUserAndAppliedTypesAndNoProject`, `ui.script_types_edit`; non-`User` types refuse edits and removals, in-use and applied types refuse removals honestly, and edits are rejected when a `FunctionPrototype` application would stop naming a function). Snippet-declared local types are not added to the store. Not done: register locals, the definition address in the key, snippet syntax for array/function-pointer declarators |
 | Python client (`bindings/python`, optional) | Implemented (optional) | Typed wrappers for every `serve` method, including the G31-T1 write methods against a `--project --allow-write` server, tested against the built tool (`python.rpc_client`) |
+| MCP stdio server adapter (`bindings/python/donkey/mcp_server.py`, optional, G37 #259) | Partial (optional) | Dependency-free stdlib Python 3 MCP stdio adapter (`initialize`, notifications, `ping`, `tools/list`, `tools/call`) wrapping all 34 `donkey-cli serve` methods (20 read-only, 14 write-gated requiring `--project --allow-write`, read-only by default, no `shell=True`, 16 MiB line/result caps, 64-level depth cap, duplicate-key/NaN/batch/UTF-8 rejection, `Complete`/`Partial`/`notes` preserved verbatim, no `debug.*`/`ui.*`/`emulate`, no LLM pseudocode). Tested end-to-end against the built CLI in `python.rpc_client` (`test_mcp_server.py`) on Windows; Linux/macOS/AArch64 CI pending; MCP resources/prompts, `emulate` RPC, and any native C++ entrypoint are not implemented |
 
 ## UI
 
@@ -1190,7 +1221,10 @@ Covered by the scripted UI tests (`docs/UI_TESTING.md`) on every platform
 whose package job runs them: keyboard-only navigation, IME commit and
 composition, focus changes, display-scale changes, display removal (where
 the window manager allows an off-screen window), graphics device loss and
-recreation, layout persistence, and a 1,000,000-row virtualised table. On
+recreation, layout persistence, inline data/array/string/undefined rows in
+Disassembly (`ui.script_data_inline`, `ui.script_utf16`; bounded 16-byte hex
+preview, `(unmapped)` safe, Linux/macOS UI legs pending), and a 1,000,000-row
+virtualised table. On
 the former FreeBSD aarch64 job (dropped 2026-12-07), whose CI VM was emulated,
 timing limits were not enforced and the two timing-only scripts (1,000,000-row
 table, input latency under load) were not run.

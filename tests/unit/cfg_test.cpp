@@ -2250,17 +2250,19 @@ TEST(Cfg, APathLongerThanTheCapStaysIncomplete) {
 // Cancellation arriving while the indirect-call joins run (after traversal, which already
 // polls) is observed per site and per path: the analysis reports Cancelled, not a graph.
 TEST(Cfg, CancellationDuringTheIndirectCallJoinIsObserved) {
-  CodeImage fixture = code_image(Architecture::X86_64, 0x10000, 0x90);
-  for (std::size_t at = 0; at + 7 <= 0xf000; at += 7) {
+  // Large enough that fast Release runners do not finish before the canceller wakes up,
+  // while staying well below AnalysisOptions::max_instructions (1,000,000).
+  CodeImage fixture = code_image(Architecture::X86_64, 0x80000, 0x90);
+  for (std::size_t at = 0; at + 7 <= 0x7f000; at += 7) {
     put_bytes(fixture.data, at, {0xb8, 0x00, 0x10, 0x00, 0x00});  // mov eax, 0x1000
     put_bytes(fixture.data, at + 5, {0xff, 0xd0});                // call rax
   }
-  put_bytes(fixture.data, 0xf000, {0xc3});
+  put_bytes(fixture.data, 0x7f000, {0xc3});
   AnalysisOptions options;
   options.cancellation_token = donkey::CancellationToken();
   const donkey::CancellationToken token = options.cancellation_token;
   std::thread canceller([token] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
     token.cancel();
   });
   auto result = donkey::analyze(fixture.image, fixture.data, options);
