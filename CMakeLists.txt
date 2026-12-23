@@ -201,6 +201,7 @@ add_library(donkey_project STATIC
   src/project/cdecl.cpp
   src/project/local_types.cpp
   src/project/project.cpp
+  src/project/sarif.cpp
   src/project/string_literals.cpp
   src/project/typelib.cpp
   src/project/typelib_gen.cpp

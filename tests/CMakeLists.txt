@@ -268,6 +268,7 @@ add_executable(donkey_unit_tests
   unit/plugin_test.cpp
   unit/project_test.cpp
   unit/scheduler_test.cpp
+  unit/sarif_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
   unit/rpc_backend_test.cpp
