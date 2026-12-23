@@ -72,7 +72,9 @@ constexpr std::size_t kMaxTotalCodes = std::size_t{1} << 22;
 /// cannot size an allocation past the cap.
 struct ExceptionBudget {
   std::size_t scopes = std::size_t{1} << 16;
+  std::size_t try_blocks = std::size_t{1} << 12;
   std::size_t catches = std::size_t{1} << 16;
+  std::size_t sep_segments = std::size_t{1} << 16;
   std::size_t ip_states = std::size_t{1} << 20;
 };
 
@@ -683,6 +685,7 @@ void read_func_info4(const BinaryImage& image, const ByteReader& reader,
     exception.incomplete = true;
     return;
   }
+  const bool is_catch = (*header & 0x01U) != 0U;
   const bool is_separated = (*header & 0x02U) != 0U;
   const bool has_bbt = (*header & 0x04U) != 0U;
   const bool has_unwind_map = (*header & 0x08U) != 0U;
@@ -719,6 +722,13 @@ void read_func_info4(const BinaryImage& image, const ByteReader& reader,
     exception.incomplete = true;
     return;
   }
+  pos += 4;
+  if (is_catch) {
+    if (!read_fh4_unsigned(reader, *mapped, pos)) {
+      exception.incomplete = true;
+      return;
+    }
+  }
 
   if (is_separated) {
     const std::optional<Mapped> sep = map_rva(image, *ip_state_map_rva);
@@ -731,6 +741,11 @@ void read_func_info4(const BinaryImage& image, const ByteReader& reader,
         exception.incomplete = true;
       } else {
         for (std::uint32_t seg = 0; seg < *seg_count; ++seg) {
+          if (budget.sep_segments == 0) {
+            exception.incomplete = true;
+            break;
+          }
+          --budget.sep_segments;
           const auto seg_start_rva = u32_at(reader, *sep, sep_pos);
           const auto seg_map_rva = u32_at(reader, *sep, sep_pos + 4);
           if (!seg_start_rva || !seg_map_rva || *seg_start_rva == 0 || *seg_map_rva == 0) {
@@ -744,9 +759,13 @@ void read_func_info4(const BinaryImage& image, const ByteReader& reader,
             ++exception.invalid_records;
             continue;
           }
+          if (seg_start_va != function_start) {
+            continue;
+          }
           read_fh4_ip_map(image, reader, *seg_map_rva, seg_start_va,
                           /*require_in_function=*/false, function_start, function_end, exception,
                           budget);
+          break;
         }
       }
     }
@@ -778,6 +797,11 @@ void read_func_info4(const BinaryImage& image, const ByteReader& reader,
   constexpr std::uint32_t kMaxState =
       static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
   for (std::uint32_t index = 0; index < *n_try_blocks; ++index) {
+    if (budget.try_blocks == 0) {
+      exception.incomplete = true;
+      break;
+    }
+    --budget.try_blocks;
     const auto try_low = read_fh4_unsigned(reader, *tries, try_pos);
     const auto try_high = read_fh4_unsigned(reader, *tries, try_pos);
     const auto catch_high = read_fh4_unsigned(reader, *tries, try_pos);

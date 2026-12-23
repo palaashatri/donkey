@@ -513,10 +513,11 @@ TEST(Xdata, Fh4HandlesSeparatedIpMapAndContinuationModes) {
   p += 4;
   put_u32(file, p, 0x2030);  // continuation RVA 1
 
-  // SepIPtoStateMap4 at 0x6090: 1 segment starting at 0x2010 with map at 0x60a0
+  // SepIPtoStateMap4 at 0x6090: 1 segment starting at 0x2000 (matching function_start) with map at
+  // 0x60a0
   p = kXdata + 0x90;
   file[p++] = std::byte{0x02};  // seg count = 1
-  put_u32(file, p, 0x2010);
+  put_u32(file, p, 0x2000);
   p += 4;
   put_u32(file, p, 0x60a0);
 
@@ -547,9 +548,9 @@ TEST(Xdata, Fh4HandlesSeparatedIpMapAndContinuationModes) {
   EXPECT_EQ(c.catch_object_offset, 0x20U);
   EXPECT_EQ(c.handler, kImageBase + 0x2080);
   ASSERT_EQ(function.exception.ip_states.size(), 2U);
-  EXPECT_EQ(function.exception.ip_states[0].ip, kImageBase + 0x2014);
+  EXPECT_EQ(function.exception.ip_states[0].ip, kImageBase + 0x2004);
   EXPECT_EQ(function.exception.ip_states[0].state, -1);
-  EXPECT_EQ(function.exception.ip_states[1].ip, kImageBase + 0x2024);
+  EXPECT_EQ(function.exception.ip_states[1].ip, kImageBase + 0x2014);
   EXPECT_EQ(function.exception.ip_states[1].state, 0);
 }
 
@@ -668,5 +669,33 @@ TEST(Xdata, Fh4RefusesMalformedTruncatedAndReservedInputs) {
     EXPECT_TRUE(r.functions[0].exception.ip_states.empty());
     ASSERT_EQ(r.functions[0].exception.try_blocks.size(), 1U);
     EXPECT_TRUE(r.functions[0].exception.try_blocks[0].catches.empty());
+  }
+  // isCatch header missing required trailing dispFrame.
+  {
+    auto file = synthetic_fh4_base(0x60fb);
+    file[kXdata + 0xfb] = std::byte{0x01};  // isCatch only
+    put_u32(file, kXdata + 0xfc, 0x6090);   // final 4 bytes: no room for dispFrame
+    file[kXdata + 0x90] = std::byte{0x00};
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_TRUE(r.functions[0].exception.incomplete);
+    EXPECT_EQ(r.exception_data, 0U);
+    EXPECT_EQ(r.undecoded_handlers, 1U);
+  }
+  // Separated map whose only contribution belongs to a different functionStart yields no states.
+  {
+    auto file = synthetic_fh4_base();
+    file[kXdata + 0x20] = std::byte{0x02};  // isSeparated
+    put_u32(file, kXdata + 0x21, 0x6090);
+    file[kXdata + 0x90] = std::byte{0x02};  // 1 segment
+    put_u32(file, kXdata + 0x91, 0x2010);   // != function_start (0x2000)
+    put_u32(file, kXdata + 0x95, 0x60a0);
+    file[kXdata + 0xa0] = std::byte{0x02};  // 1 IP entry
+    file[kXdata + 0xa1] = std::byte{0x08};  // delta = 4
+    file[kXdata + 0xa2] = std::byte{0x02};  // state = 0
+    auto r = read_case(file);
+    ASSERT_EQ(r.functions.size(), 1U);
+    EXPECT_FALSE(r.functions[0].exception.incomplete);
+    EXPECT_TRUE(r.functions[0].exception.ip_states.empty());
   }
 }

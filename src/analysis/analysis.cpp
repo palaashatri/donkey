@@ -1738,6 +1738,9 @@ void add_exception_edges(const BinaryImage& image, std::span<const std::byte> fi
       }
     } else if (function.exception.kind == ExceptionData::Kind::CxxFrameInfo3 ||
                function.exception.kind == ExceptionData::Kind::CxxFrameInfo4) {
+      if (function.exception.incomplete) {
+        continue;
+      }
       const std::vector<CxxIpState>& states = function.exception.ip_states;
       // Only this function's calls can be in its try blocks: bound the scan once, as the SEH
       // branch bounds by scope, instead of visiting every call in the image per try block.
