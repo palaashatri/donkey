@@ -1275,6 +1275,14 @@ bool Workspace::symbol_kind(const std::string& raw, std::string& kind) {
   return false;
 }
 
+bool Workspace::disasm_data_summary(std::uint64_t address, std::string& summary) const {
+  const auto document = session_.document();
+  if (!document) {
+    return false;
+  }
+  return views::disasm_data_row_summary(*document, state_, address, summary);
+}
+
 bool Workspace::function_containing_name(std::uint64_t address, std::string& shown) {
   const auto document = session_.document();
   if (!document) {
@@ -1694,6 +1702,7 @@ void Workspace::draw_panels() {
   // the raw pointer in UiState.
   const auto annotations = session_.annotations();
   state_.annotations = annotations.get();
+  state_.annotations_owner = annotations;
 
   if (document && document.get() != last_document_) {
     const BinaryImage& image = document->loaded.image;

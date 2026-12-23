@@ -58,8 +58,38 @@ jobs:
         run: cmake "-DREPORT=build/headless-${{ startsWith(matrix.os, 'macos') && 'macos' || startsWith(matrix.os, 'windows') && 'windows' || 'linux' }}/tests/decompiler-corpus-report.json" -P cmake/checks/corpus_summary.cmake
       # Failures again, alone and with their output, at the end of the log.
       - name: Failed tests in detail
-        if: failure()
-        run: ctest --preset headless-${{ startsWith(matrix.os, 'macos') && 'macos' || startsWith(matrix.os, 'windows') && 'windows' || 'linux' }} --rerun-failed --output-on-failure
+        if: failure() && !startsWith(matrix.os, 'macos')
+        run: ctest --preset headless-${{ startsWith(matrix.os, 'windows') && 'windows' || 'linux' }} --rerun-failed --output-on-failure
+      # On macOS, re-run failed native debugger tests under sudo so this step
+      # shows the real failure rather than debug.permission_denied (task_for_pid
+      # needs root or the cs.debugger entitlement). Match by name rather than
+      # --rerun-failed with -E/-R, because CTest applies filters before matching
+      # LastTestsFailed.log indices and would re-run the wrong test.
+      - name: Failed tests in detail (macOS)
+        if: failure() && startsWith(matrix.os, 'macos')
+        run: |
+          failed_log=build/headless-macos/Testing/Temporary/LastTestsFailed.log
+          test -s "$failed_log" || exit 0
+          plain=()
+          priv=()
+          while IFS= read -r line; do
+            name="${line#*:}"
+            [ -n "$name" ] || continue
+            case "$name" in
+              NativeDebug*|DebugController*|cli.debug_native*) priv+=("$name") ;;
+              *) plain+=("$name") ;;
+            esac
+          done < "$failed_log"
+          status=0
+          if [ "${#plain[@]}" -gt 0 ]; then
+            re=$(printf '%s\n' "${plain[@]}" | sed 's/[^[:alnum:]_ :-]/\\&/g' | paste -sd'|' -)
+            ctest --preset headless-macos --output-on-failure -R "^(${re})$" || status=$?
+          fi
+          if [ "${#priv[@]}" -gt 0 ]; then
+            re=$(printf '%s\n' "${priv[@]}" | sed 's/[^[:alnum:]_ :-]/\\&/g' | paste -sd'|' -)
+            sudo ctest --preset headless-macos --output-on-failure -R "^(${re})$" || status=$?
+          fi
+          exit "$status"
 
   gui-linux:
     name: ubuntu-24.04 desktop shell (Xvfb)

@@ -437,9 +437,31 @@ Result<std::vector<SignatureMatch>> identify_at_starts(const SignatureSet& set,
     if (!offset || offset.value() > file.size()) {
       continue;
     }
+    // Bound matching to the contiguous mapped bytes of the section containing `start`, so a
+    // signature never reads past the section end into unrelated adjacent file bytes.
+    const std::size_t file_rem = file.size() - static_cast<std::size_t>(offset.value());
+    std::size_t contiguous = file_rem;
+    bool found_section = false;
+    for (const Section& section : image.sections) {
+      if (!section.has_file_data || section.file_size == 0 || section.file_offset > file.size()) {
+        continue;
+      }
+      const std::uint64_t file_avail = file.size() - section.file_offset;
+      const std::uint64_t max_span = std::numeric_limits<std::uint64_t>::max() - section.address;
+      const std::uint64_t mapped =
+          std::min({section.virtual_size, section.file_size, file_avail, max_span});
+      if (start >= section.address && start < section.address + mapped) {
+        const std::size_t sec_rem =
+            std::min(file_rem, static_cast<std::size_t>(mapped - (start - section.address)));
+        if (!found_section || sec_rem > contiguous) {
+          contiguous = sec_rem;
+          found_section = true;
+        }
+      }
+    }
     // The longest length whose signatures match here wins; the others are not reported.
     for (const std::uint32_t length : lengths) {
-      if (length > file.size() - offset.value()) {
+      if (length > contiguous) {
         continue;
       }
       const std::span<const std::byte> bytes =

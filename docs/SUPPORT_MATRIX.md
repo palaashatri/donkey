@@ -43,17 +43,24 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 - PE x64 exception data (G23-T5): `read_xdata_of_image` reads each RUNTIME_FUNCTION's
   `UNWIND_INFO` (every unwind code with its extra slots, frame register, chained records followed
   up to 32 links with loop detection, handler flags), the SEH scope tables of
-  `__C_specific_handler` and the `FuncInfo` of `__CxxFrameHandler3` (try blocks, catches with the
-  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 12 tests).
-  `__CxxFrameHandler4` is recognised by its handler and counted as undecoded, not shown as try
-  blocks, and a FuncInfo found only by its magic `0x19930522` (handler unnamed) is likewise not
-  decoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
-  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
-  funclets, and stays Partial (`analysis.exception_handling_not_modelled`; an unreadable table is
-  `analysis.xdata_incomplete`). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC
-  19.44 and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
-  installed). Fuzzed (`fuzz_xdata`: the harness body ran 200,004 mutated inputs clean; libFuzzer
-  itself is not installed on the Windows host).
+  `__C_specific_handler`, the `FuncInfo` of `__CxxFrameHandler3`, and the compressed `FuncInfo4`
+  of `__CxxFrameHandler4` when named by its handler (try blocks, catches with the RTTI
+  TypeDescriptor names G10 reads, optional `bbtFlags`, `contIsRVA`/0..2 continuation modes, and
+  contiguous or separated IP-to-state maps, bounds-checked with `donkey/core/checked.h`;
+  `Xdata.*`, 15 tests). A FuncInfo found only by its magic `0x19930522` (handler unnamed) stays
+  undecoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
+  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler funclets
+  (for SEH, FH3, and named FH4), and stays Partial (`analysis.exception_handling_not_modelled`; an
+  unreadable table is `analysis.xdata_incomplete`). Cross-checked on Windows System32 DLLs:
+  `10,806/10,806` named `__CxxFrameHandler4` functions decoded cleanly with 0 malformed, 0
+  incomplete, and 0 invalid records (`1,091` try blocks, `1,251` catches, `17,259` IP-to-state
+  entries across `msvcp140`, `msvcp140_atomic_wait`, `concrt140`, `d3d11`, `combase`, `shell32`,
+  and `windows.storage`; `ucrtbase`'s 8 unnamed `0x19930522` handlers and `ntdll`'s 1,001 unnamed
+  handlers stay undecoded). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC 19.44
+  and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
+  installed). Fuzzed (`fuzz_xdata`: local mutation loop ran 200,004 inputs before FH4 and 50,000
+  after, clean; libFuzzer itself is not installed on the Windows host, so Clang CI runs
+  `fuzz_xdata`).
 - Mach-O `LC_FUNCTION_STARTS` (G23-T3): the linker's table of function starts seeds functions in a
   stripped image, marked `from_function_starts` (`FunctionStarts.*`, 5 tests, both stripped fixtures
   match `llvm-objdump --macho --function-starts`; `Analysis.MachOFunctionStartsSeedAStrippedBinary`,
@@ -315,7 +322,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 |---|---|---|---|---|
 | Linux x86_64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
 | Linux arm64 | .deb .rpm .tar.gz | yes | yes | yes (ptrace) |
-| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — macos-15 CI runs the applicable test subset under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root: `NativeDebug.*`, `DebugController.*`, `cli.debug_native*` and the screenshot script's debugger section. The headless job passes it; the package job runs the same two passes, with that run's evidence pending). **Known gap:** a breakpoint hit on a worker thread is not reported on macOS (no ptrace stop arrives), so `NativeDebug.BreakpointInACreatedThreadStopsTheProcessOnThatThread` and `DebugController.RunsARealTargetWithoutBlockingTheCaller` (the controller runs the target on its worker thread) are skipped; `RefusedAttach...` skips as root, and `AttachAndDetachLeaveTheProcessRunning` is registered on Linux only. The CLI `--break` JSON test uses the fixture's default main-thread loop and runs in that pass. Main-thread breakpoints are the supported path. |
+| macOS arm64 (11+) | .dmg .zip | yes | yes | partial (Mach task ports + BSD ptrace, x86-64/AArch64; G14-T3 — macos-15 CI runs the applicable test subset under `sudo`, because `task_for_pid` needs the `com.apple.security.cs.debugger` entitlement or root: `NativeDebug.*`, `DebugController.*`, `cli.debug_native*` and the screenshot script's debugger section. The headless job passes it; the package job runs the same two passes, with that run's evidence pending). **Known gap:** a breakpoint hit in a created thread of the target process is not reported on macOS (no ptrace stop arrives), so `NativeDebug.BreakpointInACreatedThreadStopsTheProcessOnThatThread` (which runs `debuggee thread`) is skipped. Separately, `DebugController.RunsARealTargetWithoutBlockingTheCaller` runs the default main-thread `debuggee` fixture (not a created target thread) while driving the adapter on the debugger's `DebugController` worker thread instead of the caller thread; it is also skipped on macOS (its comment cites no breakpoint stop while the controller runs the target from that worker thread, which is distinct from a breakpoint in a created target thread; `DebugController.NeverPublishesRegistersWhileTheTargetRuns`, which sets no breakpoints, is not skipped). `RefusedAttach...` skips as root, and `AttachAndDetachLeaveTheProcessRunning` is registered on Linux only. The CLI `--break` JSON test uses the fixture's default main-thread loop and runs in that pass. Main-thread breakpoints driven directly through the adapter or CLI are the supported path. |
 | Windows x86_64 | setup .exe, .zip | yes | yes | yes (Win32 debug API) |
 | Windows arm64 | setup .exe, .zip | yes | yes | partial (Win32 debug API, ARM64 `CONTEXT`; G14-T4 - the `package.yml` windows arm64 job on windows-11-arm builds and runs the `NativeDebug` suite; evidence pending that run) |
 
@@ -1172,8 +1179,8 @@ library-level `IrImportHook`s), and the heap has no free.
 | Capability | Status | Evidence |
 |---|---|---|
 | Generate a set from x86-64 and AArch64 ELF relocatable and shared objects, x86-64 PE COFF objects, and archives of them, PE import libraries included (`donkey-cli sig make`) | Done for functions with an extent, global, weak and local. An import library's stubs are reported, not signed. Mach-O, 32-bit objects and COFF for other machines are not read | `SignatureGen.*`, `cli.sig_make_*`, `fuzz_sig_object` |
-| Match a set against a binary (`identify_functions`, `identify_at_starts`) | Library API only: no CLI command matches a set yet. Byte-identical aliases are reported ambiguous and named nothing | `Signatures.*`, `SignatureGen.AMatchInTheLinkedProgram*` |
-| Shipped signature sets | musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT). On a static musl program, 34 of 67 known functions are named, 28 are ambiguous aliases, 5 are not matched, and none is named wrongly | `Signatures.IdentifyMuslFunctionsInAStaticBinary` |
+| Match a set against a binary (`identify_functions`, `identify_at_starts`, `donkey-cli sig match`) | Partial: CLI runs `identify_at_starts` over analyzed function starts and 16-byte executable boundaries (16 MiB JSON cap, 1,000,000 candidate-start cap, refuses architecture mismatch before analysis). Byte-identical aliases are reported ambiguous and named nothing. No `--project` user-name filter in the CLI and no desktop UI yet | `Signatures.*`, `SignatureGen.AMatchInTheLinkedProgram*`, `cli.sig_match_musl_json`, `cli.sig_match_refuses_wrong_arch`, `cli.sig_match_refuses_bad_inputs` |
+| Shipped signature sets | musl 1.2.4 (`signatures/musl-1.2.4.json`, MIT). On a static musl program, 34 of 67 known functions are named, 28 are ambiguous aliases, 5 are not matched, and none is named wrongly | `Signatures.IdentifyMuslFunctionsInAStaticBinary`, `cli.sig_match_musl_json` |
 
 ## Automation
 
@@ -1203,7 +1210,10 @@ Covered by the scripted UI tests (`docs/UI_TESTING.md`) on every platform
 whose package job runs them: keyboard-only navigation, IME commit and
 composition, focus changes, display-scale changes, display removal (where
 the window manager allows an off-screen window), graphics device loss and
-recreation, layout persistence, and a 1,000,000-row virtualised table. On
+recreation, layout persistence, inline data/array/string/undefined rows in
+Disassembly (`ui.script_data_inline`, `ui.script_utf16`; bounded 16-byte hex
+preview, `(unmapped)` safe, Linux/macOS UI legs pending), and a 1,000,000-row
+virtualised table. On
 the former FreeBSD aarch64 job (dropped 2026-12-07), whose CI VM was emulated,
 timing limits were not enforced and the two timing-only scripts (1,000,000-row
 table, input latency under load) were not run.

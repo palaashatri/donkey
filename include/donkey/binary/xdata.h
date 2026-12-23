@@ -32,7 +32,7 @@ struct SehScope {
   std::uint64_t jump_target = 0;
 };
 
-/// One catch clause of a __CxxFrameHandler3 FuncInfo.
+/// One catch clause of a __CxxFrameHandler3 or __CxxFrameHandler4 FuncInfo.
 struct CxxCatch {
   std::uint32_t adjectives = 0;  ///< 1 const, 2 volatile, 4 reference, 8 by-reference-only
   /// Virtual address of the TypeDescriptor, 0 for catch(...).
@@ -43,7 +43,8 @@ struct CxxCatch {
   /// Displacement of the catch object from the establisher frame (not an address).
   std::uint32_t catch_object_offset = 0;
   std::uint64_t handler = 0;  ///< virtual address of the catch funclet
-  /// Displacement of the frame from the establisher frame (not an address).
+  /// Displacement of the frame from the establisher frame (not an address; 0 for FH4, which omits
+  /// it from HandlerType4).
   std::uint32_t frame_offset = 0;
 };
 
@@ -69,7 +70,7 @@ struct ExceptionData {
     None = 0,
     SehScopeTable,  ///< __C_specific_handler: a scope table
     CxxFrameInfo3,  ///< __CxxFrameHandler3: a FuncInfo (magic 0x19930520/21/22)
-    CxxFrameInfo4,  ///< __CxxFrameHandler4: recognised by its handler, not decoded
+    CxxFrameInfo4,  ///< __CxxFrameHandler4: a compressed FuncInfo4
     Unknown,  ///< a handler whose data is none of these (for example GCC's LSDA), or a FuncInfo
               ///< known only by the FH3/FH4-shared magic 0x19930522, which is not decoded
   };
@@ -83,7 +84,7 @@ struct ExceptionData {
   /// The scope table of a SEH handler. Records whose ranges or targets are invalid are left out
   /// and counted in `invalid_records`.
   std::vector<SehScope> seh_scopes;
-  /// The try blocks and catches of a __CxxFrameHandler3 FuncInfo.
+  /// The try blocks and catches of a __CxxFrameHandler3 or __CxxFrameHandler4 FuncInfo.
   std::vector<CxxTryBlock> try_blocks;
   /// The FuncInfo's IP-to-state map, sorted by ip.
   std::vector<CxxIpState> ip_states;
@@ -130,8 +131,8 @@ struct XdataReadResult {
   std::size_t handlers = 0;
   /// Handlers whose language-specific data was decoded (SEH scope tables, FuncInfo).
   std::size_t exception_data = 0;
-  /// Handlers whose data was recognised but not decoded (__CxxFrameHandler4, an unknown
-  /// handler, or a truncated structure).
+  /// Handlers whose data was recognised but not decoded (an unknown handler, an ambiguous
+  /// 0x19930522 magic without a handler name, or a truncated/incomplete structure).
   std::size_t undecoded_handlers = 0;
   /// The exception directory held more entries than `max_entries`, or the total unwind code
   /// count reached its cap: the rest is not read.
@@ -142,10 +143,11 @@ inline constexpr std::size_t kXdataMaxEntries = std::size_t{1} << 20;
 
 /// Reads the UNWIND_INFO records and the language-specific exception data of an x64 PE image
 /// (G23-T5): every .pdata RUNTIME_FUNCTION's unwind codes, chained records, handler flags, SEH
-/// scope tables (__C_specific_handler) and C++ FuncInfo try blocks and catches
-/// (__CxxFrameHandler3). The data is read, never executed; handler code is described, not run.
-/// An image that is not PE32+ x86-64 yields an empty result. The only error is a PE header that
-/// cannot be read.
+/// scope tables (__C_specific_handler), and C++ FuncInfo try blocks, catches and IP-to-state maps
+/// (__CxxFrameHandler3 and __CxxFrameHandler4 when named by its handler). An unnamed FuncInfo
+/// carrying only the FH3/FH4-shared magic 0x19930522 stays undecoded. The data is read, never
+/// executed; handler code is described, not run. An image that is not PE32+ x86-64 yields an empty
+/// result. The only error is a PE header that cannot be read.
 [[nodiscard]] Result<XdataReadResult> read_xdata_of_image(
     const BinaryImage& image, std::span<const std::byte> file,
     std::size_t max_entries = kXdataMaxEntries);
