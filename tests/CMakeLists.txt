@@ -254,6 +254,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/ir_test.cpp
+  unit/simd_shuffle_test.cpp
   unit/emulation_test.cpp
   unit/ir_json_test.cpp
   unit/local_names_test.cpp

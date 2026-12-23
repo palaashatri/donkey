@@ -104,6 +104,11 @@ bool is_pure(IrOp op) {
     case IrOp::MultiplyAddAdjacent:
     case IrOp::PackedHorizontalAdd:
     case IrOp::PackedHorizontalSub:
+    // Legacy SSE2 dword shuffle and low/high unpacks (G08-T2 shuffle slice):
+    // pure destination-only computations.
+    case IrOp::PackedShuffleDwords:
+    case IrOp::PackedUnpackLow:
+    case IrOp::PackedUnpackHigh:
       return true;
     default:
       return false;

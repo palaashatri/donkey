@@ -719,6 +719,7 @@ listed where the per-function report was read.
 | Clang 18.1, x86-64 Linux, `-march=x86-64-v2` | locally, after G02-T3 (59 functions) | not built | not built | 52/59 | SIMD vectorisation, `bsr`, `shld` (`c_rotl5`, not lifted) |
 | MinGW-w64 GCC 14.2, x64 Windows | CI windows-2022 | 39/39 | 36/39 | 30/39 | not itemised |
 | MinGW-w64 GCC 16.2, x64 Windows | locally, after G21-T2 for Win64 (86 functions per level) | 80/86 | 74/86 | 69/86 | SIMD forms not lifted (`pshufd`, `punpckhbw`, `psrldq`, `pmulld`, ...), sign-only comparison results used beyond their sign, `c_popcount64` and `c_clz64_guarded` (inferred signature); at -O3-x86-64-v2, 70/86. Every `c_call_*` function is Complete and verified at every level |
+| MinGW-w64 GCC 16.2, x64 Windows | locally, after G08-T2 shuffle slice (`pshufd`, `punpckl*`/`punpckh*`, 90 functions per level) | 80/90 | 75/90 | 70/90 | Complete unchanged vs `10ff667`; `Partial/not-evaluated` drops O2 5->4 (`c_bytes_sum`), O3 10->4 (zero `ir.eval_unsupported` left; remaining 4 are `ir.eval_call`), O3-x86-64-v2 8->4 (`c_bytes_sum` blocked on `pmovzxbw`); at -O3-x86-64-v2, 71/90 Complete. All 26 static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270 insns) lift |
 | GCC 13.3, AArch64 Linux | CI ubuntu-24.04-arm | 39/39 | 36/39 | 30/39 | SIMD, `ccmp` |
 | GCC 13.3, AArch64 Linux | locally, after G02-T1 (42 functions), under qemu-aarch64 | 40/42 | 36/42 | 30/42 | SIMD, `ccmp`, `adc`/`sbc`/`cmn` (not lifted yet) |
 | GCC 13.3, AArch64 Linux | locally, after G02-T2 (53 functions), under qemu-aarch64 | 40/53 | 36/53 | 30/53 | SIMD, `ccmp`, `adc`/`sbc`/`cmn`, `umulh`/`smulh`, `udiv`/`sdiv` (not lifted yet) |
@@ -959,10 +960,23 @@ compare, because GCC's table code overwrites `x0`.
   still contains its 19 packed shifts (`psrldq` 13, `psrlq` 5, `psrld` 1)
   and now all of them lift; its five vectorised loops have no Unsupported
   instruction left and stay Partial only for their undetermined return
-  register.
+  register. The G08-T2 shuffle slice lifts legacy SSE2 `pshufd` and
+  `punpcklbw`/`punpcklwd`/`punpckldq`/`punpcklqdq`,
+  `punpckhbw`/`punpckhwd`/`punpckhdq`/`punpckhqdq` as whole 16-byte values
+  (`PackedShuffleDwords` at lane width 4 with a 1-byte immediate,
+  `PackedUnpackLow`/`PackedUnpackHigh` at lane widths 1/2/4/8; printing
+  `v_shuffle_epi32`, `v_unpacklo_epi*`, `v_unpackhi_epi*`; width 16 only,
+  VEX forms `vpshufd`/`vpunpck*`, MMX forms and NEON remain unimplemented),
+  checked bit-for-bit against Intel SDM formulas and compiled SSE2 intrinsics
+  on MinGW-w64 GCC 16.2.0 (`SimdShuffle.*`). Re-counted on this host, all 26
+  static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270
+  instructions: `pshufd` 12, `punpcklwd` 6, `punpcklbw` 3, `punpckhwd` 2,
+  `punpckldq` 2, `punpckhbw` 1) now lift, moving `Partial/not-evaluated` from
+  5->4 at O2, 10->4 at O3 (zero `ir.eval_unsupported` left), and 8->4 at
+  O3-x86-64-v2 (Complete counts unchanged: 80/75/70/71).
   being seeded whole (`Ir.X86MovapsCopiesBothLanesFromAVectorArgument`).  Anything else is Partial: saturating and widening packed integer forms, packed logicals
   with a memory source (register forms are modelled), other packed forms, the VEX forms
-  stage 4 does not lift (shuffles, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
+  stage 4 does not lift (shuffles, unpacks, logicals, broadcasts and the like), NEON, x87,  `fcvtzu` (the IR has no unsigned float-to-integer conversion), and the negated  fused forms `fnmadd`/`fnmsub`. An XMM register is modelled as two 64-bit lanes (`xmm0` and  `xmm0_hi`): scalar instructions write the low lane, and `movaps`/`movapd`/`movups`/`movupd`/
   `movdqa`/`movdqu`, the packed arithmetic (FP and integer), the packed logical
   operations, the zeroing idioms and the memory loads write both lanes (a
   width-16 move reads and writes the whole register cell, G08-T3 stage 2). A vector argument  by value is not seeded above its low lane by the evaluator, so a packed store of an  unwritten high lane is Partial. The scalar view of a  SIMD&FP register is modelled on AArch64. The IR's IEEE operations are tested against

@@ -151,6 +151,18 @@ enum class IrOp : std::uint8_t {
   /// the lane. Whole 16- or 32-byte statements only, lane width 2 or 4.
   PackedHorizontalAdd,
   PackedHorizontalSub,
+  /// Packed dword shuffle (pshufd): each 32-bit result lane is selected from
+  /// `a` by the corresponding 2-bit field of the 8-bit immediate constant `b`
+  /// (`(b >> (2 * lane)) & 3`). Legacy SSE2 16-byte form only (width 16, lane
+  /// width 4); VEX forms are not implemented.
+  PackedShuffleDwords,
+  /// Packed interleave low/high (punpcklbw/wd/dq/qdq and punpckhbw/wd/dq/qdq):
+  /// interleaves lanes from the low (PackedUnpackLow) or high
+  /// (PackedUnpackHigh) 64-bit half of `a` (even result lanes) and `b` (odd
+  /// result lanes). Legacy SSE2 16-byte form only (width 16, lane width 1, 2,
+  /// 4 or 8); VEX forms are not implemented.
+  PackedUnpackLow,
+  PackedUnpackHigh,
 };
 
 const char* ir_op_name(IrOp op) noexcept;
@@ -274,7 +286,8 @@ struct IrStatement {
   /// for saturating add/subtract; 2 or 4 for a packed low multiply, whose
   /// `Mul` operation it shares; 4 for the widening unsigned dword multiply
   /// (the input lane width; result lanes are 8 bytes); 1, 2 or 4 for a
-  /// compare-to-mask). Zero for every other statement.
+  /// compare-to-mask; 4 for PackedShuffleDwords; 1, 2, 4 or 8 for
+  /// PackedUnpackLow/PackedUnpackHigh). Zero for every other statement.
   std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).
