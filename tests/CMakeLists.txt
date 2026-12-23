@@ -1825,6 +1825,12 @@ add_test(NAME cli.project_carry_refuses_a_changed_file
                  -DTYPES_HDR=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/types/cli-types.h
                  -DMODE=changed
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_carry.cmake)
+add_test(NAME cli.export_c
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=$<TARGET_FILE:donkey_diff_v1>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/export_c.cmake)
 
 # Open annotation interchange (`donkey.annotations.v1`, #257 Slice 1).
 add_test(NAME cli.project_annotations_roundtrip
