@@ -230,6 +230,7 @@ add_library(donkey_debug STATIC
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp
   src/debug/native_windows.cpp
+  src/debug/trace.cpp
 )
 add_library(donkey::debug ALIAS donkey_debug)
 if(APPLE)

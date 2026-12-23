@@ -249,6 +249,7 @@ add_executable(donkey_unit_tests
   unit/json_test.cpp
   unit/typelib_test.cpp
   unit/typelib_make_test.cpp
+  unit/trace_test.cpp
   unit/typelib_apply_test.cpp
   unit/library_call_test.cpp
   unit/format_string_test.cpp
