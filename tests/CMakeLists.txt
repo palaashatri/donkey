@@ -719,6 +719,8 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
     donkey_ui_script(data)
   endif()
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
+  # Inline data/array/string/undefined rows in Disassembly (G12-T2), cross-platform fixture.
+  donkey_ui_script(data_inline FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings/hello-x86_64)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
   # The type gesture (G12-T3) types main's parameter and a frame slot from the palette.
