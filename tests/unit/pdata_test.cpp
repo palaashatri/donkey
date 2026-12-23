@@ -201,7 +201,7 @@ TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
   file[0x59] = std::byte{0x02};
   put_u32(file, 0x58 + 108, 16);              // NumberOfRvaAndSizes
   put_u32(file, 0x58 + 112 + 3 * 8, 0x5000);  // exception directory RVA
-  put_u32(file, 0x58 + 112 + 3 * 8 + 4, 48);  // 6 entries * 8 bytes
+  put_u32(file, 0x58 + 112 + 3 * 8 + 4, 72);  // 9 entries * 8 bytes
 
   // Entry 0: packed (Flag = 1, FunctionLength = 4 words = 16 bytes) at RVA 0x2000.
   put_u32(file, 0x400, 0x2000);
@@ -223,6 +223,16 @@ TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
   put_u32(file, 0x428, 0x20a0);
   put_u32(file, 0x42c, 0x6004);
   put_u32(file, 0x504, 0U);
+  // Entry 6: malformed Flag = 3 link record (upper 30 bits are parent .pdata RVA).
+  put_u32(file, 0x430, 0x20b0);
+  put_u32(file, 0x434, 0x5003U);
+  // Entry 7: malformed unpacked nonzero Vers (bits 18-19).
+  put_u32(file, 0x438, 0x20c0);
+  put_u32(file, 0x43c, 0x6008);
+  put_u32(file, 0x508, (1U << 18U) | 8U);
+  // Entry 8: packed fragment (Flag = 2, kept in directory, excluded from function starts).
+  put_u32(file, 0x440, 0x20d0);
+  put_u32(file, 0x444, (4U << 2U) | 2U);
 
   donkey::BinaryImage image;
   image.format = donkey::BinaryFormat::Pe;
@@ -241,8 +251,8 @@ TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
   pdata.name = ".pdata";
   pdata.address = kImageBase + 0x5000;
   pdata.file_offset = 0x400;
-  pdata.file_size = 0x40;
-  pdata.virtual_size = 0x40;
+  pdata.file_size = 0x60;
+  pdata.virtual_size = 0x60;
   image.sections.push_back(pdata);
   donkey::Section xdata;
   xdata.name = ".xdata";
@@ -258,8 +268,11 @@ TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
 
   auto read = donkey::read_pdata_of_image(image, file, 1000);
   ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
-  EXPECT_EQ(read.value().entries, 6U);
-  EXPECT_EQ(read.value().malformed, 4U);
+  EXPECT_EQ(read.value().entries, 9U);
+  EXPECT_EQ(read.value().malformed, 6U);
+  ASSERT_EQ(read.value().directory.size(), 3U);
+  EXPECT_TRUE(read.value().directory[2].chained);
+  EXPECT_EQ(read.value().directory[2].start, kImageBase + 0x20d0);
   ASSERT_EQ(read.value().functions.size(), 2U);
   EXPECT_EQ(read.value().functions[0].start, kImageBase + 0x2000);
   EXPECT_EQ(read.value().functions[0].size, 16U);

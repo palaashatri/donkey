@@ -102,6 +102,11 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
       const std::uint32_t flag = unwind_data.value() & 3U;
       std::uint64_t fn_size = 0;
       std::uint32_t unwind_rva = 0;
+      if (flag == 3) {
+        // Link record: upper 30 bits hold the RVA of a parent .pdata record, not FunctionLength.
+        ++result.malformed;
+        continue;
+      }
       if (flag != 0) {
         // Packed ARM64 unwind record: FunctionLength is bits [2..12] in 4-byte instructions.
         const std::uint32_t fn_words = (unwind_data.value() >> 2U) & 0x7FFU;
@@ -127,6 +132,11 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
           ++result.malformed;
           continue;
         }
+        // Only .xdata Vers 0 (bits 18-19) is defined by the ARM64 PE format.
+        if (((header.value() >> 18U) & 3U) != 0) {
+          ++result.malformed;
+          continue;
+        }
         const std::uint32_t fn_words = header.value() & 0x3FFFFU;
         if (fn_words == 0) {
           ++result.malformed;
@@ -141,8 +151,13 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
         ++result.malformed;
         continue;
       }
-      result.directory.push_back(PdataEntry{start_va, fn_size, unwind_rva, /*chained=*/false});
-      result.functions.push_back(PdataFunction{start_va, fn_size});
+      // Flag 2 describes a packed fragment without a prolog/epilog: keep it in `directory`,
+      // but do not add it to `functions` so `analyze()` never seeds it as a function start.
+      const bool is_fragment = (flag == 2);
+      result.directory.push_back(PdataEntry{start_va, fn_size, unwind_rva, is_fragment});
+      if (!is_fragment) {
+        result.functions.push_back(PdataFunction{start_va, fn_size});
+      }
       continue;
     }
     auto begin = reader.u32(at, Endian::Little);
