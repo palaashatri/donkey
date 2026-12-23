@@ -319,24 +319,40 @@ TEST(SimdShuffle, PshufdUnmappedMemoryFailsWithEvalMemoryAndPreservesFlags) {
   ASSERT_FALSE(short_result.has_value());
   EXPECT_EQ(short_result.diagnostic().code, "ir.eval_memory");
 
-  // cmp edi, esi; pshufd xmm0, xmm0, 0x1b; je +6; mov eax, 0; ret; mov eax, 1; ret
+  // movdqu xmm0, [rdx]; cmp edi, esi; pshufd xmm0, xmm0, 0x1b; je +6; mov eax, 0; ret;
+  // movq rax, xmm0; ret
   const std::vector<std::byte> flags_code{
-      std::byte{0x39}, std::byte{0xf7}, std::byte{0x66}, std::byte{0x0f}, std::byte{0x70},
-      std::byte{0xc0}, std::byte{0x1b}, std::byte{0x74}, std::byte{0x06}, std::byte{0xb8},
-      std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0xc3},
-      std::byte{0xb8}, std::byte{0x01}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-      std::byte{0xc3}};
+      std::byte{0xf3}, std::byte{0x0f}, std::byte{0x6f}, std::byte{0x02}, std::byte{0x39},
+      std::byte{0xf7}, std::byte{0x66}, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0},
+      std::byte{0x1b}, std::byte{0x74}, std::byte{0x06}, std::byte{0xb8}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0xc3}, std::byte{0x66},
+      std::byte{0x48}, std::byte{0x0f}, std::byte{0x7e}, std::byte{0xc0}, std::byte{0xc3}};
   const IrFunction flags_fn = lift_x86_64(flags_code);
   EXPECT_FALSE(has_unsupported(flags_fn));
   ASSERT_TRUE(donkey::verify_ir(flags_fn).has_value());
-  IrEvalMemory empty_eq;
+  // Verify the shuffle actually survived the default lift pipeline.
+  bool saw_shuffle = false;
+  for (const IrBlock& block : flags_fn.blocks) {
+    for (const IrStatement& stmt : block.statements) {
+      if (stmt.op == IrOp::PackedShuffleDwords) {
+        saw_shuffle = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_shuffle);
+  std::vector<std::uint8_t> flag_in = {0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+                                       0x03, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00};
+  IrEvalMemory mem_eq;
+  ASSERT_TRUE(mem_eq.add_region(0x50000, flag_in));
   const auto eq =
-      donkey::evaluate_ir(flags_fn, std::vector<std::uint64_t>{7, 7}, empty_eq, options);
+      donkey::evaluate_ir(flags_fn, std::vector<std::uint64_t>{7, 7, 0x50000}, mem_eq, options);
   ASSERT_TRUE(eq.has_value()) << eq.diagnostic().code;
-  EXPECT_EQ(eq.value().return_value, 1ULL);
-  IrEvalMemory empty_ne;
+  // order 0x1b = {3, 2, 1, 0} -> low qword is dwords {3, 2}.
+  EXPECT_EQ(eq.value().return_value, 0x0000000300000004ULL);
+  IrEvalMemory mem_ne;
+  ASSERT_TRUE(mem_ne.add_region(0x50000, flag_in));
   const auto ne =
-      donkey::evaluate_ir(flags_fn, std::vector<std::uint64_t>{7, 8}, empty_ne, options);
+      donkey::evaluate_ir(flags_fn, std::vector<std::uint64_t>{7, 8, 0x50000}, mem_ne, options);
   ASSERT_TRUE(ne.has_value()) << ne.diagnostic().code;
   EXPECT_EQ(ne.value().return_value, 0ULL);
 }

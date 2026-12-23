@@ -1606,7 +1606,7 @@ Re-counted for the remainder slice on this host (objdump over
   VEX-encoded instruction at all, so its packed integer counts are
   identical before and after this slice.
 
-  Also done (the G08-T2 shuffle slice, on `origin/main` `10ff667`): legacy
+  Also done (the G08-T2 shuffle slice, based on `origin/main` `10ff667` as baseline): legacy
   SSE2 `pshufd` and `punpcklbw`/`punpcklwd`/`punpckldq`/`punpcklqdq`,
   `punpckhbw`/`punpckhwd`/`punpckhdq`/`punpckhqdq` lift as whole 16-byte
   statements (`IrOp::PackedShuffleDwords` at lane width 4 with a 1-byte

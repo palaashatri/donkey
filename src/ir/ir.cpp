@@ -1736,6 +1736,10 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
             return fail("ir.type_width_mismatch",
                         "a packed dword shuffle order must be a 1-byte immediate constant");
           }
+          if ((statement.op == IrOp::PackedUnpackLow || statement.op == IrOp::PackedUnpackHigh) &&
+              statement.b.kind == IrOperandKind::Memory && statement.b.width != 16) {
+            return fail("ir.type_width_mismatch", "packed unpack memory source must have width 16");
+          }
           if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar ||
               packed_shift_count) {
             // A packed shift's variable count is a 128-bit operand (its
