@@ -147,6 +147,7 @@ donkey_apply_warnings(donkey_decode)
 add_library(donkey_analysis STATIC
   src/analysis/analysis.cpp
   src/analysis/analysis_cache.cpp
+  src/analysis/call_paths.cpp
   src/analysis/cfg.cpp
   src/analysis/coverage.cpp
   src/analysis/diff.cpp
