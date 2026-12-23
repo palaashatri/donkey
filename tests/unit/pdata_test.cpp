@@ -190,3 +190,94 @@ TEST(Pdata, AnEntryWithAGapInItsMiddleIsNotRead) {
   EXPECT_TRUE(read.value().functions.empty());
   EXPECT_EQ(read.value().malformed, 1U);
 }
+
+TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
+  // Synthetic PE32+ AArch64 image per Microsoft PE/COFF ARM64 exception handling format:
+  // 8-byte RUNTIME_FUNCTION { BeginAddress, UnwindData }.
+  constexpr std::uint64_t kImageBase = 0x140000000ULL;
+  std::vector<std::byte> file(0x700, std::byte{0});
+  put_u32(file, 0x3c, 0x40);     // e_lfanew
+  file[0x58] = std::byte{0x0b};  // PE32+ magic 0x20b
+  file[0x59] = std::byte{0x02};
+  put_u32(file, 0x58 + 108, 16);              // NumberOfRvaAndSizes
+  put_u32(file, 0x58 + 112 + 3 * 8, 0x5000);  // exception directory RVA
+  put_u32(file, 0x58 + 112 + 3 * 8 + 4, 48);  // 6 entries * 8 bytes
+
+  // Entry 0: packed (Flag = 1, FunctionLength = 4 words = 16 bytes) at RVA 0x2000.
+  put_u32(file, 0x400, 0x2000);
+  put_u32(file, 0x404, (4U << 2U) | 1U);
+  // Entry 1: unpacked (Flag = 0 -> .xdata at RVA 0x6000, FunctionLength = 10 words = 40 bytes).
+  put_u32(file, 0x408, 0x2020);
+  put_u32(file, 0x40c, 0x6000);
+  put_u32(file, 0x500, 10U);
+  // Entry 2: malformed unaligned BeginAddress.
+  put_u32(file, 0x410, 0x2002);
+  put_u32(file, 0x414, (4U << 2U) | 1U);
+  // Entry 3: malformed packed zero FunctionLength.
+  put_u32(file, 0x418, 0x2060);
+  put_u32(file, 0x41c, 1U);
+  // Entry 4: malformed unpacked unmapped .xdata.
+  put_u32(file, 0x420, 0x2080);
+  put_u32(file, 0x424, 0x7000);
+  // Entry 5: malformed unpacked zero FunctionLength.
+  put_u32(file, 0x428, 0x20a0);
+  put_u32(file, 0x42c, 0x6004);
+  put_u32(file, 0x504, 0U);
+
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Pe;
+  image.architecture = donkey::Architecture::AArch64;
+  image.image_base = kImageBase;
+  image.file_size = file.size();
+  donkey::Section text;
+  text.name = ".text";
+  text.address = kImageBase + 0x2000;
+  text.file_offset = 0x200;
+  text.file_size = 0x100;
+  text.virtual_size = 0x100;
+  text.executable = true;
+  image.sections.push_back(text);
+  donkey::Section pdata;
+  pdata.name = ".pdata";
+  pdata.address = kImageBase + 0x5000;
+  pdata.file_offset = 0x400;
+  pdata.file_size = 0x40;
+  pdata.virtual_size = 0x40;
+  image.sections.push_back(pdata);
+  donkey::Section xdata;
+  xdata.name = ".xdata";
+  xdata.address = kImageBase + 0x6000;
+  xdata.file_offset = 0x500;
+  xdata.file_size = 0x20;
+  xdata.virtual_size = 0x20;
+  image.sections.push_back(xdata);
+
+  // Put valid AArch64 `ret` instructions (0xD65F03C0) at both function starts.
+  put_u32(file, 0x200, 0xd65f03c0U);
+  put_u32(file, 0x220, 0xd65f03c0U);
+
+  auto read = donkey::read_pdata_of_image(image, file, 1000);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  EXPECT_EQ(read.value().entries, 6U);
+  EXPECT_EQ(read.value().malformed, 4U);
+  ASSERT_EQ(read.value().functions.size(), 2U);
+  EXPECT_EQ(read.value().functions[0].start, kImageBase + 0x2000);
+  EXPECT_EQ(read.value().functions[0].size, 16U);
+  EXPECT_EQ(read.value().functions[1].start, kImageBase + 0x2020);
+  EXPECT_EQ(read.value().functions[1].size, 40U);
+
+  auto analyzed = donkey::analyze(image, file);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  bool found_packed = false;
+  bool found_unpacked = false;
+  for (const donkey::Function& fn : analyzed.value().functions) {
+    if (fn.address == kImageBase + 0x2000 && fn.from_unwind) {
+      found_packed = true;
+    }
+    if (fn.address == kImageBase + 0x2020 && fn.from_unwind) {
+      found_unpacked = true;
+    }
+  }
+  EXPECT_TRUE(found_packed);
+  EXPECT_TRUE(found_unpacked);
+}
