@@ -1,0 +1,206 @@
+#include "donkey/analysis/coverage.h"
+
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <string>
+
+namespace {
+
+void append_le32(std::string& out, std::uint32_t v) {
+  out.push_back(static_cast<char>(v & 0xffU));
+  out.push_back(static_cast<char>((v >> 8U) & 0xffU));
+  out.push_back(static_cast<char>((v >> 16U) & 0xffU));
+  out.push_back(static_cast<char>((v >> 24U) & 0xffU));
+}
+
+void append_le16(std::string& out, std::uint16_t v) {
+  out.push_back(static_cast<char>(v & 0xffU));
+  out.push_back(static_cast<char>((v >> 8U) & 0xffU));
+}
+
+std::string make_binary_drcov() {
+  std::string out =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 2\n"
+      "Columns: id, base, end, entry, checksum, timestamp, path\n"
+      "0, 0x00007ff700000000, 0x00007ff700010000, 0x00007ff700001000, 0x12345678, 0x00000000, "
+      "C:\\bin\\target.exe\n"
+      "1, 0x00007ff800000000, 0x00007ff800020000, 0x00007ff800001000, 0x00000000, 0x00000000, "
+      "C:\\Windows\\System32\\other.dll\n"
+      "BB Table: 3 bbs\n";
+  // Block in module 0: offset 0x1000, size 8.
+  append_le32(out, 0x1000);
+  append_le16(out, 8);
+  append_le16(out, 0);
+  // Block in module 0: offset 0x1020, size 4.
+  append_le32(out, 0x1020);
+  append_le16(out, 4);
+  append_le16(out, 0);
+  // Block in module 1 (unmatched): offset 0x100, size 4.
+  append_le32(out, 0x100);
+  append_le16(out, 4);
+  append_le16(out, 1);
+  return out;
+}
+
+std::string make_text_drcov() {
+  return "DRCOV VERSION: 2\n"
+         "DRCOV FLAVOR: drcov\n"
+         "Module Table: version 2, count 1\n"
+         "Columns: id, base, end, entry, checksum, timestamp, path\n"
+         "0, 0x000055aa00000000, 0x000055aa00010000, 0x000055aa00001000, 0x12345678, 0x00000000, "
+         "/tmp/target.exe\n"
+         "BB Table: 2 bbs\n"
+         "module[  0]: 0x00001000,   8\n"
+         "module[  0]: 0x00001010,   4\n";
+}
+
+}  // namespace
+
+TEST(Coverage, ParsesBinaryAndTextDrcovV2) {
+  auto bin = donkey::parse_drcov(make_binary_drcov());
+  ASSERT_TRUE(bin.has_value()) << bin.diagnostic().message;
+  EXPECT_EQ(bin.value().version, 2U);
+  EXPECT_FALSE(bin.value().text_table);
+  ASSERT_EQ(bin.value().modules.size(), 2U);
+  EXPECT_EQ(bin.value().modules[0].file_name(), "target.exe");
+  EXPECT_EQ(bin.value().modules[0].checksum, 0x12345678U);
+  ASSERT_EQ(bin.value().blocks.size(), 3U);
+  EXPECT_EQ(bin.value().blocks[0].start_offset, 0x1000U);
+  EXPECT_EQ(bin.value().blocks[0].size, 8U);
+
+  auto txt = donkey::parse_drcov(make_text_drcov());
+  ASSERT_TRUE(txt.has_value()) << txt.diagnostic().message;
+  EXPECT_TRUE(txt.value().text_table);
+  ASSERT_EQ(txt.value().modules.size(), 1U);
+  EXPECT_EQ(txt.value().modules[0].file_name(), "target.exe");
+  ASSERT_EQ(txt.value().blocks.size(), 2U);
+  EXPECT_EQ(txt.value().blocks[1].start_offset, 0x1010U);
+}
+
+TEST(Coverage, RebasesMatchesReportsUnmatchedAndDiffsRuns) {
+  auto trace_a = donkey::parse_drcov(make_binary_drcov());
+  auto trace_b = donkey::parse_drcov(make_text_drcov());
+  ASSERT_TRUE(trace_a.has_value());
+  ASSERT_TRUE(trace_b.has_value());
+
+  donkey::BinaryImage image;
+  image.path = "target.exe";
+  image.image_base = 0x140000000ULL;
+
+  donkey::AnalysisResult analysis;
+  donkey::Function fn;
+  fn.id = donkey::FunctionId{1};
+  fn.address = 0x140001000ULL;
+  fn.name = "func_a";
+  analysis.functions.push_back(fn);
+
+  donkey::Instruction i0;
+  i0.address = 0x140001000ULL;
+  i0.length = 4;
+  donkey::Instruction i1;
+  i1.address = 0x140001004ULL;
+  i1.length = 4;
+  donkey::Instruction i2;
+  i2.address = 0x140001010ULL;
+  i2.length = 4;
+  donkey::Instruction i3;
+  i3.address = 0x140001020ULL;
+  i3.length = 4;
+  analysis.instructions = {i0, i1, i2, i3};
+
+  donkey::BasicBlock b0;
+  b0.function = fn.id;
+  b0.address = 0x140001000ULL;
+  b0.end_address = 0x140001008ULL;
+  b0.first_instruction = 0;
+  b0.instruction_count = 2;
+  donkey::BasicBlock b1;
+  b1.function = fn.id;
+  b1.address = 0x140001010ULL;
+  b1.end_address = 0x140001014ULL;
+  b1.first_instruction = 2;
+  b1.instruction_count = 1;
+  donkey::BasicBlock b2;
+  b2.function = fn.id;
+  b2.address = 0x140001020ULL;
+  b2.end_address = 0x140001024ULL;
+  b2.first_instruction = 3;
+  b2.instruction_count = 1;
+  analysis.cfg.blocks = {b0, b1, b2};
+
+  donkey::CoverageMatchOptions opts;
+  opts.image_checksum = 0x12345678U;
+  const donkey::ImageCoverage cov_a =
+      donkey::map_drcov_to_analysis(trace_a.value(), image, analysis, opts);
+  EXPECT_TRUE(cov_a.matched);
+  EXPECT_EQ(cov_a.matched_by, "name_and_checksum");
+  EXPECT_EQ(cov_a.rebased_from, 0x00007ff700000000ULL);
+  EXPECT_EQ(cov_a.rebased_to, 0x140000000ULL);
+  ASSERT_EQ(cov_a.unmatched_modules.size(), 1U);
+  EXPECT_EQ(cov_a.unmatched_modules[0].file_name(), "other.dll");
+  EXPECT_EQ(cov_a.hit_blocks, 2U);
+  EXPECT_EQ(cov_a.total_blocks, 3U);
+  EXPECT_EQ(cov_a.hit_instructions, 3U);
+  EXPECT_EQ(cov_a.total_instructions, 4U);
+
+  const donkey::ImageCoverage cov_b =
+      donkey::map_drcov_to_analysis(trace_b.value(), image, analysis, opts);
+  EXPECT_TRUE(cov_b.matched);
+  const donkey::CoverageDiff diff = donkey::diff_coverage(cov_a, cov_b);
+  ASSERT_EQ(diff.blocks_in_both.size(), 1U);
+  EXPECT_EQ(diff.blocks_in_both[0], 0x140001000ULL);
+  ASSERT_EQ(diff.blocks_only_in_a.size(), 1U);
+  EXPECT_EQ(diff.blocks_only_in_a[0], 0x140001020ULL);
+  ASSERT_EQ(diff.blocks_only_in_b.size(), 1U);
+  EXPECT_EQ(diff.blocks_only_in_b[0], 0x140001010ULL);
+  EXPECT_TRUE(diff.changed_functions.empty());
+
+  // Checksum mismatch refuses to match.
+  opts.image_checksum = 0xdeadbeefU;
+  const donkey::ImageCoverage miss =
+      donkey::map_drcov_to_analysis(trace_a.value(), image, analysis, opts);
+  EXPECT_FALSE(miss.matched);
+  EXPECT_EQ(miss.matched_by, "none");
+  EXPECT_EQ(miss.unmatched_modules.size(), 2U);
+}
+
+TEST(Coverage, RefusesMalformedTruncatedAndCappedDrcov) {
+  EXPECT_FALSE(donkey::parse_drcov("").has_value());
+  EXPECT_FALSE(donkey::parse_drcov("DRCOV VERSION: 1\n").has_value());
+  EXPECT_FALSE(donkey::parse_drcov("DRCOV VERSION: 2\nDRCOV FLAVOR: drcov\n").has_value());
+
+  // Duplicate module id.
+  const std::string dup =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 2\n"
+      "0, 0x1000, 0x2000, 0x1000, 0x0, 0x0, a\n"
+      "0, 0x3000, 0x4000, 0x3000, 0x0, 0x0, b\n"
+      "BB Table: 0 bbs\n";
+  EXPECT_FALSE(donkey::parse_drcov(dup).has_value());
+
+  // Truncated binary BB table.
+  std::string trunc = make_binary_drcov();
+  trunc.pop_back();
+  EXPECT_FALSE(donkey::parse_drcov(trunc).has_value());
+
+  // Unknown module id in binary BB table.
+  std::string bad_mod =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 2, count 1\n"
+      "0, 0x1000, 0x2000, 0x1000, 0x0, 0x0, a\n"
+      "BB Table: 1 bbs\n";
+  append_le32(bad_mod, 0x10);
+  append_le16(bad_mod, 4);
+  append_le16(bad_mod, 99);
+  EXPECT_FALSE(donkey::parse_drcov(bad_mod).has_value());
+
+  // Capped max_blocks.
+  donkey::DrcovLimits limits;
+  limits.max_blocks = 1;
+  EXPECT_FALSE(donkey::parse_drcov(make_binary_drcov(), limits).has_value());
+}
