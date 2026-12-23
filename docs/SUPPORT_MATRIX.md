@@ -43,17 +43,24 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
 - PE x64 exception data (G23-T5): `read_xdata_of_image` reads each RUNTIME_FUNCTION's
   `UNWIND_INFO` (every unwind code with its extra slots, frame register, chained records followed
   up to 32 links with loop detection, handler flags), the SEH scope tables of
-  `__C_specific_handler` and the `FuncInfo` of `__CxxFrameHandler3` (try blocks, catches with the
-  RTTI TypeDescriptor names G10 reads, IP-to-state map) (`Xdata.*`, 12 tests).
-  `__CxxFrameHandler4` is recognised by its handler and counted as undecoded, not shown as try
-  blocks, and a FuncInfo found only by its magic `0x19930522` (handler unnamed) is likewise not
-  decoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
-  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler
-  funclets, and stays Partial (`analysis.exception_handling_not_modelled`; an unreadable table is
-  `analysis.xdata_incomplete`). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC
-  19.44 and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
-  installed). Fuzzed (`fuzz_xdata`: the harness body ran 200,004 mutated inputs clean; libFuzzer
-  itself is not installed on the Windows host).
+  `__C_specific_handler`, the `FuncInfo` of `__CxxFrameHandler3`, and the compressed `FuncInfo4`
+  of `__CxxFrameHandler4` when named by its handler (try blocks, catches with the RTTI
+  TypeDescriptor names G10 reads, optional `bbtFlags`, `contIsRVA`/0..2 continuation modes, and
+  contiguous or separated IP-to-state maps, bounds-checked with `donkey/core/checked.h`;
+  `Xdata.*`, 15 tests). A FuncInfo found only by its magic `0x19930522` (handler unnamed) stays
+  undecoded, because FH3 and FH4 share that magic; magic-only `0x19930520/21` still decode as FH3.
+  The analysis adds `ExceptionHandler` CFG edges from protected calls to the handler funclets
+  (for SEH, FH3, and named FH4), and stays Partial (`analysis.exception_handling_not_modelled`; an
+  unreadable table is `analysis.xdata_incomplete`). Cross-checked on Windows System32 DLLs:
+  `10,806/10,806` named `__CxxFrameHandler4` functions decoded cleanly with 0 malformed, 0
+  incomplete, and 0 invalid records (`1,091` try blocks, `1,251` catches, `17,259` IP-to-state
+  entries across `msvcp140`, `msvcp140_atomic_wait`, `concrt140`, `d3d11`, `combase`, `shell32`,
+  and `windows.storage`; `ucrtbase`'s 8 unnamed `0x19930522` handlers and `ntdll`'s 1,001 unnamed
+  handlers stay undecoded). Fixtures: `tests/fixtures/windows_exceptions`, built with MSVC 19.44
+  and cross-checked with `dumpbin /unwindinfo` and the disassembly (`llvm-readobj` was not
+  installed). Fuzzed (`fuzz_xdata`: local mutation loop ran 200,004 inputs before FH4 and 50,000
+  after, clean; libFuzzer itself is not installed on the Windows host, so Clang CI runs
+  `fuzz_xdata`).
 - Mach-O `LC_FUNCTION_STARTS` (G23-T3): the linker's table of function starts seeds functions in a
   stripped image, marked `from_function_starts` (`FunctionStarts.*`, 5 tests, both stripped fixtures
   match `llvm-objdump --macho --function-starts`; `Analysis.MachOFunctionStartsSeedAStrippedBinary`,

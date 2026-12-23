@@ -25,8 +25,11 @@ executables also contain the MSVC CRT startup code, as any program built with MS
   catch state 1) with two catches: `const MyError&` (TypeDescriptor 0x140003098,
   `.?AUMyError@@`) at 0x140001ca6, and `...` at 0x140001cca. The IP map is 0x14000100d ->
   state 0, so the call to `thrower` there is protected.
-- `windows-exceptions-cpp-fh4-x64.exe`: the same source with the default `__CxxFrameHandler4`,
-  whose XFG-encoded tables the reader recognises but does not decode.
+- `windows-exceptions-cpp-fh4-x64.exe`: the same source with the default `__CxxFrameHandler4`:
+  `catcher` (0x140001000) has one try block (states 0-0, catch state 1) with `const MyError&`
+  (TypeDescriptor 0x140003098, `.?AUMyError@@`, `adjectives=9`, `catch_object_offset=0x20`) at
+  0x140001ca6 and `...` (`adjectives=0x40`) at 0x140001ccd. The IP map is 0x140001004 -> state 0,
+  so the call to `thrower` there is protected.
 
 ## Cross-check
 

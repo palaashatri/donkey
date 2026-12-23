@@ -1,8 +1,9 @@
 // PE x64 exception data (G23-T5): the UNWIND_INFO records of .pdata/.xdata, the unwind codes,
 // chained records, handler flags, and the language-specific data of __C_specific_handler (SEH
-// scope tables) and __CxxFrameHandler3 (C++ FuncInfo, try blocks, catches and their RTTI type
-// descriptors). The data is read, never executed: no handler runs, and the handler semantics are
-// not modelled.
+// scope tables), __CxxFrameHandler3 (C++ FuncInfo, try blocks, catches and their RTTI type
+// descriptors), and __CxxFrameHandler4 (compressed FuncInfo4, try blocks, handler maps, and
+// contiguous or separated IP-to-state maps, decoded only when the handler name proves FH4).
+// The data is read, never executed: no handler runs, and the handler semantics are not modelled.
 //
 // Layouts (Microsoft's x64 exception handling and MSVC C++ EH documentation):
 //   UNWIND_INFO: Version:3 Flags:5, SizeOfProlog, CountOfCodes, FrameRegister:4 FrameOffset:4,
@@ -20,6 +21,18 @@
 //                addressOfHandler, dispFrame. IPToStateMapEntry: Ip, State. TypeDescriptor:
 //                vftable, spare, then the decorated name.
 
+//   FuncInfo4:   1-byte header (bit0 isCatch, bit1 isSeparated, bit2 BBT, bit3 UnwindMap,
+//                bit4 TryBlockMap, bit5 EHs, bit6 NoExcept, bit7 reserved), optional compressed
+//                bbtFlags, optional RVA dispUnwindMap, optional RVA dispTryBlockMap, RVA
+//                dispIPtoStateMap. Compressed unsigned integers encode byte length 1..5 in the
+//                trailing-ones count of the low 4 bits of the first byte. TryBlockMap4 holds
+//                compressed count plus { tryLow, tryHigh, catchHigh, RVA handlerArray };
+//                HandlerMap4 holds compressed count plus { 1-byte header, optional adjectives,
+//                optional RVA typeDescriptor, optional catchObj, RVA handler, 0..2 continuation
+//                addresses (RVAs if contIsRVA, else compressed offsets) }. IPtoStateMap4 holds
+//                compressed count plus delta-encoded IP and (state + 1); SepIPtoStateMap4 holds
+//                compressed count plus { RVA segmentStart, RVA ipMap }.
+
 #include "donkey/binary/xdata.h"
 
 #include <algorithm>
@@ -31,6 +44,7 @@
 
 #include "donkey/binary/byte_reader.h"
 #include "donkey/binary/pdata.h"
+#include "donkey/core/checked.h"
 #include "parsers.h"
 
 namespace donkey {
@@ -43,6 +57,7 @@ constexpr std::size_t kMaxChain = 32;
 constexpr std::size_t kMaxScopes = std::size_t{1} << 12;
 constexpr std::size_t kMaxTryBlocks = std::size_t{1} << 12;
 constexpr std::size_t kMaxCatches = std::size_t{1} << 12;
+constexpr std::size_t kMaxSepSegments = std::size_t{1} << 12;
 constexpr std::size_t kMaxIpStates = std::size_t{1} << 20;
 constexpr std::uint64_t kMaxTypeName = 256;
 constexpr std::uint32_t kFuncInfoMagic20 = 0x19930520;
@@ -57,7 +72,9 @@ constexpr std::size_t kMaxTotalCodes = std::size_t{1} << 22;
 /// cannot size an allocation past the cap.
 struct ExceptionBudget {
   std::size_t scopes = std::size_t{1} << 16;
+  std::size_t try_blocks = std::size_t{1} << 12;
   std::size_t catches = std::size_t{1} << 16;
+  std::size_t sep_segments = std::size_t{1} << 16;
   std::size_t ip_states = std::size_t{1} << 20;
 };
 
@@ -544,6 +561,368 @@ void read_func_info(const BinaryImage& image, const ByteReader& reader, std::uin
   }
 }
 
+/// Reads a variable-length FH4 compressed unsigned integer (1..5 bytes) within `mapped`,
+/// advancing `pos`. Byte count equals 1 + the number of trailing 1-bits in the low nibble.
+std::optional<std::uint32_t> read_fh4_unsigned(const ByteReader& reader, const Mapped& mapped,
+                                               std::uint64_t& pos) {
+  const auto b0 = u8_at(reader, mapped, pos);
+  if (!b0) {
+    return std::nullopt;
+  }
+  const std::uint8_t low = static_cast<std::uint8_t>(*b0 & 0x0FU);
+  std::uint64_t length = 0;
+  std::uint32_t shift = 0;
+  if ((low & 0x01U) == 0U) {
+    length = 1;
+    shift = 1;
+  } else if ((low & 0x03U) == 0x01U) {
+    length = 2;
+    shift = 2;
+  } else if ((low & 0x07U) == 0x03U) {
+    length = 3;
+    shift = 3;
+  } else if (low == 0x07U) {
+    length = 4;
+    shift = 4;
+  } else {
+    length = 5;
+  }
+  if (!checked::in_range(pos, length, mapped.remaining)) {
+    return std::nullopt;
+  }
+  std::uint32_t value = 0;
+  if (length == 5) {
+    const auto raw = u32_at(reader, mapped, pos + 1);
+    if (!raw) {
+      return std::nullopt;
+    }
+    value = *raw;
+  } else {
+    std::uint32_t packed = 0;
+    for (std::uint64_t i = 0; i < length; ++i) {
+      const auto byte = u8_at(reader, mapped, pos + i);
+      if (!byte) {
+        return std::nullopt;
+      }
+      packed |= static_cast<std::uint32_t>(*byte) << (8U * i);
+    }
+    value = packed >> shift;
+  }
+  pos += length;
+  return value;
+}
+
+/// Reads an FH4 delta-encoded IP-to-state map at `ip_map_rva`, starting from `base_va`.
+void read_fh4_ip_map(const BinaryImage& image, const ByteReader& reader, std::uint32_t ip_map_rva,
+                     std::uint64_t base_va, bool require_in_function, std::uint64_t function_start,
+                     std::uint64_t function_end, ExceptionData& exception,
+                     ExceptionBudget& budget) {
+  if (ip_map_rva == 0) {
+    exception.incomplete = true;
+    return;
+  }
+  const std::optional<Mapped> mapped = map_rva(image, ip_map_rva);
+  if (!mapped) {
+    exception.incomplete = true;
+    return;
+  }
+  std::uint64_t pos = 0;
+  const auto count = read_fh4_unsigned(reader, *mapped, pos);
+  if (!count) {
+    exception.incomplete = true;
+    return;
+  }
+  const std::uint64_t capped = std::min<std::uint64_t>({*count, kMaxIpStates, budget.ip_states});
+  budget.ip_states -= static_cast<std::size_t>(capped);
+  if (*count > capped) {
+    exception.incomplete = true;
+  }
+  constexpr std::uint32_t kMaxEncodedState =
+      static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) + 1U;
+  std::uint64_t current_ip = base_va;
+  for (std::uint64_t index = 0; index < capped; ++index) {
+    const auto delta = read_fh4_unsigned(reader, *mapped, pos);
+    const auto state_plus_one = read_fh4_unsigned(reader, *mapped, pos);
+    if (!delta || !state_plus_one || checked::add_overflow(current_ip, *delta, current_ip) ||
+        *state_plus_one > kMaxEncodedState) {
+      exception.incomplete = true;
+      break;
+    }
+    const bool valid_ip = require_in_function
+                              ? (current_ip >= function_start && current_ip < function_end)
+                              : is_code(image, current_ip);
+    if (!valid_ip) {
+      ++exception.invalid_records;
+      continue;
+    }
+    const auto state = static_cast<std::int32_t>(static_cast<std::int64_t>(*state_plus_one) - 1);
+    exception.ip_states.push_back(CxxIpState{current_ip, state});
+  }
+}
+
+/// Reads a __CxxFrameHandler4 FuncInfo4 at `func_info_rva`. Only called when the handler name
+/// proves `__CxxFrameHandler4`, never from magic sniffing.
+void read_func_info4(const BinaryImage& image, const ByteReader& reader,
+                     std::uint32_t func_info_rva, std::uint64_t function_start,
+                     std::uint64_t function_end, ExceptionData& exception,
+                     ExceptionBudget& budget) {
+  exception.kind = ExceptionData::Kind::CxxFrameInfo4;
+  exception.rva = func_info_rva;
+  const std::optional<Mapped> mapped = map_rva(image, func_info_rva);
+  if (!mapped) {
+    exception.incomplete = true;
+    return;
+  }
+  std::uint64_t pos = 0;
+  const auto header = u8_at(reader, *mapped, pos);
+  if (!header) {
+    exception.incomplete = true;
+    return;
+  }
+  ++pos;
+  // Bit 7 is reserved in the FH4 header: refuse to guess the layout of a future revision.
+  if ((*header & 0x80U) != 0U) {
+    exception.incomplete = true;
+    return;
+  }
+  const bool is_catch = (*header & 0x01U) != 0U;
+  const bool is_separated = (*header & 0x02U) != 0U;
+  const bool has_bbt = (*header & 0x04U) != 0U;
+  const bool has_unwind_map = (*header & 0x08U) != 0U;
+  const bool has_try_block_map = (*header & 0x10U) != 0U;
+  if (has_bbt) {
+    if (!read_fh4_unsigned(reader, *mapped, pos)) {
+      exception.incomplete = true;
+      return;
+    }
+  }
+  if (has_unwind_map) {
+    const auto unwind_map_rva = u32_at(reader, *mapped, pos);
+    if (!unwind_map_rva) {
+      exception.incomplete = true;
+      return;
+    }
+    pos += 4;
+    if (*unwind_map_rva != 0 && !map_rva(image, *unwind_map_rva)) {
+      exception.incomplete = true;
+    }
+  }
+  std::uint32_t try_block_map_rva = 0;
+  if (has_try_block_map) {
+    const auto tb_rva = u32_at(reader, *mapped, pos);
+    if (!tb_rva) {
+      exception.incomplete = true;
+      return;
+    }
+    try_block_map_rva = *tb_rva;
+    pos += 4;
+  }
+  const auto ip_state_map_rva = u32_at(reader, *mapped, pos);
+  if (!ip_state_map_rva || *ip_state_map_rva == 0) {
+    exception.incomplete = true;
+    return;
+  }
+  pos += 4;
+  if (is_catch) {
+    if (!read_fh4_unsigned(reader, *mapped, pos)) {
+      exception.incomplete = true;
+      return;
+    }
+  }
+
+  if (is_separated) {
+    const std::optional<Mapped> sep = map_rva(image, *ip_state_map_rva);
+    if (!sep) {
+      exception.incomplete = true;
+    } else {
+      std::uint64_t sep_pos = 0;
+      const auto seg_count = read_fh4_unsigned(reader, *sep, sep_pos);
+      if (!seg_count || *seg_count > kMaxSepSegments) {
+        exception.incomplete = true;
+      } else {
+        for (std::uint32_t seg = 0; seg < *seg_count; ++seg) {
+          if (budget.sep_segments == 0) {
+            exception.incomplete = true;
+            break;
+          }
+          --budget.sep_segments;
+          const auto seg_start_rva = u32_at(reader, *sep, sep_pos);
+          const auto seg_map_rva = u32_at(reader, *sep, sep_pos + 4);
+          if (!seg_start_rva || !seg_map_rva || *seg_start_rva == 0 || *seg_map_rva == 0) {
+            exception.incomplete = true;
+            break;
+          }
+          sep_pos += 8;
+          std::uint64_t seg_start_va = 0;
+          if (checked::add_overflow(image.image_base, *seg_start_rva, seg_start_va) ||
+              !is_code(image, seg_start_va)) {
+            ++exception.invalid_records;
+            continue;
+          }
+          if (seg_start_va != function_start) {
+            continue;
+          }
+          read_fh4_ip_map(image, reader, *seg_map_rva, seg_start_va,
+                          /*require_in_function=*/false, function_start, function_end, exception,
+                          budget);
+          break;
+        }
+      }
+    }
+  } else {
+    read_fh4_ip_map(image, reader, *ip_state_map_rva, function_start,
+                    /*require_in_function=*/true, function_start, function_end, exception, budget);
+  }
+  std::sort(exception.ip_states.begin(), exception.ip_states.end(),
+            [](const CxxIpState& a, const CxxIpState& b) { return a.ip < b.ip; });
+
+  if (!has_try_block_map) {
+    return;
+  }
+  if (try_block_map_rva == 0) {
+    exception.incomplete = true;
+    return;
+  }
+  const std::optional<Mapped> tries = map_rva(image, try_block_map_rva);
+  if (!tries) {
+    exception.incomplete = true;
+    return;
+  }
+  std::uint64_t try_pos = 0;
+  const auto n_try_blocks = read_fh4_unsigned(reader, *tries, try_pos);
+  if (!n_try_blocks || *n_try_blocks > kMaxTryBlocks) {
+    exception.incomplete = true;
+    return;
+  }
+  constexpr std::uint32_t kMaxState =
+      static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max());
+  for (std::uint32_t index = 0; index < *n_try_blocks; ++index) {
+    if (budget.try_blocks == 0) {
+      exception.incomplete = true;
+      break;
+    }
+    --budget.try_blocks;
+    const auto try_low = read_fh4_unsigned(reader, *tries, try_pos);
+    const auto try_high = read_fh4_unsigned(reader, *tries, try_pos);
+    const auto catch_high = read_fh4_unsigned(reader, *tries, try_pos);
+    const auto handler_array_rva = u32_at(reader, *tries, try_pos);
+    if (!try_low || !try_high || !catch_high || !handler_array_rva) {
+      exception.incomplete = true;
+      break;
+    }
+    try_pos += 4;
+    if (*try_low > kMaxState || *try_high > kMaxState || *try_low > *try_high ||
+        *handler_array_rva == 0) {
+      ++exception.invalid_records;
+      continue;
+    }
+    CxxTryBlock block;
+    block.try_low = *try_low;
+    block.try_high = *try_high;
+    block.catch_high = *catch_high;
+    const std::optional<Mapped> handlers = map_rva(image, *handler_array_rva);
+    if (!handlers) {
+      exception.incomplete = true;
+      exception.try_blocks.push_back(std::move(block));
+      continue;
+    }
+    std::uint64_t handler_pos = 0;
+    const auto n_catches = read_fh4_unsigned(reader, *handlers, handler_pos);
+    if (!n_catches) {
+      exception.incomplete = true;
+      exception.try_blocks.push_back(std::move(block));
+      continue;
+    }
+    const std::uint64_t catch_count =
+        std::min<std::uint64_t>({*n_catches, kMaxCatches, budget.catches});
+    budget.catches -= static_cast<std::size_t>(catch_count);
+    if (*n_catches > catch_count) {
+      exception.incomplete = true;
+    }
+    for (std::uint64_t clause = 0; clause < catch_count; ++clause) {
+      const auto hh = u8_at(reader, *handlers, handler_pos);
+      if (!hh) {
+        exception.incomplete = true;
+        break;
+      }
+      ++handler_pos;
+      CxxCatch clause_data;
+      if ((*hh & 0x01U) != 0U) {
+        const auto adjectives = read_fh4_unsigned(reader, *handlers, handler_pos);
+        if (!adjectives) {
+          exception.incomplete = true;
+          break;
+        }
+        clause_data.adjectives = *adjectives;
+      }
+      if ((*hh & 0x02U) != 0U) {
+        const auto type_rva = u32_at(reader, *handlers, handler_pos);
+        if (!type_rva) {
+          exception.incomplete = true;
+          break;
+        }
+        handler_pos += 4;
+        if (*type_rva != 0) {
+          std::uint64_t type_va = 0;
+          if (checked::add_overflow(image.image_base, *type_rva, type_va)) {
+            exception.incomplete = true;
+            break;
+          }
+          clause_data.type_descriptor = type_va;
+          clause_data.type_name = type_descriptor_name(image, reader, *type_rva);
+        }
+      }
+      if ((*hh & 0x04U) != 0U) {
+        const auto catch_object = read_fh4_unsigned(reader, *handlers, handler_pos);
+        if (!catch_object) {
+          exception.incomplete = true;
+          break;
+        }
+        clause_data.catch_object_offset = *catch_object;
+      }
+      const auto handler_rva = u32_at(reader, *handlers, handler_pos);
+      if (!handler_rva) {
+        exception.incomplete = true;
+        break;
+      }
+      handler_pos += 4;
+      const bool cont_is_rva = (*hh & 0x08U) != 0U;
+      const std::uint8_t cont_mode = static_cast<std::uint8_t>((*hh >> 4U) & 0x03U);
+      if (cont_mode == 3) {
+        // Reserved continuation mode: length is unspecified, so stop safely.
+        exception.incomplete = true;
+        break;
+      }
+      bool cont_ok = true;
+      for (std::uint8_t cont = 0; cont < cont_mode; ++cont) {
+        if (cont_is_rva) {
+          if (!u32_at(reader, *handlers, handler_pos)) {
+            cont_ok = false;
+            break;
+          }
+          handler_pos += 4;
+        } else if (!read_fh4_unsigned(reader, *handlers, handler_pos)) {
+          cont_ok = false;
+          break;
+        }
+      }
+      if (!cont_ok) {
+        exception.incomplete = true;
+        break;
+      }
+      std::uint64_t handler_va = 0;
+      if (*handler_rva == 0 || checked::add_overflow(image.image_base, *handler_rva, handler_va) ||
+          !is_code(image, handler_va)) {
+        ++exception.invalid_records;
+        continue;
+      }
+      clause_data.handler = handler_va;
+      block.catches.push_back(std::move(clause_data));
+    }
+    exception.try_blocks.push_back(std::move(block));
+  }
+}
+
 /// First dword at `data_rva`, for sniffing a handler's data when its name is not known.
 std::optional<std::uint32_t> first_dword(const BinaryImage& image, const ByteReader& reader,
                                          std::uint32_t data_rva) {
@@ -598,6 +977,13 @@ void read_exception_data(const BinaryImage& image, const ByteReader& reader,
   }
   if (fh4_named) {
     exception.kind = ExceptionData::Kind::CxxFrameInfo4;
+    const auto func_info = first_dword(image, reader, data_rva);
+    if (func_info && func_info.value() != 0) {
+      read_func_info4(image, reader, func_info.value(), function_start, function_end, exception,
+                      budget);
+    } else {
+      exception.incomplete = true;
+    }
     return;
   }
   if (fh3_named) {
@@ -753,7 +1139,8 @@ Result<XdataReadResult> read_xdata_of_image(const BinaryImage& image,
       // Counted once per handler: decoded only when a recognised form was read in full; an
       // incomplete (truncated) structure is undecoded, not both.
       if ((function.exception.kind == ExceptionData::Kind::SehScopeTable ||
-           function.exception.kind == ExceptionData::Kind::CxxFrameInfo3) &&
+           function.exception.kind == ExceptionData::Kind::CxxFrameInfo3 ||
+           function.exception.kind == ExceptionData::Kind::CxxFrameInfo4) &&
           !function.exception.incomplete) {
         ++result.exception_data;
       } else {
