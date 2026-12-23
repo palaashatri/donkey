@@ -1277,16 +1277,10 @@ bool Workspace::symbol_kind(const std::string& raw, std::string& kind) {
 
 bool Workspace::disasm_data_summary(std::uint64_t address, std::string& summary) const {
   const auto document = session_.document();
-  const auto annotations = session_.annotations();
-  if (!document || !annotations) {
+  if (!document) {
     return false;
   }
-  const std::string* text = annotations->data_range_at(address);
-  if (text == nullptr) {
-    return false;
-  }
-  summary = views::describe_data_range(*document, address, *text);
-  return true;
+  return views::disasm_data_row_summary(*document, state_, address, summary);
 }
 
 bool Workspace::function_containing_name(std::uint64_t address, std::string& shown) {

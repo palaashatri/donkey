@@ -63,7 +63,7 @@ bool contains_lower(std::string_view haystack, std::string_view needle) {
   return false;
 }
 
-void rebuild(const Document& document, UiState& state, DisassemblyCache& cache) {
+void rebuild(const Document& document, const UiState& state, DisassemblyCache& cache) {
   cache.document = &document;
   cache.annotations_owner = state.annotations_owner;
   cache.filter = state.disassembly_filter;
@@ -163,9 +163,10 @@ void rebuild(const Document& document, UiState& state, DisassemblyCache& cache) 
   }
 }
 
-void draw_data_row(const Document& document, UiState& state, const DisasmDataRow& data_row) {
+void draw_data_row(const Document& document, UiState& state, const DisasmDataRow& data_row,
+                   float row_height) {
   const bool selected = state.selected_address == data_row.address;
-  ImGui::TableNextRow();
+  ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
   ImGui::TableSetColumnIndex(0);
   const bool bookmarked =
       state.annotations != nullptr && state.annotations->has_bookmark(data_row.address);
@@ -203,7 +204,9 @@ void draw_data_row(const Document& document, UiState& state, const DisasmDataRow
   const char* status_key = data_row.is_undefined ? "Unsupported"
                            : data_row.is_string  ? "Complete"
                                                  : "Partial";
+  ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
   components::badge(data_row.badge_label, components::status_color(status_key));
+  ImGui::PopStyleVar();
   ImGui::SameLine();
   ImGui::TextUnformatted(data_row.summary.c_str());
 
@@ -220,15 +223,38 @@ void draw_data_row(const Document& document, UiState& state, const DisasmDataRow
   }
 }
 
-}  // namespace
-
-void disassembly(const Document& document, UiState& state) {
+DisassemblyCache& disassembly_cache() {
   static DisassemblyCache cache;
+  return cache;
+}
+
+void ensure_cache(const Document& document, const UiState& state, DisassemblyCache& cache) {
   const bool annotations_changed = cache.annotations_owner.lock().get() != state.annotations;
   if (cache.document != &document || cache.filter != state.disassembly_filter ||
       annotations_changed) {
     rebuild(document, state, cache);
   }
+}
+
+}  // namespace
+
+bool disasm_data_row_summary(const Document& document, const UiState& state, std::uint64_t address,
+                             std::string& summary) {
+  DisassemblyCache& cache = disassembly_cache();
+  ensure_cache(document, state, cache);
+  const auto it = std::lower_bound(
+      cache.data_rows.begin(), cache.data_rows.end(), address,
+      [](const DisasmDataRow& row, std::uint64_t addr) { return row.address < addr; });
+  if (it == cache.data_rows.end() || it->address != address) {
+    return false;
+  }
+  summary = it->summary;
+  return true;
+}
+
+void disassembly(const Document& document, UiState& state) {
+  DisassemblyCache& cache = disassembly_cache();
+  ensure_cache(document, state, cache);
 
   const auto& instructions = document.analysis.instructions;
   ImGui::SetNextItemWidth(-1.0f);
@@ -305,7 +331,7 @@ void disassembly(const Document& document, UiState& state) {
       if (has_data) {
         const DisasmRow& entry = cache.rows[static_cast<std::size_t>(row)];
         if (entry.is_data) {
-          draw_data_row(document, state, cache.data_rows[entry.index]);
+          draw_data_row(document, state, cache.data_rows[entry.index], row_height);
           ImGui::PopID();
           continue;
         }
@@ -315,7 +341,7 @@ void disassembly(const Document& document, UiState& state) {
       const Instruction& instruction = instructions[inst_index];
       const bool selected = state.selected_address == instruction.address;
 
-      ImGui::TableNextRow();
+      ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
       ImGui::TableSetColumnIndex(0);
       const bool bookmarked =
           state.annotations != nullptr && state.annotations->has_bookmark(instruction.address);

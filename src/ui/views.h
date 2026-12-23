@@ -87,5 +87,9 @@ void types(const Document& document, UiState& state);
 /// The Script Console window (G31-T2): one JSON-RPC request per line against
 /// the live session, run on the runner's worker thread.
 void script_console(UiState& state);
+/// Looks up an inline data row at `address` in the Disassembly view's current filtered cache
+/// snapshot (G12-T2). Off-screen rows remain queryable.
+[[nodiscard]] bool disasm_data_row_summary(const Document& document, const UiState& state,
+                                           std::uint64_t address, std::string& summary);
 
 }  // namespace donkey::ui::views

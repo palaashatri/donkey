@@ -879,10 +879,15 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
   }
   if (c.name == "assert_disasm_data_absent") {
     // assert_disasm_data_absent ADDRESS: no inline data row is defined at ADDRESS (G12-T2).
-    const std::uint64_t address = workspace.resolve_location(arg(0));
+    const std::string addr_text = arg(0);
+    const std::uint64_t address = workspace.resolve_location(addr_text);
+    if (address == 0) {
+      fail(c, "cannot resolve address '" + addr_text + "'");
+      return true;
+    }
     std::string summary;
-    if (address != 0 && workspace.disasm_data_summary(address, summary)) {
-      fail(c, "unexpected inline data row at '" + arg(0) + "': '" + summary + "'");
+    if (workspace.disasm_data_summary(address, summary)) {
+      fail(c, "unexpected inline data row at '" + addr_text + "': '" + summary + "'");
     }
     return true;
   }
