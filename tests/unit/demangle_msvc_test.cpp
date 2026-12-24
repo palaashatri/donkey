@@ -89,9 +89,32 @@ TEST(DemangleMsvc, MalformedNamesAreSyntaxErrorsNotGuesses) {
   }
 }
 
+TEST(DemangleMsvc, DemanglesVtablesDynamicInitAndDeletingDestructors) {
+  struct Case {
+    const char* mangled;
+    const char* expected;
+  };
+  constexpr Case kCases[] = {
+      {"??_7Box@ns@@6B@", "const ns::Box::`vftable'"},
+      {"??_8Box@ns@@7B@", "const ns::Box::`vbtable'"},
+      {"??_7Derived@ns@@6BBase@1@@", "const ns::Derived::`vftable'{for `ns::Base'}"},
+      {"??__Eg_box@@YAXXZ", "void __cdecl `dynamic initializer for 'g_box''(void)"},
+      {"??__Fg_box@@YAXXZ", "void __cdecl `dynamic atexit destructor for 'g_box''(void)"},
+      {"??_GBox@ns@@UEAAPEAXI@Z",
+       "public: virtual void * __cdecl ns::Box::`scalar deleting dtor'(unsigned int)"},
+      {"??_EBox@ns@@UEAAPEAXI@Z",
+       "public: virtual void * __cdecl ns::Box::`vector deleting dtor'(unsigned int)"},
+      {"??_DBox@ns@@QEAAXXZ", "public: void __cdecl ns::Box::`vbase dtor'(void)"},
+  };
+  for (const Case& entry : kCases) {
+    const auto actual = donkey::demangle_msvc(entry.mangled);
+    ASSERT_TRUE(actual.has_value()) << entry.mangled << ": " << actual.diagnostic().message;
+    EXPECT_EQ(actual.value(), entry.expected) << entry.mangled;
+  }
+}
+
 TEST(DemangleMsvc, UnsupportedFormsAreNamedAsSuchNotSyntaxErrors) {
-  for (const char* name :
-       {"??_C@_01FJMABOPO@x?$AA@", "??_7Box@ns@@6B@", "??__Eg_box@@YAXXZ", "?f@@YAXP6AHH@Z@Z"}) {
+  for (const char* name : {"??_C@_01FJMABOPO@x?$AA@", "?f@@YAXP6AHH@Z@Z"}) {
     const auto result = donkey::demangle_msvc(name);
     ASSERT_FALSE(result) << name;
     EXPECT_EQ(result.diagnostic().code, "demangle.unsupported") << name;
