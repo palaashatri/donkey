@@ -117,7 +117,7 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
         "<style>body{font-family:monospace;white-space:pre;background:#111;color:#ddd}"
         ".fn{color:#7bdfff;font-weight:bold;margin-top:1em}"
         ".cmt{color:#8fb573}.addr{color:#888}</style></head><body>\n";
-    out += "<div class=\"fn\">; Source: " + escape_html(image.path) +
+    out += "<div class=\"fn\">; Source: " + escape_html(sanitize_single_line(image.path)) +
            " | SHA-256: " + escape_html(image.sha256) +
            " | Arch: " + escape_html(architecture_name(image.architecture)) + "</div>\n";
   } else {
