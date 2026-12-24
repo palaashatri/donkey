@@ -11,11 +11,8 @@ namespace donkey {
 namespace {
 
 constexpr std::uint16_t kEtRel = 1;
-constexpr std::uint16_t kEm386 = 3;
 constexpr std::uint16_t kEmMips = 8;
-constexpr std::uint16_t kEmPpc = 20;
 constexpr std::uint16_t kEmPpc64 = 21;
-constexpr std::uint16_t kEmArm = 40;
 constexpr std::uint16_t kEmX86_64 = 62;
 constexpr std::uint16_t kEmAArch64 = 183;
 constexpr std::uint16_t kEmRiscv = 243;
