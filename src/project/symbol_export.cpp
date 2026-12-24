@@ -78,28 +78,25 @@ void align_to(std::vector<std::byte>& out, std::size_t alignment) {
   }
 }
 
-std::uint16_t elf_machine_for(Architecture arch) {
+std::optional<std::uint16_t> elf64_machine_for(Architecture arch) {
   switch (arch) {
-    case Architecture::X86:
-      return kEm386;
     case Architecture::X86_64:
       return kEmX86_64;
-    case Architecture::Arm:
-      return kEmArm;
     case Architecture::AArch64:
       return kEmAArch64;
     case Architecture::RiscV64:
       return kEmRiscv;
-    case Architecture::Mips32:
     case Architecture::Mips64:
       return kEmMips;
-    case Architecture::Ppc32:
-      return kEmPpc;
     case Architecture::Ppc64:
       return kEmPpc64;
+    case Architecture::X86:
+    case Architecture::Arm:
+    case Architecture::Mips32:
+    case Architecture::Ppc32:
     case Architecture::Unknown:
     default:
-      return kEmX86_64;
+      return std::nullopt;
   }
 }
 
@@ -164,6 +161,12 @@ Result<SymbolExportResult> export_elf64_symbols(const std::vector<DebugSymbolInp
     return make_error<SymbolExportResult>(Status::InvalidInput, "symbol_export.bad_name_limit",
                                           "max_name_bytes must be positive");
   }
+  const auto elf_machine = elf64_machine_for(options.architecture);
+  if (!elf_machine.has_value()) {
+    return make_error<SymbolExportResult>(Status::Unsupported,
+                                          "symbol_export.unsupported_architecture",
+                                          "ELF64 symbol export supports 64-bit architectures only");
+  }
 
   SymbolExportResult result;
   result.exported.reserve(symbols.size());
@@ -178,7 +181,8 @@ Result<SymbolExportResult> export_elf64_symbols(const std::vector<DebugSymbolInp
       continue;
     }
     const std::uint64_t offset = entry.address - options.base_address;
-    if (offset > std::numeric_limits<std::uint64_t>::max() - entry.size) {
+    const std::uint64_t effective_size = entry.size == 0 ? 1ULL : entry.size;
+    if (offset > std::numeric_limits<std::uint64_t>::max() - effective_size) {
       ++result.skipped;
       continue;
     }
@@ -293,7 +297,7 @@ Result<SymbolExportResult> export_elf64_symbols(const std::vector<DebugSymbolInp
     append_u8(ehdr, 0);
   }
   append_u16_le(ehdr, kEtRel);
-  append_u16_le(ehdr, elf_machine_for(options.architecture));
+  append_u16_le(ehdr, *elf_machine);
   append_u32_le(ehdr, 1);  // EV_CURRENT
   append_u64_le(ehdr, 0);  // e_entry
   append_u64_le(ehdr, 0);  // e_phoff

@@ -103,5 +103,26 @@ TEST(SymbolExport, RejectsExcessiveSymbolCount) {
   EXPECT_EQ(res.diagnostic().code, "symbol_export.too_many_symbols");
 }
 
+TEST(SymbolExport, Rejects32BitAndUnknownArchitecturesAndOverflowingZeroSizeSymbol) {
+  std::vector<DebugSymbolInput> inputs = {{0x1000, 4, "fn", "analysis"}};
+  for (Architecture arch : {Architecture::X86, Architecture::Arm, Architecture::Mips32,
+                            Architecture::Ppc32, Architecture::Unknown}) {
+    SymbolExportOptions opts;
+    opts.architecture = arch;
+    auto res = export_elf64_symbols(inputs, opts);
+    EXPECT_FALSE(res.has_value());
+    EXPECT_EQ(res.status(), Status::Unsupported);
+  }
+
+  SymbolExportOptions zero_base;
+  zero_base.base_address = 0;
+  std::vector<DebugSymbolInput> edge = {
+      {std::numeric_limits<std::uint64_t>::max(), 0, "edge", "a"}};
+  auto res = export_elf64_symbols(edge, zero_base);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_EQ(res.value().skipped, 1U);
+  EXPECT_TRUE(res.value().exported.empty());
+}
+
 }  // namespace
 }  // namespace donkey
