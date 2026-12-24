@@ -52,6 +52,7 @@ struct DwarfLineLimits {
   std::size_t max_files = 65'536;
   std::size_t max_entries = std::size_t{1} << 20;
   std::size_t max_program_steps = std::size_t{1} << 22;
+  std::size_t max_retained_string_bytes = 64U * 1024U * 1024U;
 };
 
 /// Parses all DWARF 2-5 line-number tables from a `.debug_line` section (#267 slice 1).

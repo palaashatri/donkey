@@ -200,17 +200,25 @@ TEST(DwarfLine, RejectsTruncatedUnsupportedAndMalformedHeaders) {
   append_u32(bad_seg, 0);
   EXPECT_FALSE(parse_dwarf_line_tables(bad_seg).has_value());
 
-  // line_range == 0 with opcode_base < 255.
+  // line_range == 0 with otherwise complete DWARF 4 header must fail with dwarf_line.malformed.
   std::vector<std::byte> bad_range;
-  append_u32(bad_range, 11);
-  append_u16(bad_range, 4);
-  append_u32(bad_range, 5);
-  append_u8(bad_range, 1);  // min_insn_len
-  append_u8(bad_range, 1);  // max_ops
-  append_u8(bad_range, 1);  // default_is_stmt
-  append_u8(bad_range, 0);  // line_base
-  append_u8(bad_range, 0);  // line_range = 0 (invalid)
-  EXPECT_FALSE(parse_dwarf_line_tables(bad_range).has_value());
+  append_u32(bad_range, 25);  // unit_length: 2 (ver) + 4 (hdr_len) + 19 (header bytes)
+  append_u16(bad_range, 4);   // version
+  append_u32(bad_range, 19);  // header_length: 5 fields + 12 std opcode lens + dir\0 + file\0
+  append_u8(bad_range, 1);    // min_insn_len
+  append_u8(bad_range, 1);    // max_ops
+  append_u8(bad_range, 1);    // default_is_stmt
+  append_u8(bad_range, 0);    // line_base
+  append_u8(bad_range, 0);    // line_range = 0 (invalid)
+  append_u8(bad_range, 13);   // opcode_base
+  for (int i = 0; i < 12; ++i) {
+    append_u8(bad_range, 0);  // standard_opcode_lengths
+  }
+  append_u8(bad_range, 0);  // end include_directories
+  append_u8(bad_range, 0);  // end file_names
+  const auto bad_range_res = parse_dwarf_line_tables(bad_range);
+  ASSERT_FALSE(bad_range_res.has_value());
+  EXPECT_EQ(bad_range_res.diagnostic().code, "dwarf_line.malformed");
 }
 
 }  // namespace

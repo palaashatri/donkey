@@ -409,6 +409,17 @@ bool advance_pc(LineState& state, std::uint64_t op_advance, std::uint8_t min_ins
   return true;
 }
 
+bool add_i64_checked(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept {
+  if (b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) {
+    return false;
+  }
+  if (b < 0 && a < std::numeric_limits<std::int64_t>::min() - b) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
 }  // namespace
 
 Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
@@ -423,6 +434,7 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
   std::size_t unit_offset = 0;
   std::size_t total_entries = 0;
   std::size_t total_steps = 0;
+  std::size_t total_retained_bytes = 0;
 
   while (unit_offset < debug_line.size()) {
     if (tables.size() >= limits.max_units) {
@@ -520,7 +532,7 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
                                                      "truncated .debug_line header fields");
     }
     const std::int8_t line_base = static_cast<std::int8_t>(line_base_u8);
-    if (opcode_base == 0 || (opcode_base < 255 && line_range == 0)) {
+    if (opcode_base == 0 || line_range == 0) {
       return make_error<std::vector<DwarfLineTable>>(Status::InvalidInput, "dwarf_line.malformed",
                                                      "invalid opcode_base or line_range");
     }
@@ -545,6 +557,11 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
         return make_error<std::vector<DwarfLineTable>>(Status::InvalidInput, "dwarf_line.limit",
                                                        "invalid DWARF5 directories_count");
       }
+      if (dir_count > 0 && dir_formats.empty()) {
+        return make_error<std::vector<DwarfLineTable>>(
+            Status::InvalidInput, "dwarf_line.malformed",
+            "nonzero DWARF5 directories_count with empty format list");
+      }
       table.directories.reserve(static_cast<std::size_t>(dir_count));
       for (std::uint64_t d = 0; d < dir_count; ++d) {
         std::string dir_path;
@@ -556,8 +573,15 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
             return make_error<std::vector<DwarfLineTable>>(
                 Status::InvalidInput, "dwarf_line.malformed", "invalid DWARF5 directory entry");
           }
-          if (fmt.content_type == kLnctPath && is_str) {
-            dir_path = std::move(sval);
+          if (fmt.content_type == kLnctPath) {
+            if (!is_str && fmt.form == kFormStrp) {
+              return make_error<std::vector<DwarfLineTable>>(
+                  Status::Unsupported, "dwarf_line.unsupported_form",
+                  "DW_LNCT_path with DW_FORM_strp requires .debug_str");
+            }
+            if (is_str) {
+              dir_path = std::move(sval);
+            }
           }
         }
         table.directories.push_back(std::move(dir_path));
@@ -573,6 +597,11 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
         return make_error<std::vector<DwarfLineTable>>(Status::InvalidInput, "dwarf_line.limit",
                                                        "invalid DWARF5 file_names_count");
       }
+      if (file_count > 0 && file_formats.empty()) {
+        return make_error<std::vector<DwarfLineTable>>(
+            Status::InvalidInput, "dwarf_line.malformed",
+            "nonzero DWARF5 file_names_count with empty format list");
+      }
       table.files.reserve(static_cast<std::size_t>(file_count));
       for (std::uint64_t f = 0; f < file_count; ++f) {
         DwarfLineFile entry;
@@ -584,8 +613,15 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
             return make_error<std::vector<DwarfLineTable>>(
                 Status::InvalidInput, "dwarf_line.malformed", "invalid DWARF5 file entry");
           }
-          if (fmt.content_type == kLnctPath && is_str) {
-            entry.name = std::move(sval);
+          if (fmt.content_type == kLnctPath) {
+            if (!is_str && fmt.form == kFormStrp) {
+              return make_error<std::vector<DwarfLineTable>>(
+                  Status::Unsupported, "dwarf_line.unsupported_form",
+                  "DW_LNCT_path with DW_FORM_strp requires .debug_str");
+            }
+            if (is_str) {
+              entry.name = std::move(sval);
+            }
           } else if (fmt.content_type == kLnctDirectoryIndex && !is_str) {
             entry.directory_index = uval;
           }
@@ -638,11 +674,20 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
     Reader pr{debug_line, program_start, unit_end};
     LineState state;
     state.reset(default_is_stmt);
+    bool sequence_open = false;
 
     auto emit_row = [&]() -> bool {
       if (total_entries >= limits.max_entries) {
         return false;
       }
+      std::string dir_str;
+      std::string file_str;
+      resolve_file_strings(table, state.file, dir_str, file_str);
+      const std::size_t add_bytes = dir_str.size() + file_str.size();
+      if (add_bytes > limits.max_retained_string_bytes - total_retained_bytes) {
+        return false;
+      }
+      total_retained_bytes += add_bytes;
       DwarfLineEntry row;
       row.address = state.address;
       row.file_index = state.file;
@@ -655,7 +700,9 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
       row.epilogue_begin = state.epilogue_begin;
       row.isa = state.isa;
       row.discriminator = state.discriminator;
-      resolve_file_strings(table, state.file, row.directory, row.file_name);
+      row.directory = std::move(dir_str);
+      row.file_name = std::move(file_str);
+      sequence_open = !row.end_sequence;
       table.entries.push_back(std::move(row));
       ++total_entries;
       return true;
@@ -756,11 +803,10 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
           }
           case kLnsAdvanceLine: {
             std::int64_t delta = 0;
-            if (!pr.read_sleb128(delta)) {
+            if (!pr.read_sleb128(delta) || !add_i64_checked(state.line, delta, state.line)) {
               return make_error<std::vector<DwarfLineTable>>(
                   Status::InvalidInput, "dwarf_line.malformed", "invalid DW_LNS_advance_line");
             }
-            state.line += delta;
             break;
           }
           case kLnsSetFile:
@@ -835,7 +881,10 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
           return make_error<std::vector<DwarfLineTable>>(
               Status::InvalidInput, "dwarf_line.malformed", "special opcode address overflow");
         }
-        state.line += line_inc;
+        if (!add_i64_checked(state.line, line_inc, state.line)) {
+          return make_error<std::vector<DwarfLineTable>>(
+              Status::InvalidInput, "dwarf_line.malformed", "special opcode line overflow");
+        }
         if (!emit_row()) {
           return make_error<std::vector<DwarfLineTable>>(Status::InvalidInput, "dwarf_line.limit",
                                                          "exceeded max_entries limit");
@@ -847,16 +896,21 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
       }
     }
 
-    std::sort(table.entries.begin(), table.entries.end(),
-              [](const DwarfLineEntry& a, const DwarfLineEntry& b) {
-                if (a.address != b.address) {
-                  return a.address < b.address;
-                }
-                if (a.end_sequence != b.end_sequence) {
-                  return !a.end_sequence && b.end_sequence;
-                }
-                return a.line < b.line;
-              });
+    if (sequence_open) {
+      return make_error<std::vector<DwarfLineTable>>(
+          Status::InvalidInput, "dwarf_line.malformed",
+          ".debug_line sequence missing DW_LNE_end_sequence");
+    }
+
+    // Preserve program order for rows at the same address, and place end_sequence markers
+    // before new active rows at the same address so lookups land on the new sequence.
+    std::stable_sort(table.entries.begin(), table.entries.end(),
+                     [](const DwarfLineEntry& a, const DwarfLineEntry& b) {
+                       if (a.address != b.address) {
+                         return a.address < b.address;
+                       }
+                       return a.end_sequence && !b.end_sequence;
+                     });
     tables.push_back(std::move(table));
   }
 
