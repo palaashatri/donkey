@@ -33,6 +33,7 @@
 #include "donkey/analysis/analysis.h"
 #include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
+#include "donkey/analysis/report_export.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
 #include "donkey/binary/archive.h"
@@ -1426,6 +1427,8 @@ void print_usage(std::FILE* out) {
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
       "  donkey-cli export c <binary> --out PATH [--project DB] [--split] [--skip-stubs] "
       "[--max-instructions N] [--max-functions N] [--json]\n"
+      "  donkey-cli export asm|html <binary> --out PATH [--project DB] [--no-bytes] [--no-xrefs] "
+      "[--max-instructions N] [--json]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
       "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
       "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
@@ -4407,11 +4410,159 @@ static bool write_file_atomic(const std::string& destination, const std::string&
 
 int command_export(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("export needs a format subcommand (c)");
+    return usage_error("export needs a format subcommand (c, asm or html)");
   }
   const std::string_view format = arguments[0];
+  if (format == "asm" || format == "html") {
+    AnalysisRequest request;
+    std::string out_path;
+    bool include_bytes = true;
+    bool include_xrefs = true;
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+      const std::string_view argument = arguments[i];
+      const char* flag_error = nullptr;
+      if (argument == "--json") {
+        request.json = true;
+      } else if (argument == "--no-bytes") {
+        include_bytes = false;
+      } else if (argument == "--no-xrefs") {
+        include_xrefs = false;
+      } else if (argument == "--out") {
+        std::string_view value;
+        if (!take_value(arguments, i, value) || value.empty()) {
+          return usage_error("--out needs a path");
+        }
+        out_path = std::string(value);
+      } else if (argument == "--project") {
+        std::string_view value;
+        if (!take_value(arguments, i, value)) {
+          return usage_error("--project needs a database path");
+        }
+        request.project_path = std::string(value);
+      } else if (argument == "--max-instructions") {
+        std::string_view value;
+        std::uint64_t parsed = 0;
+        if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+          return usage_error("invalid --max-instructions value");
+        }
+        request.max_instructions = static_cast<std::size_t>(parsed);
+      } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
+        if (flag_error != nullptr) {
+          return report_flag_error(flag_error);
+        }
+      } else if (!argument.empty() && argument.front() == '-') {
+        return usage_error("unknown option for export asm|html");
+      } else if (request.path.empty()) {
+        request.path = std::string(argument);
+      } else {
+        return usage_error("export asm|html accepts exactly one file");
+      }
+    }
+    if (request.path.empty()) {
+      return usage_error("export asm|html needs a binary path");
+    }
+    if (out_path.empty()) {
+      return usage_error("export asm|html needs --out <path>");
+    }
+    auto same_or_alias = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+      std::error_code ec;
+      const bool both_exist = std::filesystem::exists(a, ec) && std::filesystem::exists(b, ec);
+      if (both_exist && std::filesystem::equivalent(a, b, ec) && !ec) {
+        return true;
+      }
+      std::error_code wc_ec;
+      const auto ca = std::filesystem::weakly_canonical(a, wc_ec);
+      const auto cb = std::filesystem::weakly_canonical(b, wc_ec);
+      return !wc_ec && ca == cb;
+    };
+    const std::filesystem::path out_fs{out_path};
+    if (same_or_alias(out_fs, std::filesystem::path{request.path})) {
+      return usage_error("--out must not overwrite the input binary");
+    }
+    if (!request.project_path.empty()) {
+      for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        if (same_or_alias(out_fs, std::filesystem::path{request.project_path + suffix})) {
+          return usage_error("--out must not overwrite the project database or its sidecar files");
+        }
+      }
+    }
+
+    LoadedBinary loaded;
+    if (!load(request.path, loaded, request.load_options)) {
+      return kExitFailure;
+    }
+    AnalysisOptions options = analysis_options();
+    options.max_instructions = request.max_instructions;
+    auto analysis = analyze(loaded.image, loaded.data, options);
+    if (!analysis) {
+      return fail(analysis.diagnostic());
+    }
+
+    ListingExportOptions list_opts;
+    list_opts.format = (format == "html") ? ListingFormat::Html : ListingFormat::Text;
+    list_opts.include_bytes = include_bytes;
+    list_opts.include_xrefs = include_xrefs;
+    list_opts.max_instructions = request.max_instructions;
+    if (!request.project_path.empty()) {
+      auto project = Project::open(request.project_path);
+      if (!project) {
+        return fail(project.diagnostic());
+      }
+      auto images = project.value().images();
+      if (!images) {
+        return fail(images.diagnostic());
+      }
+      std::optional<std::int64_t> image_id;
+      for (const ProjectImage& img : images.value()) {
+        if (img.sha256 == loaded.image.sha256) {
+          image_id = img.id;
+          break;
+        }
+      }
+      if (!image_id.has_value()) {
+        return fail(Diagnostic::make(Status::InvalidInput, "project.image_not_found",
+                                     "binary SHA-256 is not present in the specified project"));
+      }
+      auto anns = project.value().annotations(*image_id);
+      if (!anns) {
+        return fail(anns.diagnostic());
+      }
+      for (const Annotation& ann : anns.value()) {
+        if (ann.kind == AnnotationKind::Rename) {
+          list_opts.renames[ann.address] = ann.text;
+        } else if (ann.kind == AnnotationKind::Comment) {
+          list_opts.comments[ann.address] = ann.text;
+        }
+      }
+    }
+
+    auto rendered = export_annotated_listing(loaded.image, analysis.value(), list_opts);
+    if (!rendered) {
+      return fail(rendered.diagnostic());
+    }
+    std::string write_err;
+    if (!write_file_atomic(out_path, rendered.value(), write_err)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "cli.export_write", write_err));
+    }
+    if (request.json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"format\": " + quote(format) + ",\n";
+      out += "  \"out\": " + quote(out_path) + ",\n";
+      out += "  \"bytes\": " + std::to_string(rendered.value().size()) + ",\n";
+      out += "  \"instructions\": " + std::to_string(analysis.value().instructions.size()) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("exported %s listing to %s (%zu bytes)\n", format == "html" ? "HTML" : "ASM",
+                  out_path.c_str(), rendered.value().size());
+    }
+    return kExitOk;
+  }
   if (format != "c") {
-    return usage_error("unsupported export format (expected c)");
+    return usage_error("unsupported export format (expected c, asm or html)");
   }
 
   AnalysisRequest request;
