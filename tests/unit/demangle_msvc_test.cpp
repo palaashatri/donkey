@@ -101,10 +101,10 @@ TEST(DemangleMsvc, DemanglesVtablesDynamicInitAndDeletingDestructors) {
       {"??__Eg_box@@YAXXZ", "void __cdecl `dynamic initializer for 'g_box''(void)"},
       {"??__Fg_box@@YAXXZ", "void __cdecl `dynamic atexit destructor for 'g_box''(void)"},
       {"??_GBox@ns@@UEAAPEAXI@Z",
-       "public: virtual void * __cdecl ns::Box::`scalar deleting destructor'(unsigned int)"},
+       "public: virtual void * __cdecl ns::Box::`scalar deleting dtor'(unsigned int)"},
       {"??_EBox@ns@@UEAAPEAXI@Z",
-       "public: virtual void * __cdecl ns::Box::`vector deleting destructor'(unsigned int)"},
-      {"??_DBox@ns@@QEAAXXZ", "public: void __cdecl ns::Box::`vbase destructor'(void)"},
+       "public: virtual void * __cdecl ns::Box::`vector deleting dtor'(unsigned int)"},
+      {"??_DBox@ns@@QEAAXXZ", "public: void __cdecl ns::Box::`vbase dtor'(void)"},
   };
   for (const Case& entry : kCases) {
     const auto actual = donkey::demangle_msvc(entry.mangled);
