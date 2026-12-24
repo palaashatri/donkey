@@ -57,6 +57,9 @@ int main(int argc, char** argv) {
   if (command == "debuginfo") {
     return donkey::cli::command_debuginfo(rest);
   }
+  if (command == "lines") {
+    return donkey::cli::command_lines(rest);
+  }
   if (command == "cfg") {
     return donkey::cli::command_cfg(rest);
   }

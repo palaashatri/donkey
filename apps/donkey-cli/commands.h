@@ -16,6 +16,7 @@ int command_functions(const std::vector<std::string_view>& arguments);
 int command_callgraph(const std::vector<std::string_view>& arguments);
 int command_core(const std::vector<std::string_view>& arguments);
 int command_debuginfo(const std::vector<std::string_view>& arguments);
+int command_lines(const std::vector<std::string_view>& arguments);
 int command_cfg(const std::vector<std::string_view>& arguments);
 int command_decompile(const std::vector<std::string_view>& arguments);
 int command_export(const std::vector<std::string_view>& arguments);

@@ -38,6 +38,7 @@
 #include "donkey/binary/archive.h"
 #include "donkey/binary/core.h"
 #include "donkey/binary/debug_info.h"
+#include "donkey/binary/dwarf_line.h"
 #include "donkey/binary/demangle.h"
 #include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/firmware.h"
@@ -1421,6 +1422,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli callgraph <binary> [--json] [--max-instructions N] [--function A]...\n"
       "  donkey-cli core <file> [--json]\n"
       "  donkey-cli debuginfo <binary> [--json] [--max-items N] [--debug-file PATH]\n"
+      "  donkey-cli lines <binary> [--address A] [--debug-file PATH] [--max-items N] [--json]\n"
       "  donkey-cli cfg <binary> [--json] [--function A] [--max-instructions N]\n"
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
@@ -7431,6 +7433,234 @@ int command_plugin(const std::vector<std::string_view>& arguments) {
   }
 
   std::printf("%s\n", res.output_json.c_str());
+  return kExitOk;
+}
+
+namespace {
+
+const Section* find_debug_line_section(const BinaryImage& image, std::string_view elf_name,
+                                       std::string_view macho_name) {
+  for (const Section& section : image.sections) {
+    if (section.name == elf_name || section.name == macho_name) {
+      return &section;
+    }
+    const std::size_t comma = section.name.find(',');
+    if (comma != std::string::npos &&
+        std::string_view(section.name).substr(comma + 1) == macho_name) {
+      return &section;
+    }
+  }
+  return nullptr;
+}
+
+Result<std::span<const std::byte>> slice_debug_section(const Section& section,
+                                                       std::span<const std::byte> data,
+                                                       std::string_view label) {
+  if (section.compressed) {
+    return Diagnostic::make(Status::Unsupported, "dwarf_line.compressed_section",
+                            "compressed " + std::string(label) + " section is not supported");
+  }
+  if (!section.has_file_data || section.file_offset > data.size() ||
+      section.file_size > data.size() - section.file_offset) {
+    return Diagnostic::make(Status::InvalidInput, "dwarf_line.section_bounds",
+                            std::string(label) + " section lies outside file bounds");
+  }
+  return data.subspan(static_cast<std::size_t>(section.file_offset),
+                      static_cast<std::size_t>(section.file_size));
+}
+
+void print_line_entry_json(const DwarfLineEntry& entry) {
+  std::printf("{\"address\":%s,\"line\":%" PRId64 ",\"column\":%" PRIu64
+              ",\"directory\":%s,\"file\":%s,\"is_stmt\":%s,\"end_sequence\":%s}",
+              quote(hex(entry.address)).c_str(), entry.line, entry.column,
+              quote(entry.directory).c_str(), quote(entry.file_name).c_str(),
+              entry.is_stmt ? "true" : "false", entry.end_sequence ? "true" : "false");
+}
+
+}  // namespace
+
+int command_lines(const std::vector<std::string_view>& arguments) {
+  std::string path;
+  std::string debug_file;
+  std::optional<std::uint64_t> query_address;
+  bool json = false;
+  std::size_t max_items = 1000;
+  LoadOptions load_options;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      json = true;
+    } else if (argument == "--address") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed)) {
+        return usage_error("--address needs a valid integer or hex address");
+      }
+      query_address = parsed;
+    } else if (argument == "--max-items") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+        return usage_error("--max-items needs a positive value");
+      }
+      max_items = static_cast<std::size_t>(parsed);
+    } else if (argument == "--debug-file") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--debug-file needs a path");
+      }
+      debug_file = std::string(value);
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for lines");
+    } else if (path.empty()) {
+      path = std::string(argument);
+    } else {
+      return usage_error("lines accepts exactly one file");
+    }
+  }
+  if (path.empty()) {
+    return usage_error("lines needs a file path");
+  }
+  LoadedBinary loaded;
+  if (!load(path, loaded, load_options)) {
+    return kExitFailure;
+  }
+
+  const BinaryImage* target_image = &loaded.image;
+  std::span<const std::byte> target_data = loaded.data;
+  std::optional<LoadedBinary> separate;
+  std::string separate_path;
+  if (!debug_file.empty()) {
+    auto checked = check_separate_debug_file(loaded.image, loaded.data, debug_file);
+    if (!checked) {
+      return fail(checked.diagnostic());
+    }
+    auto opened = donkey::load_binary(checked.value());
+    if (!opened) {
+      return fail(opened.diagnostic());
+    }
+    separate_path = checked.value();
+    separate = std::move(opened.value());
+    target_image = &separate->image;
+    target_data = separate->data;
+  } else if (find_debug_line_section(*target_image, ".debug_line", "__debug_line") == nullptr) {
+    if (auto found = find_separate_debug_file(loaded.image, loaded.data, path)) {
+      if (auto opened = donkey::load_binary(found.value())) {
+        separate_path = found.value();
+        separate = std::move(opened.value());
+        target_image = &separate->image;
+        target_data = separate->data;
+      }
+    }
+  }
+
+  const Section* line_section =
+      find_debug_line_section(*target_image, ".debug_line", "__debug_line");
+  if (line_section == nullptr) {
+    return fail(Diagnostic::make(Status::Unsupported, "dwarf_line.not_present",
+                                 "no .debug_line section present"));
+  }
+  auto line_bytes = slice_debug_section(*line_section, target_data, ".debug_line");
+  if (!line_bytes) {
+    return fail(line_bytes.diagnostic());
+  }
+  std::span<const std::byte> line_str_bytes;
+  if (const Section* line_str_section =
+          find_debug_line_section(*target_image, ".debug_line_str", "__debug_line_str")) {
+    auto sliced = slice_debug_section(*line_str_section, target_data, ".debug_line_str");
+    if (!sliced) {
+      return fail(sliced.diagnostic());
+    }
+    line_str_bytes = sliced.value();
+  }
+
+  auto tables = parse_dwarf_line_tables(line_bytes.value(), line_str_bytes);
+  if (!tables) {
+    return fail(tables.diagnostic());
+  }
+
+  if (query_address.has_value()) {
+    const DwarfLineEntry* match = find_dwarf_line(tables.value(), *query_address);
+    if (match == nullptr) {
+      if (json) {
+        std::printf("{\"address\":%s,\"found\":false}\n", quote(hex(*query_address)).c_str());
+      } else {
+        std::fprintf(stderr, "no source line covers %s\n", hex(*query_address).c_str());
+      }
+      return kExitFailure;
+    }
+    if (json) {
+      std::printf("{\"address\":%s,\"found\":true,\"entry\":", quote(hex(*query_address)).c_str());
+      print_line_entry_json(*match);
+      std::printf("}\n");
+    } else {
+      const std::string full =
+          match->directory.empty() ? match->file_name : (match->directory + "/" + match->file_name);
+      std::printf("%s -> %s:%" PRId64 ":%" PRIu64 "\n", hex(*query_address).c_str(), full.c_str(),
+                  match->line, match->column);
+    }
+    return kExitOk;
+  }
+
+  std::size_t total = 0;
+  for (const DwarfLineTable& table : tables.value()) {
+    total += table.entries.size();
+  }
+  const std::size_t emit_limit = std::min(total, max_items);
+  const bool truncated = total > max_items;
+
+  if (json) {
+    std::printf("{\"tables\":%zu,\"total_entries\":%zu,\"truncated\":%s", tables.value().size(),
+                total, truncated ? "true" : "false");
+    if (!separate_path.empty()) {
+      std::printf(",\"separate_debug_file\":%s", quote(separate_path).c_str());
+    }
+    std::printf(",\"entries\":[");
+    std::size_t emitted = 0;
+    for (const DwarfLineTable& table : tables.value()) {
+      for (const DwarfLineEntry& entry : table.entries) {
+        if (emitted >= emit_limit) {
+          break;
+        }
+        if (emitted > 0) {
+          std::printf(",");
+        }
+        print_line_entry_json(entry);
+        ++emitted;
+      }
+      if (emitted >= emit_limit) {
+        break;
+      }
+    }
+    std::printf("]}\n");
+  } else {
+    if (!separate_path.empty()) {
+      std::printf("separate debug file: %s\n", separate_path.c_str());
+    }
+    std::printf("%zu line tables, %zu entries%s\n", tables.value().size(), total,
+                truncated ? " (truncated)" : "");
+    std::size_t emitted = 0;
+    for (const DwarfLineTable& table : tables.value()) {
+      for (const DwarfLineEntry& entry : table.entries) {
+        if (emitted >= emit_limit) {
+          break;
+        }
+        const std::string full =
+            entry.directory.empty() ? entry.file_name : (entry.directory + "/" + entry.file_name);
+        std::printf("  %s  %s:%" PRId64 ":%" PRIu64 "%s\n", hex(entry.address).c_str(), full.c_str(),
+                    entry.line, entry.column, entry.end_sequence ? " [end]" : "");
+        ++emitted;
+      }
+      if (emitted >= emit_limit) {
+        break;
+      }
+    }
+  }
   return kExitOk;
 }
 
