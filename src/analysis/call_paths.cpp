@@ -164,17 +164,23 @@ Result<CallPathResult> find_call_paths(const CallGraph& call_graph, std::uint64_
         continue;
       }
 
-      CallPath extended = current;
-      extended.nodes.push_back(next);
-      extended.edges.push_back(edge);
-
       if (next == target) {
+        CallPath extended = current;
+        extended.nodes.push_back(next);
+        extended.edges.push_back(edge);
         out.paths.push_back(std::move(extended));
         if (out.paths.size() >= options.max_paths) {
           out.truncated = true;
           return out;
         }
       } else {
+        if (queue.size() >= options.max_pending_paths) {
+          out.truncated = true;
+          return out;
+        }
+        CallPath extended = current;
+        extended.nodes.push_back(next);
+        extended.edges.push_back(edge);
         queue.push_back(std::move(extended));
       }
     }
@@ -208,17 +214,17 @@ Result<std::vector<std::uint64_t>> find_reachable_callees(const CallGraph& call_
       return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
                               "Reachability search was cancelled");
     }
-    if (expansions >= options.max_expansions) {
-      break;
-    }
-
     const auto [node, depth] = queue.front();
     queue.pop_front();
-    ++expansions;
-
     if (depth >= options.max_depth) {
       continue;
     }
+    if (expansions >= options.max_expansions) {
+      return Diagnostic::make(
+          Status::ResourceLimit, "call_paths.expansion_limit",
+          "Reachability search exceeded max_expansions before completing traversal");
+    }
+    ++expansions;
 
     auto it = adj.find(node);
     if (it == adj.end()) {
@@ -229,7 +235,7 @@ Result<std::vector<std::uint64_t>> find_reachable_callees(const CallGraph& call_
       if (options.excluded_functions.count(edge.callee) != 0) {
         continue;
       }
-      if (visited.insert(edge.callee).second) {
+      if (visited.insert(edge.callee).second && depth + 1 < options.max_depth) {
         queue.emplace_back(edge.callee, depth + 1);
       }
     }

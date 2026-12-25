@@ -18,6 +18,8 @@ struct CallPathOptions {
   std::size_t max_paths = 64;
   /// Maximum number of search-state expansions before stopping with truncation.
   std::size_t max_expansions = 100'000;
+  /// Maximum number of pending path copies kept queued in `find_call_paths`.
+  std::size_t max_pending_paths = 100'000;
   /// Function entry addresses that paths must not traverse (exclusions).
   std::unordered_set<std::uint64_t> excluded_functions;
   /// Optional cooperative cancellation token.
@@ -52,7 +54,8 @@ struct CallPathResult {
 
 /// Compute all functions reachable from `source` within `max_depth` direct call edges
 /// (excluding `excluded_functions`), returned in sorted order. `source` itself is included
-/// when not excluded.
+/// when not excluded. Returns `Status::ResourceLimit` (`call_paths.expansion_limit`) if
+/// `max_expansions` stops traversal before all queued states are visited.
 [[nodiscard]] Result<std::vector<std::uint64_t>> find_reachable_callees(
     const CallGraph& call_graph, std::uint64_t source, const CallPathOptions& options = {});
 

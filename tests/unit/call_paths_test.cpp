@@ -117,5 +117,34 @@ TEST(CallPaths, CancellationReturnsCancelledStatus) {
   EXPECT_EQ(r2.status(), Status::Cancelled);
 }
 
+TEST(CallPaths, PendingPathLimitAndReachabilityExpansionLimitSignalTruncation) {
+  CallGraph layered;
+  layered.edges = {
+      {.caller = 0x1000, .callee = 0x2000, .site = 0x1010},
+      {.caller = 0x1000, .callee = 0x2010, .site = 0x1014},
+      {.caller = 0x1000, .callee = 0x2020, .site = 0x1018},
+      {.caller = 0x2000, .callee = 0x3000, .site = 0x2010},
+      {.caller = 0x2010, .callee = 0x3000, .site = 0x2014},
+      {.caller = 0x2020, .callee = 0x3000, .site = 0x2018},
+  };
+  CallPathOptions pending_opt;
+  pending_opt.max_pending_paths = 1;
+  const auto pending = find_call_paths(layered, 0x1000, 0x3000, pending_opt);
+  ASSERT_TRUE(pending.has_value());
+  EXPECT_TRUE(pending.value().truncated);
+
+  CallGraph chain;
+  chain.edges = {
+      {.caller = 0x1000, .callee = 0x2000, .site = 0x1010},
+      {.caller = 0x2000, .callee = 0x3000, .site = 0x2010},
+  };
+  CallPathOptions reach_opt;
+  reach_opt.max_expansions = 1;
+  const auto reach = find_reachable_callees(chain, 0x1000, reach_opt);
+  ASSERT_FALSE(reach.has_value());
+  EXPECT_EQ(reach.status(), Status::ResourceLimit);
+  EXPECT_EQ(reach.diagnostic().code, "call_paths.expansion_limit");
+}
+
 }  // namespace
 }  // namespace donkey
