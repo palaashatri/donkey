@@ -199,6 +199,7 @@ add_executable(donkey_unit_tests
   unit/coverage_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
+  unit/diff_view_logic_test.cpp
   unit/diff_carry_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp

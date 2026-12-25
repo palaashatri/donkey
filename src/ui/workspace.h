@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "diff_logic.h"
 #include "donkey/analysis/graph_layout.h"
 #include "donkey/core/navigation.h"
 #include "donkey/core/scheduler.h"
@@ -169,6 +170,37 @@ struct AsyncSearchState {
   std::vector<SearchRow> rows;   // guarded by mutex
 
   /// Declared last, so it is destroyed first: its workers stop before the members above go.
+  JobScheduler scheduler{1};
+};
+
+/// The Diff window's asynchronous binary comparison (#122 / G28). Runs
+/// `load_binary`, `analyze`, and `diff_images` on its own scheduler thread,
+/// never on the render thread; stale results from superseded requests are dropped.
+struct AsyncDiffState {
+  AsyncDiffState() = default;
+  ~AsyncDiffState() = default;
+
+  AsyncDiffState(const AsyncDiffState&) = delete;
+  AsyncDiffState& operator=(const AsyncDiffState&) = delete;
+
+  void start(std::shared_ptr<const Document> base_doc, std::string other_path);
+  void wait();
+
+  char path_input[1024] = {};
+  int filter_kind = 0;
+  std::string filter_text;
+
+  std::mutex mutex;
+  std::uint64_t generation = 0;
+  bool running = false;
+  std::string base_sha256;
+  std::string other_path_result;
+  std::string error;
+  std::string status;
+  DiffSummaryCounts counts;
+  std::vector<DiffViewRow> rows;
+
+  /// Declared last, destroyed first.
   JobScheduler scheduler{1};
 };
 
@@ -416,6 +448,8 @@ struct UiState {
   /// The Search window's searches, and the document they read (set each frame it is shown).
   std::shared_ptr<AsyncSearchState> search = std::make_shared<AsyncSearchState>();
   std::shared_ptr<const Document> search_document_owner;
+  std::shared_ptr<AsyncDiffState> diff = std::make_shared<AsyncDiffState>();
+  std::shared_ptr<const Document> diff_document_owner;
   const Document* pseudocode_document = nullptr;
   std::uint64_t pseudocode_address = 0;
   std::string pseudocode_function;
@@ -794,6 +828,7 @@ class Workspace {
   bool show_classes_ = true;
   bool show_types_ = false;
   bool show_search_ = true;
+  bool show_diff_ = false;
   bool show_script_console_ = true;
   bool show_symbols_ = true;
   bool show_xref_graph_ = true;
