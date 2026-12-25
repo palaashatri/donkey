@@ -353,5 +353,37 @@ TEST(TraceLog, JsonRoundTripPreservesStateAndEnforcesBounds) {
   EXPECT_EQ(over_bytes.diagnostic().code, "trace.mem_write_bytes_limit");
 }
 
+TEST(TraceLog, RejectsInvalidRegisterNamesAndRoundTripsValidUtf8) {
+  TraceLog log;
+  const std::string bad_names[] = {
+      "",
+      std::string("a\0b", 3),
+      std::string("\xff", 1),
+      std::string("\xc0\xaf", 2),
+      std::string("\xed\xa0\x80", 3),
+      std::string("\xe2\x82", 2),
+      std::string("\xf4\x90\x80\x80", 4),
+  };
+  for (const std::string& bad : bad_names) {
+    const auto res = log.record_step(0x1000, 1, {{bad, 1}}, {});
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.status(), Status::InvalidInput);
+    EXPECT_EQ(res.diagnostic().code, "trace.invalid_reg_name");
+  }
+  EXPECT_TRUE(log.empty());
+
+  const std::string utf8_2 = "r_\xc3\xa9";
+  const std::string utf8_4 = "r_\xf0\x9f\x94\xa5";
+  ASSERT_TRUE(
+      log.record_step(0x1000, 1, {{utf8_2, 0x1234ULL}, {utf8_4, 0x5678ULL}}, {}).has_value());
+  const std::string json = serialize_trace_json(log);
+  auto round = parse_trace_json(json);
+  ASSERT_TRUE(round.has_value()) << round.diagnostic().message;
+  EXPECT_TRUE(diff_traces(log, round.value()).identical);
+  EXPECT_EQ(round.value().registers_at(0).at(utf8_2), 0x1234ULL);
+  EXPECT_EQ(round.value().registers_at(0).at(utf8_4), 0x5678ULL);
+  EXPECT_EQ(round.value().find_next_register_write(utf8_4, 0), 0u);
+}
+
 }  // namespace
 }  // namespace donkey::debug

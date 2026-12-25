@@ -179,6 +179,58 @@ std::vector<std::uint64_t> sorted_unique_pcs(const TraceLog& log) {
   return pcs;
 }
 
+bool is_valid_utf8(std::string_view text) noexcept {
+  auto is_cont = [](unsigned char b) noexcept { return (b & 0xc0U) == 0x80U; };
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto b0 = static_cast<unsigned char>(text[i]);
+    if (b0 <= 0x7fU) {
+      ++i;
+      continue;
+    }
+    if (b0 >= 0xc2U && b0 <= 0xdfU) {
+      if (i + 1 >= text.size() || !is_cont(static_cast<unsigned char>(text[i + 1]))) {
+        return false;
+      }
+      i += 2;
+      continue;
+    }
+    if (b0 >= 0xe0U && b0 <= 0xefU) {
+      if (i + 2 >= text.size()) {
+        return false;
+      }
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      const bool b1_ok = (b0 == 0xe0U)   ? (b1 >= 0xa0U && b1 <= 0xbfU)
+                         : (b0 == 0xedU) ? (b1 >= 0x80U && b1 <= 0x9fU)
+                                         : is_cont(b1);
+      if (!b1_ok || !is_cont(b2)) {
+        return false;
+      }
+      i += 3;
+      continue;
+    }
+    if (b0 >= 0xf0U && b0 <= 0xf4U) {
+      if (i + 3 >= text.size()) {
+        return false;
+      }
+      const auto b1 = static_cast<unsigned char>(text[i + 1]);
+      const auto b2 = static_cast<unsigned char>(text[i + 2]);
+      const auto b3 = static_cast<unsigned char>(text[i + 3]);
+      const bool b1_ok = (b0 == 0xf0U)   ? (b1 >= 0x90U && b1 <= 0xbfU)
+                         : (b0 == 0xf4U) ? (b1 >= 0x80U && b1 <= 0x8fU)
+                                         : is_cont(b1);
+      if (!b1_ok || !is_cont(b2) || !is_cont(b3)) {
+        return false;
+      }
+      i += 4;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 TraceLog::TraceLog(TraceLimits limits) : limits_(limits) {}
@@ -193,6 +245,16 @@ Result<std::uint64_t> TraceLog::record_step(std::uint64_t pc, std::uint64_t thre
   if (reg_deltas.size() > limits_.max_reg_deltas_per_step) {
     return Diagnostic::make(Status::ResourceLimit, "trace.reg_delta_limit",
                             "trace step exceeded configured max_reg_deltas_per_step limit");
+  }
+  for (const TraceRegisterDelta& d : reg_deltas) {
+    if (d.name.empty() || d.name.find('\0') != std::string::npos) {
+      return Diagnostic::make(Status::InvalidInput, "trace.invalid_reg_name",
+                              "register delta name must be non-empty without NUL bytes");
+    }
+    if (!is_valid_utf8(d.name)) {
+      return Diagnostic::make(Status::InvalidInput, "trace.invalid_reg_name",
+                              "register delta name must be valid UTF-8");
+    }
   }
   if (mem_writes.size() > limits_.max_mem_writes_per_step) {
     return Diagnostic::make(Status::ResourceLimit, "trace.mem_write_limit",

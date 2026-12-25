@@ -47,7 +47,8 @@ class TraceLog {
  public:
   explicit TraceLog(TraceLimits limits = {});
 
-  /// Record one executed step. Enforces configured step, delta, and memory-write bounds.
+  /// Record one executed step. Enforces configured step, delta, and memory-write bounds, and
+  /// rejects register delta names that are empty, contain NUL bytes, or are invalid UTF-8.
   [[nodiscard]] Result<std::uint64_t> record_step(std::uint64_t pc, std::uint64_t thread_id,
                                                   std::vector<TraceRegisterDelta> reg_deltas = {},
                                                   std::vector<TraceMemoryWrite> mem_writes = {});
