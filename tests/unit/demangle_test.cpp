@@ -57,6 +57,8 @@ TEST(Demangle, ItaniumCorpus) {
               unsupported);
   EXPECT_GE(checked, 300U);
   EXPECT_GE(matched, 300U);
+  EXPECT_EQ(unsupported, 0U);
+  EXPECT_EQ(matched, checked);
   for (std::size_t i = 0; i < failures.size() && i < 25; ++i) {
     ADD_FAILURE() << failures[i];
   }
@@ -120,4 +122,26 @@ TEST(Demangle, ThunksNameTheirTarget) {
     ASSERT_TRUE(result.has_value()) << mangled;
     EXPECT_EQ(result.value(), expected) << mangled;
   }
+}
+
+TEST(Demangle, TemplateArgumentExpressionsAndGenericLambdas) {
+  const auto ok = [](const char* mangled, const char* expected) {
+    const auto res = donkey::demangle_itanium(mangled);
+    ASSERT_TRUE(res.has_value()) << mangled << ": " << res.diagnostic().message;
+    EXPECT_EQ(res.value(), expected) << mangled;
+  };
+  ok("_Z1fILi1EEv1AIXT_EE", "void f<1>(A<1>)");
+  ok("_Z1fIiEv1AIXsrSt8is_arrayIT_E5valueEE", "void f<int>(A<std::is_array<int>::value>)");
+  ok("_Z1fIiEv1AIXntsrSt8is_arrayIT_E5valueEE", "void f<int>(A<!std::is_array<int>::value>)");
+  ok("_Z1fIiEv1AIX12my_trait_valIT_EEE", "void f<int>(A<my_trait_val<int> >)");
+  ok("_ZZ7lambdasiENKUlT_E_clIiEEDaS_",
+     "auto lambdas(int)::{lambda(auto:1)#1}::operator()<int>(int) const");
+
+  const auto unclosed = donkey::demangle_itanium("_Z1fILi1EEv1AIXT_");
+  ASSERT_FALSE(unclosed.has_value());
+  EXPECT_EQ(unclosed.diagnostic().code, "demangle.syntax");
+
+  const auto unsupported = donkey::demangle_itanium("_Z1fILi1EEv1AIXszT_EE");
+  ASSERT_FALSE(unsupported.has_value());
+  EXPECT_EQ(unsupported.diagnostic().code, "demangle.unsupported");
 }

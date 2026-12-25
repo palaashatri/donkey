@@ -26,6 +26,7 @@ struct Node {
     Pack,             // children: elements, printed separated by ", "
     Literal,          // text: the printed value
     Special,          // text: a prefix such as "vtable for "; children: the operand
+    LambdaParam,      // a generic lambda's own `auto:N` parameter (param_index is 0-based)
   };
   Kind kind = Kind::Text;
   std::string text;
@@ -33,6 +34,7 @@ struct Node {
   unsigned cv = 0;          // Qualified: 1 const, 2 volatile, 4 restrict; Function: member cv
   unsigned ref = 0;         // Function: 1 for `&`, 2 for `&&`
   bool has_return = false;  // Function: children[1] is the return type
+  std::size_t param_index = 0;
 };
 
 constexpr unsigned kConst = 1;
@@ -86,6 +88,8 @@ class Printer {
       case Node::Kind::Text:
       case Node::Kind::Literal:
         return node->text;
+      case Node::Kind::LambdaParam:
+        return "auto:" + std::to_string(node->param_index + 1);
       case Node::Kind::Scope: {
         // A local name prints its enclosing function without the return type:
         // `f<char const*>(char const*)::Guard::Guard()`.
@@ -181,6 +185,7 @@ class Printer {
       case Node::Kind::Special:
       case Node::Kind::Literal:
       case Node::Kind::Pack:
+      case Node::Kind::LambdaParam:
         return compose(show(node), inner);
     }
     return inner;
@@ -1189,7 +1194,16 @@ class Parser {
     if (index >= candidates_.size()) {
       return fail_node("demangle.syntax", "a substitution refers to nothing");
     }
-    return candidates_[index];
+    Node* cand = candidates_[index];
+    if (cand->kind == Node::Kind::LambdaParam && !in_lambda_parameters_ &&
+        cand->param_index < template_args_.size()) {
+      Node* arg = template_args_[cand->param_index];
+      if (arg == override_pack_) {
+        return override_element_;
+      }
+      return arg;
+    }
+    return cand;
   }
 
   Node* parse_template_param() {
@@ -1208,8 +1222,10 @@ class Parser {
       return fail_node("demangle.syntax", "a template parameter is not closed");
     }
     if (in_lambda_parameters_) {
-      return fail_node("demangle.unsupported",
-                       "a generic lambda's template parameter is not supported");
+      Node* param = make(Node::Kind::LambdaParam);
+      param->param_index = index;
+      add_candidate(param);
+      return param;
     }
     if (index >= template_args_.size()) {
       return fail_node("demangle.syntax", "a template parameter has no argument");
@@ -1253,8 +1269,16 @@ class Parser {
         }
         arg = make(Node::Kind::Pack, "", pack);
       } else if (peek() == 'X') {
-        fail_node("demangle.unsupported", "an expression as a template argument");
-        return args;
+        ++pos_;
+        Node* expr = parse_expr();
+        if (expr == nullptr) {
+          return args;
+        }
+        if (!eat('E')) {
+          fail_node("demangle.syntax", "an expression template argument is not closed");
+          return args;
+        }
+        arg = expr;
       } else {
         arg = parse_type();
       }
@@ -1359,6 +1383,96 @@ class Parser {
         break;
     }
     return make(Node::Kind::Literal, text);
+  }
+
+  Node* parse_expr() {
+    DepthGuard guard(*this);
+    if (guard.too_deep()) {
+      return fail_node("demangle.too_deep", "the name nests too deeply");
+    }
+    const char c = peek();
+    if (c == 'L') {
+      return parse_literal();
+    }
+    if (c == 'T') {
+      return parse_template_param();
+    }
+    if (c == 's' && peek(1) == 'r') {
+      pos_ += 2;
+      Node* base = parse_type();
+      if (base == nullptr) {
+        return nullptr;
+      }
+      Node* member = parse_unqualified(std::string());
+      if (member == nullptr) {
+        return nullptr;
+      }
+      if (peek() == 'I') {
+        NameInfo info;
+        member = finish_template(member, info, false);
+        if (member == nullptr) {
+          return nullptr;
+        }
+      }
+      return make(Node::Kind::Scope, "", {base, member});
+    }
+    const char c1 = peek(1);
+    const char* unary = nullptr;
+    if (c == 'n' && c1 == 't') {
+      unary = "!";
+    } else if (c == 'n' && c1 == 'g') {
+      unary = "-";
+    } else if (c == 'p' && c1 == 's') {
+      unary = "+";
+    } else if (c == 'c' && c1 == 'o') {
+      unary = "~";
+    }
+    if (unary != nullptr) {
+      pos_ += 2;
+      Node* operand = parse_expr();
+      if (operand == nullptr) {
+        return nullptr;
+      }
+      return make(Node::Kind::Special, unary, {operand});
+    }
+    static const struct {
+      char first;
+      char second;
+      const char* text;
+    } kBinaryOps[] = {
+        {'p', 'l', "+"},  {'m', 'i', "-"},  {'m', 'l', "*"},  {'d', 'v', "/"}, {'r', 'm', "%"},
+        {'e', 'q', "=="}, {'n', 'e', "!="}, {'l', 't', "<"},  {'g', 't', ">"}, {'l', 'e', "<="},
+        {'g', 'e', ">="}, {'a', 'a', "&&"}, {'o', 'o', "||"}, {'a', 'n', "&"}, {'o', 'r', "|"},
+        {'e', 'o', "^"},  {'l', 's', "<<"}, {'r', 's', ">>"},
+    };
+    for (const auto& op : kBinaryOps) {
+      if (c == op.first && c1 == op.second) {
+        pos_ += 2;
+        Node* lhs = parse_expr();
+        Node* rhs = lhs != nullptr ? parse_expr() : nullptr;
+        if (rhs == nullptr) {
+          return nullptr;
+        }
+        return text_node("(" + printer_.show(lhs) + ")" + op.text + "(" + printer_.show(rhs) + ")");
+      }
+    }
+    if (c >= '0' && c <= '9') {
+      Node* name = parse_unqualified(std::string());
+      if (name == nullptr) {
+        return nullptr;
+      }
+      if (peek() == 'I') {
+        std::vector<Node*> targs = parse_template_args();
+        if (targs.empty() && !error_.empty()) {
+          return nullptr;
+        }
+        std::vector<Node*> children{name};
+        children.insert(children.end(), targs.begin(), targs.end());
+        return make(Node::Kind::Template, "", std::move(children));
+      }
+      return name;
+    }
+    return fail_node("demangle.unsupported", "an expression as a template argument");
   }
 
   std::string_view input_;
