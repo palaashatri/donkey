@@ -333,4 +333,30 @@ TEST(MinidumpReader, ReadsX86ThreadContextRegistersAndRefusesShortContext) {
   ASSERT_FALSE(short_res.value().diagnostics.empty());
   EXPECT_EQ(short_res.value().diagnostics[0].code, "minidump.context_short");
   EXPECT_TRUE(short_res.value().threads[0].registers.empty());
+
+  // Exact kX86ContextMinSize (0xcc) boundary: 0xcc succeeds, 0xcb is rejected.
+  std::vector<std::byte> min_ctx(0xcc, std::byte{0});
+  put_u32(min_ctx, 0xb0, 0x66666666U);  // Eax
+  put_u32(min_ctx, 0xb8, 0x00401234U);  // Eip
+  put_u32(min_ctx, 0xc0, 0x00000246U);  // EFlags
+  put_u32(min_ctx, 0xc4, 0x0019FEE0U);  // Esp
+  auto min_dump = make_synthetic_dump(0U, min_ctx);
+  auto min_res = donkey::read_minidump(min_dump);
+  ASSERT_TRUE(min_res.has_value()) << min_res.diagnostic().code;
+  EXPECT_FALSE(min_res.value().partial);
+  ASSERT_EQ(min_res.value().threads.size(), 1U);
+  EXPECT_EQ(min_res.value().threads[0].registers.size(), 10U);
+  EXPECT_EQ(min_res.value().threads[0].pc, 0x00401234U);
+  EXPECT_EQ(min_res.value().threads[0].sp, 0x0019FEE0U);
+  expect_register(min_res.value().threads[0], "eax", 0x66666666U);
+  expect_register(min_res.value().threads[0], "eflags", 0x00000246U);
+
+  std::vector<std::byte> just_short(0xcb, std::byte{0});
+  auto just_short_dump = make_synthetic_dump(0U, just_short);
+  auto just_short_res = donkey::read_minidump(just_short_dump);
+  ASSERT_TRUE(just_short_res.has_value());
+  EXPECT_TRUE(just_short_res.value().partial);
+  ASSERT_FALSE(just_short_res.value().diagnostics.empty());
+  EXPECT_EQ(just_short_res.value().diagnostics[0].code, "minidump.context_short");
+  EXPECT_TRUE(just_short_res.value().threads[0].registers.empty());
 }

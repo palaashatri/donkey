@@ -2664,14 +2664,17 @@ platform; do not write new, weaker ones.
     million inputs in 46 s under ASan and UBSan with no finding. The ELF core reader
     (`read_elf_core`) gives the threads and file mappings, and the memory is the PT_LOAD
     segments. **Done:** Windows minidumps (`read_minidump`, `read_minidump_memory`, `minidump.h`):
-    the architecture, exception, threads with x86-64 registers, modules with UTF-16 names,
-    and the memory ranges, read by address. Evidence: six `MinidumpReader.*` unit tests on a
-    dump made by `tests/fixtures/minidump/make_sample_minidump.py` (which follows Microsoft's
-    documented layout, not Windows output), `cli.core_minidump`, and the new
+    the architecture, exception, threads with x86-64 (including `eflags`), ARM64 (`x0`-`x28`,
+    `fp`, `lr`, `sp`, `pc`, `cpsr`) and x86 (`edi`, `esi`, `ebx`, `edx`, `ecx`, `eax`, `ebp`,
+    `eip`, `eflags`, `esp`) registers, modules with UTF-16 names, and the memory ranges, read
+    by address. Evidence: nine `MinidumpReader.*` unit tests (the generated sample dump from
+    `tests/fixtures/minidump/make_sample_minidump.py`, plus synthetic ARM64 and x86 context and
+    `0xcc`/`0xcb` minimum-size boundary tests — synthetic fixtures only, following Microsoft's
+    documented layout, not Windows output), `cli.core_minidump`, and the
     `fuzz/fuzz_minidump.cpp` harness: 319,333 runs in 61 s under clang with ASan and UBSan,
-    no finding. Not done: a dump written by Windows has not been checked; other architectures
-    keep their threads without registers; the architecture for a raw record image is still
-    supplied by the caller.
+    no finding. Not done: a dump written by Windows has not been checked; architectures beyond
+    x86-64, ARM64 and x86 keep their threads without registers and report partial; the
+    architecture for a raw record image is still supplied by the caller.
 
 ### G16 Scale
 
