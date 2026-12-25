@@ -975,8 +975,10 @@ compare, because GCC's table code overwrites `x0`.
   `punpckhbw`/`punpckhwd`/`punpckhdq`/`punpckhqdq` as whole 16-byte values
   (`PackedShuffleDwords` at lane width 4 with a 1-byte immediate,
   `PackedUnpackLow`/`PackedUnpackHigh` at lane widths 1/2/4/8; printing
-  `v_shuffle_epi32`, `v_unpacklo_epi*`, `v_unpackhi_epi*`; width 16 only,
-  VEX forms `vpshufd`/`vpunpck*`, MMX forms and NEON remain unimplemented),
+  `v_shuffle_epi32`, `v_unpacklo_epi*`, `v_unpackhi_epi*`; plus VEX.128 and
+  VEX.256 `vpshufd`/`vpunpckl*`/`vpunpckh*` at widths 16/32 per 128-bit lane
+  with VEX.128 zeroing bits 255:128, tested via hand-encoded sequences; MMX
+  forms, other shuffles/broadcasts, FP logicals and NEON remain unimplemented),
   checked bit-for-bit against Intel SDM formulas and compiled SSE2 intrinsics
   on MinGW-w64 GCC 16.2.0 (`SimdShuffle.*`). Re-counted on this host, all 26
   static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270

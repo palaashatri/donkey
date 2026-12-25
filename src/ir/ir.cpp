@@ -1372,13 +1372,12 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                                      statement.lane_width == 16;
       const bool packed_shuffle_bytes =
           wide && statement.op == IrOp::PackedShuffleBytes && statement.lane_width == 1;
-      // Legacy SSE2 dword shuffle and low/high unpacks (G08-T2 shuffle slice):
-      // width 16 only (VEX forms are not implemented).
-      const bool packed_shuffle_dwords = statement.width == 16 &&
-                                         statement.op == IrOp::PackedShuffleDwords &&
-                                         statement.lane_width == 4;
+      // Legacy SSE2 and VEX dword shuffle and low/high unpacks (G08-T2 shuffle slice):
+      // width 16 (XMM) or width 32 (YMM, per 128-bit lane).
+      const bool packed_shuffle_dwords =
+          wide && statement.op == IrOp::PackedShuffleDwords && statement.lane_width == 4;
       const bool packed_unpack =
-          statement.width == 16 &&
+          wide &&
           (statement.op == IrOp::PackedUnpackLow || statement.op == IrOp::PackedUnpackHigh) &&
           (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4 ||
            statement.lane_width == 8);

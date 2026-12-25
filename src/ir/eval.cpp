@@ -466,28 +466,42 @@ IrWideValue packed_shuffle_bytes_wide(const IrWideValue& x, const IrWideValue& y
   return out;
 }
 
-/// A packed dword shuffle on a whole 16-byte value (pshufd): each 32-bit
-/// result lane is selected from `x` by its 2-bit index in `order`.
-IrWideValue packed_shuffle_dwords_wide(const IrWideValue& x, std::uint64_t order) {
+/// A packed dword shuffle on a whole 16- or 32-byte value (pshufd/vpshufd):
+/// within each 128-bit lane, each 32-bit result lane is selected from the same
+/// 128-bit lane of `x` by its 2-bit index in `order`.
+IrWideValue packed_shuffle_dwords_wide(const IrWideValue& x, std::uint64_t order,
+                                       std::uint8_t width) {
   IrWideValue out;
-  for (unsigned lane = 0; lane < 4U; ++lane) {
-    const unsigned source_lane = static_cast<unsigned>((order >> (lane * 2U)) & 0x3U);
-    put_wide_lane(out, lane, 4, wide_lane(x, source_lane, 4));
+  const unsigned lanes128 = width / 16U;
+  for (unsigned half = 0; half < lanes128; ++half) {
+    const unsigned base_dword = half * 4U;
+    for (unsigned lane = 0; lane < 4U; ++lane) {
+      const unsigned source_lane =
+          base_dword + static_cast<unsigned>((order >> (lane * 2U)) & 0x3U);
+      put_wide_lane(out, base_dword + lane, 4, wide_lane(x, source_lane, 4));
+    }
   }
   return out;
 }
 
-/// A packed interleave on a whole 16-byte value (punpckl*/punpckh*):
-/// interleaves lanes from the low or high 64-bit half of `x` (even result
-/// lanes) and `y` (odd result lanes) at `lane_width` bytes.
+/// A packed interleave on a whole 16- or 32-byte value (punpck*/vpunpck*):
+/// within each 128-bit lane, interleaves lanes from its low or high 64-bit half
+/// of `x` (even result lanes) and `y` (odd result lanes) at `lane_width` bytes.
 IrWideValue packed_unpack_wide(bool high, const IrWideValue& x, const IrWideValue& y,
-                               std::uint8_t lane_width) {
+                               std::uint8_t lane_width, std::uint8_t width) {
   IrWideValue out;
+  const unsigned lanes128 = width / 16U;
+  const unsigned lanes_per_128 = 16U / lane_width;
   const unsigned half = 8U / lane_width;
-  const unsigned base = high ? half : 0U;
-  for (unsigned pair = 0; pair < half; ++pair) {
-    put_wide_lane(out, 2U * pair, lane_width, wide_lane(x, base + pair, lane_width));
-    put_wide_lane(out, 2U * pair + 1U, lane_width, wide_lane(y, base + pair, lane_width));
+  for (unsigned group = 0; group < lanes128; ++group) {
+    const unsigned group_base = group * lanes_per_128;
+    const unsigned src_base = group_base + (high ? half : 0U);
+    for (unsigned pair = 0; pair < half; ++pair) {
+      put_wide_lane(out, group_base + 2U * pair, lane_width,
+                    wide_lane(x, src_base + pair, lane_width));
+      put_wide_lane(out, group_base + 2U * pair + 1U, lane_width,
+                    wide_lane(y, src_base + pair, lane_width));
+    }
   }
   return out;
 }
@@ -1795,10 +1809,11 @@ class Machine {
               ((s.op == IrOp::PackedHorizontalAdd || s.op == IrOp::PackedHorizontalSub) &&
                (s.lane_width == 2 || s.lane_width == 4));
           const bool packed_shuffle_unpack =
-              w == 16 && ((s.op == IrOp::PackedShuffleDwords && s.lane_width == 4) ||
-                          ((s.op == IrOp::PackedUnpackLow || s.op == IrOp::PackedUnpackHigh) &&
-                           (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 ||
-                            s.lane_width == 8)));
+              (w == 16 || w == 32) &&
+              ((s.op == IrOp::PackedShuffleDwords && s.lane_width == 4) ||
+               ((s.op == IrOp::PackedUnpackLow || s.op == IrOp::PackedUnpackHigh) &&
+                (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 ||
+                 s.lane_width == 8)));
           const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
           if (!packed_fp && !packed_int && !packed_remainder && !packed_logical && !packed_high &&
               !packed_shuffle_unpack && !vector_return) {
@@ -1962,34 +1977,35 @@ class Machine {
             break;
           }
           case IrOp::PackedShuffleDwords: {
-            // pshufd (G08-T2 shuffle slice): source read whole before write.
-            if (w != 16 || s.lane_width != 4 || s.b.kind != IrOperandKind::Constant ||
+            // pshufd/vpshufd (G08-T2 shuffle slice): source read whole before write.
+            if ((w != 16 && w != 32) || s.lane_width != 4 || s.b.kind != IrOperandKind::Constant ||
                 s.b.width != 1) {
               fail("ir.eval_unsupported",
-                   "packed dword shuffle requires width 16, lane width 4 and a 1-byte immediate");
+                   "packed dword shuffle requires width 16 or 32, lane width 4 and a 1-byte "
+                   "immediate");
               return std::nullopt;
             }
             const auto x = value_of_wide(s.a);
             const auto order = x ? value_of(s.b) : std::nullopt;
             ok = x.has_value() && order.has_value() &&
-                 assign_wide(s.dest, packed_shuffle_dwords_wide(*x, *order));
+                 assign_wide(s.dest, packed_shuffle_dwords_wide(*x, *order, w));
             break;
           }
           case IrOp::PackedUnpackLow:
           case IrOp::PackedUnpackHigh: {
-            // punpckl*/punpckh* (G08-T2 shuffle slice): both operands read
+            // punpck*/vpunpck* (G08-T2 shuffle slice): both operands read
             // whole before write.
-            if (w != 16 || (s.lane_width != 1 && s.lane_width != 2 && s.lane_width != 4 &&
-                            s.lane_width != 8)) {
+            if ((w != 16 && w != 32) || (s.lane_width != 1 && s.lane_width != 2 &&
+                                         s.lane_width != 4 && s.lane_width != 8)) {
               fail("ir.eval_unsupported",
-                   "packed unpack requires width 16 and lane width 1, 2, 4 or 8");
+                   "packed unpack requires width 16 or 32 and lane width 1, 2, 4 or 8");
               return std::nullopt;
             }
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
                  assign_wide(s.dest, packed_unpack_wide(s.op == IrOp::PackedUnpackHigh, *x, *y,
-                                                        s.lane_width));
+                                                        s.lane_width, w));
             break;
           }
           case IrOp::MultiplyHighSigned:

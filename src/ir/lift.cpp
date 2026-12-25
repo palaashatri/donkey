@@ -859,6 +859,15 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vmulpd",
       "vdivps",
       "vdivpd",
+      "vpshufd",
+      "vpunpcklbw",
+      "vpunpcklwd",
+      "vpunpckldq",
+      "vpunpcklqdq",
+      "vpunpckhbw",
+      "vpunpckhwd",
+      "vpunpckhdq",
+      "vpunpckhqdq",
       "vpaddb",
       "vpaddw",
       "vpaddd",
@@ -2943,6 +2952,65 @@ struct Lifter {
           statement.lane_width = 1;
           push(block, std::move(statement));
           return true;
+        }
+        // VEX dword shuffle (vpshufd) and low/high interleaves (vpunpckl*/vpunpckh*):
+        // width 16 (XMM, zeroes bits 255:128) or width 32 (YMM, per 128-bit lane).
+        if (m == "vpshufd") {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) ||
+              (!is_vector_register(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+              ops[2].kind != OperandKind::Immediate) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          if (is_vector_register(ops[1]) && vector_width(ops[1]) != width) {
+            return false;
+          }
+          const auto source = sse_source(block, instruction, ops[1], width);
+          if (!source) {
+            return false;
+          }
+          const IrOperand order =
+              IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+          IrStatement statement =
+              statement_of(IrOp::PackedShuffleDwords, IrOperand::register_ref(ops[0].reg, width),
+                           *source, order, width, instruction);
+          statement.lane_width = 4;
+          push(block, std::move(statement));
+          return true;
+        }
+        struct VexUnpackForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+        };
+        static const VexUnpackForm kVexUnpack[] = {
+            {"vpunpcklbw", IrOp::PackedUnpackLow, 1},  {"vpunpcklwd", IrOp::PackedUnpackLow, 2},
+            {"vpunpckldq", IrOp::PackedUnpackLow, 4},  {"vpunpcklqdq", IrOp::PackedUnpackLow, 8},
+            {"vpunpckhbw", IrOp::PackedUnpackHigh, 1}, {"vpunpckhwd", IrOp::PackedUnpackHigh, 2},
+            {"vpunpckhdq", IrOp::PackedUnpackHigh, 4}, {"vpunpckhqdq", IrOp::PackedUnpackHigh, 8},
+        };
+        for (const VexUnpackForm& form : kVexUnpack) {
+          if (m == form.mnemonic) {
+            if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+                vector_width(ops[1]) != vector_width(ops[0]) ||
+                (!is_vector_register(ops[2]) && ops[2].kind != OperandKind::Memory)) {
+              return false;
+            }
+            const std::uint8_t width = vector_width(ops[0]);
+            if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[2], width);
+            if (!source) {
+              return false;
+            }
+            IrStatement statement = statement_of(
+                form.op, IrOperand::register_ref(ops[0].reg, width),
+                IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+            statement.lane_width = form.lane_width;
+            push(block, std::move(statement));
+            return true;
+          }
         }
       }
       // The VEX forms of the G08-T2 remainder slice: the three-operand
