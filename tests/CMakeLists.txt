@@ -230,6 +230,7 @@ add_executable(donkey_unit_tests
   unit/binary_test.cpp
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
+  unit/elf_main_discovery_test.cpp
   unit/lsda_test.cpp
   unit/gopclntab_test.cpp
   unit/gobuildinfo_test.cpp
