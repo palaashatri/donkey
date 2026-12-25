@@ -499,6 +499,8 @@ struct UiState {
   ImVec2 graph_pan{0.0f, 0.0f};
   ImVec2 graph_canvas_size{0.0f, 0.0f};
   bool graph_user_adjusted = false;
+  bool graph_show_minimap = true;
+  bool graph_minimap_dragging = false;
   const Document* graph_document = nullptr;
   std::uint64_t graph_function = 0;
   /// Layout and node-to-node edges of the shown function, rebuilt only when
