@@ -2,6 +2,7 @@
 
 #include "registers.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -377,31 +378,132 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
     walk_block(function.blocks[b], model, written, &result);
   }
 
-  for (const IrBlock& block : function.blocks) {
-    for (const IrStatement& statement : block.statements) {
+  // Track return-register write widths along CFG paths, keeping integer and
+  // floating-point/vector return families independent so unrelated writes in
+  // other blocks or across register classes do not corrupt the inferred width.
+  struct ReturnTrack {
+    std::uint8_t max_written = 0;
+    bool may_be_unwritten = false;
+
+    bool operator==(const ReturnTrack&) const = default;
+  };
+  struct ReturnState {
+    bool reached = false;
+    ReturnTrack integer;
+    ReturnTrack fp;
+
+    bool operator==(const ReturnState&) const = default;
+  };
+  const auto step_return_state = [&model](const IrStatement& statement, ReturnState& state) {
+    if (statement.op == IrOp::Return) {
+      return;
+    }
+    if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
+        width_of(model.return_aliases, statement.dest.reg).has_value()) {
+      // A merge leaves the family at full width, but the value it carries is narrower:
+      // the return is as wide as that value (al, ax, or a single-precision xmm0).
+      std::uint8_t width =
+          statement.merged_width != 0
+              ? statement.merged_width
+              : (statement.dest.width != 0 ? statement.dest.width : statement.width);
+      // A write at a vector register's whole width (a packed move or
+      // packed arithmetic, G08-T3 stages 3 and 4) makes a vector return;
+      // any other wide write stays at the low half's 8 bytes.
+      if (width > 8 && !is_vector_width(statement.dest.reg, width)) {
+        width = 8;
+      }
+      if (width != 0) {
+        ReturnTrack& track = is_fp_register(statement.dest.reg) ? state.fp : state.integer;
+        track = ReturnTrack{width, false};
+      }
+      return;
+    }
+    if (statement.op == IrOp::Call && statement.dest.kind != IrOperandKind::Register) {
+      // An unresolved call may clobber both integer and floating-point return registers.
+      state.integer = ReturnTrack{0, true};
+      state.fp = ReturnTrack{0, true};
+    }
+  };
+
+  std::vector<ReturnState> return_entry(count);
+  if (count > 0) {
+    return_entry[0] = ReturnState{true, ReturnTrack{0, true}, ReturnTrack{0, true}};
+  }
+  changed = true;
+  while (changed) {
+    changed = false;
+    for (std::size_t b = 0; b < count; ++b) {
+      if (!return_entry[b].reached) {
+        continue;
+      }
+      ReturnState state = return_entry[b];
+      for (const IrStatement& statement : function.blocks[b].statements) {
+        step_return_state(statement, state);
+      }
+      for (const std::size_t next : successors[b]) {
+        if (next >= count) {
+          continue;
+        }
+        ReturnState& dst = return_entry[next];
+        const ReturnState before = dst;
+        if (!dst.reached) {
+          dst = state;
+        } else {
+          dst.integer.max_written = std::max(dst.integer.max_written, state.integer.max_written);
+          dst.integer.may_be_unwritten =
+              dst.integer.may_be_unwritten || state.integer.may_be_unwritten;
+          dst.fp.max_written = std::max(dst.fp.max_written, state.fp.max_written);
+          dst.fp.may_be_unwritten = dst.fp.may_be_unwritten || state.fp.may_be_unwritten;
+        }
+        if (!(dst == before)) {
+          changed = true;
+        }
+      }
+    }
+  }
+
+  const auto record_return_width = [&result](const std::string& reg, std::uint8_t width) {
+    // A return operand at a vector register's whole width is a vector
+    // result by value (G08-T3 stage 4), read back whole; any other
+    // wide return stays the seeded low half's 8 bytes.
+    if (width > 8 && !is_vector_width(reg, width)) {
+      width = 8;
+    }
+    if (width > result.widest_return_width) {
+      result.widest_return_width = width;
+    }
+  };
+  for (std::size_t b = 0; b < count; ++b) {
+    if (!return_entry[b].reached) {
+      continue;
+    }
+    ReturnState state = return_entry[b];
+    for (const IrStatement& statement : function.blocks[b].statements) {
       if (statement.op == IrOp::Return) {
         if (statement.a.kind == IrOperandKind::Register) {
           result.has_value_return = true;
-          if (is_fp_register(statement.a.reg)) {
+          const bool fp_ret = is_fp_register(statement.a.reg);
+          if (fp_ret) {
             result.return_is_fp = true;
           }
           // The lifter spells the return operand as the full pointer register
           // (`rax`, `x0`), so its width says nothing about the source type. The
-          // last write to that family is the better signal (`mov eax, ...`
-          // returns 4 bytes); fall back to the operand width only for a
-          // register the ABI model does not know.
-          std::uint8_t width = statement.a.width != 0 ? statement.a.width : 8;
+          // last write to that family along a path reaching the return is the
+          // better signal (`mov eax, ...` returns 4 bytes); fall back to the
+          // ABI's default width when a reaching path never wrote it, and to the
+          // operand width for a register the ABI model does not know.
+          const std::uint8_t operand_width = statement.a.width != 0 ? statement.a.width : 8;
           if (width_of(model.return_aliases, statement.a.reg).has_value()) {
-            width = result.current_return_width != 0 ? result.current_return_width : width;
-          }
-          // A return operand at a vector register's whole width is a vector
-          // result by value (G08-T3 stage 4), read back whole; any other
-          // wide return stays the seeded low half's 8 bytes.
-          if (width > 8 && !is_vector_width(statement.a.reg, width)) {
-            width = 8;
-          }
-          if (width > result.widest_return_width) {
-            result.widest_return_width = width;
+            const ReturnTrack& track = fp_ret ? state.fp : state.integer;
+            const std::uint8_t default_width = fp_ret ? operand_width : result.current_return_width;
+            if (track.max_written != 0) {
+              record_return_width(statement.a.reg, track.max_written);
+            }
+            if (track.may_be_unwritten) {
+              record_return_width(statement.a.reg, default_width);
+            }
+          } else {
+            record_return_width(statement.a.reg, operand_width);
           }
         } else if (statement.a.kind == IrOperandKind::None && !statement.unreachable) {
           // An unreachable return after a no-return call (G24-T3) is not a path that returns.
@@ -409,24 +511,7 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
         }
         continue;
       }
-      if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
-          width_of(model.return_aliases, statement.dest.reg).has_value()) {
-        // A merge leaves the family at full width, but the value it carries is narrower:
-        // the return is as wide as that value (al, ax, or a single-precision xmm0).
-        std::uint8_t width =
-            statement.merged_width != 0
-                ? statement.merged_width
-                : (statement.dest.width != 0 ? statement.dest.width : statement.width);
-        // A write at a vector register's whole width (a packed move or
-        // packed arithmetic, G08-T3 stages 3 and 4) makes a vector return;
-        // any other wide write stays at the low half's 8 bytes.
-        if (width > 8 && !is_vector_width(statement.dest.reg, width)) {
-          width = 8;
-        }
-        if (width != 0) {
-          result.current_return_width = width;
-        }
-      }
+      step_return_state(statement, state);
     }
   }
   return result;
