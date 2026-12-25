@@ -11,6 +11,7 @@
 
 #include "components.h"
 #include "names.h"
+#include "nav_band.h"
 #include "views.h"
 
 #include "donkey/binary/image.h"
@@ -33,6 +34,141 @@ std::string permissions(bool readable, bool writable, bool executable) {
   out[1] = writable ? 'w' : '-';
   out[2] = executable ? 'x' : '-';
   return out;
+}
+
+ImU32 nav_band_color(NavBandCategory category) noexcept {
+  switch (category) {
+    case NavBandCategory::Unmapped:
+      return IM_COL32(28, 30, 36, 255);
+    case NavBandCategory::WritableData:
+      return IM_COL32(156, 128, 86, 255);
+    case NavBandCategory::ReadOnlyData:
+      return IM_COL32(102, 118, 138, 255);
+    case NavBandCategory::StringData:
+      return IM_COL32(108, 186, 132, 255);
+    case NavBandCategory::Code:
+      return IM_COL32(72, 124, 178, 255);
+    case NavBandCategory::Function:
+      return IM_COL32(98, 166, 240, 255);
+    case NavBandCategory::ImportStub:
+      return IM_COL32(218, 118, 132, 255);
+  }
+  return IM_COL32(28, 30, 36, 255);
+}
+
+void draw_nav_band(const Document& document, UiState& state) {
+  struct NavBandCache {
+    const Document* doc = nullptr;
+    std::string sha256;
+    std::size_t function_count = 0;
+    std::size_t string_count = 0;
+    NavBandModel model;
+  };
+  static NavBandCache cache;
+  const BinaryImage& image = document.loaded.image;
+  const AnalysisResult& analysis = document.analysis;
+  if (cache.doc != &document || cache.sha256 != image.sha256 ||
+      cache.function_count != analysis.functions.size() ||
+      cache.string_count != analysis.strings.size()) {
+    cache.doc = &document;
+    cache.sha256 = image.sha256;
+    cache.function_count = analysis.functions.size();
+    cache.string_count = analysis.strings.size();
+    cache.model = build_nav_band(image, analysis, 256);
+  }
+  const NavBandModel& model = cache.model;
+  if (model.empty()) {
+    return;
+  }
+
+  ImGui::Spacing();
+  components::heading("Navigation band");
+  const float avail_w = std::max(60.0f, ImGui::GetContentRegionAvail().x);
+  constexpr float kBandHeight = 24.0f;
+  const ImVec2 origin = ImGui::GetCursorScreenPos();
+  ImGui::InvisibleButton("##navband", ImVec2(avail_w, kBandHeight),
+                         ImGuiButtonFlags_MouseButtonLeft);
+  const bool hovered = ImGui::IsItemHovered();
+  const bool active = ImGui::IsItemActive();
+
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  const ImVec2 end(origin.x + avail_w, origin.y + kBandHeight);
+  draw->AddRectFilled(origin, end, nav_band_color(NavBandCategory::Unmapped), 2.0f);
+
+  const float count_f = static_cast<float>(model.buckets.size());
+  for (std::size_t i = 0; i < model.buckets.size(); ++i) {
+    const NavBandBucket& bucket = model.buckets[i];
+    if (bucket.category == NavBandCategory::Unmapped) {
+      continue;
+    }
+    const float x0 = origin.x + (static_cast<float>(i) / count_f) * avail_w;
+    const float x1 = origin.x + (static_cast<float>(i + 1) / count_f) * avail_w;
+    draw->AddRectFilled(ImVec2(x0, origin.y + 1.0f), ImVec2(std::max(x1, x0 + 1.0f), end.y - 1.0f),
+                        nav_band_color(bucket.category));
+  }
+  draw->AddRect(origin, end, IM_COL32(82, 90, 108, 220), 2.0f, 0, 1.0f);
+
+  if (image.has_entry_point()) {
+    const float f = nav_band_fraction_for(model, image.entry_point);
+    const float x = origin.x + f * avail_w;
+    draw->AddLine(ImVec2(x, origin.y), ImVec2(x, end.y), IM_COL32(140, 235, 160, 220), 1.5f);
+  }
+  if (state.selected_address >= model.min_address && state.selected_address <= model.max_address) {
+    const float f = nav_band_fraction_for(model, state.selected_address);
+    const float x = origin.x + f * avail_w;
+    draw->AddLine(ImVec2(x, origin.y - 2.0f), ImVec2(x, end.y + 2.0f), IM_COL32(255, 224, 96, 255),
+                  2.0f);
+  }
+
+  if (hovered || active) {
+    const float rel = std::clamp((ImGui::GetIO().MousePos.x - origin.x) / avail_w, 0.0f, 1.0f);
+    const std::uint64_t hover_addr = nav_band_address_at(model, rel);
+    const std::size_t idx =
+        std::min<std::size_t>(model.buckets.size() - 1, static_cast<std::size_t>(rel * count_f));
+    const NavBandBucket& bucket = model.buckets[idx];
+    if (hovered) {
+      ImGui::BeginTooltip();
+      ImGui::Text("%s  [%s]", components::format_address(hover_addr).c_str(),
+                  nav_band_category_name(bucket.category));
+      if (!bucket.section_name.empty()) {
+        ImGui::TextDisabled("Section: %s", bucket.section_name.c_str());
+      }
+      if (!bucket.symbol_hint.empty()) {
+        ImGui::TextDisabled("%s", bucket.symbol_hint.c_str());
+      }
+      ImGui::EndTooltip();
+    }
+    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      state.navigate_to(hover_addr, &document);
+    }
+  }
+
+  struct LegendItem {
+    NavBandCategory category;
+    const char* label;
+  };
+  constexpr LegendItem kLegend[] = {
+      {NavBandCategory::Function, "Functions"},
+      {NavBandCategory::ImportStub, "Imports"},
+      {NavBandCategory::Code, "Code"},
+      {NavBandCategory::StringData, "Strings"},
+      {NavBandCategory::ReadOnlyData, "R/O Data"},
+      {NavBandCategory::WritableData, "Data"},
+  };
+  const float sq = ImGui::GetFontSize() * 0.7f;
+  for (std::size_t i = 0; i < sizeof(kLegend) / sizeof(kLegend[0]); ++i) {
+    if (i > 0) {
+      ImGui::SameLine(0.0f, 10.0f);
+    }
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float y_off = (ImGui::GetTextLineHeight() - sq) * 0.5f;
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + y_off),
+                                              ImVec2(p.x + sq, p.y + y_off + sq),
+                                              nav_band_color(kLegend[i].category), 1.5f);
+    ImGui::Dummy(ImVec2(sq, sq));
+    ImGui::SameLine(0.0f, 3.0f);
+    ImGui::TextDisabled("%s", kLegend[i].label);
+  }
 }
 
 }  // namespace
@@ -88,6 +224,7 @@ void overview(const Document& document, UiState& state) {
   if (const Section* section = image.section_for_va(state.selected_address); section != nullptr) {
     ImGui::Text("Section %s", section->name.c_str());
   }
+  draw_nav_band(document, state);
 }
 
 void sections(const Document& document, UiState& state) {
