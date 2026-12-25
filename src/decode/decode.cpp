@@ -15,13 +15,102 @@ namespace donkey {
 namespace {
 
 // The RISC-V branches and jumps whose target is an offset from the instruction (`jal`, `j`, the
-// conditional branches and their compressed forms). `jalr` and `c.jr` are indirect.
+// conditional branches, their pseudo-instructions and compressed forms). `jalr`, `jr`, `c.jr` and
+// `c.jalr` are indirect.
 bool is_direct_riscv_branch(const std::string& mnemonic) {
-  static const std::array<const char*, 14> kDirect = {"j",      "c.j",    "jal",  "c.jal", "beq",
-                                                      "bne",    "blt",    "bge",  "bltu",  "bgeu",
-                                                      "c.beqz", "c.bnez", "beqz", "bnez"};
+  static const std::array<const char*, 22> kDirect = {
+      "j",   "c.j",  "jal",  "c.jal", "beq",  "bne",  "blt",  "bge",  "bltu", "bgeu",   "bgt",
+      "ble", "bgtu", "bleu", "beqz",  "bnez", "blez", "bgez", "bltz", "bgtz", "c.beqz", "c.bnez"};
   return std::find_if(kDirect.begin(), kDirect.end(),
                       [&mnemonic](const char* name) { return mnemonic == name; }) != kDirect.end();
+}
+
+// Capstone maps RISC-V `ret`, `j` and `jr` to CS_GRP_CALL (since they are aliases of `jalr`/`jal`)
+// and leaves `c.jr ra` as CS_GRP_JUMP. Refine the class using the mnemonic and operands.
+InstructionClass refine_riscv_class(const cs_insn& insn, const std::string& mnemonic,
+                                    InstructionClass from_groups) {
+  if (mnemonic == "ret") {
+    return InstructionClass::Return;
+  }
+  const cs_riscv* detail = insn.detail != nullptr ? &insn.detail->riscv : nullptr;
+  if (mnemonic == "c.jr") {
+    if (detail != nullptr && detail->op_count == 1 && detail->operands[0].type == RISCV_OP_REG &&
+        detail->operands[0].reg == RISCV_REG_RA) {
+      return InstructionClass::Return;
+    }
+    return InstructionClass::Jump;
+  }
+  if (mnemonic == "c.jalr" || mnemonic == "c.jal") {
+    return InstructionClass::Call;
+  }
+  if (mnemonic == "j" || mnemonic == "c.j" || mnemonic == "jr") {
+    return InstructionClass::Jump;
+  }
+  if (mnemonic == "jal") {
+    if (detail != nullptr && detail->op_count >= 2 && detail->operands[0].type == RISCV_OP_REG &&
+        detail->operands[0].reg == RISCV_REG_ZERO) {
+      return InstructionClass::Jump;
+    }
+    return InstructionClass::Call;
+  }
+  if (mnemonic == "jalr") {
+    if (detail != nullptr && detail->op_count == 3 && detail->operands[0].type == RISCV_OP_REG &&
+        detail->operands[0].reg == RISCV_REG_ZERO) {
+      if (detail->operands[1].type == RISCV_OP_REG && detail->operands[1].reg == RISCV_REG_RA &&
+          detail->operands[2].type == RISCV_OP_IMM && detail->operands[2].imm == 0) {
+        return InstructionClass::Return;
+      }
+      return InstructionClass::Jump;
+    }
+    return InstructionClass::Call;
+  }
+  return from_groups;
+}
+
+// A32 and Thumb return forms that Capstone omits from CS_GRP_RET (`bx lr`, `pop {..., pc}`,
+// `ldmfd/ldmia sp!, {..., pc}`, `mov pc, lr`). Conditional forms (e.g. `bxeq lr`) stay jumps so
+// CFG fall-through is preserved.
+InstructionClass refine_arm_class(const cs_insn& insn, const std::string& mnemonic,
+                                  InstructionClass from_groups) {
+  if (insn.detail == nullptr) {
+    return from_groups;
+  }
+  const cs_arm& arm = insn.detail->arm;
+  if (arm.cc != ARM_CC_AL && arm.cc != ARM_CC_INVALID) {
+    return from_groups;
+  }
+  const auto has_pc_reg = [&arm](int start_index) {
+    for (int i = start_index; i < arm.op_count; ++i) {
+      if (arm.operands[i].type == ARM_OP_REG && arm.operands[i].reg == ARM_REG_PC) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (mnemonic == "bx" && arm.op_count == 1 && arm.operands[0].type == ARM_OP_REG &&
+      arm.operands[0].reg == ARM_REG_LR) {
+    return InstructionClass::Return;
+  }
+  if ((mnemonic == "pop" || mnemonic == "pop.w") && has_pc_reg(0)) {
+    return InstructionClass::Return;
+  }
+  if ((mnemonic == "ldm" || mnemonic == "ldm.w" || mnemonic == "ldmia" || mnemonic == "ldmia.w" ||
+       mnemonic == "ldmfd" || mnemonic == "ldmfd.w") &&
+      arm.writeback && arm.op_count >= 2 && arm.operands[0].type == ARM_OP_REG &&
+      arm.operands[0].reg == ARM_REG_SP && has_pc_reg(1)) {
+    return InstructionClass::Return;
+  }
+  if (mnemonic == "mov" && arm.op_count == 2 && arm.operands[0].type == ARM_OP_REG &&
+      arm.operands[0].reg == ARM_REG_PC && arm.operands[1].type == ARM_OP_REG &&
+      arm.operands[1].reg == ARM_REG_LR) {
+    return InstructionClass::Return;
+  }
+  return from_groups;
+}
+
+std::string safe_reg_name(csh handle, unsigned int reg) {
+  const char* name = cs_reg_name(handle, reg);
+  return name != nullptr ? std::string(name) : std::string();
 }
 
 /// The MIPS and PowerPC families, in their 32-bit and 64-bit forms (G13).
@@ -130,9 +219,12 @@ bool is_conditional_jump(Architecture architecture, const std::string& mnemonic)
     return rest.size() > 1 && rest.front() == 'l' && is_condition(rest.substr(1));
   }
   if (architecture == Architecture::RiscV64) {
-    // The conditional branches of the base and compressed sets.
+    // The conditional branches of the base set, pseudo-instructions and compressed set.
     return mnemonic == "beq" || mnemonic == "bne" || mnemonic == "blt" || mnemonic == "bge" ||
-           mnemonic == "bltu" || mnemonic == "bgeu" || mnemonic == "c.beqz" || mnemonic == "c.bnez";
+           mnemonic == "bltu" || mnemonic == "bgeu" || mnemonic == "bgt" || mnemonic == "ble" ||
+           mnemonic == "bgtu" || mnemonic == "bleu" || mnemonic == "beqz" || mnemonic == "bnez" ||
+           mnemonic == "blez" || mnemonic == "bgez" || mnemonic == "bltz" || mnemonic == "bgtz" ||
+           mnemonic == "c.beqz" || mnemonic == "c.bnez";
   }
   return false;
 }
@@ -334,15 +426,13 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
         *instruction, impl_->architecture, impl_->endian, result.mnemonic, result.classification);
   }
 
-  if (impl_->architecture == Architecture::Arm && impl_->arm_mode == ArmMode::Thumb) {
-    // Thumb interworking: `bx lr` and `pop {..., pc}` leave the function, but Capstone classes
-    // them as plain jumps. The A32 path is left as Capstone gives it.
-    if (result.mnemonic == "bx" && result.operands == "lr") {
-      result.classification = InstructionClass::Return;
-    } else if (result.mnemonic.rfind("pop", 0) == 0 &&
-               result.operands.find("pc") != std::string::npos) {
-      result.classification = InstructionClass::Return;
-    }
+  if (impl_->architecture == Architecture::RiscV64) {
+    result.classification =
+        refine_riscv_class(*instruction, result.mnemonic, result.classification);
+  }
+
+  if (impl_->architecture == Architecture::Arm) {
+    result.classification = refine_arm_class(*instruction, result.mnemonic, result.classification);
   }
 
   if (result.classification == InstructionClass::Call ||
@@ -547,6 +637,156 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
           parsed.memory.size = parsed.size;
           parsed.memory.writeback = instruction->detail->arm64.writeback;
           parsed.memory.post_index = instruction->detail->arm64.post_index;
+          break;
+        default:
+          break;
+      }
+      result.structured_operands.push_back(std::move(parsed));
+    }
+  } else if (impl_->architecture == Architecture::Arm && instruction->detail != nullptr) {
+    const cs_arm& arm = instruction->detail->arm;
+    for (int i = 0; i < arm.op_count; ++i) {
+      const cs_arm_op& operand = arm.operands[i];
+      Operand parsed;
+      switch (operand.shift.type) {
+        case ARM_SFT_LSL:
+        case ARM_SFT_LSL_REG:
+          parsed.shift = ShiftKind::Lsl;
+          break;
+        case ARM_SFT_LSR:
+        case ARM_SFT_LSR_REG:
+          parsed.shift = ShiftKind::Lsr;
+          break;
+        case ARM_SFT_ASR:
+        case ARM_SFT_ASR_REG:
+          parsed.shift = ShiftKind::Asr;
+          break;
+        case ARM_SFT_ROR:
+        case ARM_SFT_ROR_REG:
+          parsed.shift = ShiftKind::Ror;
+          break;
+        default:
+          break;
+      }
+      parsed.shift_amount = static_cast<std::uint8_t>(operand.shift.value & 0xFFU);
+      switch (operand.type) {
+        case ARM_OP_REG:
+          parsed.kind = OperandKind::Register;
+          parsed.reg = safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.reg));
+          break;
+        case ARM_OP_IMM:
+          parsed.kind = OperandKind::Immediate;
+          parsed.immediate = operand.imm;
+          break;
+        case ARM_OP_FP:
+          parsed.kind = OperandKind::Immediate;
+          parsed.immediate = std::bit_cast<std::int64_t>(operand.fp);
+          break;
+        case ARM_OP_MEM: {
+          parsed.kind = OperandKind::Memory;
+          if (operand.mem.base != ARM_REG_INVALID) {
+            parsed.memory.base =
+                safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.mem.base));
+          }
+          if (operand.mem.index != ARM_REG_INVALID) {
+            parsed.memory.index =
+                safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.mem.index));
+          }
+          parsed.memory.scale = operand.mem.scale;
+          std::int64_t disp = operand.mem.disp;
+          if (operand.subtracted && disp > 0) {
+            disp = -disp;
+          }
+          parsed.memory.displacement = disp;
+          parsed.memory.writeback = arm.writeback;
+          parsed.memory.post_index = arm.post_index;
+          if (operand.mem.base == ARM_REG_PC && operand.mem.index == ARM_REG_INVALID) {
+            const std::uint64_t pc_base = impl_->arm_mode == ArmMode::Thumb
+                                              ? ((address + 4U) & ~std::uint64_t{3})
+                                              : (address + 8U);
+            result.data_references.push_back(pc_base + static_cast<std::uint64_t>(disp));
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      result.structured_operands.push_back(std::move(parsed));
+    }
+  } else if (impl_->architecture == Architecture::RiscV64 && instruction->detail != nullptr) {
+    const cs_riscv& rv = instruction->detail->riscv;
+    for (int i = 0; i < rv.op_count; ++i) {
+      const cs_riscv_op& operand = rv.operands[i];
+      Operand parsed;
+      switch (operand.type) {
+        case RISCV_OP_REG:
+          parsed.kind = OperandKind::Register;
+          parsed.reg = safe_reg_name(impl_->handle, operand.reg);
+          break;
+        case RISCV_OP_IMM:
+          parsed.kind = OperandKind::Immediate;
+          parsed.immediate = operand.imm;
+          break;
+        case RISCV_OP_MEM:
+          parsed.kind = OperandKind::Memory;
+          if (operand.mem.base != RISCV_REG_INVALID) {
+            parsed.memory.base = safe_reg_name(impl_->handle, operand.mem.base);
+          }
+          parsed.memory.displacement = operand.mem.disp;
+          break;
+        default:
+          break;
+      }
+      result.structured_operands.push_back(std::move(parsed));
+    }
+  } else if (is_mips_family(impl_->architecture) && instruction->detail != nullptr) {
+    const cs_mips& mips = instruction->detail->mips;
+    for (int i = 0; i < mips.op_count; ++i) {
+      const cs_mips_op& operand = mips.operands[i];
+      Operand parsed;
+      switch (operand.type) {
+        case MIPS_OP_REG:
+          parsed.kind = OperandKind::Register;
+          parsed.reg = safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.reg));
+          break;
+        case MIPS_OP_IMM:
+          parsed.kind = OperandKind::Immediate;
+          parsed.immediate = operand.imm;
+          break;
+        case MIPS_OP_MEM:
+          parsed.kind = OperandKind::Memory;
+          if (operand.mem.base != MIPS_REG_INVALID) {
+            parsed.memory.base =
+                safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.mem.base));
+          }
+          parsed.memory.displacement = operand.mem.disp;
+          break;
+        default:
+          break;
+      }
+      result.structured_operands.push_back(std::move(parsed));
+    }
+  } else if (is_ppc_family(impl_->architecture) && instruction->detail != nullptr) {
+    const cs_ppc& ppc = instruction->detail->ppc;
+    for (int i = 0; i < ppc.op_count; ++i) {
+      const cs_ppc_op& operand = ppc.operands[i];
+      Operand parsed;
+      switch (operand.type) {
+        case PPC_OP_REG:
+          parsed.kind = OperandKind::Register;
+          parsed.reg = safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.reg));
+          break;
+        case PPC_OP_IMM:
+          parsed.kind = OperandKind::Immediate;
+          parsed.immediate = operand.imm;
+          break;
+        case PPC_OP_MEM:
+          parsed.kind = OperandKind::Memory;
+          if (operand.mem.base != PPC_REG_INVALID) {
+            parsed.memory.base =
+                safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.mem.base));
+          }
+          parsed.memory.displacement = operand.mem.disp;
           break;
         default:
           break;
