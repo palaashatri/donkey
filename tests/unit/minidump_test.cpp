@@ -35,6 +35,13 @@ const std::uint64_t* register_value(const donkey::MinidumpThread& thread, const 
   return nullptr;
 }
 
+void expect_register(const donkey::MinidumpThread& thread, const std::string& name,
+                     std::uint64_t expected) {
+  const std::uint64_t* value = register_value(thread, name);
+  ASSERT_NE(value, nullptr) << name;
+  EXPECT_EQ(*value, expected) << name;
+}
+
 }  // namespace
 
 // The threads of tests/fixtures/minidump/make_sample_minidump.py: their ids, stacks, and the
@@ -276,16 +283,11 @@ TEST(MinidumpReader, ReadsArm64ThreadContextRegistersAndRefusesShortContext) {
   EXPECT_EQ(t.registers.size(), 34U);
   EXPECT_EQ(t.pc, 0x140001000ULL);
   EXPECT_EQ(t.sp, 0x700000E00ULL);
-  ASSERT_NE(register_value(t, "cpsr"), nullptr);
-  EXPECT_EQ(*register_value(t, "cpsr"), 0x60000000U);
-  ASSERT_NE(register_value(t, "x0"), nullptr);
-  EXPECT_EQ(*register_value(t, "x0"), 0x1111222233334444ULL);
-  ASSERT_NE(register_value(t, "x28"), nullptr);
-  EXPECT_EQ(*register_value(t, "x28"), 0x2828282828282828ULL);
-  ASSERT_NE(register_value(t, "fp"), nullptr);
-  EXPECT_EQ(*register_value(t, "fp"), 0x700000F00ULL);
-  ASSERT_NE(register_value(t, "lr"), nullptr);
-  EXPECT_EQ(*register_value(t, "lr"), 0x140002000ULL);
+  expect_register(t, "cpsr", 0x60000000U);
+  expect_register(t, "x0", 0x1111222233334444ULL);
+  expect_register(t, "x28", 0x2828282828282828ULL);
+  expect_register(t, "fp", 0x700000F00ULL);
+  expect_register(t, "lr", 0x140002000ULL);
 
   std::vector<std::byte> short_ctx(0x110, std::byte{0});
   auto short_dump = make_synthetic_dump(12U, short_ctx);
@@ -319,12 +321,9 @@ TEST(MinidumpReader, ReadsX86ThreadContextRegistersAndRefusesShortContext) {
   EXPECT_EQ(t.registers.size(), 10U);
   EXPECT_EQ(t.pc, 0x00401234U);
   EXPECT_EQ(t.sp, 0x0019FEE0U);
-  ASSERT_NE(register_value(t, "edi"), nullptr);
-  EXPECT_EQ(*register_value(t, "edi"), 0x11111111U);
-  ASSERT_NE(register_value(t, "eax"), nullptr);
-  EXPECT_EQ(*register_value(t, "eax"), 0x66666666U);
-  ASSERT_NE(register_value(t, "eflags"), nullptr);
-  EXPECT_EQ(*register_value(t, "eflags"), 0x00000246U);
+  expect_register(t, "edi", 0x11111111U);
+  expect_register(t, "eax", 0x66666666U);
+  expect_register(t, "eflags", 0x00000246U);
 
   std::vector<std::byte> short_ctx(0x80, std::byte{0});
   auto short_dump = make_synthetic_dump(0U, short_ctx);
