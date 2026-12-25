@@ -1531,6 +1531,12 @@ add_test(NAME cli.patch_refuses_overwrite_without_force
          COMMAND donkey-cli patch apply ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
                  --offset 0 --replacement deadbeef --output ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64)
 set_tests_properties(cli.patch_refuses_overwrite_without_force PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.patch_diff
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/patch_diff.cmake)
 
 # ---------------------------------------------------------------------------
 # Plugin CLI

@@ -33,6 +33,7 @@
 #include "donkey/analysis/analysis.h"
 #include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
+#include "donkey/analysis/report_export.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
 #include "donkey/binary/archive.h"
@@ -1468,6 +1469,8 @@ void print_usage(std::FILE* out) {
       " [--emulate-at-stop] [--mock] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
+      "  donkey-cli patch diff <original> <patched> [--format text|json] [--max-diffs N] "
+      "[--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
       "  donkey-cli plugin run <plugin-lib> [--input <json>] [--isolate] [--caps "
       "<mask|name>] [--json]\n"
@@ -7152,14 +7155,141 @@ static bool parse_hex_bytes(std::string_view text, std::vector<uint8_t>& out) {
   return true;
 }
 
+int command_patch_diff(const std::vector<std::string_view>& arguments) {
+  constexpr std::uint64_t kMaxDiffFileBytes = 64ULL * 1024ULL * 1024ULL;
+  constexpr std::size_t kMaxDiffLimit = 65'536;
+
+  std::string orig_path;
+  std::string patched_path;
+  PatchDiffFormat format = PatchDiffFormat::Text;
+  std::size_t max_diffs = 4096;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    if (arg == "--json") {
+      format = PatchDiffFormat::Json;
+    } else if (arg == "--format") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--format needs text or json");
+      }
+      if (val == "text") {
+        format = PatchDiffFormat::Text;
+      } else if (val == "json") {
+        format = PatchDiffFormat::Json;
+      } else {
+        return usage_error("--format must be text or json");
+      }
+    } else if (arg == "--max-diffs") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0 ||
+          parsed > kMaxDiffLimit) {
+        return usage_error("--max-diffs must be between 1 and 65536");
+      }
+      max_diffs = static_cast<std::size_t>(parsed);
+    } else if (arg.starts_with("-")) {
+      return usage_error("unknown option for patch diff");
+    } else if (orig_path.empty()) {
+      orig_path = std::string(arg);
+    } else if (patched_path.empty()) {
+      patched_path = std::string(arg);
+    } else {
+      return usage_error("patch diff accepts exactly two files");
+    }
+  }
+
+  if (orig_path.empty() || patched_path.empty()) {
+    return usage_error("patch diff needs <original> and <patched> file paths");
+  }
+
+  auto read_bounded = [&](const std::string& path, std::vector<std::byte>& out) -> Result<bool> {
+    std::error_code ec;
+    const std::uint64_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
+      return Diagnostic::make(Status::InvalidInput, "patch.diff_open_failed",
+                              "failed to inspect file '" + path + "': " + ec.message());
+    }
+    if (size > kMaxDiffFileBytes) {
+      return Diagnostic::make(Status::ResourceLimit, "patch.diff_too_large",
+                              "file '" + path + "' exceeds 64 MiB diff limit");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      return Diagnostic::make(Status::InvalidInput, "patch.diff_open_failed",
+                              "failed to open file '" + path + "'");
+    }
+    out.resize(static_cast<std::size_t>(size));
+    if (size > 0) {
+      in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+      if (static_cast<std::uint64_t>(in.gcount()) != size) {
+        return Diagnostic::make(Status::InvalidInput, "patch.diff_read_failed",
+                                "short read from file '" + path + "'");
+      }
+    }
+    return true;
+  };
+
+  std::vector<std::byte> orig_bytes;
+  auto r1 = read_bounded(orig_path, orig_bytes);
+  if (!r1) {
+    return fail(r1.diagnostic());
+  }
+  std::vector<std::byte> patched_bytes;
+  auto r2 = read_bounded(patched_path, patched_bytes);
+  if (!r2) {
+    return fail(r2.diagnostic());
+  }
+  if (orig_bytes.size() != patched_bytes.size()) {
+    return fail(Diagnostic::make(Status::InvalidInput, "patch.diff_size_mismatch",
+                                 "file sizes differ (original " +
+                                     std::to_string(orig_bytes.size()) + " bytes, patched " +
+                                     std::to_string(patched_bytes.size()) + " bytes)"));
+  }
+
+  std::vector<PatchDiffEntry> entries;
+  const std::size_t n = orig_bytes.size();
+  std::size_t pos = 0;
+  while (pos < n) {
+    if (orig_bytes[pos] == patched_bytes[pos]) {
+      ++pos;
+      continue;
+    }
+    if (entries.size() >= max_diffs) {
+      return fail(Diagnostic::make(Status::ResourceLimit, "patch.diff_too_many_hunks",
+                                   "patch diff exceeded --max-diffs limit"));
+    }
+    const std::size_t start = pos;
+    while (pos < n && orig_bytes[pos] != patched_bytes[pos]) {
+      ++pos;
+    }
+    PatchDiffEntry entry;
+    entry.address = static_cast<std::uint64_t>(start);
+    entry.file_offset = static_cast<std::uint64_t>(start);
+    entry.original_bytes.assign(orig_bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                orig_bytes.begin() + static_cast<std::ptrdiff_t>(pos));
+    entry.replacement_bytes.assign(patched_bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                   patched_bytes.begin() + static_cast<std::ptrdiff_t>(pos));
+    entries.push_back(std::move(entry));
+  }
+
+  const std::string rendered = format_patch_diff(entries, format);
+  std::fwrite(rendered.data(), 1, rendered.size(), stdout);
+  return kExitOk;
+}
+
 int command_patch(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("patch needs a subcommand ('apply')");
+    return usage_error("patch needs a subcommand ('apply' or 'diff')");
   }
 
   const std::string_view subcommand = arguments[0];
+  if (subcommand == "diff") {
+    return command_patch_diff(
+        std::vector<std::string_view>(arguments.begin() + 1, arguments.end()));
+  }
   if (subcommand != "apply") {
-    return usage_error("unknown patch subcommand (expected 'apply')");
+    return usage_error("unknown patch subcommand (expected 'apply' or 'diff')");
   }
 
   std::string source_path;
