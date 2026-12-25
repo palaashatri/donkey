@@ -31,6 +31,7 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/coverage.h"
 #include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
 #include "donkey/analysis/signature_gen.h"
@@ -1443,6 +1444,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project carry <database> <old-image-id> <new-image-id> [--apply] [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
+      "  donkey-cli coverage <binary> <trace.drcov> [--diff <trace2.drcov>] [--image-name NAME] "
+      "[--max-instructions N] [--json]\n"
       "  donkey-cli project save <database> <binary> [--json]\n"
       "  donkey-cli project info <database> [--json]\n"
       "  donkey-cli project rename <database> <image-id> <address> <text>|--clear\n"
@@ -7431,6 +7434,219 @@ int command_plugin(const std::vector<std::string_view>& arguments) {
   }
 
   std::printf("%s\n", res.output_json.c_str());
+  return kExitOk;
+}
+
+namespace {
+
+Result<std::string> read_bounded_text_file(const std::string& path, std::size_t max_bytes,
+                                           std::string_view code_prefix) {
+  std::error_code ec;
+  const std::uint64_t size = std::filesystem::file_size(path, ec);
+  if (ec) {
+    return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".open_failed",
+                            "failed to inspect '" + path + "': " + ec.message());
+  }
+  if (size > max_bytes) {
+    return Diagnostic::make(Status::ResourceLimit, std::string(code_prefix) + ".too_large",
+                            "file '" + path + "' exceeds size limit");
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".open_failed",
+                            "failed to open '" + path + "'");
+  }
+  std::string out(static_cast<std::size_t>(size), '\0');
+  if (size > 0) {
+    in.read(out.data(), static_cast<std::streamsize>(size));
+    if (static_cast<std::uint64_t>(in.gcount()) != size) {
+      return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".read_failed",
+                              "short read from '" + path + "'");
+    }
+  }
+  return out;
+}
+
+void print_u64_hex_array(std::string& out, const std::vector<std::uint64_t>& vals) {
+  out += "[";
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += quote(hex(vals[i]));
+  }
+  out += "]";
+}
+
+}  // namespace
+
+int command_coverage(const std::vector<std::string_view>& arguments) {
+  std::string binary_path;
+  std::string trace_path;
+  std::string diff_path;
+  std::string image_name;
+  std::size_t max_instructions = 1'000'000;
+  bool json = false;
+  LoadOptions load_options;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    const char* flag_error = nullptr;
+    if (arg == "--json") {
+      json = true;
+    } else if (arg == "--diff") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--diff needs a trace file path");
+      }
+      diff_path = std::string(val);
+    } else if (arg == "--image-name") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--image-name needs a value");
+      }
+      image_name = std::string(val);
+    } else if (arg == "--max-instructions") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0) {
+        return usage_error("--max-instructions needs a positive value");
+      }
+      max_instructions = static_cast<std::size_t>(parsed);
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!arg.empty() && arg.front() == '-') {
+      return usage_error("unknown option for coverage");
+    } else if (binary_path.empty()) {
+      binary_path = std::string(arg);
+    } else if (trace_path.empty()) {
+      trace_path = std::string(arg);
+    } else {
+      return usage_error("coverage accepts <binary> <trace.drcov>");
+    }
+  }
+
+  if (binary_path.empty() || trace_path.empty()) {
+    return usage_error("coverage needs <binary> and <trace.drcov>");
+  }
+
+  const DrcovLimits limits;
+  auto bytes1 = read_bounded_text_file(trace_path, limits.max_bytes, "drcov");
+  if (!bytes1) {
+    return fail(bytes1.diagnostic());
+  }
+  auto trace1 = parse_drcov(bytes1.value(), limits);
+  if (!trace1) {
+    return fail(trace1.diagnostic());
+  }
+
+  std::optional<DrcovTrace> trace2;
+  if (!diff_path.empty()) {
+    auto bytes2 = read_bounded_text_file(diff_path, limits.max_bytes, "drcov");
+    if (!bytes2) {
+      return fail(bytes2.diagnostic());
+    }
+    auto parsed2 = parse_drcov(bytes2.value(), limits);
+    if (!parsed2) {
+      return fail(parsed2.diagnostic());
+    }
+    trace2 = std::move(parsed2.value());
+  }
+
+  LoadedBinary loaded;
+  if (!load(binary_path, loaded, load_options)) {
+    return kExitFailure;
+  }
+  AnalysisOptions options;
+  options.max_instructions = max_instructions;
+  auto analysis = analyze(loaded.image, loaded.data, options);
+  if (!analysis) {
+    return fail(analysis.diagnostic());
+  }
+
+  CoverageMatchOptions match_opts;
+  match_opts.image_name = image_name;
+  const ImageCoverage cov1 =
+      map_drcov_to_analysis(trace1.value(), loaded.image, analysis.value(), match_opts);
+  std::optional<CoverageDiff> diff;
+  if (trace2.has_value()) {
+    const ImageCoverage cov2 =
+        map_drcov_to_analysis(*trace2, loaded.image, analysis.value(), match_opts);
+    diff = diff_coverage(cov1, cov2);
+  }
+
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"matched\": " + std::string(cov1.matched ? "true" : "false") + ",\n";
+    out += "  \"matched_by\": " + quote(cov1.matched_by) + ",\n";
+    out += "  \"rebased_from\": " + quote(hex(cov1.rebased_from)) + ",\n";
+    out += "  \"rebased_to\": " + quote(hex(cov1.rebased_to)) + ",\n";
+    out += "  \"hit_blocks\": " + std::to_string(cov1.hit_blocks) + ",\n";
+    out += "  \"total_blocks\": " + std::to_string(cov1.total_blocks) + ",\n";
+    out += "  \"hit_instructions\": " + std::to_string(cov1.hit_instructions) + ",\n";
+    out += "  \"total_instructions\": " + std::to_string(cov1.total_instructions) + ",\n";
+    out += "  \"unmatched_modules\": [";
+    for (std::size_t i = 0; i < cov1.unmatched_modules.size(); ++i) {
+      if (i > 0) {
+        out += ", ";
+      }
+      out += quote(cov1.unmatched_modules[i].path);
+    }
+    out += "],\n  \"functions\": [";
+    for (std::size_t i = 0; i < cov1.functions.size(); ++i) {
+      const auto& fn = cov1.functions[i];
+      if (i > 0) {
+        out += ", ";
+      }
+      out += "{\"address\": " + quote(hex(fn.address)) + ", \"name\": " + quote(fn.name) +
+             ", \"hit_blocks\": " + std::to_string(fn.hit_blocks) +
+             ", \"total_blocks\": " + std::to_string(fn.total_blocks) +
+             ", \"hit_instructions\": " + std::to_string(fn.hit_instructions) +
+             ", \"total_instructions\": " + std::to_string(fn.total_instructions) + "}";
+    }
+    out += "]";
+    if (diff.has_value()) {
+      out += ",\n  \"diff\": {\n";
+      out += "    \"blocks_only_in_a\": ";
+      print_u64_hex_array(out, diff->blocks_only_in_a);
+      out += ",\n    \"blocks_only_in_b\": ";
+      print_u64_hex_array(out, diff->blocks_only_in_b);
+      out += ",\n    \"blocks_in_both\": ";
+      print_u64_hex_array(out, diff->blocks_in_both);
+      out += ",\n    \"changed_functions\": [";
+      for (std::size_t i = 0; i < diff->changed_functions.size(); ++i) {
+        const auto& cf = diff->changed_functions[i];
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"address\": " + quote(hex(cf.address)) + ", \"name\": " + quote(cf.name) +
+               ", \"hit_blocks_a\": " + std::to_string(cf.hit_blocks_a) +
+               ", \"hit_blocks_b\": " + std::to_string(cf.hit_blocks_b) +
+               ", \"hit_instructions_a\": " + std::to_string(cf.hit_instructions_a) +
+               ", \"hit_instructions_b\": " + std::to_string(cf.hit_instructions_b) + "}";
+      }
+      out += "]\n  }";
+    }
+    out += "\n}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return kExitOk;
+  }
+
+  std::printf("Matched: %s (%s)\n", cov1.matched ? "yes" : "no", cov1.matched_by.c_str());
+  std::printf("Rebased: %s -> %s\n", hex(cov1.rebased_from).c_str(), hex(cov1.rebased_to).c_str());
+  std::printf("Blocks: %zu / %zu, Instructions: %zu / %zu\n", cov1.hit_blocks, cov1.total_blocks,
+              cov1.hit_instructions, cov1.total_instructions);
+  if (!cov1.unmatched_modules.empty()) {
+    std::printf("Unmatched modules: %zu\n", cov1.unmatched_modules.size());
+  }
+  if (diff.has_value()) {
+    std::printf("Diff: only_a=%zu only_b=%zu both=%zu changed_functions=%zu\n",
+                diff->blocks_only_in_a.size(), diff->blocks_only_in_b.size(),
+                diff->blocks_in_both.size(), diff->changed_functions.size());
+  }
   return kExitOk;
 }
 
