@@ -180,19 +180,19 @@ namespace {
 
 void put_u16(std::vector<std::byte>& buf, std::size_t off, std::uint16_t val) {
   for (int i = 0; i < 2; ++i) {
-    buf[off + static_cast<std::size_t>(i)] = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
   }
 }
 
 void put_u32(std::vector<std::byte>& buf, std::size_t off, std::uint32_t val) {
   for (int i = 0; i < 4; ++i) {
-    buf[off + static_cast<std::size_t>(i)] = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
   }
 }
 
 void put_u64(std::vector<std::byte>& buf, std::size_t off, std::uint64_t val) {
   for (int i = 0; i < 8; ++i) {
-    buf[off + static_cast<std::size_t>(i)] = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
   }
 }
 
@@ -200,7 +200,7 @@ std::uint32_t get_u32(const std::vector<std::byte>& buf, std::size_t off) {
   std::uint32_t val = 0;
   for (int i = 0; i < 4; ++i) {
     val |= static_cast<std::uint32_t>(
-               std::to_integer<std::uint8_t>(buf[off + static_cast<std::size_t>(i)]))
+               std::to_integer<std::uint8_t>(buf.at(off + static_cast<std::size_t>(i))))
            << (8 * i);
   }
   return val;
@@ -213,7 +213,7 @@ std::vector<std::byte> make_synthetic_dump(std::uint16_t arch,
   constexpr std::size_t kSysOff = kDirOff + 24;
   constexpr std::size_t kThreadsOff = kSysOff + 24;
   constexpr std::size_t kCtxOff = kThreadsOff + 52;
-  std::vector<std::byte> dump(kCtxOff + context.size(), std::byte{0});
+  std::vector<std::byte> dump(kCtxOff, std::byte{0});
   put_u32(dump, 0, 0x504d444dU);  // "MDMP"
   put_u32(dump, 8, 2U);           // stream count
   put_u32(dump, 12, static_cast<std::uint32_t>(kDirOff));
@@ -230,7 +230,7 @@ std::vector<std::byte> make_synthetic_dump(std::uint16_t arch,
   put_u32(dump, kThreadsOff + 4, 0x42U);  // thread id
   put_u32(dump, kThreadsOff + 4 + 40, static_cast<std::uint32_t>(context.size()));
   put_u32(dump, kThreadsOff + 4 + 44, static_cast<std::uint32_t>(kCtxOff));
-  std::copy(context.begin(), context.end(), dump.begin() + static_cast<std::ptrdiff_t>(kCtxOff));
+  dump.insert(dump.end(), context.begin(), context.end());
   return dump;
 }
 
