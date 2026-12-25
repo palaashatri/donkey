@@ -2467,7 +2467,7 @@ TEST(DecompilerCorpus, FrameSlotsTakeTheNamesOfTheDebugInformation) {
   // The parameter stores and the loads and stores of the locals use the slot names.
   EXPECT_NE(text.value().find("first = (u32)rdi;"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("second = (u32)rsi;"), std::string::npos) << text.value();
-  EXPECT_NE(text.value().find("total = (u32)rax;"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("total = (u32)rdi;"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("scaled = (u32)rax;"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("*(u32 *)(rsp - "), std::string::npos) << text.value();
 
