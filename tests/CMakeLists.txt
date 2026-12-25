@@ -272,6 +272,7 @@ add_executable(donkey_unit_tests
   unit/project_test.cpp
   unit/symbol_export_test.cpp
   unit/scheduler_test.cpp
+  unit/pattern_search_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
   unit/rpc_backend_test.cpp

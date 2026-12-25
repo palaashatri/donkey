@@ -156,6 +156,7 @@ add_library(donkey_analysis STATIC
   src/analysis/signatures.cpp
   src/analysis/signature_gen.cpp
   src/analysis/link_calls.cpp
+  src/analysis/pattern_search.cpp
   src/analysis/search.cpp
   src/analysis/graph_layout.cpp
 )
