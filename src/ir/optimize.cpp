@@ -186,10 +186,17 @@ void for_each_read_name(const IrStatement& statement, Visit&& visit) {
   }
 }
 
+/// Whether `name` is an x86 high-byte subregister (`ah`, `bh`, `ch`, `dh`), whose reads and writes
+/// address bits 8..15 rather than bit 0.
+bool is_high_byte_x86_reg(const std::string& name) {
+  return name == "ah" || name == "bh" || name == "ch" || name == "dh";
+}
+
 struct Copy {
   bool is_constant = false;
   std::string source;  // the register copied, when not a constant
   std::uint64_t constant = 0;
+  std::uint8_t width = 8;
 };
 
 /// The facts of one block: a register that holds a copy of another or a constant.
@@ -215,16 +222,19 @@ void forget(Copies& copies, const std::vector<std::string>& written) {
 
 void substitute(IrOperand& operand, const Copies& copies, bool allow_constant) {
   if (operand.kind != IrOperandKind::Register || operand.reg.empty() || operand.width == 0 ||
-      operand.width > 8) {
-    return;  // copy facts are 8-byte facts; a 16-byte operand is never rewritten by them
+      operand.width > 8 || is_high_byte_x86_reg(operand.reg)) {
+    return;  // copy facts are 4- or 8-byte low-half facts; never rewrite wide or high-byte views
   }
   const auto found = copies.find(family(operand.reg));
-  if (found == copies.end()) {
+  if (found == copies.end() || operand.width > found->second.width) {
     return;
   }
   if (found->second.is_constant) {
     if (allow_constant) {
-      operand = IrOperand::constant_value(found->second.constant, operand.width);
+      const std::uint64_t masked =
+          operand.width >= 8 ? found->second.constant
+                             : (found->second.constant & ((1ULL << (operand.width * 8U)) - 1ULL));
+      operand = IrOperand::constant_value(masked, operand.width);
     }
     return;
   }
@@ -232,20 +242,20 @@ void substitute(IrOperand& operand, const Copies& copies, bool allow_constant) {
 }
 
 /// Replaces the register bases and indexes of a memory operand by copies of them. A
-/// constant cannot take the place of a base or an index.
+/// constant or a 4-byte copy cannot take the place of a base or an index.
 void substitute_address(IrOperand& operand, const Copies& copies) {
   if (operand.kind != IrOperandKind::Memory) {
     return;
   }
   if (!operand.reg.empty()) {
     const auto found = copies.find(family(operand.reg));
-    if (found != copies.end() && !found->second.is_constant) {
+    if (found != copies.end() && !found->second.is_constant && found->second.width == 8) {
       operand.reg = found->second.source;
     }
   }
   if (!operand.index.empty()) {
     const auto found = copies.find(family(operand.index));
-    if (found != copies.end() && !found->second.is_constant) {
+    if (found != copies.end() && !found->second.is_constant && found->second.width == 8) {
       operand.index = found->second.source;
     }
   }
@@ -278,18 +288,22 @@ void propagate_copies(IrFunction& function) {
       }
       const std::string written = family(statement.dest.reg);
       forget(copies, touched_views(statement.dest));
-      if (statement.op != IrOp::Assign || statement.dest.width != 8 || statement.width != 8) {
+      if (statement.op != IrOp::Assign || (statement.width != 4 && statement.width != 8) ||
+          statement.dest.width != statement.width || is_high_byte_x86_reg(statement.dest.reg)) {
         continue;
       }
-      if (statement.a.kind == IrOperandKind::Constant && statement.a.width == 8) {
+      if (statement.a.kind == IrOperandKind::Constant && statement.a.width == statement.width) {
         Copy fact;
         fact.is_constant = true;
         fact.constant = statement.a.constant;
+        fact.width = statement.width;
         copies[written] = fact;
-      } else if (statement.a.kind == IrOperandKind::Register && statement.a.width == 8 &&
-                 !statement.a.reg.empty() && family(statement.a.reg) != written) {
+      } else if (statement.a.kind == IrOperandKind::Register &&
+                 statement.a.width == statement.width && !statement.a.reg.empty() &&
+                 !is_high_byte_x86_reg(statement.a.reg) && family(statement.a.reg) != written) {
         Copy fact;
         fact.source = family(statement.a.reg);
+        fact.width = statement.width;
         copies[written] = fact;
       }
     }
@@ -632,13 +646,14 @@ std::vector<SlotValue> transfer_slots(IrStatement& statement, std::vector<SlotVa
   }
   if (rewrite && (statement.op == IrOp::Assign || statement.op == IrOp::Load) &&
       statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
-      !is_temporary(statement.dest.reg) && statement.a.kind == IrOperandKind::Memory &&
-      statement.dest.width == 8 && statement.a.width == 8 && statement.width == 8) {
+      !is_temporary(statement.dest.reg) && !is_high_byte_x86_reg(statement.dest.reg) &&
+      statement.a.kind == IrOperandKind::Memory && (statement.width == 4 || statement.width == 8) &&
+      statement.dest.width == statement.width && statement.a.width == statement.width) {
     for (const SlotValue& value : known) {
       if (same_slot(value.slot, statement.a)) {
         if (family(value.source) != family(statement.dest.reg)) {
           statement.op = IrOp::Assign;
-          statement.a = IrOperand::register_ref(value.source, 8);
+          statement.a = IrOperand::register_ref(value.source, statement.width);
         }
         break;
       }
@@ -670,8 +685,10 @@ std::vector<SlotValue> transfer_slots(IrStatement& statement, std::vector<SlotVa
         known.end());
   }
   if (statement.op == IrOp::Store && statement.a.kind == IrOperandKind::Memory &&
-      statement.a.width == 8 && statement.b.kind == IrOperandKind::Register &&
-      statement.b.width == 8 && !statement.b.reg.empty() && !is_temporary(statement.b.reg)) {
+      (statement.a.width == 4 || statement.a.width == 8) && statement.width == statement.a.width &&
+      statement.b.kind == IrOperandKind::Register && statement.b.width == statement.a.width &&
+      !statement.b.reg.empty() && !is_temporary(statement.b.reg) &&
+      !is_high_byte_x86_reg(statement.b.reg)) {
     known.push_back(SlotValue{statement.a, family(statement.b.reg)});
   }
   return known;

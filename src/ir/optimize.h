@@ -12,9 +12,11 @@
 
 namespace donkey::internal {
 
-/// Replaces a read of a register that holds a copy of another 8-byte register, or of a
-/// constant, by that register or constant, until either register is written again.
-/// Calls and unsupported statements forget every copy.
+/// Replaces a read of a register that holds a copy of another 4- or 8-byte register, or of a
+/// constant, by that register or constant, until either register is written again. High-byte x86
+/// subregisters (`ah`, `bh`, `ch`, `dh`) are never rewritten, and 4-byte copies never substitute
+/// into 8-byte reads or memory base/index registers. Calls and unsupported statements forget every
+/// copy.
 void propagate_copies(IrFunction& function);
 
 /// Removes assignments to temporaries that nothing reads. Only statements that cannot
@@ -27,7 +29,7 @@ void remove_dead_temporaries(IrFunction& function);
 void remove_dead_register_writes(IrFunction& function);
 
 /// Replaces a load from a frame slot by a copy of the register that was stored to the slot, while
-/// neither the slot nor the register has changed (G05-T3). Only 8-byte accesses are forwarded.
+/// neither the slot nor the register has changed (G05-T3). Supports 4- and 8-byte accesses.
 void forward_slot_copies(IrFunction& function);
 
 /// Reads a register that was loaded from memory and compared on the next statement straight from

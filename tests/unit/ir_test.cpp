@@ -35,6 +35,7 @@
 #include "donkey/ir/prototype.h"
 #include "ir_internal.h"
 #include "lift_internal.h"
+#include "optimize.h"
 #include "registers.h"
 #include "test_io.h"
 
@@ -2983,6 +2984,156 @@ TEST(Ir, ASpilledParameterReloadedFromItsSlotIsAccessedThroughTheParameter) {
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
   EXPECT_NE(text.value().find("a0->f_4"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("a0->f_8"), std::string::npos) << text.value();
+}
+
+TEST(Ir, FourByteSlotCopiesForwardAcrossBlocksAndRespectInvalidation) {
+  // Intra-block: push rbp; mov rbp, rsp; mov [rbp - 8], edi; mov eax, [rbp - 8]; pop rbp; ret.
+  {
+    donkey::IrFunction f;
+    ASSERT_TRUE(lift_raw_x86_64(
+        {0x55, 0x48, 0x89, 0xe5, 0x89, 0x7d, 0xf8, 0x8b, 0x45, 0xf8, 0x5d, 0xc3}, f));
+    auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_EQ(text.value().find("= *(u32 *)(rbp - 0x8)"), std::string::npos) << text.value();
+    EXPECT_EQ(run_x86_64(f, {0x12345678ULL}), 0x12345678ULL);
+  }
+  // Cross-block diamond: store in entry, reload in both arms.
+  {
+    donkey::IrFunction f;
+    // push rbp; mov rbp, rsp; mov [rbp - 4], edi; test esi, esi; je L;
+    // mov eax, [rbp - 4]; pop rbp; ret;
+    // L: mov eax, [rbp - 4]; add eax, 1; pop rbp; ret
+    ASSERT_TRUE(
+        lift_raw_x86_64({0x55, 0x48, 0x89, 0xe5, 0x89, 0x7d, 0xfc, 0x85, 0xf6, 0x74, 0x05, 0x8b,
+                         0x45, 0xfc, 0x5d, 0xc3, 0x8b, 0x45, 0xfc, 0x83, 0xc0, 0x01, 0x5d, 0xc3},
+                        f));
+    EXPECT_EQ(run_x86_64(f, {41, 0}), 42U);
+    EXPECT_EQ(run_x86_64(f, {41, 1}), 41U);
+    bool any_reload = false;
+    for (const auto& block : f.blocks) {
+      for (const auto& stmt : block.statements) {
+        if ((stmt.op == donkey::IrOp::Load || stmt.op == donkey::IrOp::Assign) &&
+            stmt.a.kind == donkey::IrOperandKind::Memory && stmt.a.width == 4) {
+          any_reload = true;
+        }
+      }
+    }
+    EXPECT_FALSE(any_reload) << "expected 4-byte reloads in both arms to be forwarded";
+  }
+  // Overlapping 1-byte store invalidates the 4-byte slot fact.
+  {
+    donkey::IrFunction f;
+    // mov [rbp - 8], edi; mov byte ptr [rbp - 7], 0x55; mov eax, [rbp - 8]; ret
+    ASSERT_TRUE(
+        lift_raw_x86_64({0x89, 0x7d, 0xf8, 0xc6, 0x45, 0xf9, 0x55, 0x8b, 0x45, 0xf8, 0xc3}, f));
+    auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("*(u32 *)"), std::string::npos) << text.value();
+  }
+  // Overlapping 8-byte store invalidates the 4-byte slot fact.
+  {
+    donkey::IrFunction f;
+    // mov [rbp - 8], edi; mov qword ptr [rbp - 8], rsi; mov eax, [rbp - 8]; ret
+    ASSERT_TRUE(
+        lift_raw_x86_64({0x89, 0x7d, 0xf8, 0x48, 0x89, 0x75, 0xf8, 0x8b, 0x45, 0xf8, 0xc3}, f));
+    bool reloaded_from_slot = false;
+    for (const auto& block : f.blocks) {
+      for (const auto& stmt : block.statements) {
+        if ((stmt.op == donkey::IrOp::Load || stmt.op == donkey::IrOp::Assign) &&
+            stmt.a.kind == donkey::IrOperandKind::Memory && stmt.a.width == 4) {
+          reloaded_from_slot = true;
+        }
+      }
+    }
+    EXPECT_TRUE(reloaded_from_slot);
+  }
+  // Partial write (mov dil, 0) invalidates the 4-byte source register fact.
+  {
+    donkey::IrFunction f;
+    // mov [rbp - 8], edi; mov dil, 0; mov eax, [rbp - 8]; ret
+    ASSERT_TRUE(lift_raw_x86_64({0x89, 0x7d, 0xf8, 0x40, 0xb7, 0x00, 0x8b, 0x45, 0xf8, 0xc3}, f));
+    bool reloaded_from_slot = false;
+    for (const auto& block : f.blocks) {
+      for (const auto& stmt : block.statements) {
+        if ((stmt.op == donkey::IrOp::Load || stmt.op == donkey::IrOp::Assign) &&
+            stmt.a.kind == donkey::IrOperandKind::Memory && stmt.a.width == 4) {
+          reloaded_from_slot = true;
+        }
+      }
+    }
+    EXPECT_TRUE(reloaded_from_slot);
+  }
+}
+
+TEST(Ir, FourByteCopyPropagationNeverSubstitutesWidthEightOrHighByteRegs) {
+  // 4-byte copy into eax must NOT be substituted into an 8-byte read (rax) or memory base.
+  donkey::IrFunction f;
+  f.name = "narrow_copy_guard";
+  donkey::IrBlock block;
+  block.address = 0x1000;
+  // eax = ecx (width 4)
+  donkey::IrStatement copy;
+  copy.op = donkey::IrOp::Assign;
+  copy.width = 4;
+  copy.dest = donkey::IrOperand::register_ref("eax", 4);
+  copy.a = donkey::IrOperand::register_ref("ecx", 4);
+  block.statements.push_back(copy);
+  // rdx = rax (width 8 read: must NOT rewrite to rcx)
+  donkey::IrStatement read8;
+  read8.op = donkey::IrOp::Assign;
+  read8.width = 8;
+  read8.dest = donkey::IrOperand::register_ref("rdx", 8);
+  read8.a = donkey::IrOperand::register_ref("rax", 8);
+  block.statements.push_back(read8);
+  // r8 = *(u64 *)(rax + 8) (base must NOT rewrite to rcx)
+  donkey::IrStatement load_base;
+  load_base.op = donkey::IrOp::Load;
+  load_base.width = 8;
+  load_base.dest = donkey::IrOperand::register_ref("r8", 8);
+  load_base.a = donkey::IrOperand::memory_reference("rax", "", 1, 8, 8);
+  block.statements.push_back(load_base);
+  // r9b = ah (high-byte subregister must NOT rewrite to rcx)
+  donkey::IrStatement read_ah;
+  read_ah.op = donkey::IrOp::Assign;
+  read_ah.width = 1;
+  read_ah.dest = donkey::IrOperand::register_ref("r9b", 1);
+  read_ah.a = donkey::IrOperand::register_ref("ah", 1);
+  block.statements.push_back(read_ah);
+  // r10d = eax (width 4 read: MUST rewrite to rcx)
+  donkey::IrStatement read4;
+  read4.op = donkey::IrOp::Assign;
+  read4.width = 4;
+  read4.dest = donkey::IrOperand::register_ref("r10d", 4);
+  read4.a = donkey::IrOperand::register_ref("eax", 4);
+  block.statements.push_back(read4);
+  // r11 = 0x12345678 (width 4 constant into ebx, then r11b = bl masks constant to 0x78)
+  donkey::IrStatement ccopy;
+  ccopy.op = donkey::IrOp::Assign;
+  ccopy.width = 4;
+  ccopy.dest = donkey::IrOperand::register_ref("ebx", 4);
+  ccopy.a = donkey::IrOperand::constant_value(0x12345678ULL, 4);
+  block.statements.push_back(ccopy);
+  donkey::IrStatement read_bl;
+  read_bl.op = donkey::IrOp::Assign;
+  read_bl.width = 1;
+  read_bl.dest = donkey::IrOperand::register_ref("r11b", 1);
+  read_bl.a = donkey::IrOperand::register_ref("bl", 1);
+  block.statements.push_back(read_bl);
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  ret.width = 8;
+  block.statements.push_back(ret);
+  f.blocks.push_back(std::move(block));
+
+  donkey::internal::propagate_copies(f);
+  ASSERT_TRUE(donkey::verify_ir(f).has_value()) << donkey::verify_ir(f).diagnostic().message;
+  const auto& stmts = f.blocks[0].statements;
+  EXPECT_EQ(stmts[1].a.reg, "rax");
+  EXPECT_EQ(stmts[2].a.reg, "rax");
+  EXPECT_EQ(stmts[3].a.reg, "ah");
+  EXPECT_EQ(stmts[4].a.reg, "rcx");
+  EXPECT_EQ(stmts[6].a.kind, donkey::IrOperandKind::Constant);
+  EXPECT_EQ(stmts[6].a.constant, 0x78ULL);
 }
 
 TEST(Ir, ASlotThatIsStoredAgainIsNotForwardedFromTheFirstStore) {
