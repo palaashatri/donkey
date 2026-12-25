@@ -1531,6 +1531,13 @@ add_test(NAME cli.patch_refuses_overwrite_without_force
          COMMAND donkey-cli patch apply ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
                  --offset 0 --replacement deadbeef --output ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64)
 set_tests_properties(cli.patch_refuses_overwrite_without_force PROPERTIES WILL_FAIL TRUE)
+# #258 slice 1: `donkey-cli debug remote` usage and port validation.
+add_test(NAME cli.debug_remote_usage_error
+         COMMAND donkey-cli debug remote not-a-host-port)
+set_tests_properties(cli.debug_remote_usage_error PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.debug_remote_bad_port
+         COMMAND donkey-cli debug remote 127.0.0.1:99999)
+set_tests_properties(cli.debug_remote_bad_port PROPERTIES WILL_FAIL TRUE)
 
 # ---------------------------------------------------------------------------
 # Plugin CLI
