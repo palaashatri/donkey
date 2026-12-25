@@ -108,8 +108,8 @@ SyntheticElf make_elf_chain() {
 
 TEST(DataRefs, CodeToDataAndElfRelocationChain) {
   const SyntheticElf fixture = make_elf_chain();
-  const auto built = donkey::build_data_reference_graph(fixture.image, fixture.data,
-                                                        fixture.analysis);
+  const auto built =
+      donkey::build_data_reference_graph(fixture.image, fixture.data, fixture.analysis);
   ASSERT_TRUE(built.has_value()) << built.diagnostic().message;
   const donkey::DataRefGraph& graph = built.value();
   EXPECT_FALSE(graph.partial);
@@ -218,16 +218,16 @@ TEST(DataRefs, RawWordPointersAreOptInAndNeverShadowRelocations) {
 
   donkey::DataRefGraphOptions with_raw;
   with_raw.include_raw_word_pointers = true;
-  const auto raw_graph = donkey::build_data_reference_graph(fixture.image, fixture.data,
-                                                            fixture.analysis, with_raw);
+  const auto raw_graph =
+      donkey::build_data_reference_graph(fixture.image, fixture.data, fixture.analysis, with_raw);
   ASSERT_TRUE(raw_graph.has_value());
-  EXPECT_TRUE(has_edge(raw_graph.value().edges, 0x3010, 0x2040,
-                       donkey::DataRefEdgeKind::RawWordPointer));
+  EXPECT_TRUE(
+      has_edge(raw_graph.value().edges, 0x3010, 0x2040, donkey::DataRefEdgeKind::RawWordPointer));
   // Relocation-proven pairs (0x3000->0x2000, 0x3008->0x1020) are not duplicated as raw words.
-  EXPECT_FALSE(has_edge(raw_graph.value().edges, 0x3000, 0x2000,
-                        donkey::DataRefEdgeKind::RawWordPointer));
-  EXPECT_FALSE(has_edge(raw_graph.value().edges, 0x3008, 0x1020,
-                        donkey::DataRefEdgeKind::RawWordPointer));
+  EXPECT_FALSE(
+      has_edge(raw_graph.value().edges, 0x3000, 0x2000, donkey::DataRefEdgeKind::RawWordPointer));
+  EXPECT_FALSE(
+      has_edge(raw_graph.value().edges, 0x3008, 0x1020, donkey::DataRefEdgeKind::RawWordPointer));
 }
 
 TEST(DataRefs, RespectsEdgeCapNodeCapUnreadableRelocAndCancellation) {
@@ -235,15 +235,14 @@ TEST(DataRefs, RespectsEdgeCapNodeCapUnreadableRelocAndCancellation) {
 
   donkey::DataRefGraphOptions edge_cap;
   edge_cap.max_edges = 2;
-  const auto capped = donkey::build_data_reference_graph(fixture.image, fixture.data,
-                                                         fixture.analysis, edge_cap);
+  const auto capped =
+      donkey::build_data_reference_graph(fixture.image, fixture.data, fixture.analysis, edge_cap);
   ASSERT_TRUE(capped.has_value());
   EXPECT_TRUE(capped.value().partial);
   EXPECT_EQ(capped.value().edges.size(), 2U);
-  EXPECT_TRUE(std::any_of(capped.value().diagnostics.begin(), capped.value().diagnostics.end(),
-                          [](const donkey::Diagnostic& d) {
-                            return d.code == "analysis.data_refs_limit";
-                          }));
+  EXPECT_TRUE(std::any_of(
+      capped.value().diagnostics.begin(), capped.value().diagnostics.end(),
+      [](const donkey::Diagnostic& d) { return d.code == "analysis.data_refs_limit"; }));
 
   // Corrupt PE .reloc block size.
   donkey::BinaryImage pe;
@@ -259,11 +258,9 @@ TEST(DataRefs, RespectsEdgeCapNodeCapUnreadableRelocAndCancellation) {
   const auto bad_reloc = donkey::build_data_reference_graph(pe, pe_data, empty_analysis);
   ASSERT_TRUE(bad_reloc.has_value());
   EXPECT_TRUE(bad_reloc.value().partial);
-  EXPECT_TRUE(std::any_of(bad_reloc.value().diagnostics.begin(),
-                          bad_reloc.value().diagnostics.end(),
-                          [](const donkey::Diagnostic& d) {
-                            return d.code == "analysis.data_refs_unreadable";
-                          }));
+  EXPECT_TRUE(std::any_of(
+      bad_reloc.value().diagnostics.begin(), bad_reloc.value().diagnostics.end(),
+      [](const donkey::Diagnostic& d) { return d.code == "analysis.data_refs_unreadable"; }));
 
   // Expansion truncation on max_nodes.
   const auto full =

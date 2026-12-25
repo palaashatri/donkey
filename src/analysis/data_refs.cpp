@@ -135,16 +135,16 @@ void elf_relocation_types(Architecture arch, std::uint32_t& relative, std::uint3
   glob_dat = 0;
   switch (arch) {
     case Architecture::X86_64:
-      relative = 8;     // R_X86_64_RELATIVE
-      irelative = 37;   // R_X86_64_IRELATIVE
-      absolute = 1;     // R_X86_64_64
-      glob_dat = 6;     // R_X86_64_GLOB_DAT
+      relative = 8;    // R_X86_64_RELATIVE
+      irelative = 37;  // R_X86_64_IRELATIVE
+      absolute = 1;    // R_X86_64_64
+      glob_dat = 6;    // R_X86_64_GLOB_DAT
       break;
     case Architecture::X86:
-      relative = 8;     // R_386_RELATIVE
-      irelative = 42;   // R_386_IRELATIVE
-      absolute = 1;     // R_386_32
-      glob_dat = 6;     // R_386_GLOB_DAT
+      relative = 8;    // R_386_RELATIVE
+      irelative = 42;  // R_386_IRELATIVE
+      absolute = 1;    // R_386_32
+      glob_dat = 6;    // R_386_GLOB_DAT
       break;
     case Architecture::AArch64:
       relative = 1027;   // R_AARCH64_RELATIVE
@@ -153,10 +153,10 @@ void elf_relocation_types(Architecture arch, std::uint32_t& relative, std::uint3
       glob_dat = 1025;   // R_AARCH64_GLOB_DAT
       break;
     case Architecture::Arm:
-      relative = 23;     // R_ARM_RELATIVE
-      irelative = 160;   // R_ARM_IRELATIVE
-      absolute = 2;      // R_ARM_ABS32
-      glob_dat = 21;     // R_ARM_GLOB_DAT
+      relative = 23;    // R_ARM_RELATIVE
+      irelative = 160;  // R_ARM_IRELATIVE
+      absolute = 2;     // R_ARM_ABS32
+      glob_dat = 21;    // R_ARM_GLOB_DAT
       break;
     default:
       break;
@@ -246,9 +246,8 @@ class EdgeCollector {
     }
     unreadable_reported_ = true;
     graph_.partial = true;
-    graph_.diagnostics.push_back(
-        Diagnostic::make(Status::Partial, "analysis.data_refs_unreadable", std::move(message),
-                         address));
+    graph_.diagnostics.push_back(Diagnostic::make(Status::Partial, "analysis.data_refs_unreadable",
+                                                  std::move(message), address));
   }
 
   [[nodiscard]] bool limit_hit() const noexcept { return limit_hit_; }
@@ -727,10 +726,10 @@ Result<DataRefSubgraph> expand_data_references(const DataRefGraph& graph,
   std::queue<std::pair<std::uint64_t, std::size_t>> frontier;
   frontier.push({root_address, 0U});
 
-  const bool follow_in =
-      options.direction == DataRefDirection::Incoming || options.direction == DataRefDirection::Both;
-  const bool follow_out =
-      options.direction == DataRefDirection::Outgoing || options.direction == DataRefDirection::Both;
+  const bool follow_in = options.direction == DataRefDirection::Incoming ||
+                         options.direction == DataRefDirection::Both;
+  const bool follow_out = options.direction == DataRefDirection::Outgoing ||
+                          options.direction == DataRefDirection::Both;
 
   std::size_t steps = 0;
   auto visit_edge = [&](std::size_t edge_index, std::uint64_t neighbor, std::size_t depth) {
