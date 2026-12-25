@@ -343,6 +343,32 @@ bool parse_build_setting(std::string_view line, GoBuildSetting& setting) {
   return parse_setting_value(raw_value, setting.value);
 }
 
+bool parse_module_columns(std::string_view rest, std::string& path, std::string& version,
+                          std::string& sum) {
+  std::vector<std::string_view> fields;
+  std::size_t field_at = 0;
+  while (true) {
+    const std::size_t tab = rest.find('\t', field_at);
+    fields.push_back(rest.substr(
+        field_at, tab == std::string_view::npos ? std::string_view::npos : tab - field_at));
+    if (tab == std::string_view::npos) {
+      break;
+    }
+    field_at = tab + 1;
+  }
+  if (fields.size() != 2 && fields.size() != 3) {
+    return false;
+  }
+  if (fields[0].empty() || !field_text_ok(fields[0], false) || !field_text_ok(fields[1], false) ||
+      (fields.size() == 3 && !field_text_ok(fields[2], false))) {
+    return false;
+  }
+  path = std::string(fields[0]);
+  version = std::string(fields[1]);
+  sum = fields.size() == 3 ? std::string(fields[2]) : std::string();
+  return true;
+}
+
 Result<GoBuildInfo> finish(std::string version, const std::string& modinfo) {
   if (version.empty()) {
     return bad_header("the Go buildinfo version string is empty", 16);
@@ -361,6 +387,8 @@ Result<GoBuildInfo> finish(std::string version, const std::string& modinfo) {
   if (mod.size() >= 33 && mod[mod.size() - 17] == '\n') {
     inner = mod.substr(16, mod.size() - 32);
   }
+  enum class LastModule { None, Main, Dep };
+  LastModule last = LastModule::None;
   std::size_t at = 0;
   while (at < inner.size()) {
     const std::size_t newline = inner.find('\n', at);
@@ -375,28 +403,41 @@ Result<GoBuildInfo> finish(std::string version, const std::string& modinfo) {
       }
       info.path = std::string(value);
     } else if (line.starts_with("mod\t")) {
-      std::vector<std::string_view> fields;
-      std::size_t field_at = 4;
-      while (true) {
-        const std::size_t tab = line.find('\t', field_at);
-        fields.push_back(line.substr(
-            field_at, tab == std::string_view::npos ? std::string_view::npos : tab - field_at));
-        if (tab == std::string_view::npos) {
-          break;
+      if (!parse_module_columns(line.substr(4), info.main_module_path, info.main_module_version,
+                                info.main_module_sum)) {
+        return bad_modinfo("a Go buildinfo mod line does not have valid columns");
+      }
+      info.main_module_replace.reset();
+      last = LastModule::Main;
+    } else if (line.starts_with("dep\t")) {
+      if (info.dependencies.size() >= kGoBuildInfoMaxDeps) {
+        return bad_modinfo("the Go buildinfo names more dependencies than the limit");
+      }
+      GoModule dep;
+      if (!parse_module_columns(line.substr(4), dep.path, dep.version, dep.sum)) {
+        return bad_modinfo("a Go buildinfo dep line does not have valid columns");
+      }
+      info.dependencies.push_back(std::move(dep));
+      last = LastModule::Dep;
+    } else if (line.starts_with("=>\t")) {
+      if (last == LastModule::None) {
+        return bad_modinfo("a Go buildinfo replace line has no preceding mod or dep line");
+      }
+      GoModuleReplacement replace;
+      if (!parse_module_columns(line.substr(3), replace.path, replace.version, replace.sum)) {
+        return bad_modinfo("a Go buildinfo replace line does not have valid columns");
+      }
+      if (last == LastModule::Main) {
+        if (info.main_module_replace.has_value()) {
+          return bad_modinfo("the Go buildinfo main module already has a replacement");
         }
-        field_at = tab + 1;
+        info.main_module_replace = std::move(replace);
+      } else {
+        if (info.dependencies.back().replace.has_value()) {
+          return bad_modinfo("a Go buildinfo dependency already has a replacement");
+        }
+        info.dependencies.back().replace = std::move(replace);
       }
-      if (fields.size() != 2 && fields.size() != 3) {
-        return bad_modinfo("a Go buildinfo mod line does not have 2 or 3 columns");
-      }
-      if (fields[0].empty() || !field_text_ok(fields[0], false) ||
-          !field_text_ok(fields[1], false) ||
-          (fields.size() == 3 && !field_text_ok(fields[2], false))) {
-        return bad_modinfo("a Go buildinfo mod line carries a control byte or an empty path");
-      }
-      info.main_module_path = std::string(fields[0]);
-      info.main_module_version = std::string(fields[1]);
-      info.main_module_sum = fields.size() == 3 ? std::string(fields[2]) : std::string();
     } else if (line.starts_with("build\t")) {
       if (info.settings.size() >= kGoBuildInfoMaxSettings) {
         return bad_modinfo("the Go buildinfo names more build settings than the limit");
@@ -408,7 +449,7 @@ Result<GoBuildInfo> finish(std::string version, const std::string& modinfo) {
       }
       info.settings.push_back(std::move(setting));
     }
-    // Any other line (`dep`, `=>`, future kinds) is not surfaced.
+    // Any future line kind is ignored.
   }
   return info;
 }
