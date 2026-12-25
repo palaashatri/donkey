@@ -268,6 +268,7 @@ target_compile_features(donkey_patch PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_patch)
 
 add_library(donkey_plugin STATIC
+  src/plugin/extensions.cpp
   src/plugin/plugin.cpp
   src/plugin/isolated_host.cpp
 )
