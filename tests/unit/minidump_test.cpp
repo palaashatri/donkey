@@ -35,6 +35,13 @@ const std::uint64_t* register_value(const donkey::MinidumpThread& thread, const 
   return nullptr;
 }
 
+void expect_register(const donkey::MinidumpThread& thread, const std::string& name,
+                     std::uint64_t expected) {
+  const std::uint64_t* value = register_value(thread, name);
+  ASSERT_NE(value, nullptr) << name;
+  EXPECT_EQ(*value, expected) << name;
+}
+
 }  // namespace
 
 // The threads of tests/fixtures/minidump/make_sample_minidump.py: their ids, stacks, and the
@@ -167,4 +174,189 @@ TEST(MinidumpReader, AStreamPastTheFileIsReportedAndSkipped) {
   ASSERT_FALSE(result.value().diagnostics.empty());
   EXPECT_EQ(result.value().diagnostics[0].code, "minidump.stream_out_of_range");
   EXPECT_EQ(result.value().threads.size(), 2U);  // the streams before it are kept
+}
+
+namespace {
+
+void put_u16(std::vector<std::byte>& buf, std::size_t off, std::uint16_t val) {
+  for (int i = 0; i < 2; ++i) {
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+  }
+}
+
+void put_u32(std::vector<std::byte>& buf, std::size_t off, std::uint32_t val) {
+  for (int i = 0; i < 4; ++i) {
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+  }
+}
+
+void put_u64(std::vector<std::byte>& buf, std::size_t off, std::uint64_t val) {
+  for (int i = 0; i < 8; ++i) {
+    buf.at(off + static_cast<std::size_t>(i)) = static_cast<std::byte>((val >> (8 * i)) & 0xffU);
+  }
+}
+
+std::uint32_t get_u32(const std::vector<std::byte>& buf, std::size_t off) {
+  std::uint32_t val = 0;
+  for (int i = 0; i < 4; ++i) {
+    val |= static_cast<std::uint32_t>(
+               std::to_integer<std::uint8_t>(buf.at(off + static_cast<std::size_t>(i))))
+           << (8 * i);
+  }
+  return val;
+}
+
+std::vector<std::byte> make_synthetic_dump(std::uint16_t arch,
+                                           const std::vector<std::byte>& context) {
+  // Layout: header (32) | directory (2 * 12 = 24) | sysinfo (24) | threadlist (4 + 48 = 52) | ctx.
+  constexpr std::size_t kDirOff = 32;
+  constexpr std::size_t kSysOff = kDirOff + 24;
+  constexpr std::size_t kThreadsOff = kSysOff + 24;
+  constexpr std::size_t kCtxOff = kThreadsOff + 52;
+  std::vector<std::byte> dump(kCtxOff, std::byte{0});
+  put_u32(dump, 0, 0x504d444dU);  // "MDMP"
+  put_u32(dump, 8, 2U);           // stream count
+  put_u32(dump, 12, static_cast<std::uint32_t>(kDirOff));
+  // Stream 0: SystemInfo (type 7)
+  put_u32(dump, kDirOff + 0, 7U);
+  put_u32(dump, kDirOff + 4, 24U);
+  put_u32(dump, kDirOff + 8, static_cast<std::uint32_t>(kSysOff));
+  put_u16(dump, kSysOff + 0, arch);
+  // Stream 1: ThreadList (type 3)
+  put_u32(dump, kDirOff + 12, 3U);
+  put_u32(dump, kDirOff + 16, 52U);
+  put_u32(dump, kDirOff + 20, static_cast<std::uint32_t>(kThreadsOff));
+  put_u32(dump, kThreadsOff + 0, 1U);     // 1 thread
+  put_u32(dump, kThreadsOff + 4, 0x42U);  // thread id
+  put_u32(dump, kThreadsOff + 4 + 40, static_cast<std::uint32_t>(context.size()));
+  put_u32(dump, kThreadsOff + 4 + 44, static_cast<std::uint32_t>(kCtxOff));
+  dump.insert(dump.end(), context.begin(), context.end());
+  return dump;
+}
+
+}  // namespace
+
+// Regression: EFlags in AMD64 CONTEXT is a 32-bit DWORD at 0x44, immediately followed by Dr0 at
+// 0x48; a non-zero Dr0 must not contaminate the upper 32 bits of the decoded eflags value.
+TEST(MinidumpReader, Amd64EflagsReads32BitsWithoutDr0Pollution) {
+  std::vector<std::byte> file = read_file(fixture("sample.dmp"));
+  const std::uint32_t stream_count = get_u32(file, 8);
+  const std::uint32_t dir_rva = get_u32(file, 12);
+  std::uint32_t thread_list_rva = 0;
+  for (std::uint32_t i = 0; i < stream_count; ++i) {
+    const std::size_t entry = dir_rva + i * 12U;
+    if (get_u32(file, entry) == 3U) {
+      thread_list_rva = get_u32(file, entry + 8U);
+      break;
+    }
+  }
+  ASSERT_NE(thread_list_rva, 0U);
+  const std::uint32_t ctx_rva = get_u32(file, thread_list_rva + 4U + 44U);
+  ASSERT_GE(file.size(), ctx_rva + 0x50U);
+  put_u64(file, ctx_rva + 0x48U, 0xDEADBEEFCAFEBABEU);  // non-zero Dr0 right after EFlags
+
+  auto result = donkey::read_minidump(file);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  ASSERT_FALSE(result.value().threads.empty());
+  const std::uint64_t* eflags = register_value(result.value().threads[0], "eflags");
+  ASSERT_NE(eflags, nullptr);
+  EXPECT_EQ(*eflags, 0x246U);
+}
+
+TEST(MinidumpReader, ReadsArm64ThreadContextRegistersAndRefusesShortContext) {
+  std::vector<std::byte> ctx(0x390, std::byte{0});
+  put_u32(ctx, 0x004, 0x60000000U);            // Cpsr
+  put_u64(ctx, 0x008, 0x1111222233334444ULL);  // X0
+  put_u64(ctx, 0x0e8, 0x2828282828282828ULL);  // X28
+  put_u64(ctx, 0x0f0, 0x700000F00ULL);         // Fp
+  put_u64(ctx, 0x0f8, 0x140002000ULL);         // Lr
+  put_u64(ctx, 0x100, 0x700000E00ULL);         // Sp
+  put_u64(ctx, 0x108, 0x140001000ULL);         // Pc
+  // Non-zero bytes right after Cpsr (X0 low dword) must not leak into Cpsr.
+  auto dump = make_synthetic_dump(12U, ctx);
+  auto result = donkey::read_minidump(dump);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  EXPECT_FALSE(result.value().partial);
+  EXPECT_EQ(result.value().architecture_name(), "arm64");
+  ASSERT_EQ(result.value().threads.size(), 1U);
+  const auto& t = result.value().threads[0];
+  EXPECT_EQ(t.registers.size(), 34U);
+  EXPECT_EQ(t.pc, 0x140001000ULL);
+  EXPECT_EQ(t.sp, 0x700000E00ULL);
+  expect_register(t, "cpsr", 0x60000000U);
+  expect_register(t, "x0", 0x1111222233334444ULL);
+  expect_register(t, "x28", 0x2828282828282828ULL);
+  expect_register(t, "fp", 0x700000F00ULL);
+  expect_register(t, "lr", 0x140002000ULL);
+
+  std::vector<std::byte> short_ctx(0x110, std::byte{0});
+  auto short_dump = make_synthetic_dump(12U, short_ctx);
+  auto short_res = donkey::read_minidump(short_dump);
+  ASSERT_TRUE(short_res.has_value());
+  EXPECT_TRUE(short_res.value().partial);
+  ASSERT_FALSE(short_res.value().diagnostics.empty());
+  EXPECT_EQ(short_res.value().diagnostics[0].code, "minidump.context_short");
+  EXPECT_TRUE(short_res.value().threads[0].registers.empty());
+}
+
+TEST(MinidumpReader, ReadsX86ThreadContextRegistersAndRefusesShortContext) {
+  std::vector<std::byte> ctx(0x2cc, std::byte{0});
+  put_u32(ctx, 0x9c, 0x11111111U);  // Edi
+  put_u32(ctx, 0xa0, 0x22222222U);  // Esi
+  put_u32(ctx, 0xa4, 0x33333333U);  // Ebx
+  put_u32(ctx, 0xa8, 0x44444444U);  // Edx
+  put_u32(ctx, 0xac, 0x55555555U);  // Ecx
+  put_u32(ctx, 0xb0, 0x66666666U);  // Eax
+  put_u32(ctx, 0xb4, 0x0019FF00U);  // Ebp
+  put_u32(ctx, 0xb8, 0x00401234U);  // Eip
+  put_u32(ctx, 0xc0, 0x00000246U);  // EFlags
+  put_u32(ctx, 0xc4, 0x0019FEE0U);  // Esp
+  auto dump = make_synthetic_dump(0U, ctx);
+  auto result = donkey::read_minidump(dump);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().code;
+  EXPECT_FALSE(result.value().partial);
+  EXPECT_EQ(result.value().architecture_name(), "x86");
+  ASSERT_EQ(result.value().threads.size(), 1U);
+  const auto& t = result.value().threads[0];
+  EXPECT_EQ(t.registers.size(), 10U);
+  EXPECT_EQ(t.pc, 0x00401234U);
+  EXPECT_EQ(t.sp, 0x0019FEE0U);
+  expect_register(t, "edi", 0x11111111U);
+  expect_register(t, "eax", 0x66666666U);
+  expect_register(t, "eflags", 0x00000246U);
+
+  std::vector<std::byte> short_ctx(0x80, std::byte{0});
+  auto short_dump = make_synthetic_dump(0U, short_ctx);
+  auto short_res = donkey::read_minidump(short_dump);
+  ASSERT_TRUE(short_res.has_value());
+  EXPECT_TRUE(short_res.value().partial);
+  ASSERT_FALSE(short_res.value().diagnostics.empty());
+  EXPECT_EQ(short_res.value().diagnostics[0].code, "minidump.context_short");
+  EXPECT_TRUE(short_res.value().threads[0].registers.empty());
+
+  // Exact kX86ContextMinSize (0xcc) boundary: 0xcc succeeds, 0xcb is rejected.
+  std::vector<std::byte> min_ctx(0xcc, std::byte{0});
+  put_u32(min_ctx, 0xb0, 0x66666666U);  // Eax
+  put_u32(min_ctx, 0xb8, 0x00401234U);  // Eip
+  put_u32(min_ctx, 0xc0, 0x00000246U);  // EFlags
+  put_u32(min_ctx, 0xc4, 0x0019FEE0U);  // Esp
+  auto min_dump = make_synthetic_dump(0U, min_ctx);
+  auto min_res = donkey::read_minidump(min_dump);
+  ASSERT_TRUE(min_res.has_value()) << min_res.diagnostic().code;
+  EXPECT_FALSE(min_res.value().partial);
+  ASSERT_EQ(min_res.value().threads.size(), 1U);
+  EXPECT_EQ(min_res.value().threads[0].registers.size(), 10U);
+  EXPECT_EQ(min_res.value().threads[0].pc, 0x00401234U);
+  EXPECT_EQ(min_res.value().threads[0].sp, 0x0019FEE0U);
+  expect_register(min_res.value().threads[0], "eax", 0x66666666U);
+  expect_register(min_res.value().threads[0], "eflags", 0x00000246U);
+
+  std::vector<std::byte> just_short(0xcb, std::byte{0});
+  auto just_short_dump = make_synthetic_dump(0U, just_short);
+  auto just_short_res = donkey::read_minidump(just_short_dump);
+  ASSERT_TRUE(just_short_res.has_value());
+  EXPECT_TRUE(just_short_res.value().partial);
+  ASSERT_FALSE(just_short_res.value().diagnostics.empty());
+  EXPECT_EQ(just_short_res.value().diagnostics[0].code, "minidump.context_short");
+  EXPECT_TRUE(just_short_res.value().threads[0].registers.empty());
 }
