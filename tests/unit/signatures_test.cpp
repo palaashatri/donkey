@@ -670,4 +670,65 @@ TEST(Signatures, IndirectInstructionAndGrowingTargetNamesPreventOrderDependentPr
     EXPECT_EQ(r.value().matches[0].candidates, 2U);
     EXPECT_EQ(r.value().resolved_by_references, 0U);
   }
+
+  // 4) Truncated/partial analysis (e.g. build_control_flow=false and max_instructions=1) must
+  //    conservatively skip reference pruning rather than treating unanalysed calls as absent.
+  {
+    auto sig_a = donkey::make_signature(body_c, "trunc_a");
+    auto sig_b = donkey::make_signature(body_c, "trunc_b");
+    ASSERT_TRUE(sig_a.has_value() && sig_b.has_value());
+    sig_a.value().callees = {"leaf_l"};
+    sig_b.value().callees = {"leaf_l", "leaf_missing"};
+
+    BinaryImage image = image_of(file.size());
+    donkey::Symbol sym_l;
+    sym_l.name = "leaf_l";
+    sym_l.address = addr_l;
+    image.symbols.push_back(sym_l);
+
+    donkey::AnalysisResult partial_analysis;
+    partial_analysis.partial = true;
+    partial_analysis.xrefs.push_back({addr_c + 4, addr_l, donkey::XrefKind::Call});
+    auto r =
+        donkey::identify_with_references(set_for({sig_a.value(), sig_b.value()}), image, file,
+                                         partial_analysis, std::vector<std::uint64_t>{addr_c}, {});
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+    EXPECT_EQ(r.value().matches[0].candidates, 2U);
+    EXPECT_EQ(r.value().resolved_by_references, 0U);
+    EXPECT_EQ(r.value().iterations, 0U);
+  }
+
+  // 5) Xref-only self-call (build_control_flow=false, no call_graph.edges) must keep the
+  //    self-recursive ambiguous caller ambiguous instead of discarding the Call xref as internal.
+  {
+    auto self_new = donkey::make_signature(body_t, "new");
+    auto self_rival = donkey::make_signature(body_t, "rival");
+    ASSERT_TRUE(self_new.has_value() && self_rival.has_value());
+    self_new.value().callees = {"old", "leaf_l"};
+    self_rival.value().callees = {"new", "leaf_l"};
+
+    BinaryImage image = image_of(file.size());
+    donkey::Symbol sym_old;
+    sym_old.name = "old";
+    sym_old.address = addr_t;
+    donkey::Symbol sym_l;
+    sym_l.name = "leaf_l";
+    sym_l.address = addr_l;
+    image.symbols.push_back(sym_old);
+    image.symbols.push_back(sym_l);
+
+    donkey::AnalysisResult xref_only;
+    xref_only.xrefs.push_back({addr_t + 4, addr_t, donkey::XrefKind::Call});
+    xref_only.xrefs.push_back({addr_t + 8, addr_l, donkey::XrefKind::Call});
+    auto r =
+        donkey::identify_with_references(set_for({self_new.value(), self_rival.value()}), image,
+                                         file, xref_only, std::vector<std::uint64_t>{addr_t}, {});
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+    EXPECT_EQ(r.value().matches[0].candidates, 2U);
+    EXPECT_EQ(r.value().resolved_by_references, 0U);
+  }
 }

@@ -115,7 +115,9 @@ struct SignatureDisambiguationResult {
 };
 
 /// Like `identify_at_starts`, but also performs sound fixed-point callee-reference disambiguation
-/// for ambiguous byte-identical matches whose candidate signatures specify `callees`.
+/// for ambiguous byte-identical matches whose candidate signatures specify `callees`. When
+/// `analysis.partial` is true, reference pruning is skipped conservatively and the base
+/// byte-matched results are returned unchanged (`resolved_by_references == 0`, `iterations == 0`).
 /// A candidate is eliminated only when its `callees` list is non-empty, contains a name absent
 /// from the known names of the function's outgoing targets, the function has no unresolved indirect
 /// calls or jumps (checked in both `call_graph.unresolved` and `analysis.instructions` over the

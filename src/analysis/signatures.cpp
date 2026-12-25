@@ -606,12 +606,13 @@ Result<SignatureDisambiguationResult> identify_with_references(
   struct BranchXref {
     std::uint64_t from = 0;
     std::uint64_t to = 0;
+    XrefKind kind = XrefKind::Jump;
   };
   std::vector<BranchXref> branch_xrefs;
   branch_xrefs.reserve(analysis.xrefs.size());
   for (const Xref& xref : analysis.xrefs) {
     if (xref.kind == XrefKind::Call || xref.kind == XrefKind::Jump) {
-      branch_xrefs.push_back(BranchXref{xref.from, xref.to});
+      branch_xrefs.push_back(BranchXref{xref.from, xref.to, xref.kind});
     }
   }
   std::sort(branch_xrefs.begin(), branch_xrefs.end(),
@@ -662,14 +663,21 @@ Result<SignatureDisambiguationResult> identify_with_references(
           std::lower_bound(branch_xrefs.begin(), branch_xrefs.end(), group.address,
                            [](const BranchXref& x, std::uint64_t addr) { return x.from < addr; });
       for (; it != branch_xrefs.end() && it->from - group.address < group.length; ++it) {
-        // Skip internal jumps/edges that land within the matched function's own body.
-        if (it->to >= group.address && it->to - group.address < group.length) {
+        // Skip internal jumps that land within the matched function's own body, while keeping
+        // in-range Call xrefs so direct self-calls remain visible even without a call graph.
+        if (it->kind == XrefKind::Jump && it->to >= group.address &&
+            it->to - group.address < group.length) {
           continue;
         }
         info[i].targets.insert(it->to);
       }
     }
     result.matches.push_back(std::move(match));
+  }
+
+  // Never prune candidates from truncated or partial analysis (e.g., max_instructions hit).
+  if (analysis.partial) {
+    return result;
   }
 
   const std::size_t max_iters = std::min(options.max_iterations, kMaxDisambiguationIterations);
