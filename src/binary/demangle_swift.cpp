@@ -786,6 +786,22 @@ class SwiftParser {
       case 's':
         text = subscript ? ".subscript.setter" : ".setter";
         break;
+      case 'M':
+        text = subscript ? ".subscript.modify" : ".modify";
+        break;
+      case 'r':
+        text = subscript ? ".subscript.read" : ".read";
+        break;
+      case 'W':
+        if (!subscript) {
+          text = ".willset";
+        }
+        break;
+      case 'D':
+        if (!subscript) {
+          text = ".didset";
+        }
+        break;
       case 'x':
         text = subscript ? ".subscript.yielding_mutate" : ".yielding_mutate";
         break;
@@ -905,6 +921,25 @@ class SwiftParser {
       return syntax("a constructor kind is missing");
     }
     const char kind = peek();
+    if (kind == 'd' || kind == 'D') {
+      ++pos_;
+      Node context;
+      if (!pop_node(context) ||
+          (context.kind != Node::Kind::Text && context.kind != Node::Kind::Type)) {
+        if (!failure_) {
+          syntax("expected a context");
+        }
+        return false;
+      }
+      Node node;
+      node.kind = Node::Kind::Entity;
+      node.text = context.text;
+      if (!add(node.text, kind == 'd' ? ".deinit" : ".__deallocating_deinit")) {
+        return false;
+      }
+      node.depth = context.depth + 1;
+      return push_node(std::move(node));
+    }
     if (kind != 'C' && kind != 'c') {
       return unsupported("this 'f' entity kind is not supported");
     }
