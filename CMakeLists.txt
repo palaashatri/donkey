@@ -172,6 +172,7 @@ donkey_apply_warnings(donkey_analysis)
 add_library(donkey_ir STATIC
   src/ir/abi.cpp
   src/ir/eval.cpp
+  src/ir/fingerprint.cpp
   src/ir/format_string.cpp
   src/ir/libc_models.cpp
   src/ir/ir.cpp

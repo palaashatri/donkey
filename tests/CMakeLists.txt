@@ -187,6 +187,7 @@ add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
   unit/dyld_cache_test.cpp
+  unit/fingerprint_test.cpp
   unit/firmware_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
