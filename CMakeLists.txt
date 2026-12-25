@@ -229,6 +229,7 @@ add_library(donkey_debug STATIC
   src/debug/emulate_start.cpp
   src/debug/gdb_remote.cpp
   src/debug/gdb_remote_protocol.cpp
+  src/debug/import_breakpoints.cpp
   src/debug/mock_adapter.cpp
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp

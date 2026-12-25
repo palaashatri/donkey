@@ -9,6 +9,7 @@
 
 #include "components.h"
 #include "donkey/debug/controller.h"
+#include "donkey/debug/import_breakpoints.h"
 #include "imgui.h"
 #include "names.h"
 #include "views.h"
@@ -141,6 +142,40 @@ void draw_breakpoints(const Document& document, UiState& state, const DebugSnaps
   if (ImGui::Button("Toggle breakpoint at selection") && state.selected_address != 0) {
     controller(state).toggle_breakpoint(state.selected_address);
   }
+  ImGui::SetNextItemWidth(220.0f);
+  const bool import_enter = ImGui::InputTextWithHint(
+      "##bp_import", "import name (e.g. puts or kernel32!CreateFileW)", state.debug_import_name,
+      sizeof(state.debug_import_name), ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  if (ImGui::Button("Break on import") || import_enter) {
+    const auto resolved = debug::resolve_executable_import_addresses(
+        document.loaded.image, document.analysis, state.debug_import_name);
+    if (!resolved) {
+      state.debug_import_status = resolved.diagnostic().code + ": " + resolved.diagnostic().message;
+    } else {
+      std::size_t added = 0;
+      std::size_t already_set = 0;
+      std::string addrs;
+      for (const std::uint64_t addr : resolved.value()) {
+        if (!addrs.empty()) {
+          addrs += ", ";
+        }
+        addrs += components::format_address(addr);
+        if (std::find(snap.breakpoints.begin(), snap.breakpoints.end(), addr) !=
+            snap.breakpoints.end()) {
+          ++already_set;
+        } else {
+          controller(state).toggle_breakpoint(addr);
+          ++added;
+        }
+      }
+      state.debug_import_status = "Added " + std::to_string(added) + " breakpoint(s), " +
+                                  std::to_string(already_set) + " already set (" + addrs + ").";
+    }
+  }
+  if (!state.debug_import_status.empty()) {
+    ImGui::TextDisabled("%s", state.debug_import_status.c_str());
+  }
   if (snap.breakpoints.empty()) {
     ImGui::TextDisabled("No breakpoints. Select an instruction and toggle one.");
     return;
@@ -161,7 +196,16 @@ void draw_breakpoints(const Document& document, UiState& state, const DebugSnaps
       }
       ImGui::TableSetColumnIndex(1);
       const Symbol* symbol = document.loaded.image.symbol_at(address);
-      ImGui::TextDisabled("%s", symbol != nullptr ? symbol->name.c_str() : "");
+      std::string display_symbol = symbol != nullptr ? symbol->name : std::string();
+      if (display_symbol.empty()) {
+        for (const Function& fn : document.analysis.functions) {
+          if (fn.address == address && !fn.name.empty()) {
+            display_symbol = fn.name;
+            break;
+          }
+        }
+      }
+      ImGui::TextDisabled("%s", display_symbol.c_str());
       ImGui::TableSetColumnIndex(2);
       if (ImGui::SmallButton("Remove")) {
         controller(state).toggle_breakpoint(address);
