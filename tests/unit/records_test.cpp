@@ -7,6 +7,7 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "donkey/binary/image.h"
@@ -133,6 +134,52 @@ TEST(Records, UnknownTypesAndRecordsAfterTheEndAreErrors) {
   const auto b = donkey::decode_records(as_bytes(after), donkey::RecordFormat::IntelHex, 1 << 20);
   ASSERT_FALSE(b.has_value());
   EXPECT_EQ(b.diagnostic().code, "records.after_end");
+}
+
+TEST(Records, SRecordTerminationRejectsTrailingRecordsAndPayload) {
+  for (const auto& [term_type, width] : std::vector<std::pair<int, int>>{{7, 4}, {8, 3}, {9, 2}}) {
+    const std::string valid = joined({
+        srecord(3, 0x1000, 4, {'A'}),
+        srecord(5, 1, 2, {}),
+        srecord(6, 1, 3, {}),
+        srecord(term_type, 0x1000, width, {}),
+    });
+    const auto ok = donkey::decode_records(as_bytes(valid), donkey::RecordFormat::SRecord, 1 << 20);
+    ASSERT_TRUE(ok.has_value()) << "S" << term_type << ": " << ok.diagnostic().message;
+    EXPECT_TRUE(ok.value().has_entry_point);
+    EXPECT_EQ(ok.value().entry_point, 0x1000U);
+
+    const std::string trailing = joined({
+        srecord(3, 0x1000, 4, {'A'}),
+        srecord(term_type, 0x1000, width, {}),
+        srecord(3, 0x1001, 4, {'B'}),
+    });
+    const auto after =
+        donkey::decode_records(as_bytes(trailing), donkey::RecordFormat::SRecord, 1 << 20);
+    ASSERT_FALSE(after.has_value()) << "S" << term_type;
+    EXPECT_EQ(after.diagnostic().code, "records.after_end") << "S" << term_type;
+
+    const std::string with_payload = joined({
+        srecord(3, 0x1000, 4, {'A'}),
+        srecord(term_type, 0x1000, width, {0x01}),
+    });
+    const auto bad_len =
+        donkey::decode_records(as_bytes(with_payload), donkey::RecordFormat::SRecord, 1 << 20);
+    ASSERT_FALSE(bad_len.has_value()) << "S" << term_type;
+    EXPECT_EQ(bad_len.diagnostic().code, "records.length") << "S" << term_type;
+  }
+
+  for (const auto& [count_type, width] : std::vector<std::pair<int, int>>{{5, 2}, {6, 3}}) {
+    const std::string bad_count = joined({
+        srecord(3, 0x1000, 4, {'A'}),
+        srecord(count_type, 1, width, {0xFF}),
+        srecord(7, 0x1000, 4, {}),
+    });
+    const auto res =
+        donkey::decode_records(as_bytes(bad_count), donkey::RecordFormat::SRecord, 1 << 20);
+    ASSERT_FALSE(res.has_value()) << "S" << count_type;
+    EXPECT_EQ(res.diagnostic().code, "records.length") << "S" << count_type;
+  }
 }
 
 TEST(Records, AFileWithNoDataIsAnError) {
