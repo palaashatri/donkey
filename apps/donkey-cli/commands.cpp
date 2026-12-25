@@ -38,8 +38,8 @@
 #include "donkey/binary/archive.h"
 #include "donkey/binary/core.h"
 #include "donkey/binary/debug_info.h"
-#include "donkey/binary/dwarf_line.h"
 #include "donkey/binary/demangle.h"
+#include "donkey/binary/dwarf_line.h"
 #include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/firmware.h"
 #include "donkey/binary/gobuildinfo.h"
@@ -7652,8 +7652,8 @@ int command_lines(const std::vector<std::string_view>& arguments) {
         }
         const std::string full =
             entry.directory.empty() ? entry.file_name : (entry.directory + "/" + entry.file_name);
-        std::printf("  %s  %s:%" PRId64 ":%" PRIu64 "%s\n", hex(entry.address).c_str(), full.c_str(),
-                    entry.line, entry.column, entry.end_sequence ? " [end]" : "");
+        std::printf("  %s  %s:%" PRId64 ":%" PRIu64 "%s\n", hex(entry.address).c_str(),
+                    full.c_str(), entry.line, entry.column, entry.end_sequence ? " [end]" : "");
         ++emitted;
       }
       if (emitted >= emit_limit) {
