@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -190,6 +191,16 @@ Value operand_value(const IrOperand& operand, const State& state) {
   return {};
 }
 
+/// Adds a signed offset delta to a cell offset without signed overflow. Returns nothing when the
+/// sum falls outside `int64_t`, leaving the cell address unknown instead of wrapping.
+std::optional<std::int64_t> checked_add_i64(std::int64_t base, std::int64_t delta) noexcept {
+  if ((delta > 0 && base > std::numeric_limits<std::int64_t>::max() - delta) ||
+      (delta < 0 && base < std::numeric_limits<std::int64_t>::min() - delta)) {
+    return std::nullopt;
+  }
+  return base + delta;
+}
+
 /// The addresses a memory operand names, as Constant (absolute) or CellAddress atoms.
 Value address_value(const IrOperand& operand, const State& state) {
   if (operand.kind != IrOperandKind::Memory) {
@@ -211,11 +222,15 @@ Value address_value(const IrOperand& operand, const State& state) {
           case Atom::Kind::Constant:
             base.push_back(Atom{Atom::Kind::Constant, a.number + operand.constant, {}});
             break;
-          case Atom::Kind::CellAddress:
-            base.push_back(Atom{
-                Atom::Kind::CellAddress, 0,
-                Cell{a.cell.base, a.cell.offset + static_cast<std::int64_t>(operand.constant)}});
+          case Atom::Kind::CellAddress: {
+            const auto offset =
+                checked_add_i64(a.cell.offset, static_cast<std::int64_t>(operand.constant));
+            if (!offset) {
+              return {};
+            }
+            base.push_back(Atom{Atom::Kind::CellAddress, 0, Cell{a.cell.base, *offset}});
             break;
+          }
           case Atom::Kind::Slot:
             // A vtable entry's value is a function pointer; nothing is proved about what lies
             // at an offset from it.
@@ -235,14 +250,23 @@ Value address_value(const IrOperand& operand, const State& state) {
       if (i.kind != Atom::Kind::Constant) {
         return {};
       }
-      const auto step = static_cast<std::int64_t>(i.number) * operand.scale;
+      const std::uint64_t step_u = i.number * static_cast<std::uint64_t>(operand.scale);
+      const auto step_i = static_cast<std::int64_t>(step_u);
+      const auto scale_i = static_cast<std::int64_t>(operand.scale);
+      const bool scale_fits_i64 =
+          scale_i == 0 || (scale_i > 0 && step_i / scale_i == static_cast<std::int64_t>(i.number));
       for (const Atom& a : base) {
         if (a.kind == Atom::Kind::Constant) {
-          scaled.push_back(
-              Atom{Atom::Kind::Constant, a.number + static_cast<std::uint64_t>(step), {}});
+          scaled.push_back(Atom{Atom::Kind::Constant, a.number + step_u, {}});
         } else if (a.kind == Atom::Kind::CellAddress) {
-          scaled.push_back(
-              Atom{Atom::Kind::CellAddress, 0, Cell{a.cell.base, a.cell.offset + step}});
+          if (!scale_fits_i64) {
+            return {};
+          }
+          const auto offset = checked_add_i64(a.cell.offset, step_i);
+          if (!offset) {
+            return {};
+          }
+          scaled.push_back(Atom{Atom::Kind::CellAddress, 0, Cell{a.cell.base, *offset}});
         }
       }
     }
@@ -360,15 +384,24 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
     return out;
   };
 
-  auto shifted = [](const Value& value, std::int64_t amount) {
+  auto shifted = [](const Value& value, std::uint64_t amount, bool subtract) {
     Value out;
+    const std::uint64_t delta_u = subtract ? (std::uint64_t{0} - amount) : amount;
+    const bool delta_i_valid = !(
+        subtract && amount == static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::min()));
+    const auto delta_i = static_cast<std::int64_t>(delta_u);
     for (const Atom& a : value) {
       if (a.kind == Atom::Kind::Constant) {
-        out.push_back(Atom{Atom::Kind::Constant,
-                           static_cast<std::uint64_t>(static_cast<std::int64_t>(a.number) + amount),
-                           {}});
+        out.push_back(Atom{Atom::Kind::Constant, a.number + delta_u, {}});
       } else if (a.kind == Atom::Kind::CellAddress) {
-        out.push_back(Atom{Atom::Kind::CellAddress, 0, Cell{a.cell.base, a.cell.offset + amount}});
+        if (!delta_i_valid) {
+          return Value{};
+        }
+        const auto offset = checked_add_i64(a.cell.offset, delta_i);
+        if (!offset) {
+          return Value{};
+        }
+        out.push_back(Atom{Atom::Kind::CellAddress, 0, Cell{a.cell.base, *offset}});
       }
       // A slot's value is a function pointer: its arithmetic is not known.
     }
@@ -509,9 +542,8 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
           // write to the register forgets them.
           source = cell_address(Cell{family(statement.a.reg), 0});
         }
-        const auto amount = static_cast<std::int64_t>(statement.b.constant);
         set_register(state, statement.dest.reg,
-                     shifted(source, statement.op == IrOp::Add ? amount : -amount));
+                     shifted(source, statement.b.constant, statement.op == IrOp::Sub));
         return;
       }
       case IrOp::Load: {
@@ -564,17 +596,21 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
       transfer(statement, state, false);
     }
     std::vector<std::size_t> successors;
-    const IrStatement& terminator = function.blocks[block].statements.back();
-    if (terminator.op == IrOp::Branch) {
-      successors.push_back(terminator.a.block);
-    } else if (terminator.op == IrOp::CondBranch) {
-      successors.push_back(terminator.b.block);
+    if (function.blocks[block].statements.empty()) {
       successors.push_back(block + 1);
-    } else if (terminator.op == IrOp::Switch) {
-      for (const IrSwitchCase& item : terminator.switch_cases) {
-        successors.push_back(item.target_block);
+    } else {
+      const IrStatement& terminator = function.blocks[block].statements.back();
+      if (terminator.op == IrOp::Branch) {
+        successors.push_back(terminator.a.block);
+      } else if (terminator.op == IrOp::CondBranch) {
+        successors.push_back(terminator.b.block);
+        successors.push_back(block + 1);
+      } else if (terminator.op == IrOp::Switch) {
+        for (const IrSwitchCase& item : terminator.switch_cases) {
+          successors.push_back(item.target_block);
+        }
+        successors.push_back(terminator.a.block);
       }
-      successors.push_back(terminator.a.block);
     }
     for (const std::size_t successor : successors) {
       if (successor >= count) {
