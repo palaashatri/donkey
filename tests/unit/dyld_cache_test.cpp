@@ -375,6 +375,24 @@ TEST(DyldCache, SubcacheEntriesAreListedAndTheirImagesUnavailable) {
   EXPECT_EQ(opened.diagnostic().code, "dyld_cache.subcache_unavailable");
 }
 
+TEST(DyldCache, SubcacheSuffixWithBackslashIsRefused) {
+  auto cache = read_fixture("dyld_shared_cache");
+  ASSERT_GT(cache.size(), 396U);
+  std::uint32_t subcache_offset = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    subcache_offset |= static_cast<std::uint32_t>(std::to_integer<unsigned char>(cache.at(392 + i)))
+                       << (8U * i);
+  }
+  ASSERT_NE(subcache_offset, 0U);
+  ASSERT_GT(cache.size(), static_cast<std::size_t>(subcache_offset) + 24U);
+  cache.at(static_cast<std::size_t>(subcache_offset) + 24U) = static_cast<std::byte>('\\');
+  const auto index = donkey::read_dyld_cache_index(cache);
+  ASSERT_TRUE(index.has_value()) << index.diagnostic().message;
+  EXPECT_TRUE(index.value().partial);
+  EXPECT_TRUE(index.value().subcaches.empty());
+  EXPECT_NE(index.value().note.find("subcache 0:"), std::string::npos);
+}
+
 TEST(DyldCache, SlideInfoIsReportedNotApplied) {
   const auto cache = read_fixture("dyld_shared_cache");
   const auto opened = donkey::parse_dyld_cache_image(cache, "dyld_shared_cache", "#0");

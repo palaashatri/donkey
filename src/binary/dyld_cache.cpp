@@ -336,7 +336,7 @@ Result<DyldCacheIndex> read_dyld_cache_index(std::span<const std::byte> data,
                   terminator == std::string_view::npos ? bytes : bytes.substr(0, terminator));
               for (const char c : suffix) {
                 const auto byte = static_cast<unsigned char>(c);
-                if (byte < 0x20U || byte >= 0x7FU || c == '/') {
+                if (byte < 0x20U || byte >= 0x7FU || c == '/' || c == '\\') {
                   stop = "a subcache suffix is not one printable path component";
                   break;
                 }
