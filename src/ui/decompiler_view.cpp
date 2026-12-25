@@ -685,6 +685,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
     }
   }
   out.locals = locals_of(lifted.value());
+  out.stack_frame = build_stack_frame_layout(lifted.value(), document.loaded.image.architecture);
   PseudocodeOptions pseudo_options;
   pseudo_options.string_literals = literals;
   auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
@@ -779,6 +780,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
       ready_text = hit->second.text;
       ready_lines = hit->second.lines;
       ready_locals = hit->second.locals;
+      ready_stack_frame = hit->second.stack_frame;
       ready_address = request.function.address;
       ready_name = key;
       ready = true;
@@ -806,6 +808,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
           ready_text = std::move(out.text);
           ready_lines = std::move(out.lines);
           ready_locals = std::move(out.locals);
+          ready_stack_frame = std::move(out.stack_frame);
           ready_address = request.function.address;
           ready_name = key;
           ready = true;
@@ -985,6 +988,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
       state.pseudocode_text = std::move(state.async_decompile->ready_text);
       state.pseudocode_lines = std::move(state.async_decompile->ready_lines);
       state.pseudocode_locals = std::move(state.async_decompile->ready_locals);
+      state.pseudocode_stack_frame = std::move(state.async_decompile->ready_stack_frame);
       if (state.selected_local.empty() && !state.pseudocode_locals.empty()) {
         state.selected_local = state.pseudocode_locals.front().variable;
       }
@@ -1007,6 +1011,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
   // function keeps the list while its new text lifts.
   if (state.pseudocode_document != &document || state.pseudocode_address != function.address) {
     state.pseudocode_locals.clear();
+    state.pseudocode_stack_frame = {};
     state.selected_local.clear();
   }
   state.pseudocode_document = &document;
@@ -1413,6 +1418,100 @@ void decompiler(const Document& document, UiState& state) {
     ImGui::TextDisabled(
         "F2 renames the selected local; a row menu or the palette types it. "
         "Name and type are display only.");
+  }
+  const auto prefill_local_type_snippet = [&](const std::string& variable) {
+    std::string snippet;
+    if (state.annotations != nullptr) {
+      if (const std::string* stored =
+              state.annotations->local_type_at(function->address, variable)) {
+        snippet = *stored;
+        const std::string declarator(kLocalTypeDeclarator);
+        if (const std::size_t at = snippet.find(declarator); at != std::string::npos) {
+          snippet.replace(at, declarator.size(), "");
+        }
+        while (!snippet.empty() && snippet.back() == ' ') {
+          snippet.pop_back();
+        }
+      }
+    }
+    return snippet;
+  };
+  if (!state.pseudocode_stack_frame.rows.empty() &&
+      ImGui::CollapsingHeader("Stack Frame", ImGuiTreeNodeFlags_None)) {
+    const StackFrameLayout& frame = state.pseudocode_stack_frame;
+    ImGui::TextDisabled("base: %s | %zu local(s) (%llu B), %zu stack arg(s)",
+                        frame.primary_base.c_str(), frame.local_count,
+                        static_cast<unsigned long long>(frame.local_area_bytes), frame.arg_count);
+    const ImGuiTableFlags frame_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
+    if (ImGui::BeginTable("##stackframe", 5, frame_flags, ImVec2(0.0f, 130.0f))) {
+      ImGui::TableSetupScrollFreeze(0, 1);
+      ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+      ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+      ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+      ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+      ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+      ImGui::TableHeadersRow();
+      for (std::size_t idx = 0; idx < frame.rows.size(); ++idx) {
+        const StackFrameRow& row = frame.rows[idx];
+        const std::string offset_text = row.base_reg + format_signed_hex_offset(row.offset);
+        ImGui::TableNextRow();
+        ImGui::PushID(static_cast<int>(idx));
+        ImGui::TableSetColumnIndex(0);
+        if (row.editable) {
+          if (ImGui::Selectable(
+                  offset_text.c_str(), row.variable_key == state.selected_local,
+                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+            state.selected_local = row.variable_key;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+              state.request_local_rename(function->address, row.variable_key, row.name);
+            }
+          }
+          if (ImGui::BeginPopupContextItem("##framemenu")) {
+            if (ImGui::MenuItem("Rename…", "F2")) {
+              state.selected_local = row.variable_key;
+              state.request_local_rename(function->address, row.variable_key, row.name);
+            }
+            if (ImGui::MenuItem("Remove name", nullptr, false, !row.name.empty())) {
+              state.selected_local = row.variable_key;
+              state.request_local_rename(function->address, row.variable_key, "");
+            }
+            if (ImGui::MenuItem("Type…")) {
+              state.selected_local = row.variable_key;
+              state.request_local_type(function->address, row.variable_key,
+                                       prefill_local_type_snippet(row.variable_key));
+            }
+            if (ImGui::MenuItem("Remove type", nullptr, false, !row.type.empty())) {
+              state.selected_local = row.variable_key;
+              state.request_local_type(function->address, row.variable_key, "");
+            }
+            ImGui::EndPopup();
+          }
+        } else {
+          ImGui::TextDisabled("%s", offset_text.c_str());
+        }
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextDisabled("%llu", static_cast<unsigned long long>(row.size));
+        ImGui::TableSetColumnIndex(2);
+        if (row.editable) {
+          ImGui::TextUnformatted(row.name.empty() ? "<slot>" : row.name.c_str());
+        } else {
+          ImGui::TextDisabled("%s", row.name.c_str());
+        }
+        ImGui::TableSetColumnIndex(3);
+        if (row.type.empty()) {
+          ImGui::TextDisabled("—");
+        } else if (row.editable) {
+          ImGui::TextUnformatted(row.type.c_str());
+        } else {
+          ImGui::TextDisabled("%s", row.type.c_str());
+        }
+        ImGui::TableSetColumnIndex(4);
+        ImGui::TextDisabled("%s", stack_slot_kind_name(row.kind));
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
   }
   ImGui::Separator();
   // The line the shared selection points at, if the pseudocode has one.
