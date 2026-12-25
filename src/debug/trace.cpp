@@ -1,5 +1,7 @@
 #include "donkey/debug/trace.h"
 
+#include <limits>
+
 namespace donkey::debug {
 
 TraceLog::TraceLog(TraceLimits limits) : limits_(limits) {}
@@ -28,6 +30,11 @@ Result<std::uint64_t> TraceLog::record_step(std::uint64_t pc, std::uint64_t thre
       return Diagnostic::make(Status::ResourceLimit, "trace.mem_write_bytes_limit",
                               "memory write exceeded configured max_mem_write_bytes limit");
     }
+    if (!w.new_bytes.empty() && static_cast<std::uint64_t>(w.new_bytes.size() - 1) >
+                                    std::numeric_limits<std::uint64_t>::max() - w.address) {
+      return Diagnostic::make(Status::InvalidInput, "trace.mem_write_address_overflow",
+                              "memory write address range wraps past UINT64_MAX");
+    }
   }
 
   TraceStep step;
@@ -54,10 +61,10 @@ const TraceStep* TraceLog::current() const noexcept {
 }
 
 bool TraceLog::seek(std::size_t index) noexcept {
-  if (steps_.empty() || index >= steps_.size()) {
+  if (steps_.empty()) {
     return false;
   }
-  cursor_ = index;
+  cursor_ = index < steps_.size() ? index : steps_.size() - 1;
   return true;
 }
 

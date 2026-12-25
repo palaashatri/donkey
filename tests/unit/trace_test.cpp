@@ -2,6 +2,8 @@
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 namespace donkey::debug {
 namespace {
 
@@ -56,6 +58,107 @@ TEST(TraceLog, EnforcesLimitsAndRejectsMismatchedWriteSizes) {
   const auto overflow = log.record_step(0x1004, 1);
   EXPECT_FALSE(overflow.has_value());
   EXPECT_EQ(overflow.status(), Status::ResourceLimit);
+}
+
+TEST(TraceLog, RejectsWrappingWritesAndClampsNonEmptySeeks) {
+  TraceLog log;
+  EXPECT_FALSE(log.seek(0));
+
+  constexpr std::uint64_t kMaxAddr = std::numeric_limits<std::uint64_t>::max();
+  const auto wrap = log.record_step(0x1000, 1, {}, {{kMaxAddr, {0x00, 0x00}, {0x01, 0x02}}});
+  EXPECT_FALSE(wrap.has_value());
+  EXPECT_EQ(wrap.status(), Status::InvalidInput);
+  EXPECT_EQ(wrap.diagnostic().code, "trace.mem_write_address_overflow");
+
+  // Empty writes and a single-byte write at UINT64_MAX remain valid.
+  ASSERT_TRUE(log.record_step(0x1000, 1, {}, {{kMaxAddr, {}, {}}}).has_value());
+  ASSERT_TRUE(log.record_step(0x1004, 1, {}, {{kMaxAddr, {0x00}, {0x7F}}}).has_value());
+  const auto mem = log.memory_at(1);
+  ASSERT_EQ(mem.size(), 1u);
+  EXPECT_EQ(mem.at(kMaxAddr), 0x7Fu);
+
+  EXPECT_TRUE(log.seek(0));
+  EXPECT_EQ(log.cursor(), 0u);
+  EXPECT_TRUE(log.seek(2));
+  EXPECT_EQ(log.cursor(), 1u);
+  EXPECT_TRUE(log.seek(999));
+  EXPECT_EQ(log.cursor(), 1u);
+}
+
+TEST(TraceLog, EnforcesRegDeltaWriteCountAndWriteByteLimits) {
+  {
+    TraceLimits limits;
+    limits.max_reg_deltas_per_step = 0;
+    TraceLog log(limits);
+    EXPECT_TRUE(log.record_step(0x1000, 1).has_value());
+    const auto rejected = log.record_step(0x1004, 1, {{"rax", 1}}, {});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.status(), Status::ResourceLimit);
+    EXPECT_EQ(rejected.diagnostic().code, "trace.reg_delta_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
+  {
+    TraceLimits limits;
+    limits.max_reg_deltas_per_step = 2;
+    TraceLog log(limits);
+    ASSERT_TRUE(log.record_step(0x1000, 1, {{"rax", 1}, {"rbx", 2}}, {}).has_value());
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+    const auto rejected = log.record_step(0x1004, 1, {{"rax", 1}, {"rbx", 2}, {"rcx", 3}}, {});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "trace.reg_delta_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
+  {
+    TraceLimits limits;
+    limits.max_mem_writes_per_step = 0;
+    TraceLog log(limits);
+    ASSERT_TRUE(log.record_step(0x1000, 1).has_value());
+    const auto rejected = log.record_step(0x1004, 1, {}, {{0x2000, {0x00}, {0x01}}});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "trace.mem_write_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
+  {
+    TraceLimits limits;
+    limits.max_mem_writes_per_step = 2;
+    TraceLog log(limits);
+    ASSERT_TRUE(log.record_step(0x1000, 1, {}, {{0x2000, {0x00}, {0x01}}, {0x2001, {0x00}, {0x02}}})
+                    .has_value());
+    const auto rejected = log.record_step(
+        0x1004, 1, {},
+        {{0x2000, {0x00}, {0x01}}, {0x2001, {0x00}, {0x02}}, {0x2002, {0x00}, {0x03}}});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "trace.mem_write_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
+  {
+    TraceLimits limits;
+    limits.max_mem_write_bytes = 0;
+    TraceLog log(limits);
+    ASSERT_TRUE(log.record_step(0x1000, 1, {}, {{0x2000, {}, {}}}).has_value());
+    const auto rejected = log.record_step(0x1004, 1, {}, {{0x2000, {0x00}, {0x01}}});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "trace.mem_write_bytes_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
+  {
+    TraceLimits limits;
+    limits.max_mem_write_bytes = 2;
+    TraceLog log(limits);
+    ASSERT_TRUE(log.record_step(0x1000, 1, {}, {{0x2000, {0x00, 0x00}, {0x01, 0x02}}}).has_value());
+    const auto rejected =
+        log.record_step(0x1004, 1, {}, {{0x2000, {0x00, 0x00, 0x00}, {0x01, 0x02, 0x03}}});
+    EXPECT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.diagnostic().code, "trace.mem_write_bytes_limit");
+    EXPECT_EQ(log.size(), 1u);
+    EXPECT_EQ(log.cursor(), 0u);
+  }
 }
 
 }  // namespace

@@ -60,6 +60,8 @@ class TraceLog {
   bool step_backward() noexcept;
 
   /// Reconstruct register values at `index` by replaying register deltas from step 0..index.
+  /// Deltas are replayed in global step order without thread filtering: callers recording
+  /// multiple threads in one log should either use one log per thread or qualify register names.
   [[nodiscard]] std::map<std::string, std::uint64_t> registers_at(std::size_t index) const;
 
   /// Reconstruct memory byte values written anywhere in steps 0..index (forward) over an
