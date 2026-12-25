@@ -56,12 +56,13 @@ struct DwarfLineLimits {
 };
 
 /// Parses all DWARF 2-5 line-number tables from a `.debug_line` section (#267 slice 1).
-/// `debug_line_str` is optional and used to resolve DWARF 5 `DW_FORM_line_strp` entries.
+/// `debug_line_str` is optional and used to resolve DWARF 5 `DW_FORM_line_strp` entries;
+/// `debug_str` is optional and used to resolve DWARF 5 `DW_FORM_strp` entries.
 /// All reads are bounds-checked and deterministic `dwarf_line.*` errors are returned on
 /// malformed, truncated, overflowing, or unsupported input.
 [[nodiscard]] Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
     std::span<const std::byte> debug_line, std::span<const std::byte> debug_line_str = {},
-    const DwarfLineLimits& limits = {});
+    const DwarfLineLimits& limits = {}, std::span<const std::byte> debug_str = {});
 
 /// Returns the active source-line row covering `address` (greatest entry address `<= address`
 /// before an `end_sequence` boundary), or `nullptr` if none covers it.
