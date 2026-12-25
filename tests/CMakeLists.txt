@@ -208,6 +208,7 @@ add_executable(donkey_unit_tests
   unit/vtable_calls_test.cpp
   unit/link_test.cpp
   unit/link_calls_test.cpp
+  unit/import_breakpoints_test.cpp
   unit/import_names_test.cpp
   unit/no_return_test.cpp
   unit/libc_models_test.cpp
