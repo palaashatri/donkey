@@ -433,7 +433,8 @@ std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image
           if (addr && size && flags && r1 && r2 &&
               (flags.value() & kSectionTypeMask) == kSymbolStubsType && r2.value() > 0U &&
               size.value() >= r2.value()) {
-            stub_sections.push_back(StubSection{addr.value(), size.value(), r1.value(), r2.value()});
+            stub_sections.push_back(
+                StubSection{addr.value(), size.value(), r1.value(), r2.value()});
           }
         }
       }
@@ -453,7 +454,8 @@ std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image
           if (addr && size && flags && r1 && r2 &&
               (flags.value() & kSectionTypeMask) == kSymbolStubsType && r2.value() > 0U &&
               size.value() >= r2.value()) {
-            stub_sections.push_back(StubSection{addr.value(), size.value(), r1.value(), r2.value()});
+            stub_sections.push_back(
+                StubSection{addr.value(), size.value(), r1.value(), r2.value()});
           }
         }
       }

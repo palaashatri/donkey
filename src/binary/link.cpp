@@ -63,9 +63,8 @@ bool macho_dep_matches(const std::string& dep, const MachoLibraryNames& provider
 
 /// Whether `provider` is one of the libraries the import `symbol` of `importer` names.
 bool names_library(const BinaryImage& importer, const Symbol& symbol,
-                   const ElfLibraryNames& importer_names,
-                   const MachoLibraryNames& importer_macho, const BinaryImage& provider,
-                   const ElfLibraryNames& provider_names,
+                   const ElfLibraryNames& importer_names, const MachoLibraryNames& importer_macho,
+                   const BinaryImage& provider, const ElfLibraryNames& provider_names,
                    const MachoLibraryNames& provider_macho, const std::string& provider_file) {
   if (importer.format == BinaryFormat::MachO) {
     if (provider.format != BinaryFormat::MachO) {

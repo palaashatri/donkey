@@ -317,13 +317,13 @@ SyntheticMacho make_macho_64(const std::string& path, bool is_dylib,
 }  // namespace
 
 TEST(Link, AMachoImportIsBoundToTheDylibTheImporterLoadsNotTheFirstExporter) {
-  const SyntheticMacho consumer = make_macho_64(
-      "consumer", false, "", {"@rpath/libprovider.dylib"}, {"_provided_fn", "_missing_fn"}, {});
-  const SyntheticMacho other = make_macho_64(
-      "libother.dylib", true, "@rpath/libother.dylib", {}, {}, {{"_provided_fn", 0x100000410ULL}});
-  const SyntheticMacho provider = make_macho_64(
-      "libprovider.dylib", true, "@rpath/libprovider.dylib", {}, {},
-      {{"_provided_fn", 0x100000420ULL}});
+  const SyntheticMacho consumer = make_macho_64("consumer", false, "", {"@rpath/libprovider.dylib"},
+                                                {"_provided_fn", "_missing_fn"}, {});
+  const SyntheticMacho other = make_macho_64("libother.dylib", true, "@rpath/libother.dylib", {},
+                                             {}, {{"_provided_fn", 0x100000410ULL}});
+  const SyntheticMacho provider =
+      make_macho_64("libprovider.dylib", true, "@rpath/libprovider.dylib", {}, {},
+                    {{"_provided_fn", 0x100000420ULL}});
 
   const std::vector<donkey::LinkInput> inputs{
       {&consumer.image, consumer.bytes},
@@ -343,10 +343,10 @@ TEST(Link, AMachoImportIsBoundToTheDylibTheImporterLoadsNotTheFirstExporter) {
 }
 
 TEST(Link, AMachoImportIsNotBoundToADylibTheImporterDoesNotLoad) {
-  const SyntheticMacho consumer = make_macho_64(
-      "consumer", false, "", {"@rpath/libprovider.dylib"}, {"_provided_fn"}, {});
-  const SyntheticMacho other = make_macho_64(
-      "libother.dylib", true, "@rpath/libother.dylib", {}, {}, {{"_provided_fn", 0x100000410ULL}});
+  const SyntheticMacho consumer =
+      make_macho_64("consumer", false, "", {"@rpath/libprovider.dylib"}, {"_provided_fn"}, {});
+  const SyntheticMacho other = make_macho_64("libother.dylib", true, "@rpath/libother.dylib", {},
+                                             {}, {{"_provided_fn", 0x100000410ULL}});
 
   const std::vector<donkey::LinkInput> inputs{
       {&consumer.image, consumer.bytes},
@@ -360,9 +360,9 @@ TEST(Link, AMachoImportIsNotBoundToADylibTheImporterDoesNotLoad) {
 }
 
 TEST(Link, ReadsMachoInstallNameAndLoadedDylibsAndFlagsTruncatedCommands) {
-  const SyntheticMacho dylib = make_macho_64(
-      "libprovider.dylib", true, "@rpath/libprovider.dylib",
-      {"/usr/lib/libSystem.B.dylib", "@rpath/libhelper.dylib"}, {}, {});
+  const SyntheticMacho dylib =
+      make_macho_64("libprovider.dylib", true, "@rpath/libprovider.dylib",
+                    {"/usr/lib/libSystem.B.dylib", "@rpath/libhelper.dylib"}, {}, {});
   const donkey::MachoLibraryNames names =
       donkey::read_macho_library_names(dylib.image, dylib.bytes);
   EXPECT_TRUE(names.has_header);

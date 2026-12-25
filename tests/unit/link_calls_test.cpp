@@ -659,8 +659,7 @@ MachoFixture build_macho_with_stubs(const std::string& path, bool is_arm64, bool
   const std::uint32_t text_size =
       static_cast<std::uint32_t>(std::max<std::size_t>(text_code.size(), 16U));
   const std::uint32_t stubs_off = (kTextOff + text_size + 15U) & ~15U;
-  const std::uint32_t stubs_size =
-      static_cast<std::uint32_t>(indirect_syms.size()) * stub_stride;
+  const std::uint32_t stubs_size = static_cast<std::uint32_t>(indirect_syms.size()) * stub_stride;
   const std::uint32_t seg_file_end = (stubs_off + stubs_size + 15U) & ~15U;
 
   std::vector<std::byte> strtab{std::byte{0}};
@@ -821,19 +820,19 @@ TEST(MachoStubs, NamesEachUndefinedStubAndSkipsDefinedOrLocalEntries) {
 
 TEST(LinkCalls, AMachoCallThroughAStubIsBoundToTheDylibExportItsImporterLoads) {
   const std::vector<std::byte> consumer_code{
-      std::byte{0xe8}, std::byte{0x0b}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-      std::byte{0xe8}, std::byte{0x0c}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-      std::byte{0xc3},
+      std::byte{0xe8}, std::byte{0x0b}, std::byte{0x00}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0xe8}, std::byte{0x0c}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0x00}, std::byte{0xc3},
   };
   const MachoFixture consumer = build_macho_with_stubs(
       "consumer", false, false, "", {"@rpath/libprovider.dylib"}, consumer_code, 6U,
       {{"_provided_fn", false, 0}, {"_missing_fn", false, 0}}, {0U, 1U});
-  const MachoFixture other = build_macho_with_stubs(
-      "libother.dylib", false, true, "@rpath/libother.dylib", {}, {std::byte{0xc3}}, 6U,
-      {{"_provided_fn", true, 0x100000400ULL}}, {});
-  const MachoFixture provider = build_macho_with_stubs(
-      "libprovider.dylib", false, true, "@rpath/libprovider.dylib", {}, {std::byte{0xc3}}, 6U,
-      {{"_provided_fn", true, 0x100000400ULL}}, {});
+  const MachoFixture other =
+      build_macho_with_stubs("libother.dylib", false, true, "@rpath/libother.dylib", {},
+                             {std::byte{0xc3}}, 6U, {{"_provided_fn", true, 0x100000400ULL}}, {});
+  const MachoFixture provider =
+      build_macho_with_stubs("libprovider.dylib", false, true, "@rpath/libprovider.dylib", {},
+                             {std::byte{0xc3}}, 6U, {{"_provided_fn", true, 0x100000400ULL}}, {});
 
   const std::vector<donkey::LinkInput> inputs{
       {&consumer.image, consumer.bytes},
