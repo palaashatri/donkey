@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -18,20 +19,12 @@ constexpr std::array<LibcArgument, 3> kPPS{LibcArgument::Pointer, LibcArgument::
                                            LibcArgument::Size};
 
 // In name order (find_libc_model searches it in order).
-constexpr std::array<LibcModel, 13> kModels{{
-    {"memchr", kPIS},
-    {"memcmp", kPPS, true},
-    {"memcpy", kPPS},
-    {"memmove", kPPS},
-    {"memset", kPIS},
-    {"strchr", kPI},
-    {"strcmp", kPP, true},
-    {"strcspn", kPP},
-    {"strlen", kP},
-    {"strncmp", kPPS, true},
-    {"strnlen", kPS},
-    {"strrchr", kPI},
-    {"strspn", kPP},
+constexpr std::array<LibcModel, 19> kModels{{
+    {"memchr", kPIS},        {"memcmp", kPPS, true}, {"memcpy", kPPS}, {"memmove", kPPS},
+    {"memset", kPIS},        {"strcat", kPP},        {"strchr", kPI},  {"strcmp", kPP, true},
+    {"strcpy", kPP},         {"strcspn", kPP},       {"strlen", kP},   {"strncat", kPPS},
+    {"strncmp", kPPS, true}, {"strncpy", kPPS},      {"strnlen", kPS}, {"strpbrk", kPP},
+    {"strrchr", kPI},        {"strspn", kPP},        {"strstr", kPP},
 }};
 
 /// Byte access for one model run: every access is one step, and the first failure is kept.
@@ -91,15 +84,22 @@ class Bytes {
   std::string message_;
 };
 
-/// Whether [a, a + n) and [b, b + n) share a byte (n > 0), counting a range that wraps around the
-/// address space as reaching everything above its start.
-bool overlap(std::uint64_t a, std::uint64_t b, std::uint64_t n) {
-  if (n == 0) {
+/// Whether [a, a + na) and [b, b + nb) share a byte, counting a range that wraps around the
+/// address space as overlapping conservatively.
+bool overlap_ranges(std::uint64_t a, std::uint64_t na, std::uint64_t b, std::uint64_t nb) {
+  if (na == 0 || nb == 0) {
     return false;
   }
-  const std::uint64_t lo = std::min(a, b);
-  const std::uint64_t hi = std::max(a, b);
-  return hi - lo < n;
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  if (a > kMax - (na - 1) || b > kMax - (nb - 1)) {
+    return true;
+  }
+  return a < b ? (b - a < na) : (a - b < nb);
+}
+
+/// Whether [a, a + n) and [b, b + n) share a byte (n > 0).
+bool overlap(std::uint64_t a, std::uint64_t b, std::uint64_t n) {
+  return overlap_ranges(a, n, b, n);
 }
 
 /// The bytes of the NUL-terminated set at `set`, as a membership table.
@@ -243,6 +243,182 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
         return i;
       }
     }
+  }
+  if (name == "strpbrk") {
+    std::array<bool, 256> in{};
+    if (!read_set(bytes, b, in)) {
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0;; ++i) {
+      if (!bytes.read(a + i, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        return std::uint64_t{0};
+      }
+      if (in[c]) {
+        return a + i;
+      }
+    }
+  }
+  if (name == "strstr") {
+    std::vector<std::uint8_t> needle;
+    for (std::uint64_t i = 0;; ++i) {
+      if (!bytes.read(b + i, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        break;
+      }
+      needle.push_back(c);
+    }
+    if (needle.empty()) {
+      return a;
+    }
+    std::vector<std::size_t> lps(needle.size(), 0);
+    for (std::size_t i = 1, j = 0; i < needle.size(); ++i) {
+      while (j > 0 && needle[i] != needle[j]) {
+        j = lps[j - 1];
+      }
+      if (needle[i] == needle[j]) {
+        ++j;
+      }
+      lps[i] = j;
+    }
+    std::size_t j = 0;
+    for (std::uint64_t i = 0;; ++i) {
+      if (!bytes.read(a + i, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        return std::uint64_t{0};
+      }
+      while (j > 0 && c != needle[j]) {
+        j = lps[j - 1];
+      }
+      if (c == needle[j]) {
+        ++j;
+        if (j == needle.size()) {
+          return a + i + 1 - needle.size();
+        }
+      }
+    }
+  }
+  if (name == "strcpy") {
+    std::vector<std::uint8_t> buffer;
+    for (std::uint64_t i = 0;; ++i) {
+      if (!bytes.read(b + i, c)) {
+        return bytes.error();
+      }
+      buffer.push_back(c);
+      if (c == 0) {
+        break;
+      }
+    }
+    if (overlap_ranges(a, buffer.size(), b, buffer.size())) {
+      bytes.fail("ir.eval_model", "strcpy of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
+      if (!bytes.write(a + i, buffer[i])) {
+        return bytes.error();
+      }
+    }
+    return a;
+  }
+  if (name == "strncpy") {
+    std::vector<std::uint8_t> buffer;
+    for (std::uint64_t i = 0; i < n; ++i) {
+      if (!bytes.read(b + i, c)) {
+        return bytes.error();
+      }
+      buffer.push_back(c);
+      if (c == 0) {
+        break;
+      }
+    }
+    if (overlap_ranges(a, n, b, buffer.size())) {
+      bytes.fail("ir.eval_model", "strncpy of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
+      if (!bytes.write(a + i, buffer[i])) {
+        return bytes.error();
+      }
+    }
+    for (std::uint64_t i = buffer.size(); i < n; ++i) {
+      if (!bytes.write(a + i, 0)) {
+        return bytes.error();
+      }
+    }
+    return a;
+  }
+  if (name == "strcat") {
+    std::uint64_t dlen = 0;
+    for (;; ++dlen) {
+      if (!bytes.read(a + dlen, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        break;
+      }
+    }
+    std::vector<std::uint8_t> buffer;
+    for (std::uint64_t i = 0;; ++i) {
+      if (!bytes.read(b + i, c)) {
+        return bytes.error();
+      }
+      buffer.push_back(c);
+      if (c == 0) {
+        break;
+      }
+    }
+    if (overlap_ranges(a, dlen + buffer.size(), b, buffer.size())) {
+      bytes.fail("ir.eval_model", "strcat of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
+      if (!bytes.write(a + dlen + i, buffer[i])) {
+        return bytes.error();
+      }
+    }
+    return a;
+  }
+  if (name == "strncat") {
+    std::uint64_t dlen = 0;
+    for (;; ++dlen) {
+      if (!bytes.read(a + dlen, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        break;
+      }
+    }
+    std::vector<std::uint8_t> buffer;
+    std::uint64_t src_read = 0;
+    for (std::uint64_t i = 0; i < n; ++i) {
+      if (!bytes.read(b + i, c)) {
+        return bytes.error();
+      }
+      ++src_read;
+      if (c == 0) {
+        break;
+      }
+      buffer.push_back(c);
+    }
+    if (overlap_ranges(a, dlen + buffer.size() + 1, b, src_read)) {
+      bytes.fail("ir.eval_model", "strncat of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
+      if (!bytes.write(a + dlen + i, buffer[i])) {
+        return bytes.error();
+      }
+    }
+    if (!bytes.write(a + dlen + buffer.size(), 0)) {
+      return bytes.error();
+    }
+    return a;
   }
   if (name == "memcpy" || name == "memmove") {
     if (name == "memcpy" && overlap(a, b, n)) {
