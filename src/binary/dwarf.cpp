@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -19,6 +20,7 @@
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/inflate.h"
 #include "donkey/binary/zstd.h"
+#include "donkey/core/checked.h"
 
 namespace donkey {
 namespace {
@@ -73,7 +75,9 @@ constexpr std::uint16_t kAtType = 0x49;
 constexpr std::uint16_t kAtLinkageName = 0x6e;
 constexpr std::uint16_t kAtStrOffsetsBase = 0x72;
 constexpr std::uint16_t kAtAddrBase = 0x73;
+constexpr std::uint16_t kAtRnglistsBase = 0x74;
 constexpr std::uint16_t kAtMipsLinkageName = 0x2007;
+constexpr std::size_t kMaxRangeEntries = 4096;
 
 enum Form : std::uint16_t {
   kFormAddr = 0x01,
@@ -290,7 +294,7 @@ struct Value {
 };
 
 struct Sections {
-  Bytes info, abbrev, str, line_str, str_offsets, addr, line;
+  Bytes info, abbrev, str, line_str, str_offsets, addr, line, ranges, rnglists;
   bool big_endian = false;
 };
 
@@ -299,10 +303,13 @@ struct Unit {
   std::uint16_t version = 0;
   std::uint8_t address_size = 8;
   std::uint8_t offset_size = 4;
+  std::uint64_t base_address = 0;
   std::uint64_t str_offsets_base = 0;
   bool has_str_offsets_base = false;
   std::uint64_t addr_base = 0;
   bool has_addr_base = false;
+  std::uint64_t rnglists_base = 0;
+  bool has_rnglists_base = false;
   std::vector<std::string> files;  ///< from the line table header
 };
 
@@ -544,6 +551,26 @@ class Reader {
     }
   }
 
+  std::optional<std::uint64_t> addr_at_index(std::uint64_t index, const Unit& unit) const {
+    if (unit.address_size == 0 || unit.address_size > 8) {
+      return std::nullopt;
+    }
+    const std::uint64_t base = unit.has_addr_base ? unit.addr_base : 8U;
+    std::uint64_t scaled = 0;
+    std::uint64_t entry_offset = 0;
+    if (checked::mul_overflow(index, static_cast<std::uint64_t>(unit.address_size), scaled) ||
+        checked::add_overflow(base, scaled, entry_offset)) {
+      return std::nullopt;
+    }
+    Cursor c(s_.addr, s_.big_endian);
+    c.seek(entry_offset);
+    const std::uint64_t address = c.unsigned_bytes(unit.address_size);
+    if (!c.ok()) {
+      return std::nullopt;
+    }
+    return address;
+  }
+
   std::optional<std::uint64_t> address_of(const Value& v, const Unit& unit) const {
     switch (v.form) {
       case kFormAddr:
@@ -553,22 +580,191 @@ class Reader {
       case kFormAddrx2:
       case kFormAddrx3:
       case kFormAddrx4:
-      case kFormGnuAddrIndex: {
-        const std::uint64_t base = unit.has_addr_base ? unit.addr_base : 8U;
-        if (v.u > s_.addr.size() / unit.address_size) {
-          return std::nullopt;
-        }
-        Cursor c(s_.addr, s_.big_endian);
-        c.seek(base + v.u * unit.address_size);
-        const std::uint64_t address = c.unsigned_bytes(unit.address_size);
-        if (!c.ok()) {
-          return std::nullopt;
-        }
-        return address;
-      }
+      case kFormGnuAddrIndex:
+        return addr_at_index(v.u, unit);
       default:
         return std::nullopt;
     }
+  }
+
+  bool read_ranges_v4(std::uint64_t offset, const Unit& unit,
+                      std::vector<DebugAddressRange>& out) const {
+    if (s_.ranges.empty() || (unit.address_size != 4 && unit.address_size != 8)) {
+      return false;
+    }
+    Cursor c(s_.ranges, s_.big_endian);
+    c.seek(offset);
+    if (!c.ok()) {
+      return false;
+    }
+    const std::uint64_t max_addr =
+        unit.address_size == 4 ? 0xffffffffULL : std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t base = unit.base_address;
+    for (std::size_t i = 0; i < kMaxRangeEntries; ++i) {
+      const std::uint64_t begin = c.unsigned_bytes(unit.address_size);
+      const std::uint64_t end = c.unsigned_bytes(unit.address_size);
+      if (!c.ok()) {
+        return false;
+      }
+      if (begin == 0 && end == 0) {
+        return true;
+      }
+      if (begin == max_addr) {
+        base = end;
+        continue;
+      }
+      std::uint64_t start = 0;
+      std::uint64_t stop = 0;
+      if (checked::add_overflow(base, begin, start) || checked::add_overflow(base, end, stop)) {
+        return false;
+      }
+      if (stop > start) {
+        out.push_back(DebugAddressRange{start, stop});
+      }
+    }
+    return false;
+  }
+
+  bool read_rnglists_v5(const Value& v, const Unit& unit,
+                        std::vector<DebugAddressRange>& out) const {
+    if (s_.rnglists.empty() || (unit.address_size != 4 && unit.address_size != 8)) {
+      return false;
+    }
+    std::uint64_t list_offset = 0;
+    if (v.form == kFormSecOffset || v.form == kFormData4 || v.form == kFormData8) {
+      list_offset = v.u;
+    } else if (v.form == kFormRnglistx) {
+      std::uint64_t base = 0;
+      std::uint8_t offset_size = unit.offset_size;
+      if (unit.has_rnglists_base) {
+        base = unit.rnglists_base;
+      } else {
+        Cursor hdr(s_.rnglists, s_.big_endian);
+        std::uint64_t unit_len = hdr.u32();
+        offset_size = 4;
+        if (unit_len == 0xffffffffULL) {
+          unit_len = hdr.u64();
+          offset_size = 8;
+        }
+        const std::uint16_t ver = hdr.u16();
+        const std::uint8_t addr_size = hdr.u8();
+        const std::uint8_t seg_size = hdr.u8();
+        const std::uint32_t offset_count = hdr.u32();
+        if (!hdr.ok() || ver != 5 || addr_size != unit.address_size || seg_size != 0 ||
+            v.u >= offset_count) {
+          return false;
+        }
+        base = hdr.offset();
+      }
+      std::uint64_t scaled = 0;
+      std::uint64_t entry_off = 0;
+      if (checked::mul_overflow(v.u, static_cast<std::uint64_t>(offset_size), scaled) ||
+          checked::add_overflow(base, scaled, entry_off)) {
+        return false;
+      }
+      Cursor tbl(s_.rnglists, s_.big_endian);
+      tbl.seek(entry_off);
+      const std::uint64_t rel = tbl.unsigned_bytes(offset_size);
+      if (!tbl.ok() || checked::add_overflow(base, rel, list_offset)) {
+        return false;
+      }
+    } else {
+      return false;
+    }
+
+    Cursor c(s_.rnglists, s_.big_endian);
+    c.seek(list_offset);
+    if (!c.ok()) {
+      return false;
+    }
+    std::uint64_t base = unit.base_address;
+    for (std::size_t i = 0; i < kMaxRangeEntries; ++i) {
+      const std::uint8_t kind = c.u8();
+      if (!c.ok()) {
+        return false;
+      }
+      switch (kind) {
+        case 0x00:  // DW_RLE_end_of_list
+          return true;
+        case 0x01: {  // DW_RLE_base_addressx
+          const auto addr = addr_at_index(c.uleb(), unit);
+          if (!c.ok() || !addr) {
+            return false;
+          }
+          base = *addr;
+          break;
+        }
+        case 0x02: {  // DW_RLE_startx_endx
+          const auto a = addr_at_index(c.uleb(), unit);
+          const auto b = addr_at_index(c.uleb(), unit);
+          if (!c.ok() || !a || !b) {
+            return false;
+          }
+          if (*b > *a) {
+            out.push_back(DebugAddressRange{*a, *b});
+          }
+          break;
+        }
+        case 0x03: {  // DW_RLE_startx_length
+          const auto a = addr_at_index(c.uleb(), unit);
+          const std::uint64_t len = c.uleb();
+          std::uint64_t end = 0;
+          if (!c.ok() || !a || checked::add_overflow(*a, len, end)) {
+            return false;
+          }
+          if (len > 0) {
+            out.push_back(DebugAddressRange{*a, end});
+          }
+          break;
+        }
+        case 0x04: {  // DW_RLE_offset_pair
+          const std::uint64_t o1 = c.uleb();
+          const std::uint64_t o2 = c.uleb();
+          std::uint64_t start = 0;
+          std::uint64_t end = 0;
+          if (!c.ok() || checked::add_overflow(base, o1, start) ||
+              checked::add_overflow(base, o2, end)) {
+            return false;
+          }
+          if (end > start) {
+            out.push_back(DebugAddressRange{start, end});
+          }
+          break;
+        }
+        case 0x05:  // DW_RLE_base_address
+          base = c.unsigned_bytes(unit.address_size);
+          if (!c.ok()) {
+            return false;
+          }
+          break;
+        case 0x06: {  // DW_RLE_start_end
+          const std::uint64_t a = c.unsigned_bytes(unit.address_size);
+          const std::uint64_t b = c.unsigned_bytes(unit.address_size);
+          if (!c.ok()) {
+            return false;
+          }
+          if (b > a) {
+            out.push_back(DebugAddressRange{a, b});
+          }
+          break;
+        }
+        case 0x07: {  // DW_RLE_start_length
+          const std::uint64_t a = c.unsigned_bytes(unit.address_size);
+          const std::uint64_t len = c.uleb();
+          std::uint64_t end = 0;
+          if (!c.ok() || checked::add_overflow(a, len, end)) {
+            return false;
+          }
+          if (len > 0) {
+            out.push_back(DebugAddressRange{a, end});
+          }
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    return false;
   }
 
   static bool is_constant_form(std::uint16_t form) {
@@ -724,6 +920,7 @@ class Reader {
     std::string linkage_name;
     std::optional<std::uint64_t> low_pc;
     std::optional<Value> high_pc;
+    std::optional<Value> ranges;
     std::uint64_t type = 0;
     std::uint64_t byte_size = 0;
     std::uint8_t encoding = 0;
@@ -879,6 +1076,9 @@ class Reader {
           } else if (attr.attribute == kAtAddrBase) {
             unit.addr_base = v.u;
             unit.has_addr_base = true;
+          } else if (attr.attribute == kAtRnglistsBase) {
+            unit.rnglists_base = v.u;
+            unit.has_rnglists_base = true;
           }
           continue;
         }
@@ -910,6 +1110,7 @@ class Reader {
           }
         }
         unit_name = e.name;
+        unit.base_address = e.low_pc.value_or(0);
         if (has_lines) {
           read_line_files(unit, stmt_list, comp_dir, unit_name);
         }
@@ -1031,6 +1232,7 @@ class Reader {
         break;
       case kAtRanges:
         e.has_ranges = true;
+        e.ranges = v;
         break;
       default:
         break;
@@ -1068,31 +1270,41 @@ class Reader {
         if (e.declaration) {
           return;
         }
+        DebugFunction f;
         if (!e.low_pc.has_value()) {
-          // Code given by DW_AT_ranges (common in optimised builds) is not read
-          // yet: count it so the result is reported Partial, never Complete.
-          if (e.has_ranges) {
-            if (ranged_functions_ == 0) {
-              first_ranged_function_ = e.offset;
+          if (e.ranges.has_value()) {
+            std::vector<DebugAddressRange> resolved_ranges;
+            const bool ok = unit.version >= 5 ? read_rnglists_v5(*e.ranges, unit, resolved_ranges)
+                                              : read_ranges_v4(e.ranges->u, unit, resolved_ranges);
+            if (ok && !resolved_ranges.empty()) {
+              f.address = resolved_ranges[0].start;
+              f.size = resolved_ranges[0].end - resolved_ranges[0].start;
+              f.ranges = std::move(resolved_ranges);
+            } else {
+              if (ranged_functions_ == 0) {
+                first_ranged_function_ = e.offset;
+              }
+              ++ranged_functions_;
+              return;
             }
-            ++ranged_functions_;
+          } else {
+            return;
           }
-          return;
+        } else {
+          f.address = *e.low_pc;
+          if (e.high_pc.has_value()) {
+            if (e.high_pc->form == kFormAddr || e.high_pc->form == kFormAddrx ||
+                (e.high_pc->form >= kFormAddrx1 && e.high_pc->form <= kFormAddrx4)) {
+              const auto end = address_of(*e.high_pc, unit);
+              f.size = end.has_value() && *end > f.address ? *end - f.address : 0;
+            } else {
+              f.size = e.high_pc->u;
+            }
+          }
         }
         if (out_.functions.size() >= options_.max_functions) {
           diag(Status::ResourceLimit, "dwarf.function_limit", "too many functions", e.offset);
           return;
-        }
-        DebugFunction f;
-        f.address = *e.low_pc;
-        if (e.high_pc.has_value()) {
-          if (e.high_pc->form == kFormAddr || e.high_pc->form == kFormAddrx ||
-              (e.high_pc->form >= kFormAddrx1 && e.high_pc->form <= kFormAddrx4)) {
-            const auto end = address_of(*e.high_pc, unit);
-            f.size = end.has_value() && *end > f.address ? *end - f.address : 0;
-          } else {
-            f.size = e.high_pc->u;
-          }
         }
         f.name = e.name;
         f.linkage_name = e.linkage_name;
@@ -1558,11 +1770,14 @@ Result<DebugInfo> read_debug_info(const BinaryImage& image, std::span<const std:
       find_section(image, ".debug_str_offsets", "__debug_str_offs"),
       find_section(image, ".debug_addr", "__debug_addr"),
       find_section(image, ".debug_line", "__debug_line"),
+      find_section(image, ".debug_ranges", "__debug_ranges"),
+      find_section(image, ".debug_rnglists", "__debug_rnglists"),
   };
   Sections sections;
   sections.big_endian = image.endian == Endian::Big;
-  Bytes* targets[] = {&sections.info,        &sections.abbrev, &sections.str, &sections.line_str,
-                      &sections.str_offsets, &sections.addr,   &sections.line};
+  Bytes* targets[] = {&sections.info,     &sections.abbrev,      &sections.str,
+                      &sections.line_str, &sections.str_offsets, &sections.addr,
+                      &sections.line,     &sections.ranges,      &sections.rnglists};
   for (std::size_t i = 0; i < std::size(named); ++i) {
     auto bytes = bytes_of(named[i]);
     if (!bytes.has_value() && decompression_error) {
