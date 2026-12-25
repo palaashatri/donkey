@@ -66,7 +66,8 @@ struct SignatureSet {
                                                        const JsonLimits& limits = {});
 
 /// The canonical JSON of a set: fixed key order, one signature per line. Reading it back gives the
-/// same set.
+/// same set when caller-supplied fields satisfy the parser's contract (in particular, `callees`
+/// must contain at most 256 unique non-empty names of at most 4096 bytes each).
 [[nodiscard]] std::string write_signature_set(const SignatureSet& set);
 
 /// A function to identify: its start address and the address just past its last byte.
@@ -117,9 +118,11 @@ struct SignatureDisambiguationResult {
 /// for ambiguous byte-identical matches whose candidate signatures specify `callees`.
 /// A candidate is eliminated only when its `callees` list is non-empty, contains a name absent
 /// from the known names of the function's outgoing targets, the function has no unresolved indirect
-/// calls, and every outgoing direct target has at least one known name. Candidates with empty
-/// `callees` are never eliminated, and an ambiguous group is promoted only when the surviving
-/// candidates share one name AND at least one surviving candidate has non-empty `callees`
+/// calls or jumps (checked in both `call_graph.unresolved` and `analysis.instructions` over the
+/// matched byte range), and every outgoing direct target has at least one known name and is no
+/// longer an ambiguous signature group (so target name sets cannot grow after pruning). Candidates
+/// with empty `callees` are never eliminated, and an ambiguous group is promoted only when the
+/// surviving candidates share one name AND at least one surviving candidate has non-empty `callees`
 /// (positive callee confirmation).
 [[nodiscard]] Result<SignatureDisambiguationResult> identify_with_references(
     const SignatureSet& set, const BinaryImage& image, std::span<const std::byte> file,
