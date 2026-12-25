@@ -137,8 +137,8 @@ void mask_x86_instruction(const Instruction& instr, bool is_64bit,
 
   if (options.mask_branch_targets && instr.direct_target.has_value()) {
     const std::size_t rem = len - op_off;
-    if (rem == 2U && (op0 == 0xEBU || (op0 >= 0x70U && op0 <= 0x7FU) ||
-                      (op0 >= 0xE0U && op0 <= 0xE3U))) {
+    if (rem == 2U &&
+        (op0 == 0xEBU || (op0 >= 0x70U && op0 <= 0x7FU) || (op0 >= 0xE0U && op0 <= 0xE3U))) {
       mask_range(out, base, op_off + 1U, 1U);
       branch_masked = true;
     } else if (rem >= 5U && (op0 == 0xE8U || op0 == 0xE9U)) {

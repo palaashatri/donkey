@@ -108,8 +108,7 @@ TEST(PatternSearch, X86_64MasksCallsRipRelativeDisplacementsAndImmediates) {
   ASSERT_GE(stream.value().instructions.size(), 12U);
 
   const std::span<const donkey::Instruction> seq1(stream.value().instructions.data(), 4);
-  const auto pat =
-      donkey::build_masked_instruction_pattern(donkey::Architecture::X86_64, seq1);
+  const auto pat = donkey::build_masked_instruction_pattern(donkey::Architecture::X86_64, seq1);
   ASSERT_TRUE(pat.has_value()) << pat.diagnostic().message;
   EXPECT_EQ(donkey::format_masked_pattern(pat.value()),
             "48 8d 05 ?? ?? ?? ?? 05 ?? ?? ?? ?? e8 ?? ?? ?? ?? c3");
@@ -156,12 +155,10 @@ TEST(PatternSearch, AArch64BitmasksAdrpAddBlSequences) {
   ASSERT_EQ(stream.value().instructions.size(), 12U);
 
   const std::span<const donkey::Instruction> seq1(stream.value().instructions.data(), 4);
-  const auto pat =
-      donkey::build_masked_instruction_pattern(donkey::Architecture::AArch64, seq1);
+  const auto pat = donkey::build_masked_instruction_pattern(donkey::Architecture::AArch64, seq1);
   ASSERT_TRUE(pat.has_value()) << pat.diagnostic().message;
 
-  const donkey::BinaryImage image =
-      make_image(donkey::Architecture::AArch64, 0x2000, code.size());
+  const donkey::BinaryImage image = make_image(donkey::Architecture::AArch64, 0x2000, code.size());
   const auto raw_hits = donkey::search_masked_pattern(image, code, pat.value());
   ASSERT_TRUE(raw_hits.has_value());
   EXPECT_EQ(raw_hits.value().addresses, (std::vector<std::uint64_t>{0x2000, 0x2010}));
