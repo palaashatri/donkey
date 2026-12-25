@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "donkey/analysis/analysis.h"
 #include "donkey/binary/separate_debug.h"
 
 namespace donkey {
@@ -21,6 +22,8 @@ constexpr std::uint64_t kMaxFunctionBytes = 16U * 1024U * 1024U;
 constexpr std::size_t kMaxNameBytes = 4096;
 constexpr std::size_t kMaxTextBytes = 256;
 constexpr std::size_t kMaxArchitectureBytes = 32;
+constexpr std::size_t kMaxCallees = 256;
+constexpr std::size_t kMaxDisambiguationIterations = 64;
 
 Diagnostic field_error(const std::string& message) {
   return Diagnostic::make(Status::InvalidInput, "sig.field", message, std::nullopt);
@@ -305,6 +308,28 @@ Result<SignatureSet> parse_signature_set(std::string_view json, const JsonLimits
     auto parsed_crc = integer_field(*crc, std::numeric_limits<std::uint32_t>::max(), "crc32");
     if (!parsed_crc) return parsed_crc.diagnostic();
     signature.crc32 = static_cast<std::uint32_t>(parsed_crc.value());
+    if (const JsonValue* callees = entry.find("callees")) {
+      if (!callees->is_array()) {
+        return field_error("callees must be an array of strings");
+      }
+      if (callees->items.size() > kMaxCallees) {
+        return value_error("callees exceeds the maximum of 256 entries");
+      }
+      std::set<std::string> seen_callees;
+      signature.callees.reserve(callees->items.size());
+      for (const JsonValue& callee : callees->items) {
+        if (!callee.is_string()) {
+          return field_error("each callee must be a string");
+        }
+        if (callee.text.empty() || callee.text.size() > kMaxNameBytes) {
+          return value_error("each callee name must be between 1 and 4096 bytes");
+        }
+        if (!seen_callees.insert(callee.text).second) {
+          return value_error("callees must not contain duplicate names");
+        }
+        signature.callees.push_back(callee.text);
+      }
+    }
     set.signatures.push_back(std::move(signature));
   }
   return set;
@@ -335,7 +360,18 @@ std::string write_signature_set(const SignatureSet& set) {
              std::to_string(signature.wildcards[w].offset) + ", " +
              std::to_string(signature.wildcards[w].length) + "]";
     }
-    out += "], \"crc32\": " + std::to_string(signature.crc32) + "}";
+    out += "], \"crc32\": " + std::to_string(signature.crc32);
+    if (!signature.callees.empty()) {
+      out += ", \"callees\": [";
+      for (std::size_t c = 0; c < signature.callees.size(); ++c) {
+        if (c != 0) {
+          out += ", ";
+        }
+        append_json_string(out, signature.callees[c]);
+      }
+      out += "]";
+    }
+    out += "}";
   }
   out += set.signatures.empty() ? "]\n}\n" : "\n  ]\n}\n";
   return out;
@@ -404,16 +440,22 @@ Result<std::vector<SignatureMatch>> identify_functions(const SignatureSet& set,
   return out;
 }
 
-Result<std::vector<SignatureMatch>> identify_at_starts(const SignatureSet& set,
-                                                       const BinaryImage& image,
-                                                       std::span<const std::byte> file,
-                                                       std::span<const std::uint64_t> starts,
-                                                       std::span<const std::uint64_t> user_named) {
+namespace {
+
+struct StartCandidateGroup {
+  std::uint64_t address = 0;
+  std::uint32_t length = 0;
+  std::vector<const Signature*> candidates;
+};
+
+Result<std::vector<StartCandidateGroup>> collect_start_matches(
+    const SignatureSet& set, const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const std::uint64_t> starts, std::span<const std::uint64_t> user_named) {
   if (set.architecture != architecture_name(image.architecture)) {
-    return make_error<std::vector<SignatureMatch>>(Status::Unsupported, "sig.architecture",
-                                                   "the signature set is for " + set.architecture +
-                                                       " and the image is " +
-                                                       architecture_name(image.architecture));
+    return make_error<std::vector<StartCandidateGroup>>(
+        Status::Unsupported, "sig.architecture",
+        "the signature set is for " + set.architecture + " and the image is " +
+            architecture_name(image.architecture));
   }
   std::unordered_map<std::uint32_t, std::vector<const Signature*>> by_length;
   for (const Signature& signature : set.signatures) {
@@ -428,7 +470,7 @@ Result<std::vector<SignatureMatch>> identify_at_starts(const SignatureSet& set,
   std::sort(lengths.begin(), lengths.end(), std::greater<>());  // longest first
   const std::set<std::uint64_t> named(user_named.begin(), user_named.end());
 
-  std::vector<SignatureMatch> out;
+  std::vector<StartCandidateGroup> out;
   for (const std::uint64_t start : starts) {
     if (named.contains(start)) {
       continue;
@@ -475,24 +517,210 @@ Result<std::vector<SignatureMatch>> identify_at_starts(const SignatureSet& set,
       if (candidates.empty()) {
         continue;
       }
-      SignatureMatch match;
-      match.address = start;
-      match.length = length;
-      match.candidates = candidates.size();
-      const std::string& first = candidates.front()->name;
-      const bool same_name = std::all_of(candidates.begin(), candidates.end(),
-                                         [&first](const Signature* s) { return s->name == first; });
-      if (same_name) {
-        match.name = first;
-        match.provenance = "signature " + set.library + " " + set.version;
-      } else {
-        match.ambiguous = true;
-      }
-      out.push_back(std::move(match));
+      out.push_back(StartCandidateGroup{start, length, std::move(candidates)});
       break;
     }
   }
   return out;
+}
+
+}  // namespace
+
+Result<std::vector<SignatureMatch>> identify_at_starts(const SignatureSet& set,
+                                                       const BinaryImage& image,
+                                                       std::span<const std::byte> file,
+                                                       std::span<const std::uint64_t> starts,
+                                                       std::span<const std::uint64_t> user_named) {
+  auto groups = collect_start_matches(set, image, file, starts, user_named);
+  if (!groups) {
+    return groups.diagnostic();
+  }
+  std::vector<SignatureMatch> out;
+  out.reserve(groups.value().size());
+  for (const StartCandidateGroup& group : groups.value()) {
+    SignatureMatch match;
+    match.address = group.address;
+    match.length = group.length;
+    match.candidates = group.candidates.size();
+    const std::string& first = group.candidates.front()->name;
+    const bool same_name = std::all_of(group.candidates.begin(), group.candidates.end(),
+                                       [&first](const Signature* s) { return s->name == first; });
+    if (same_name) {
+      match.name = first;
+      match.provenance = "signature " + set.library + " " + set.version;
+    } else {
+      match.ambiguous = true;
+    }
+    out.push_back(std::move(match));
+  }
+  return out;
+}
+
+Result<SignatureDisambiguationResult> identify_with_references(
+    const SignatureSet& set, const BinaryImage& image, std::span<const std::byte> file,
+    const AnalysisResult& analysis, std::span<const std::uint64_t> starts,
+    std::span<const std::uint64_t> user_named,
+    const std::map<std::uint64_t, std::string>& known_names,
+    const SignatureDisambiguationOptions& options) {
+  auto groups_res = collect_start_matches(set, image, file, starts, user_named);
+  if (!groups_res) {
+    return groups_res.diagnostic();
+  }
+  std::vector<StartCandidateGroup> groups = std::move(groups_res.value());
+
+  std::map<std::uint64_t, std::set<std::string>> known_by_addr;
+  for (const Symbol& sym : image.symbols) {
+    if (!sym.name.empty()) {
+      known_by_addr[sym.address].insert(sym.name);
+    }
+  }
+  for (const auto& [addr, name] : known_names) {
+    if (!name.empty()) {
+      known_by_addr[addr].insert(name);
+    }
+  }
+
+  SignatureDisambiguationResult result;
+  result.matches.reserve(groups.size());
+
+  struct PendingInfo {
+    std::set<std::uint64_t> targets;
+    bool has_unresolved = false;
+  };
+  std::vector<PendingInfo> info(groups.size());
+  std::unordered_map<std::uint64_t, std::set<std::uint64_t>> call_edges_by_caller;
+  std::unordered_map<std::uint64_t, bool> unresolved_by_caller;
+  for (const CallGraphEdge& edge : analysis.call_graph.edges) {
+    call_edges_by_caller[edge.caller].insert(edge.callee);
+  }
+  for (const CallGraph::Unresolved& site : analysis.call_graph.unresolved) {
+    unresolved_by_caller[site.caller] = true;
+  }
+  struct BranchXref {
+    std::uint64_t from = 0;
+    std::uint64_t to = 0;
+  };
+  std::vector<BranchXref> branch_xrefs;
+  branch_xrefs.reserve(analysis.xrefs.size());
+  for (const Xref& xref : analysis.xrefs) {
+    if (xref.kind == XrefKind::Call || xref.kind == XrefKind::Jump) {
+      branch_xrefs.push_back(BranchXref{xref.from, xref.to});
+    }
+  }
+  std::sort(branch_xrefs.begin(), branch_xrefs.end(),
+            [](const BranchXref& a, const BranchXref& b) { return a.from < b.from; });
+
+  for (std::size_t i = 0; i < groups.size(); ++i) {
+    const StartCandidateGroup& group = groups[i];
+    SignatureMatch match;
+    match.address = group.address;
+    match.length = group.length;
+    match.candidates = group.candidates.size();
+    const std::string& first = group.candidates.front()->name;
+    const bool same_name = std::all_of(group.candidates.begin(), group.candidates.end(),
+                                       [&first](const Signature* s) { return s->name == first; });
+    if (same_name) {
+      match.name = first;
+      match.provenance = "signature " + set.library + " " + set.version;
+      known_by_addr[group.address].insert(first);
+    } else {
+      match.ambiguous = true;
+      if (const auto it = call_edges_by_caller.find(group.address);
+          it != call_edges_by_caller.end()) {
+        info[i].targets.insert(it->second.begin(), it->second.end());
+      }
+      if (unresolved_by_caller.contains(group.address)) {
+        info[i].has_unresolved = true;
+      }
+      auto it =
+          std::lower_bound(branch_xrefs.begin(), branch_xrefs.end(), group.address,
+                           [](const BranchXref& x, std::uint64_t addr) { return x.from < addr; });
+      for (; it != branch_xrefs.end() && it->from - group.address < group.length; ++it) {
+        // Skip internal jumps/edges that land within the matched function's own body.
+        if (it->to >= group.address && it->to - group.address < group.length) {
+          continue;
+        }
+        info[i].targets.insert(it->to);
+      }
+    }
+    result.matches.push_back(std::move(match));
+  }
+
+  const std::size_t max_iters = std::min(options.max_iterations, kMaxDisambiguationIterations);
+  for (std::size_t iter = 0; iter < max_iters; ++iter) {
+    ++result.iterations;
+    bool changed = false;
+
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+      SignatureMatch& match = result.matches[i];
+      if (!match.ambiguous || info[i].has_unresolved) {
+        continue;
+      }
+      bool all_targets_named = true;
+      std::set<std::string> observed_callees;
+      for (const std::uint64_t target : info[i].targets) {
+        const auto it = known_by_addr.find(target);
+        if (it == known_by_addr.end() || it->second.empty()) {
+          all_targets_named = false;
+          break;
+        }
+        observed_callees.insert(it->second.begin(), it->second.end());
+      }
+      if (!all_targets_named) {
+        continue;
+      }
+
+      std::vector<const Signature*> surviving;
+      surviving.reserve(groups[i].candidates.size());
+      for (const Signature* candidate : groups[i].candidates) {
+        if (candidate->callees.empty()) {
+          surviving.push_back(candidate);
+          continue;
+        }
+        const bool all_callees_present =
+            std::all_of(candidate->callees.begin(), candidate->callees.end(),
+                        [&observed_callees](const std::string& callee) {
+                          return observed_callees.contains(callee);
+                        });
+        if (all_callees_present) {
+          surviving.push_back(candidate);
+        }
+      }
+
+      if (surviving.empty()) {
+        // Conflicting callee evidence: refuse to drop every candidate or guess.
+        continue;
+      }
+      const std::string& winner = surviving.front()->name;
+      const bool unique_name =
+          std::all_of(surviving.begin(), surviving.end(),
+                      [&winner](const Signature* s) { return s->name == winner; });
+      const bool has_positive_callee_match =
+          std::any_of(surviving.begin(), surviving.end(),
+                      [](const Signature* s) { return !s->callees.empty(); });
+      if (unique_name && has_positive_callee_match) {
+        match.name = winner;
+        match.ambiguous = false;
+        match.candidates = surviving.size();
+        match.provenance =
+            "signature " + set.library + " " + set.version + " (callee-disambiguated)";
+        known_by_addr[match.address].insert(winner);
+        groups[i].candidates = std::move(surviving);
+        ++result.resolved_by_references;
+        changed = true;
+      } else if (surviving.size() < groups[i].candidates.size()) {
+        groups[i].candidates = std::move(surviving);
+        match.candidates = groups[i].candidates.size();
+        changed = true;
+      }
+    }
+
+    if (!changed) {
+      break;
+    }
+  }
+
+  return result;
 }
 
 }  // namespace donkey

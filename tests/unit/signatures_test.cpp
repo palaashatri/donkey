@@ -1,11 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "donkey/analysis/analysis.h"
 #include "donkey/analysis/signatures.h"
 #include "donkey/binary/image.h"
 #include "donkey/binary/separate_debug.h"
@@ -309,4 +311,197 @@ TEST(Signatures, StartModeReportsTheLongestOfSeveralMatchingLengths) {
   ASSERT_EQ(result.value().size(), 1U);
   EXPECT_EQ(result.value()[0].name, "whole");
   EXPECT_EQ(result.value()[0].length, 40U);
+}
+
+TEST(Signatures, CalleesRoundTripAndRejectInvalidJsonEntries) {
+  const auto body = function_bytes(24, 9);
+  auto sig_plain = donkey::make_signature(body, "plain");
+  auto sig_refs = donkey::make_signature(body, "with_refs");
+  ASSERT_TRUE(sig_plain.has_value());
+  ASSERT_TRUE(sig_refs.has_value());
+  sig_refs.value().callees = {"helper_a", "helper_b"};
+
+  const std::string written =
+      donkey::write_signature_set(set_for({sig_plain.value(), sig_refs.value()}));
+  // Omitted when empty; preserved when present.
+  const std::size_t plain_line = written.find("\"name\": \"plain\"");
+  const std::size_t refs_line = written.find("\"name\": \"with_refs\"");
+  ASSERT_NE(plain_line, std::string::npos);
+  ASSERT_NE(refs_line, std::string::npos);
+  const std::size_t plain_end = written.find('\n', plain_line);
+  EXPECT_EQ(written.substr(plain_line, plain_end - plain_line).find("callees"), std::string::npos);
+
+  auto parsed = donkey::parse_signature_set(written);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().signatures.size(), 2U);
+  EXPECT_TRUE(parsed.value().signatures[0].callees.empty());
+  EXPECT_EQ(parsed.value().signatures[1].callees,
+            (std::vector<std::string>{"helper_a", "helper_b"}));
+
+  const std::string head =
+      "{\"format\": \"donkey.signatures.v1\", \"library\": \"l\", \"version\": \"1\", "
+      "\"license\": \"MIT\", \"architecture\": \"x86_64\", \"signatures\": [";
+  const std::string base =
+      "{\"name\": \"f\", \"length\": 2, \"prefix\": \"abcd\", \"wildcards\": [], \"crc32\": 1, ";
+  std::string too_many = "\"callees\": [";
+  for (int i = 0; i < 257; ++i) {
+    if (i != 0) too_many += ", ";
+    too_many += "\"c" + std::to_string(i) + "\"";
+  }
+  too_many += "]}]}";
+  EXPECT_EQ(donkey::parse_signature_set(head + base + "\"callees\": \"bad\"}]}").diagnostic().code,
+            "sig.field");
+  EXPECT_EQ(donkey::parse_signature_set(head + base + "\"callees\": [123]}]}").diagnostic().code,
+            "sig.field");
+  EXPECT_EQ(donkey::parse_signature_set(head + base + "\"callees\": [\"\"]}]}").diagnostic().code,
+            "sig.value");
+  EXPECT_EQ(donkey::parse_signature_set(head + base + "\"callees\": [\"dup\", \"dup\"]}]}")
+                .diagnostic()
+                .code,
+            "sig.value");
+  EXPECT_EQ(donkey::parse_signature_set(head + base + too_many).diagnostic().code, "sig.value");
+}
+
+TEST(Signatures, ReferenceDisambiguationResolvesSingleAndMultiHopAndRefusesToGuess) {
+  const auto wrapper_body = function_bytes(24, 3);
+  const auto leaf_body = function_bytes(16, 7);
+
+  auto wrap_a = donkey::make_signature(wrapper_body, "wrap_a");
+  auto wrap_b = donkey::make_signature(wrapper_body, "wrap_b");
+  auto outer_a = donkey::make_signature(wrapper_body, "outer_a");
+  auto outer_b = donkey::make_signature(wrapper_body, "outer_b");
+  auto leaf_x = donkey::make_signature(leaf_body, "leaf_x");
+  ASSERT_TRUE(wrap_a.has_value() && wrap_b.has_value() && outer_a.has_value() &&
+              outer_b.has_value() && leaf_x.has_value());
+  wrap_a.value().callees = {"leaf_x"};
+  wrap_b.value().callees = {"leaf_y"};
+  outer_a.value().callees = {"wrap_a"};
+  outer_b.value().callees = {"wrap_b"};
+
+  std::vector<std::byte> file;
+  const std::uint64_t addr_wrap = kBase;
+  const std::uint64_t addr_outer = kBase + 32;
+  const std::uint64_t addr_leaf = kBase + 64;
+  const std::uint64_t addr_tail = kBase + 96;
+  const std::uint64_t addr_ext = kBase + 128;
+  file.resize(160, std::byte{0x90});
+  std::copy(wrapper_body.begin(), wrapper_body.end(), file.begin());
+  std::copy(wrapper_body.begin(), wrapper_body.end(), file.begin() + 32);
+  std::copy(leaf_body.begin(), leaf_body.end(), file.begin() + 64);
+  std::copy(wrapper_body.begin(), wrapper_body.end(), file.begin() + 96);
+
+  BinaryImage image = image_of(file.size());
+  donkey::Symbol sym_y;
+  sym_y.name = "leaf_y";
+  sym_y.address = addr_ext;
+  image.symbols.push_back(sym_y);
+
+  // Two-hop fixed point: leaf_x resolved by bytes in pass 0; wrap_a resolved in iter 1;
+  // outer_a resolved in iter 2; addr_tail resolved via tail-jump xref to leaf_y symbol.
+  donkey::AnalysisResult analysis;
+  analysis.call_graph.edges.push_back({addr_wrap, addr_leaf, addr_wrap + 4});
+  analysis.call_graph.edges.push_back({addr_outer, addr_wrap, addr_outer + 4});
+  analysis.xrefs.push_back({addr_tail + 4, addr_ext, donkey::XrefKind::Jump});
+  // Intra-function jump inside addr_tail must not count as an external unnamed callee.
+  analysis.xrefs.push_back({addr_tail + 8, addr_tail + 16, donkey::XrefKind::Jump});
+
+  const SignatureSet set =
+      set_for({wrap_a.value(), wrap_b.value(), outer_a.value(), outer_b.value(), leaf_x.value()});
+  const std::vector<std::uint64_t> starts{addr_wrap, addr_outer, addr_leaf, addr_tail};
+  auto res = donkey::identify_with_references(set, image, file, analysis, starts, {});
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  EXPECT_EQ(res.value().resolved_by_references, 3U);
+  EXPECT_GE(res.value().iterations, 2U);
+
+  auto find_match = [&](std::uint64_t addr) -> const SignatureMatch* {
+    for (const auto& m : res.value().matches) {
+      if (m.address == addr) return &m;
+    }
+    return nullptr;
+  };
+  const SignatureMatch* m_leaf = find_match(addr_leaf);
+  ASSERT_NE(m_leaf, nullptr);
+  EXPECT_EQ(m_leaf->name, "leaf_x");
+  EXPECT_EQ(m_leaf->provenance, "signature testlib 1.0");
+  const SignatureMatch* m_wrap = find_match(addr_wrap);
+  ASSERT_NE(m_wrap, nullptr);
+  EXPECT_EQ(m_wrap->name, "wrap_a");
+  EXPECT_FALSE(m_wrap->ambiguous);
+  EXPECT_EQ(m_wrap->provenance, "signature testlib 1.0 (callee-disambiguated)");
+  const SignatureMatch* m_outer = find_match(addr_outer);
+  ASSERT_NE(m_outer, nullptr);
+  EXPECT_EQ(m_outer->name, "outer_a");
+  EXPECT_FALSE(m_outer->ambiguous);
+  const SignatureMatch* m_tail = find_match(addr_tail);
+  ASSERT_NE(m_tail, nullptr);
+  EXPECT_EQ(m_tail->name, "wrap_b");
+  EXPECT_FALSE(m_tail->ambiguous);
+
+  // Refuses to guess when an outgoing target is unnamed.
+  {
+    donkey::AnalysisResult unnamed_analysis;
+    unnamed_analysis.call_graph.edges.push_back({addr_wrap, addr_ext + 0x100, addr_wrap + 4});
+    auto r = donkey::identify_with_references(set_for({wrap_a.value(), wrap_b.value()}), image,
+                                              file, unnamed_analysis,
+                                              std::vector<std::uint64_t>{addr_wrap}, {});
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+    EXPECT_EQ(r.value().resolved_by_references, 0U);
+  }
+
+  // Refuses to guess when the caller has an unresolved indirect call.
+  {
+    donkey::AnalysisResult indirect_analysis;
+    indirect_analysis.call_graph.edges.push_back({addr_wrap, addr_ext, addr_wrap + 4});
+    indirect_analysis.call_graph.unresolved.push_back({addr_wrap, addr_wrap + 8});
+    auto r = donkey::identify_with_references(set_for({wrap_a.value(), wrap_b.value()}), image,
+                                              file, indirect_analysis,
+                                              std::vector<std::uint64_t>{addr_wrap}, {});
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+  }
+
+  // Refuses to guess when a distinct-name rival candidate has empty callees:
+  // (a) annotated rival's callee matches (both survive), and
+  // (b) annotated rival is eliminated leaving only an unannotated candidate (no positive match).
+  {
+    auto rival_empty = donkey::make_signature(wrapper_body, "wrap_unannotated");
+    ASSERT_TRUE(rival_empty.has_value());
+    donkey::AnalysisResult known_analysis;
+    known_analysis.call_graph.edges.push_back({addr_wrap, addr_leaf, addr_wrap + 4});
+    const std::map<std::uint64_t, std::string> leaf_names{{addr_leaf, "leaf_x"}};
+    auto r = donkey::identify_with_references(
+        set_for({wrap_a.value(), rival_empty.value()}), image, file, known_analysis,
+        std::vector<std::uint64_t>{addr_wrap}, {}, leaf_names);
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+
+    donkey::AnalysisResult elim_analysis;
+    elim_analysis.call_graph.edges.push_back({addr_wrap, addr_ext, addr_wrap + 4});
+    auto r2 = donkey::identify_with_references(set_for({wrap_a.value(), rival_empty.value()}),
+                                               image, file, elim_analysis,
+                                               std::vector<std::uint64_t>{addr_wrap}, {});
+    ASSERT_TRUE(r2.has_value());
+    ASSERT_EQ(r2.value().matches.size(), 1U);
+    EXPECT_TRUE(r2.value().matches[0].ambiguous);
+    EXPECT_EQ(r2.value().resolved_by_references, 0U);
+  }
+
+  // Skips user-named addresses and rejects architecture mismatch.
+  {
+    auto skipped = donkey::identify_with_references(set, image, file, analysis,
+                                                    std::vector<std::uint64_t>{addr_wrap},
+                                                    std::vector<std::uint64_t>{addr_wrap});
+    ASSERT_TRUE(skipped.has_value());
+    EXPECT_TRUE(skipped.value().matches.empty());
+
+    SignatureSet wrong_arch = set;
+    wrong_arch.architecture = "aarch64";
+    auto bad = donkey::identify_with_references(wrong_arch, image, file, analysis, starts, {});
+    EXPECT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.diagnostic().code, "sig.architecture");
+  }
 }
