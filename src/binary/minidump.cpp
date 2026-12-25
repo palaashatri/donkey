@@ -31,35 +31,59 @@ constexpr std::uint16_t kArchitectureX86 = 0;
 constexpr std::uint16_t kArchitectureAmd64 = 9;
 constexpr std::uint16_t kArchitectureArm64 = 12;
 
-/// The x86-64 CONTEXT: the flags, the eflags word, and the registers this reader names.
+/// The x86-64 CONTEXT: the flags (32-bit DWORD), and the registers this reader names.
 constexpr std::uint64_t kAmd64ContextEflagsAt = 0x44;
 constexpr std::uint64_t kAmd64ContextSize = 0x4d0;  // 1232 bytes
 struct Register {
   const char* name;
   std::uint64_t offset;
+  std::uint8_t width = 8;
 };
 constexpr Register kAmd64Registers[] = {
-    {"eflags", kAmd64ContextEflagsAt},
-    {"rax", 0x78},
-    {"rcx", 0x80},
-    {"rdx", 0x88},
-    {"rbx", 0x90},
-    {"rsp", 0x98},
-    {"rbp", 0xa0},
-    {"rsi", 0xa8},
-    {"rdi", 0xb0},
-    {"r8", 0xb8},
-    {"r9", 0xc0},
-    {"r10", 0xc8},
-    {"r11", 0xd0},
-    {"r12", 0xd8},
-    {"r13", 0xe0},
-    {"r14", 0xe8},
-    {"r15", 0xf0},
-    {"rip", 0xf8},
+    {"eflags", kAmd64ContextEflagsAt, 4},
+    {"rax", 0x78, 8},
+    {"rcx", 0x80, 8},
+    {"rdx", 0x88, 8},
+    {"rbx", 0x90, 8},
+    {"rsp", 0x98, 8},
+    {"rbp", 0xa0, 8},
+    {"rsi", 0xa8, 8},
+    {"rdi", 0xb0, 8},
+    {"r8", 0xb8, 8},
+    {"r9", 0xc0, 8},
+    {"r10", 0xc8, 8},
+    {"r11", 0xd0, 8},
+    {"r12", 0xd8, 8},
+    {"r13", 0xe0, 8},
+    {"r14", 0xe8, 8},
+    {"r15", 0xf0, 8},
+    {"rip", 0xf8, 8},
 };
 constexpr std::uint64_t kAmd64RspOffset = 0x98;
 constexpr std::uint64_t kAmd64RipOffset = 0xf8;
+
+/// The Windows ARM64_NT_CONTEXT layout (verified against winnt.h).
+constexpr std::uint64_t kArm64ContextSize = 0x390;  // 912 bytes
+constexpr Register kArm64Registers[] = {
+    {"cpsr", 0x004, 4}, {"x0", 0x008, 8},  {"x1", 0x010, 8},  {"x2", 0x018, 8},  {"x3", 0x020, 8},
+    {"x4", 0x028, 8},   {"x5", 0x030, 8},  {"x6", 0x038, 8},  {"x7", 0x040, 8},  {"x8", 0x048, 8},
+    {"x9", 0x050, 8},   {"x10", 0x058, 8}, {"x11", 0x060, 8}, {"x12", 0x068, 8}, {"x13", 0x070, 8},
+    {"x14", 0x078, 8},  {"x15", 0x080, 8}, {"x16", 0x088, 8}, {"x17", 0x090, 8}, {"x18", 0x098, 8},
+    {"x19", 0x0a0, 8},  {"x20", 0x0a8, 8}, {"x21", 0x0b0, 8}, {"x22", 0x0b8, 8}, {"x23", 0x0c0, 8},
+    {"x24", 0x0c8, 8},  {"x25", 0x0d0, 8}, {"x26", 0x0d8, 8}, {"x27", 0x0e0, 8}, {"x28", 0x0e8, 8},
+    {"fp", 0x0f0, 8},   {"lr", 0x0f8, 8},  {"sp", 0x100, 8},  {"pc", 0x108, 8},
+};
+constexpr std::uint64_t kArm64SpOffset = 0x100;
+constexpr std::uint64_t kArm64PcOffset = 0x108;
+
+/// The Windows x86 CONTEXT / WOW64_CONTEXT layout through the GPRs (verified against winnt.h).
+constexpr std::uint64_t kX86ContextMinSize = 0x0cc;  // 204 bytes (without ExtendedRegisters)
+constexpr Register kX86Registers[] = {
+    {"edi", 0x9c, 4}, {"esi", 0xa0, 4}, {"ebx", 0xa4, 4}, {"edx", 0xa8, 4},    {"ecx", 0xac, 4},
+    {"eax", 0xb0, 4}, {"ebp", 0xb4, 4}, {"eip", 0xb8, 4}, {"eflags", 0xc0, 4}, {"esp", 0xc4, 4},
+};
+constexpr std::uint64_t kX86EipOffset = 0xb8;
+constexpr std::uint64_t kX86EspOffset = 0xc4;
 
 struct Location {
   std::uint32_t size = 0;
@@ -132,29 +156,71 @@ std::optional<std::string> minidump_string(const ByteReader& reader, std::uint64
   return utf8_of(code_units);
 }
 
+/// Decodes a fixed register table from a thread context, or notes a short/truncated context.
+void read_context_registers(const ByteReader& reader, const Location& context,
+                            std::span<const Register> registers, std::uint64_t min_size,
+                            std::uint64_t pc_offset, std::uint64_t sp_offset,
+                            const char* short_message, MinidumpThread& thread, MinidumpInfo& info) {
+  if (context.size < min_size) {
+    note(info, Status::Partial, "minidump.context_short", short_message, context.rva);
+    return;
+  }
+  for (const Register& reg : registers) {
+    std::uint64_t val = 0;
+    if (reg.width == 4) {
+      const auto value = reader.u32(context.rva + reg.offset, Endian::Little);
+      if (!value) {
+        note(info, Status::Partial, "minidump.context_truncated",
+             "a thread context runs past the file", context.rva);
+        thread.registers.clear();
+        thread.pc = 0;
+        thread.sp = 0;
+        return;
+      }
+      val = value.value();
+    } else {
+      const auto value = reader.u64(context.rva + reg.offset, Endian::Little);
+      if (!value) {
+        note(info, Status::Partial, "minidump.context_truncated",
+             "a thread context runs past the file", context.rva);
+        thread.registers.clear();
+        thread.pc = 0;
+        thread.sp = 0;
+        return;
+      }
+      val = value.value();
+    }
+    thread.registers.emplace_back(reg.name, val);
+    if (reg.offset == pc_offset) {
+      thread.pc = val;
+    } else if (reg.offset == sp_offset) {
+      thread.sp = val;
+    }
+  }
+}
+
 /// The registers of an AMD64 thread context, or a note when the context is too short.
 void read_amd64_context(const ByteReader& reader, const Location& context, MinidumpThread& thread,
                         MinidumpInfo& info) {
-  if (context.size < kAmd64ContextSize) {
-    note(info, Status::Partial, "minidump.context_short",
-         "a thread context is shorter than the AMD64 CONTEXT", context.rva);
-    return;
-  }
-  for (const Register& reg : kAmd64Registers) {
-    const auto value = reader.u64(context.rva + reg.offset, Endian::Little);
-    if (!value) {
-      note(info, Status::Partial, "minidump.context_truncated",
-           "a thread context runs past the file", context.rva);
-      thread.registers.clear();
-      return;
-    }
-    thread.registers.emplace_back(reg.name, value.value());
-    if (reg.offset == kAmd64RipOffset) {
-      thread.pc = value.value();
-    } else if (reg.offset == kAmd64RspOffset) {
-      thread.sp = value.value();
-    }
-  }
+  read_context_registers(reader, context, kAmd64Registers, kAmd64ContextSize, kAmd64RipOffset,
+                         kAmd64RspOffset, "a thread context is shorter than the AMD64 CONTEXT",
+                         thread, info);
+}
+
+/// The registers of an ARM64 thread context, or a note when the context is too short.
+void read_arm64_context(const ByteReader& reader, const Location& context, MinidumpThread& thread,
+                        MinidumpInfo& info) {
+  read_context_registers(reader, context, kArm64Registers, kArm64ContextSize, kArm64PcOffset,
+                         kArm64SpOffset, "a thread context is shorter than the ARM64 CONTEXT",
+                         thread, info);
+}
+
+/// The registers of an x86 thread context, or a note when the context is too short.
+void read_x86_context(const ByteReader& reader, const Location& context, MinidumpThread& thread,
+                      MinidumpInfo& info) {
+  read_context_registers(reader, context, kX86Registers, kX86ContextMinSize, kX86EipOffset,
+                         kX86EspOffset, "a thread context is shorter than the x86 CONTEXT", thread,
+                         info);
 }
 
 }  // namespace
@@ -290,6 +356,10 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
                  "a thread context runs past the file", context->rva);
           } else if (info.processor_architecture == kArchitectureAmd64) {
             read_amd64_context(reader, context.value(), thread, info);
+          } else if (info.processor_architecture == kArchitectureArm64) {
+            read_arm64_context(reader, context.value(), thread, info);
+          } else if (info.processor_architecture == kArchitectureX86) {
+            read_x86_context(reader, context.value(), thread, info);
           } else {
             note(info, Status::Partial, "minidump.context_architecture",
                  "the registers of this architecture are not decoded", context->rva);
