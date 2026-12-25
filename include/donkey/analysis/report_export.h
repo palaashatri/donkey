@@ -29,6 +29,10 @@ struct ListingExportOptions {
   std::map<std::uint64_t, std::string> renames;
   /// Optional user comments keyed by virtual address.
   std::map<std::uint64_t, std::string> comments;
+  /// Optional user bookmarks keyed by virtual address.
+  std::map<std::uint64_t, std::string> bookmarks;
+  /// Optional data definitions (already formatted) keyed by virtual address.
+  std::map<std::uint64_t, std::string> data_definitions;
 };
 
 /// One byte patch entry rendered in a deterministic patch diff report.

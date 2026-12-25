@@ -127,10 +127,55 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     out += "; Architecture: " + std::string(architecture_name(image.architecture)) + "\n\n";
   }
 
-  const std::size_t count = std::min(ordered.size(), options.max_instructions);
-  for (std::size_t i = 0; i < count; ++i) {
+  auto emit_label_and_bookmark = [&](std::uint64_t address, bool is_function) {
+    if (!is_function) {
+      if (const auto ren_it = options.renames.find(address); ren_it != options.renames.end()) {
+        const std::string label = sanitize_single_line(ren_it->second) + ":";
+        if (html) {
+          out += "<div class=\"fn\">" + escape_html(label) + "</div>\n";
+        } else {
+          out += label + "\n";
+        }
+      }
+    }
+    if (const auto bm_it = options.bookmarks.find(address); bm_it != options.bookmarks.end()) {
+      const std::string bm = "; bookmark: " + sanitize_single_line(bm_it->second);
+      if (html) {
+        out += "<div class=\"cmt\">" + escape_html(bm) + "</div>\n";
+      } else {
+        out += bm + "\n";
+      }
+    }
+  };
+
+  auto emit_data_row = [&](std::uint64_t address, const std::string& def) {
+    emit_label_and_bookmark(address, false);
+    const std::string body = sanitize_single_line(def);
+    if (html) {
+      out += "<div><span class=\"addr\">" + hex_addr(address) + "</span>  " + escape_html(body) +
+             "</div>\n";
+    } else {
+      out += hex_addr(address) + "  " + body + "\n";
+    }
+  };
+
+  const std::size_t total_rows = ordered.size() + options.data_definitions.size();
+  std::size_t emitted = 0;
+  auto data_it = options.data_definitions.begin();
+  for (std::size_t i = 0; i < ordered.size() && emitted < options.max_instructions; ++i) {
     const Instruction& insn = *ordered[i];
+    while (data_it != options.data_definitions.end() && data_it->first < insn.address &&
+           emitted < options.max_instructions) {
+      emit_data_row(data_it->first, data_it->second);
+      ++data_it;
+      ++emitted;
+    }
+    if (emitted >= options.max_instructions) {
+      break;
+    }
+    bool is_function = false;
     if (const auto fn_it = fn_by_addr.find(insn.address); fn_it != fn_by_addr.end()) {
+      is_function = true;
       const auto ren_it = options.renames.find(insn.address);
       const std::string fn_name =
           ren_it != options.renames.end() ? ren_it->second : fn_it->second->name;
@@ -142,6 +187,7 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
         out += "\n" + header + "\n";
       }
     }
+    emit_label_and_bookmark(insn.address, is_function);
 
     if (options.include_xrefs) {
       if (const auto xr_it = xrefs_to.find(insn.address); xr_it != xrefs_to.end()) {
@@ -179,11 +225,18 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     } else {
       out += hex_addr(insn.address) + "  " + line_body + comment + "\n";
     }
+    ++emitted;
   }
 
-  if (count < ordered.size()) {
-    const std::string note = "; truncated: showing " + std::to_string(count) + " of " +
-                             std::to_string(ordered.size()) + " instructions";
+  while (data_it != options.data_definitions.end() && emitted < options.max_instructions) {
+    emit_data_row(data_it->first, data_it->second);
+    ++data_it;
+    ++emitted;
+  }
+
+  if (emitted < total_rows) {
+    const std::string note = "; truncated: showing " + std::to_string(emitted) + " of " +
+                             std::to_string(total_rows) + " entries";
     out += html ? "<div class=\"cmt\">" + escape_html(note) + "</div>\n" : note + "\n";
   }
   if (html) {
@@ -202,7 +255,16 @@ std::string format_patch_diff(const std::vector<PatchDiffEntry>& patches, PatchD
     if (a->address != b->address) {
       return a->address < b->address;
     }
-    return a->file_offset < b->file_offset;
+    if (a->file_offset != b->file_offset) {
+      return a->file_offset < b->file_offset;
+    }
+    if (a->original_bytes != b->original_bytes) {
+      return a->original_bytes < b->original_bytes;
+    }
+    if (a->replacement_bytes != b->replacement_bytes) {
+      return a->replacement_bytes < b->replacement_bytes;
+    }
+    return a->comment < b->comment;
   });
 
   if (format == PatchDiffFormat::Json) {
