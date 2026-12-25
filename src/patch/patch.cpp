@@ -189,34 +189,63 @@ std::vector<PatchDiff> PatchManager::preview() const {
   return diffs;
 }
 
+static uint16_t read_u16_le(std::span<const uint8_t> bytes, size_t offset) noexcept {
+  return static_cast<uint16_t>(bytes[offset]) |
+         static_cast<uint16_t>(static_cast<uint16_t>(bytes[offset + 1]) << 8U);
+}
+
+static uint32_t read_u32_le(std::span<const uint8_t> bytes, size_t offset) noexcept {
+  return static_cast<uint32_t>(bytes[offset]) | (static_cast<uint32_t>(bytes[offset + 1]) << 8U) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 16U) |
+         (static_cast<uint32_t>(bytes[offset + 3]) << 24U);
+}
+
+static uint32_t read_u32_be(std::span<const uint8_t> bytes, size_t offset) noexcept {
+  return (static_cast<uint32_t>(bytes[offset]) << 24U) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 16U) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 8U) |
+         static_cast<uint32_t>(bytes[offset + 3]);
+}
+
+static uint32_t read_u32_endian(std::span<const uint8_t> bytes, size_t offset,
+                                bool big_endian) noexcept {
+  return big_endian ? read_u32_be(bytes, offset) : read_u32_le(bytes, offset);
+}
+
 static bool detect_macho_code_signature(std::span<const uint8_t> bytes) {
   if (bytes.size() < 32) return false;
-  uint32_t magic = 0;
-  std::memcpy(&magic, bytes.data(), 4);
-  bool is_macho =
-      (magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe);
-  if (!is_macho) return false;
+  const uint32_t magic_le = read_u32_le(bytes, 0);
+  bool is_64 = false;
+  bool big_endian = false;
+  if (magic_le == 0xfeedfacfU) {
+    is_64 = true;
+  } else if (magic_le == 0xfeedfaceU) {
+    is_64 = false;
+  } else if (magic_le == 0xcffaedfeU) {
+    is_64 = true;
+    big_endian = true;
+  } else if (magic_le == 0xcefaedfeU) {
+    is_64 = false;
+    big_endian = true;
+  } else {
+    return false;
+  }
 
-  bool is_64 = (magic == 0xfeedfacf || magic == 0xcffaedfe);
-  size_t header_size = is_64 ? 32 : 28;
+  const size_t header_size = is_64 ? 32 : 28;
   if (bytes.size() < header_size) return false;
 
-  uint32_t ncmds = 0;
-  std::memcpy(&ncmds, bytes.data() + 16, 4);
-
+  const uint32_t ncmds = read_u32_endian(bytes, 16, big_endian);
   size_t offset = header_size;
   for (uint32_t i = 0; i < ncmds; ++i) {
     if (offset > bytes.size() || bytes.size() - offset < 8) break;
-    uint32_t cmd = 0;
-    uint32_t cmdsize = 0;
-    std::memcpy(&cmd, bytes.data() + offset, 4);
-    std::memcpy(&cmdsize, bytes.data() + offset + 4, 4);
+    const uint32_t cmd = read_u32_endian(bytes, offset, big_endian);
+    const uint32_t cmdsize = read_u32_endian(bytes, offset + 4, big_endian);
     if (cmdsize < 8) break;
-    if (cmd == 0x1d) {  // LC_CODE_SIGNATURE
+    if (cmd == 0x1dU) {  // LC_CODE_SIGNATURE
       return true;
     }
     const size_t cmdsize_st = static_cast<size_t>(cmdsize);
-    if (offset > bytes.size() || bytes.size() - offset < cmdsize_st) break;
+    if (bytes.size() - offset < cmdsize_st) break;
     offset += cmdsize_st;
   }
   return false;
@@ -226,46 +255,56 @@ static bool detect_pe_signature(std::span<const uint8_t> bytes) {
   if (bytes.size() < 64) return false;
   if (bytes[0] != 'M' || bytes[1] != 'Z') return false;
 
-  uint32_t pe_offset_raw = 0;
-  std::memcpy(&pe_offset_raw, bytes.data() + 0x3c, 4);
-  const size_t pe_offset = static_cast<size_t>(pe_offset_raw);
-
-  // Cast to size_t and use subtraction-based bounds guards before every dereference
+  const size_t pe_offset = static_cast<size_t>(read_u32_le(bytes, 0x3c));
+  // Use subtraction-based bounds guards before every access.
   if (pe_offset > bytes.size() || bytes.size() - pe_offset < 24) return false;
   if (std::memcmp(bytes.data() + pe_offset, "PE\0\0", 4) != 0) return false;
 
+  const uint16_t size_of_opt = read_u16_le(bytes, pe_offset + 20);
   const size_t opt_offset = pe_offset + 24;
   if (opt_offset > bytes.size() || bytes.size() - opt_offset < 2) return false;
 
-  uint16_t magic = 0;
-  std::memcpy(&magic, bytes.data() + opt_offset, 2);
-  const bool pe32plus = (magic == 0x20b);
+  const uint16_t magic = read_u16_le(bytes, opt_offset);
+  if (magic != 0x10bU && magic != 0x20bU) return false;
+  const bool pe32plus = (magic == 0x20bU);
 
+  const size_t num_rva_offset_within_opt = pe32plus ? 108 : 92;
   const size_t dir_base_offset = pe32plus ? 112 : 96;
   const size_t cert_entry_offset = 4 * 8;  // Entry 4: IMAGE_DIRECTORY_ENTRY_SECURITY
   const size_t sec_dir_offset_within_opt = dir_base_offset + cert_entry_offset;
 
-  if (opt_offset > bytes.size() || bytes.size() - opt_offset < sec_dir_offset_within_opt)
-    return false;
-  const size_t sec_dir_offset = opt_offset + sec_dir_offset_within_opt;
-  if (sec_dir_offset > bytes.size() || bytes.size() - sec_dir_offset < 8) return false;
+  if (size_of_opt < sec_dir_offset_within_opt + 8) return false;
+  if (bytes.size() - opt_offset < sec_dir_offset_within_opt + 8) return false;
 
-  uint32_t sec_size = 0;
-  std::memcpy(&sec_size, bytes.data() + sec_dir_offset + 4, 4);
+  const uint32_t num_rva_and_sizes = read_u32_le(bytes, opt_offset + num_rva_offset_within_opt);
+  if (num_rva_and_sizes <= 4U) return false;
+
+  const uint32_t sec_size = read_u32_le(bytes, opt_offset + sec_dir_offset_within_opt + 4);
   return sec_size > 0;
 }
 
 Result<ExportResult> PatchManager::export_patched_binary(const std::string& source_path,
                                                          const std::string& destination_path,
                                                          bool force_overwrite) const {
-  std::error_code ec;
-  auto src_canon = std::filesystem::weakly_canonical(source_path, ec);
-  auto dst_canon = std::filesystem::weakly_canonical(destination_path, ec);
+  std::error_code ec_src;
+  std::error_code ec_dst;
+  const auto src_canon = std::filesystem::weakly_canonical(source_path, ec_src);
+  const auto dst_canon = std::filesystem::weakly_canonical(destination_path, ec_dst);
+  const bool same_path =
+      source_path == destination_path || (!ec_src && !ec_dst && src_canon == dst_canon);
 
-  if (!force_overwrite && (src_canon == dst_canon || source_path == destination_path)) {
+  if (!force_overwrite && same_path) {
     return Diagnostic::make(Status::InvalidInput, "patch.refuse_overwrite_source",
                             "ExportPatchedBinary refuses to overwrite source binary without "
                             "force_overwrite = true");
+  }
+
+  constexpr std::uint64_t kMaxPatchFileBytes = 1ULL << 31;
+  std::error_code ec_size;
+  const std::uint64_t file_bytes = std::filesystem::file_size(source_path, ec_size);
+  if (!ec_size && file_bytes > kMaxPatchFileBytes) {
+    return Diagnostic::make(Status::ResourceLimit, "patch.source_too_large",
+                            "Source binary exceeds maximum patchable file size");
   }
 
   std::ifstream in(source_path, std::ios::binary);
@@ -276,6 +315,10 @@ Result<ExportResult> PatchManager::export_patched_binary(const std::string& sour
 
   std::vector<uint8_t> buffer((std::istreambuf_iterator<char>(in)),
                               std::istreambuf_iterator<char>());
+  if (in.bad()) {
+    return Diagnostic::make(Status::InternalError, "patch.source_read_failed",
+                            "Failed while reading source binary: " + source_path);
+  }
   in.close();
 
   // Validate and apply all patches marked applied
@@ -340,11 +383,13 @@ Result<ExportResult> PatchManager::export_patched_binary(const std::string& sour
     }
   }
 
+  std::error_code ec;
   auto perms = std::filesystem::status(source_path, ec).permissions();
   if (!ec) {
     std::filesystem::permissions(temp_dest, perms, ec);
   }
 
+  ec.clear();
   std::filesystem::rename(temp_dest, destination_path, ec);
   if (ec) {
     discard_temp();
