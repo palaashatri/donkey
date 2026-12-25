@@ -11,13 +11,21 @@ namespace donkey {
 
 namespace {
 
+constexpr std::size_t kCancelCheckMask = 0xff;
+
 using Adjacency = std::unordered_map<std::uint64_t, std::vector<CallGraphEdge>>;
 
 /// Deduplicate multiple call sites with the same `(caller, callee)` pair, keeping the lowest
 /// call-site address for deterministic shortest-first path enumeration.
-Adjacency build_deterministic_adjacency(const CallGraph& call_graph) {
+Result<Adjacency> build_deterministic_adjacency(const CallGraph& call_graph,
+                                                const CancellationToken& cancellation_token,
+                                                const char* cancel_message) {
   std::map<std::pair<std::uint64_t, std::uint64_t>, CallGraphEdge> unique_edges;
+  std::size_t iter = 0;
   for (const auto& edge : call_graph.edges) {
+    if ((iter++ & kCancelCheckMask) == 0 && cancellation_token.is_cancelled()) {
+      return Diagnostic::make(Status::Cancelled, "call_paths.cancelled", cancel_message);
+    }
     const auto key = std::make_pair(edge.caller, edge.callee);
     auto it = unique_edges.find(key);
     if (it == unique_edges.end() || edge.site < it->second.site) {
@@ -26,7 +34,11 @@ Adjacency build_deterministic_adjacency(const CallGraph& call_graph) {
   }
 
   Adjacency adj;
+  std::size_t build_iter = 0;
   for (const auto& [key, edge] : unique_edges) {
+    if ((build_iter++ & kCancelCheckMask) == 0 && cancellation_token.is_cancelled()) {
+      return Diagnostic::make(Status::Cancelled, "call_paths.cancelled", cancel_message);
+    }
     adj[key.first].push_back(edge);
   }
   return adj;
@@ -69,16 +81,30 @@ Result<CallPathResult> find_call_paths(const CallGraph& call_graph, std::uint64_
     return out;
   }
 
-  const Adjacency adj = build_deterministic_adjacency(call_graph);
+  auto adj_res = build_deterministic_adjacency(call_graph, options.cancellation_token,
+                                               "Call-path search was cancelled");
+  if (!adj_res) {
+    return adj_res.diagnostic();
+  }
+  const Adjacency& adj = adj_res.value();
 
   // Reverse reachability pruning: only expand nodes that can still reach `target` within the
   // remaining depth budget, without touching excluded functions.
   std::unordered_map<std::uint64_t, std::vector<std::uint64_t>> rev_adj;
+  std::size_t rev_iter = 0;
   for (const auto& [caller, edges] : adj) {
+    if ((rev_iter++ & kCancelCheckMask) == 0 && options.cancellation_token.is_cancelled()) {
+      return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
+                              "Call-path search was cancelled");
+    }
     if (options.excluded_functions.count(caller) != 0) {
       continue;
     }
     for (const auto& edge : edges) {
+      if ((rev_iter++ & kCancelCheckMask) == 0 && options.cancellation_token.is_cancelled()) {
+        return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
+                                "Call-path search was cancelled");
+      }
       if (options.excluded_functions.count(edge.callee) != 0) {
         continue;
       }
@@ -202,7 +228,12 @@ Result<std::vector<std::uint64_t>> find_reachable_callees(const CallGraph& call_
     return result;
   }
 
-  const Adjacency adj = build_deterministic_adjacency(call_graph);
+  auto adj_res = build_deterministic_adjacency(call_graph, options.cancellation_token,
+                                               "Reachability search was cancelled");
+  if (!adj_res) {
+    return adj_res.diagnostic();
+  }
+  const Adjacency& adj = adj_res.value();
   std::set<std::uint64_t> visited;
   std::deque<std::pair<std::uint64_t, std::size_t>> queue;
   visited.insert(source);

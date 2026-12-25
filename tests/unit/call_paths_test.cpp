@@ -146,5 +146,42 @@ TEST(CallPaths, PendingPathLimitAndReachabilityExpansionLimitSignalTruncation) {
   EXPECT_EQ(reach.diagnostic().code, "call_paths.expansion_limit");
 }
 
+TEST(CallPaths, LargeGraphSetupRespectsCancellationAndCompletesWhenActive) {
+  CallGraph large;
+  constexpr std::uint64_t kEdges = 1024;
+  large.edges.reserve(kEdges);
+  for (std::uint64_t i = 0; i < kEdges; ++i) {
+    const std::uint64_t caller = 0x10000 + i * 0x10;
+    const std::uint64_t callee = 0x10000 + (i + 1) * 0x10;
+    large.edges.push_back({.caller = caller, .callee = callee, .site = caller + 4});
+  }
+
+  CallPathOptions active;
+  active.max_depth = 2048;
+  active.max_expansions = 4096;
+  const auto path_ok = find_call_paths(large, 0x10000, 0x10000 + kEdges * 0x10, active);
+  ASSERT_TRUE(path_ok.has_value());
+  ASSERT_EQ(path_ok.value().paths.size(), 1u);
+  EXPECT_EQ(path_ok.value().paths[0].edges.size(), kEdges);
+
+  const auto reach_ok = find_reachable_callees(large, 0x10000, active);
+  ASSERT_TRUE(reach_ok.has_value());
+  EXPECT_EQ(reach_ok.value().size(), kEdges + 1);
+
+  CancellationToken token;
+  token.cancel();
+  CallPathOptions cancelled = active;
+  cancelled.cancellation_token = token;
+  const auto path_cancelled = find_call_paths(large, 0x10000, 0x10000 + kEdges * 0x10, cancelled);
+  ASSERT_FALSE(path_cancelled.has_value());
+  EXPECT_EQ(path_cancelled.status(), Status::Cancelled);
+  EXPECT_EQ(path_cancelled.diagnostic().code, "call_paths.cancelled");
+
+  const auto reach_cancelled = find_reachable_callees(large, 0x10000, cancelled);
+  ASSERT_FALSE(reach_cancelled.has_value());
+  EXPECT_EQ(reach_cancelled.status(), Status::Cancelled);
+  EXPECT_EQ(reach_cancelled.diagnostic().code, "call_paths.cancelled");
+}
+
 }  // namespace
 }  // namespace donkey
