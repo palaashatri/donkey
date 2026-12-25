@@ -312,7 +312,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   on `main` before W1b copied small blocks in place of gotos and printed two tests as one `&&` or `||`
   condition; the largest function has 385). Every printed
   structure is checked edge by edge against the IR before it is shown (no candidate was refused on the
-  sample). The gotos are the open part: most go to a block that is already printed (shared joins and
+  sample). Under the default goto-reduction rules, interior switch-case branches targeting the switch's join block also fold into `break;` (`GotoSwitchBreak.*`, synthetic fixtures; the 1,986-function sample was not re-measured for it, and remaining non-join/cross-region gotos stay open). The gotos are the open part: most go to a block that is already printed (shared joins and
   short-circuit conditions; `docs/AUDIT.md`, W1 and W1b).
 - Not done: calls of imports beyond the ten C library models and the three sign-only comparison models (Partial); calls to other images;
   Win64 calls with floating-point arguments or results (integer arguments are carried, `Ir.Win64CallCarriesFourRegisterArguments`; a callee with floating-point arguments or a floating-point result stays unresolved, `Ir.Win64CalleeWithFloatingPointArgumentsStaysUnresolved`, `Ir.Win64CalleeReturningInXmm0StaysUnresolved`); .xdata and ARM64

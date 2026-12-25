@@ -64,15 +64,17 @@ struct Ctx {
 };
 
 /// An enclosing loop or switch: `follow` is its end (kNoBlock when there is none), and `header` is
-/// where a continue goes (loops only). A break goes to `follow` only when `breaks` is set. That is
-/// true for a loop, whose follow is always printed (or jumped to) right after it, and false for a
-/// switch: its join is printed after the switch only when an arm falls out to it, so a break there
-/// would jump to whatever follows the switch instead.
+/// where a continue goes (loops only). A break goes to `follow` only when `breaks` is set. For a
+/// loop, its follow is always printed (or jumped to) right after it; for a switch with a valid
+/// join, `breaks` is set and any `break;` targeting `follow` sets `broke`, so `switch_block`
+/// continues to `join` after closing the switch (a switch where no arm falls out or breaks emits
+/// nothing after `}`).
 struct Frame {
   bool loop = false;
   BlockId header = kNoBlock;
   BlockId follow = kNoBlock;
   bool breaks = false;
+  bool broke = false;
 };
 
 /// A natural loop: the blocks of its body, its follow, and whether its header is a pure test that
@@ -457,6 +459,7 @@ class Emitter {
     if ((rules_ & kGotoRuleBreak) != 0 && !frames_.empty() && frames_.back().breaks &&
         frames_.back().follow != kNoBlock && target == frames_.back().follow) {
       push("break;", 0, make_tag(LineKind::Break, target));
+      frames_.back().broke = true;
       return done(Outcome::Jumps);
     }
     if (walkable(target, ctx)) {
@@ -906,7 +909,7 @@ class Emitter {
   Next switch_block(BlockId block, const Ctx& ctx) {
     const IrStatement& terminator = function_.blocks[block].statements.back();
     const BlockId join = ipdom_[block];
-    const bool has_join = join != kNoBlock && join < function_.blocks.size();
+    const bool has_join = join != kNoBlock && join < function_.blocks.size() && join != block;
     const BlockId def = terminator.a.block;
     const bool falls = falls_to_join(join, ctx);
     const BlockId arm_stop = has_join ? join : kNoBlock;
@@ -922,7 +925,10 @@ class Emitter {
       targets.push_back(def);
     }
 
-    frames_.push_back(Frame{false, kNoBlock, arm_stop, false});
+    frames_.push_back(
+        Frame{false, kNoBlock, arm_stop,
+              has_join && (rules_ & kGotoRuleSwitch) != 0 && (rules_ & kGotoRuleSwitchBreak) != 0,
+              false});
     std::string operand = render_operand(function_, terminator.dest, literals_);
     push("switch (" + operand + ") {", function_.blocks[block].address,
          make_tag(LineKind::SwitchOpen, block, arm_stop));
@@ -957,8 +963,9 @@ class Emitter {
     }
     --depth_;
     push("}", 0, make_tag(LineKind::Close));
+    const bool any_breaks = frames_.back().broke;
     frames_.pop_back();
-    if (!any_falls || !has_join) {
+    if ((!any_falls && !any_breaks) || !has_join) {
       return done(Outcome::Jumps);
     }
     return decide(join, ctx);

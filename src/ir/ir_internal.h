@@ -266,7 +266,12 @@ inline constexpr std::uint32_t kGotoRuleCopy = 1U << 7;
 /// target with it, printed as one `if (a && b)` or `if (a || b)`. Not in kGotoRuleAll, so a
 /// candidate the check refuses falls back to the rules without it.
 inline constexpr std::uint32_t kGotoRuleCompound = 1U << 8;
-inline constexpr std::uint32_t kGotoRuleDefault = kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound;
+/// Allow `break;` inside a switch with a valid post-dominator join to leave to that join when an
+/// interior branch cannot fall out directly. Not in kGotoRuleAll, so the G04-T5 rule-level contract
+/// test keeps its meaning; structure_function tries it first via kGotoRuleDefault.
+inline constexpr std::uint32_t kGotoRuleSwitchBreak = 1U << 9;
+inline constexpr std::uint32_t kGotoRuleDefault =
+    kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound | kGotoRuleSwitchBreak;
 /// The most statements a copied block prints, and the most copies in one function.
 inline constexpr std::size_t kMaxCopiedStatements = 4;
 inline constexpr std::size_t kMaxBlockCopies = 64;
