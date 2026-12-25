@@ -642,4 +642,32 @@ TEST(Signatures, IndirectInstructionAndGrowingTargetNamesPreventOrderDependentPr
       EXPECT_EQ(mc->candidates, 2U);
     }
   }
+
+  // 3) Self-recursive ambiguous target whose initial name is `old`, with candidate `new` requiring
+  //    `old` and rival `rival` requiring `new`: promoting `new` would expand its own name set, so
+  //    it must stay ambiguous conservatively.
+  {
+    auto self_new = donkey::make_signature(body_t, "new");
+    auto self_rival = donkey::make_signature(body_t, "rival");
+    ASSERT_TRUE(self_new.has_value() && self_rival.has_value());
+    self_new.value().callees = {"old"};
+    self_rival.value().callees = {"new"};
+
+    BinaryImage image = image_of(file.size());
+    donkey::Symbol sym_old;
+    sym_old.name = "old";
+    sym_old.address = addr_t;
+    image.symbols.push_back(sym_old);
+
+    donkey::AnalysisResult analysis;
+    analysis.call_graph.edges.push_back({addr_t, addr_t, addr_t + 4});
+    auto r =
+        donkey::identify_with_references(set_for({self_new.value(), self_rival.value()}), image,
+                                         file, analysis, std::vector<std::uint64_t>{addr_t}, {});
+    ASSERT_TRUE(r.has_value());
+    ASSERT_EQ(r.value().matches.size(), 1U);
+    EXPECT_TRUE(r.value().matches[0].ambiguous);
+    EXPECT_EQ(r.value().matches[0].candidates, 2U);
+    EXPECT_EQ(r.value().resolved_by_references, 0U);
+  }
 }

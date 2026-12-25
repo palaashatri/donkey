@@ -685,14 +685,13 @@ Result<SignatureDisambiguationResult> identify_with_references(
       bool targets_final_and_named = true;
       std::set<std::string> observed_callees;
       for (const std::uint64_t target : info[i].targets) {
-        // Wait while a callee still has unresolved ambiguous signatures so later name growth
-        // cannot invalidate an earlier elimination (order-independent fixed point).
-        if (target != match.address) {
-          const auto amb_it = ambiguous_count.find(target);
-          if (amb_it != ambiguous_count.end() && amb_it->second > 0) {
-            targets_final_and_named = false;
-            break;
-          }
+        // Wait while any callee (including a self-recursive target) still has unresolved ambiguous
+        // signatures so later name growth cannot invalidate an earlier elimination
+        // (order-independent fixed point).
+        const auto amb_it = ambiguous_count.find(target);
+        if (amb_it != ambiguous_count.end() && amb_it->second > 0) {
+          targets_final_and_named = false;
+          break;
         }
         const auto it = known_by_addr.find(target);
         if (it == known_by_addr.end() || it->second.empty()) {
