@@ -527,6 +527,7 @@ struct UiState {
   std::shared_ptr<PatchManager> patches;
   std::vector<std::uint8_t> patched_bytes;
   std::uint64_t hex_cursor = ~std::uint64_t{0};  ///< file offset of the edit cursor
+  int hex_inspector_endian = -1;                 ///< -1 = image endian, 0 = Little, 1 = Big
   char patch_hex[160] = {};
   char patch_export_path[1024] = {};
   std::string patch_message;
