@@ -201,6 +201,7 @@ donkey_apply_warnings(donkey_ir)
 add_library(donkey_project STATIC
   src/project/carry.cpp
   src/project/cdecl.cpp
+  src/project/equates.cpp
   src/project/interchange.cpp
   src/project/local_types.cpp
   src/project/project.cpp

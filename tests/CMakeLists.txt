@@ -270,6 +270,7 @@ add_executable(donkey_unit_tests
   unit/patch_test.cpp
   unit/plugin_test.cpp
   unit/project_test.cpp
+  unit/equates_test.cpp
   unit/symbol_export_test.cpp
   unit/scheduler_test.cpp
   unit/search_test.cpp
