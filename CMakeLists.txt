@@ -309,6 +309,7 @@ add_library(donkey_session STATIC
   src/ui/rpc_live_session.cpp
   src/ui/script_runner.cpp
   src/ui/session.cpp
+  src/ui/stack_frame_model.cpp
 )
 add_library(donkey::session ALIAS donkey_session)
 target_include_directories(donkey_session

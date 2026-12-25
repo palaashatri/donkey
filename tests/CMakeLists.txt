@@ -274,6 +274,7 @@ add_executable(donkey_unit_tests
   unit/scheduler_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
+  unit/stack_frame_model_test.cpp
   unit/rpc_backend_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
