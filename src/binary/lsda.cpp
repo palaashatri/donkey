@@ -30,6 +30,31 @@ Diagnostic lsda_error(Status status, std::string code, std::string message,
   return Diagnostic::make(status, std::move(code), std::move(message), offset);
 }
 
+bool is_supported_format(std::uint8_t fmt) noexcept {
+  switch (fmt) {
+    case kPeAbsptr:
+    case kPeUleb128:
+    case kPeUdata2:
+    case kPeUdata4:
+    case kPeUdata8:
+    case kPeSleb128:
+    case kPeSdata2:
+    case kPeSdata4:
+    case kPeSdata8:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Checked `base + offset`, for resolving call-site offsets to addresses.
+std::optional<std::uint64_t> add_offset(std::uint64_t base, std::uint64_t offset) {
+  if (offset > std::numeric_limits<std::uint64_t>::max() - base) {
+    return std::nullopt;
+  }
+  return base + offset;
+}
+
 /// A bounds-checked cursor over the LSDA. `base` is the address of the first byte, which
 /// pc-relative pointers are relative to. Once a read fails the cursor stays failed.
 class Cursor {
@@ -107,6 +132,10 @@ class Cursor {
         ok_ = false;
         return 0;
       }
+      if (n == 9 && ((byte & 0x80U) != 0 || (byte & 0x7EU) != 0)) {
+        ok_ = false;
+        return 0;
+      }
       if (shift < 64) {
         value |= static_cast<std::uint64_t>(byte & 0x7FU) << shift;
       }
@@ -128,6 +157,10 @@ class Cursor {
         return 0;
       }
       if (n >= kMaxLebBytes) {
+        ok_ = false;
+        return 0;
+      }
+      if (n == 9 && ((byte & 0x80U) != 0 || ((byte & 0x7FU) != 0x00U && (byte & 0x7FU) != 0x7FU))) {
         ok_ = false;
         return 0;
       }
@@ -153,7 +186,11 @@ class Cursor {
       ok_ = false;
       return std::nullopt;
     }
-    const std::uint64_t field_address = base_ + pos_;
+    const auto field_address = add_offset(base_, pos_);
+    if (!field_address) {
+      ok_ = false;
+      return std::nullopt;
+    }
     std::uint64_t value = 0;
     switch (encoding & kPeFormat) {
       case kPeAbsptr:
@@ -199,7 +236,7 @@ class Cursor {
         case 0:
           break;
         case kPeAppPcrel:
-          value += field_address;
+          value += *field_address;
           break;
         default:  // textrel, datarel, funcrel and aligned need state this reader does not have
           ok_ = false;
@@ -218,19 +255,12 @@ class Cursor {
   bool ok_ = true;
 };
 
-/// Checked `base + offset`, for resolving call-site offsets to addresses.
-std::optional<std::uint64_t> add_offset(std::uint64_t base, std::uint64_t offset) {
-  if (offset > std::numeric_limits<std::uint64_t>::max() - base) {
-    return std::nullopt;
-  }
-  return base + offset;
-}
-
 /// The failure of a cursor read, as a diagnostic: a bad encoding when the encoding is what the
 /// reader cannot follow, a truncation otherwise.
 Diagnostic cursor_error(const Cursor& cursor, std::uint8_t encoding) {
   const bool bad_encoding =
       encoding == kPeOmit || (encoding & kPeIndirect) != 0 ||
+      !is_supported_format(encoding & kPeFormat) ||
       ((encoding & kPeApplication) != 0 && (encoding & kPeApplication) != kPeAppPcrel);
   if (bad_encoding) {
     return lsda_error(Status::Unsupported, "lsda.bad_encoding",
@@ -294,7 +324,8 @@ Result<Lsda> read_lsda(std::span<const std::byte> bytes, std::uint64_t address,
   if (!cursor.ok()) {
     return cursor_error(cursor, call_site_encoding);
   }
-  if (call_site_encoding == kPeOmit || (call_site_encoding & kPeIndirect) != 0) {
+  if (call_site_encoding == kPeOmit || (call_site_encoding & kPeIndirect) != 0 ||
+      !is_supported_format(call_site_encoding & kPeFormat)) {
     return cursor_error(cursor, call_site_encoding);
   }
   out.header.call_site_encoding = call_site_encoding;
