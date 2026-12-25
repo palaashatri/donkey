@@ -60,10 +60,10 @@ struct SymbolExportResult {
     const std::vector<DebugSymbolInput>& symbols, const SymbolExportOptions& options = {});
 
 /// Builds a minimal, deterministic, zero-dependency ELF32 relocatable symbol object (#280)
-/// loadable by GDB and LLDB via `add-symbol-file <file> <runtime_text_base>`. Supports
-/// 32-bit architectures (X86, Arm, Mips32, Ppc32) and skips entries whose relative offset
-/// or size does not fit in 32 bits.
+/// loadable by GDB and LLDB via `add-symbol-file <file> <runtime_text_base>`. Callers must pass
+/// `options` explicitly with a 32-bit `architecture` (X86, Arm, Mips32, Ppc32); entries whose
+/// relative offset or size does not fit in 32 bits are skipped.
 [[nodiscard]] Result<SymbolExportResult> export_elf32_symbols(
-    const std::vector<DebugSymbolInput>& symbols, const SymbolExportOptions& options = {});
+    const std::vector<DebugSymbolInput>& symbols, const SymbolExportOptions& options);
 
 }  // namespace donkey

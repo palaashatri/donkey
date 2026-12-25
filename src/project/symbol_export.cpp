@@ -254,7 +254,10 @@ Result<SymbolExportResult> export_elf64_symbols(const std::vector<DebugSymbolInp
               if (a.name != b.name) {
                 return a.name < b.name;
               }
-              return a.provenance < b.provenance;
+              if (a.provenance != b.provenance) {
+                return a.provenance < b.provenance;
+              }
+              return a.size < b.size;
             });
 
   std::uint64_t text_extent = 1;
@@ -419,7 +422,10 @@ Result<SymbolExportResult> export_elf32_symbols(const std::vector<DebugSymbolInp
               if (a.name != b.name) {
                 return a.name < b.name;
               }
-              return a.provenance < b.provenance;
+              if (a.provenance != b.provenance) {
+                return a.provenance < b.provenance;
+              }
+              return a.size < b.size;
             });
 
   std::uint64_t text_extent = 1;

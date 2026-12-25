@@ -265,5 +265,27 @@ TEST(SymbolExport, SupportsAllElf32ArchitecturesAndRejects64BitAnd32BitOverflow)
   EXPECT_EQ(res.value().exported[0].name, "fits");
 }
 
+TEST(SymbolExport, Elf32BreaksSortTiesBySizeDeterministically) {
+  SymbolExportOptions opts;
+  opts.base_address = 0x08048000;
+  opts.architecture = Architecture::X86;
+  const std::vector<DebugSymbolInput> order_a = {
+      {0x08049000, 0x40, "same_fn", "rename"},
+      {0x08049000, 0x20, "same_fn", "rename"},
+  };
+  const std::vector<DebugSymbolInput> order_b = {
+      {0x08049000, 0x20, "same_fn", "rename"},
+      {0x08049000, 0x40, "same_fn", "rename"},
+  };
+  auto res_a = export_elf32_symbols(order_a, opts);
+  auto res_b = export_elf32_symbols(order_b, opts);
+  ASSERT_TRUE(res_a.has_value()) << res_a.diagnostic().message;
+  ASSERT_TRUE(res_b.has_value()) << res_b.diagnostic().message;
+  EXPECT_EQ(res_a.value().elf_bytes, res_b.value().elf_bytes);
+  ASSERT_EQ(res_a.value().exported.size(), 2U);
+  EXPECT_EQ(res_a.value().exported[0].size, 0x20U);
+  EXPECT_EQ(res_a.value().exported[1].size, 0x40U);
+}
+
 }  // namespace
 }  // namespace donkey
