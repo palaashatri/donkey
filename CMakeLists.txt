@@ -305,6 +305,7 @@ donkey_apply_warnings(donkey_rpc)
 # holds the live RPC backend and the script runner's scheduling core
 # (G31-T2), which are likewise ImGui-free.
 add_library(donkey_session STATIC
+  src/ui/keymap.cpp
   src/ui/names.cpp
   src/ui/rpc_live_session.cpp
   src/ui/script_runner.cpp

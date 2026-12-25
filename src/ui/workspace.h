@@ -23,6 +23,7 @@
 #include "donkey/patch/patch.h"
 #include "donkey/rpc/rpc.h"
 #include "imgui.h"
+#include "keymap.h"
 #include "rpc_live_session.h"
 #include "script_runner.h"
 #include "session.h"
@@ -740,6 +741,8 @@ class Workspace {
   /// Whether the command palette (Ctrl/Cmd+Shift+P) is open. The palette lists commands that the
   /// menus also run, filters them by the words typed, and runs the chosen one (G17-T1).
   [[nodiscard]] bool command_palette_open() const;
+  [[nodiscard]] const Keymap& keymap() const noexcept { return keymap_; }
+  void set_keymap(Keymap keymap) noexcept { keymap_ = std::move(keymap); }
   [[nodiscard]] std::uint64_t resolve_location(const std::string& query) const;
 
  private:
@@ -797,6 +800,8 @@ class Workspace {
   bool show_script_console_ = true;
   bool show_symbols_ = true;
   bool show_xref_graph_ = true;
+  bool last_graph_focus_ = false;
+  Keymap keymap_ = Keymap::defaults();
   bool show_about_ = false;
   bool goto_popup_ = false;
   /// The command palette: opened by its shortcut, filtered by the text in its field, and closed
