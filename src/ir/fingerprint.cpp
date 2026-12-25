@@ -151,7 +151,7 @@ std::vector<IrSimilarityMatch> search_similar_ir_functions(
 
   std::sort(matches.begin(), matches.end(),
             [](const IrSimilarityMatch& lhs, const IrSimilarityMatch& rhs) {
-              if (std::abs(lhs.score - rhs.score) > 1e-12) {
+              if (lhs.score != rhs.score) {
                 return lhs.score > rhs.score;
               }
               if (lhs.exact_hash_match != rhs.exact_hash_match) {

@@ -14,6 +14,8 @@ namespace donkey {
 /// Compact BSim-style behavioral fingerprint derived from a function's lifted IR.
 /// Intentionally ignores instruction addresses, symbol names, and register spellings so
 /// equivalent logic compiled with different registers or layouts scores closely.
+/// Library-only building block (#265 slice 1): corpus persistence, CLI/diff integration,
+/// and reference-disambiguated scoring remain deferred.
 struct IrFunctionFingerprint {
   static constexpr std::size_t kOpBuckets = 256;
 
@@ -21,8 +23,8 @@ struct IrFunctionFingerprint {
   std::string name;
   /// Exact counts per `IrOp` value (`static_cast<std::size_t>(stmt.op)`).
   std::array<std::uint32_t, kOpBuckets> op_histogram{};
-  /// Structural counts: blocks, statements, direct/indirect calls, branches, switches,
-  /// memory accesses, and integer/float arithmetic statements.
+  /// Structural counts: blocks, statements, calls, branches, conditional branches, switches,
+  /// loads, stores, returns, and parameters.
   std::uint32_t block_count = 0;
   std::uint32_t statement_count = 0;
   std::uint32_t call_count = 0;
@@ -33,7 +35,8 @@ struct IrFunctionFingerprint {
   std::uint32_t store_count = 0;
   std::uint32_t return_count = 0;
   std::uint32_t parameter_count = 0;
-  /// Exact hash over canonical `(op, condition, width, lane_width)` sequences per block.
+  /// Exact hash over canonical `(op, condition, width, lane_width)` sequences per block
+  /// (ignores operand identities and `parameter_count`).
   std::uint64_t exact_hash = 0;
 };
 
@@ -44,6 +47,8 @@ struct IrSimilarityMatch {
   double op_cosine = 0.0;
   /// Combined behavioral score weighting op cosine and structural similarity in `[0.0, 1.0]`.
   double score = 0.0;
+  /// True when `exact_hash`, `statement_count`, and `block_count` all match (does not compare
+  /// operand identities or `parameter_count`).
   bool exact_hash_match = false;
 };
 
