@@ -209,6 +209,7 @@ add_library(donkey_project STATIC
   src/project/typelib.cpp
   src/project/typelib_gen.cpp
   src/project/typelib_apply.cpp
+  src/project/ghidra_xml.cpp
   src/project/types.cpp
 )
 add_library(donkey::project ALIAS donkey_project)
@@ -439,6 +440,12 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_json PRIVATE cxx_std_20)
   target_compile_options(fuzz_json PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_json PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_ghidra_xml fuzz/fuzz_ghidra_xml.cpp)
+  target_link_libraries(fuzz_ghidra_xml PRIVATE donkey::project)
+  target_compile_features(fuzz_ghidra_xml PRIVATE cxx_std_20)
+  target_compile_options(fuzz_ghidra_xml PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_ghidra_xml PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_zstd fuzz/fuzz_zstd.cpp)
   target_link_libraries(fuzz_zstd PRIVATE donkey::binary)
   target_compile_features(fuzz_zstd PRIVATE cxx_std_20)
