@@ -83,5 +83,53 @@ TEST(Equates, RejectsConflictingDuplicateNamesAndKeepsAliases) {
   EXPECT_EQ(table.format_value("perm", 0x3).value(), "WRITE | R");
 }
 
+TEST(Equates, FormatsIntegerRepresentationsAndOperandOverrides) {
+  EXPECT_EQ(format_integer_repr(0x2a, 4, IntRepr::Hex).value(), "0x2a");
+  EXPECT_EQ(format_integer_repr(0x100, 1, IntRepr::UnsignedDec).value(), "0");
+  EXPECT_EQ(format_integer_repr(0x80, 1, IntRepr::SignedDec).value(), "-128");
+  EXPECT_EQ(format_integer_repr(0x8000, 2, IntRepr::SignedDec).value(), "-32768");
+  EXPECT_EQ(format_integer_repr(0x80000000ULL, 4, IntRepr::SignedDec).value(), "-2147483648");
+  EXPECT_EQ(format_integer_repr(0x8000000000000000ULL, 8, IntRepr::SignedDec).value(),
+            "-9223372036854775808");
+  EXPECT_EQ(format_integer_repr(0, 4, IntRepr::Binary).value(), "0b0");
+  EXPECT_EQ(format_integer_repr(0x0a, 4, IntRepr::Binary).value(), "0b1010");
+  EXPECT_EQ(format_integer_repr('A', 1, IntRepr::Char).value(), "'A'");
+  EXPECT_EQ(format_integer_repr('\n', 1, IntRepr::Char).value(), "'\\n'");
+  EXPECT_EQ(format_integer_repr(0x01, 1, IntRepr::Char).value(), "0x1");
+  EXPECT_EQ(format_integer_repr(0x41424344ULL, 4, IntRepr::Char).value(), "'ABCD'");
+  EXPECT_EQ(format_integer_repr(0x41014344ULL, 4, IntRepr::Char).value(), "0x41014344");
+  EXPECT_EQ(format_integer_repr(0, 4, IntRepr::Char).value(), "'\\0'");
+
+  auto bad_width = format_integer_repr(1, 3, IntRepr::Hex);
+  ASSERT_FALSE(bad_width.has_value());
+  EXPECT_EQ(bad_width.diagnostic().code, "equates.invalid_width");
+
+  EquateTable table;
+  EquateSet eq;
+  eq.name = "codes";
+  eq.width = 4;
+  eq.members = {{"OK", 1}};
+  ASSERT_TRUE(table.add_set(eq).has_value());
+  ASSERT_FALSE(table.set_repr(0x1000, 0, IntRepr::Binary, 3).has_value());
+  ASSERT_TRUE(table.set_repr(0x1000, 0, IntRepr::Binary, 4).has_value());
+  EXPECT_EQ(table.repr_binding_count(), 1U);
+  EXPECT_EQ(table.format_operand(0x1000, 0, 5).value(), "0b101");
+
+  // Equate set binding takes precedence over IntRepr binding.
+  ASSERT_TRUE(table.bind(0x1000, 0, "codes").has_value());
+  EXPECT_EQ(table.format_operand(0x1000, 0, 1).value(), "OK");
+
+  // Removing the set cleans up its bindings, falling back to IntRepr.
+  EXPECT_TRUE(table.remove_set("codes"));
+  EXPECT_FALSE(table.remove_set("codes"));
+  EXPECT_EQ(table.binding_count(), 0U);
+  EXPECT_EQ(table.format_operand(0x1000, 0, 5).value(), "0b101");
+
+  EXPECT_TRUE(table.unbind(0x1000, 0));
+  EXPECT_FALSE(table.unbind(0x1000, 0));
+  EXPECT_EQ(table.repr_binding_count(), 0U);
+  EXPECT_FALSE(table.format_operand(0x1000, 0, 5).has_value());
+}
+
 }  // namespace
 }  // namespace donkey
