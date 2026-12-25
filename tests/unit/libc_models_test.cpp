@@ -95,13 +95,17 @@ bool agree(const std::string& name, const ModelInput& run, std::string& why) {
   } else if (name == "strstr") {
     expected = as_address(std::strstr(pointer(0), pointer(1)));
   } else if (name == "strcpy") {
-    expected = as_address(std::strcpy(pointer(0), pointer(1)));
+    char* (*volatile host_strcpy)(char*, const char*) = std::strcpy;
+    expected = as_address(host_strcpy(pointer(0), pointer(1)));
   } else if (name == "strncpy") {
-    expected = as_address(std::strncpy(pointer(0), pointer(1), n));
+    char* (*volatile host_strncpy)(char*, const char*, std::size_t) = std::strncpy;
+    expected = as_address(host_strncpy(pointer(0), pointer(1), n));
   } else if (name == "strcat") {
-    expected = as_address(std::strcat(pointer(0), pointer(1)));
+    char* (*volatile host_strcat)(char*, const char*) = std::strcat;
+    expected = as_address(host_strcat(pointer(0), pointer(1)));
   } else if (name == "strncat") {
-    expected = as_address(std::strncat(pointer(0), pointer(1), n));
+    char* (*volatile host_strncat)(char*, const char*, std::size_t) = std::strncat;
+    expected = as_address(host_strncat(pointer(0), pointer(1), n));
   } else if (name == "memcpy") {
     expected = as_address(std::memcpy(pointer(0), pointer(1), n));
   } else if (name == "memmove") {
