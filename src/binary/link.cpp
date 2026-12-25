@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/core/checked.h"
 
 namespace donkey {
 namespace {
@@ -41,10 +42,48 @@ const Symbol* find_export(const BinaryImage& image, const std::string& name) {
   return nullptr;
 }
 
+/// Whether `dep` (a Mach-O LC_LOAD_*DYLIB path or module name) names `provider`.
+bool macho_dep_matches(const std::string& dep, const MachoLibraryNames& provider_macho,
+                       const std::string& provider_file) {
+  if (dep.empty()) {
+    return false;
+  }
+  const std::string dep_base = file_name_of(dep);
+  if (!provider_macho.install_name.empty()) {
+    if (dep == provider_macho.install_name) {
+      return true;
+    }
+    const std::string install_base = file_name_of(provider_macho.install_name);
+    if (!dep_base.empty() && !install_base.empty() && dep_base == install_base) {
+      return true;
+    }
+  }
+  return !dep_base.empty() && !provider_file.empty() && dep_base == provider_file;
+}
+
 /// Whether `provider` is one of the libraries the import `symbol` of `importer` names.
 bool names_library(const BinaryImage& importer, const Symbol& symbol,
-                   const ElfLibraryNames& importer_names, const BinaryImage& provider,
-                   const ElfLibraryNames& provider_names, const std::string& provider_file) {
+                   const ElfLibraryNames& importer_names,
+                   const MachoLibraryNames& importer_macho, const BinaryImage& provider,
+                   const ElfLibraryNames& provider_names,
+                   const MachoLibraryNames& provider_macho, const std::string& provider_file) {
+  if (importer.format == BinaryFormat::MachO) {
+    if (provider.format != BinaryFormat::MachO) {
+      return false;
+    }
+    if (!symbol.module.empty()) {
+      return macho_dep_matches(symbol.module, provider_macho, provider_file);
+    }
+    if (!importer_macho.has_header) {
+      return true;
+    }
+    for (const std::string& dep : importer_macho.needed) {
+      if (macho_dep_matches(dep, provider_macho, provider_file)) {
+        return true;
+      }
+    }
+    return false;
+  }
   if (!symbol.module.empty()) {  // PE: the DLL the import is taken from, by its file name
     return lowercase(symbol.module) == lowercase(provider_file);
   }
@@ -52,10 +91,12 @@ bool names_library(const BinaryImage& importer, const Symbol& symbol,
     if (provider.format != BinaryFormat::Elf) {
       return false;
     }
-    return std::find(importer_names.needed.begin(), importer_names.needed.end(),
-                     provider_names.soname) != importer_names.needed.end() ||
-           std::find(importer_names.needed.begin(), importer_names.needed.end(), provider_file) !=
-               importer_names.needed.end();
+    return (!provider_names.soname.empty() &&
+            std::find(importer_names.needed.begin(), importer_names.needed.end(),
+                      provider_names.soname) != importer_names.needed.end()) ||
+           (!provider_file.empty() &&
+            std::find(importer_names.needed.begin(), importer_names.needed.end(), provider_file) !=
+                importer_names.needed.end());
   }
   return true;  // other formats name no library per import: the name alone decides
 }
@@ -355,14 +396,111 @@ ElfLibraryNames read_library_names(const BinaryImage& image, std::span<const std
   return names;
 }
 
+MachoLibraryNames read_macho_library_names(const BinaryImage& image,
+                                           std::span<const std::byte> data) {
+  MachoLibraryNames out;
+  if (image.format != BinaryFormat::MachO || data.size() < 28U) {
+    return out;
+  }
+  const ByteReader reader(data);
+  const auto raw_magic = reader.u32(0, Endian::Big);
+  if (!raw_magic) {
+    return out;
+  }
+  Endian endian = Endian::Little;
+  std::uint64_t header_size = 0;
+  switch (raw_magic.value()) {
+    case 0xFEEDFACEU:
+      endian = Endian::Big;
+      header_size = 28U;
+      break;
+    case 0xCEFAEDFEU:
+      endian = Endian::Little;
+      header_size = 28U;
+      break;
+    case 0xFEEDFACFU:
+      endian = Endian::Big;
+      header_size = 32U;
+      break;
+    case 0xCFFAEDFEU:
+      endian = Endian::Little;
+      header_size = 32U;
+      break;
+    default:
+      return out;
+  }
+  if (data.size() < header_size) {
+    return out;
+  }
+  out.has_header = true;
+  const auto ncmds = reader.u32(16, endian);
+  const auto sizeofcmds = reader.u32(20, endian);
+  if (!ncmds || !sizeofcmds || ncmds.value() > kMaxDynamicEntries ||
+      !checked::in_range(header_size, sizeofcmds.value(), data.size())) {
+    out.complete = false;
+    return out;
+  }
+
+  constexpr std::uint32_t kLcLoadDylib = 0x0CU;
+  constexpr std::uint32_t kLcIdDylib = 0x0DU;
+  constexpr std::uint32_t kLcLazyLoadDylib = 0x20U;
+  constexpr std::uint32_t kLcLoadWeakDylib = 0x80000018U;
+  constexpr std::uint32_t kLcReexportDylib = 0x8000001FU;
+  constexpr std::uint32_t kLcLoadUpwardDylib = 0x80000023U;
+
+  std::uint64_t cursor = header_size;
+  const std::uint64_t end = header_size + sizeofcmds.value();
+  for (std::uint32_t i = 0; i < ncmds.value(); ++i) {
+    if (cursor > end || end - cursor < 8U) {
+      out.complete = false;
+      break;
+    }
+    const auto cmd = reader.u32(cursor, endian);
+    const auto cmdsize = reader.u32(cursor + 4U, endian);
+    if (!cmd || !cmdsize || cmdsize.value() < 8U || cmdsize.value() > end - cursor) {
+      out.complete = false;
+      break;
+    }
+    const std::uint32_t c = cmd.value();
+    const bool is_id = (c == kLcIdDylib);
+    const bool is_load = (c == kLcLoadDylib || c == kLcLoadWeakDylib || c == kLcReexportDylib ||
+                          c == kLcLazyLoadDylib || c == kLcLoadUpwardDylib);
+    if (is_id || is_load) {
+      if (cmdsize.value() < 24U) {
+        out.complete = false;
+      } else {
+        const auto name_off = reader.u32(cursor + 8U, endian);
+        if (!name_off || name_off.value() < 24U || name_off.value() >= cmdsize.value()) {
+          out.complete = false;
+        } else {
+          const std::uint64_t avail = cmdsize.value() - name_off.value();
+          const auto text = reader.c_string(cursor + name_off.value(),
+                                            std::min<std::uint64_t>(kMaxNameLength, avail));
+          if (!text || text.value().empty()) {
+            out.complete = false;
+          } else if (is_id) {
+            out.install_name = std::string(text.value());
+          } else {
+            out.needed.emplace_back(text.value());
+          }
+        }
+      }
+    }
+    cursor += cmdsize.value();
+  }
+  return out;
+}
+
 LinkResult resolve_imports(std::span<const LinkInput> inputs) {
   std::vector<ElfLibraryNames> names(inputs.size());
+  std::vector<MachoLibraryNames> macho_names(inputs.size());
   std::vector<std::string> file_names(inputs.size());
   for (std::size_t i = 0; i < inputs.size(); ++i) {
     if (inputs[i].image == nullptr) {
       continue;
     }
     names[i] = read_library_names(*inputs[i].image, inputs[i].data);
+    macho_names[i] = read_macho_library_names(*inputs[i].image, inputs[i].data);
     file_names[i] = file_name_of(inputs[i].image->path);
   }
   LinkResult result;
@@ -383,8 +521,8 @@ LinkResult resolve_imports(std::span<const LinkInput> inputs) {
         if (provider == importer || candidate == nullptr) {
           continue;
         }
-        if (!names_library(*image, symbol, names[importer], *candidate, names[provider],
-                           file_names[provider])) {
+        if (!names_library(*image, symbol, names[importer], macho_names[importer], *candidate,
+                           names[provider], macho_names[provider], file_names[provider])) {
           continue;
         }
         const Symbol* export_symbol = find_export(*candidate, symbol.name);
@@ -393,8 +531,14 @@ LinkResult resolve_imports(std::span<const LinkInput> inputs) {
         }
         binding.provider = provider;
         binding.address = export_symbol->address;
-        binding.library =
-            names[provider].soname.empty() ? file_names[provider] : names[provider].soname;
+        if (candidate->format == BinaryFormat::MachO) {
+          binding.library = macho_names[provider].install_name.empty()
+                                ? file_names[provider]
+                                : macho_names[provider].install_name;
+        } else {
+          binding.library =
+              names[provider].soname.empty() ? file_names[provider] : names[provider].soname;
+        }
         break;
       }
       if (binding.provider == kUnboundImport) {

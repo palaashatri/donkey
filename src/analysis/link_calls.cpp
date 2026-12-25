@@ -34,7 +34,9 @@ Result<std::vector<ImportCall>> resolve_import_calls(std::span<const LinkInput> 
       continue;
     }
     std::map<std::uint64_t, std::string> stubs =
-        plt_stub_imports(*inputs[importer].image, inputs[importer].data);
+        inputs[importer].image->format == BinaryFormat::MachO
+            ? macho_stub_imports(*inputs[importer].image, inputs[importer].data)
+            : plt_stub_imports(*inputs[importer].image, inputs[importer].data);
     // A PE import thunk (`jmp *slot(%rip)`) is a stub too: the analysis names it by its import.
     // A PLT stub is already in the map, so emplacing never renames one.
     for (const Function& function : analyses[importer].functions) {
