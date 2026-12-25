@@ -161,5 +161,197 @@ TEST(TraceLog, EnforcesRegDeltaWriteCountAndWriteByteLimits) {
   }
 }
 
+TEST(TraceLog, FindsMemoryAndRegisterWritesForwardAndBackward) {
+  TraceLog empty;
+  EXPECT_FALSE(empty.find_next_memory_write(0x2000).has_value());
+  EXPECT_FALSE(empty.find_prev_memory_write(0x2000, 0).has_value());
+  EXPECT_FALSE(empty.find_next_register_write("rax").has_value());
+  EXPECT_FALSE(empty.find_prev_register_write("rax", 0).has_value());
+
+  constexpr std::uint64_t kMaxAddr = std::numeric_limits<std::uint64_t>::max();
+  TraceLog log;
+  ASSERT_TRUE(log.record_step(0x1000, 1, {{"rax", 10}}, {{0x2000, {0, 0, 0, 0}, {1, 2, 3, 4}}})
+                  .has_value());
+  ASSERT_TRUE(log.record_step(0x1004, 1, {{"rbx", 20}}, {{kMaxAddr, {0}, {0xff}}}).has_value());
+  ASSERT_TRUE(log.record_step(0x1008, 1, {{"rax", 30}}, {{0x2002, {3}, {9}}}).has_value());
+  ASSERT_TRUE(log.record_step(0x100c, 1, {}, {{0x3000, {}, {}}}).has_value());
+
+  // Multi-byte write hit at middle byte.
+  EXPECT_EQ(log.find_next_memory_write(0x2002, 0), 0u);
+  EXPECT_EQ(log.find_next_memory_write(0x2002, 1), 2u);
+  EXPECT_EQ(log.find_next_memory_write(0x2002, 3), std::nullopt);
+  EXPECT_EQ(log.find_prev_memory_write(0x2002, 999), 2u);
+  EXPECT_EQ(log.find_prev_memory_write(0x2002, 1), 0u);
+  EXPECT_EQ(log.find_next_memory_write(0x2001, 0), 0u);
+  EXPECT_EQ(log.find_next_memory_write(0x2004, 0), std::nullopt);
+  EXPECT_EQ(log.find_next_memory_write(kMaxAddr, 0), 1u);
+  EXPECT_EQ(log.find_prev_memory_write(kMaxAddr, 3), 1u);
+  // Empty write does not match its address.
+  EXPECT_EQ(log.find_next_memory_write(0x3000, 0), std::nullopt);
+
+  EXPECT_EQ(log.find_next_register_write("rax", 0), 0u);
+  EXPECT_EQ(log.find_next_register_write("rax", 1), 2u);
+  EXPECT_EQ(log.find_next_register_write("rax", 3), std::nullopt);
+  EXPECT_EQ(log.find_prev_register_write("rax", 999), 2u);
+  EXPECT_EQ(log.find_prev_register_write("rax", 1), 0u);
+  EXPECT_EQ(log.find_next_register_write("rcx", 0), std::nullopt);
+  EXPECT_EQ(log.find_prev_register_write("rcx", 3), std::nullopt);
+}
+
+TEST(TraceLog, DiffDetectsIdenticalAndAllDivergenceKinds) {
+  TraceLog a;
+  TraceLog b;
+  ASSERT_TRUE(a.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {1}}}).has_value());
+  ASSERT_TRUE(a.record_step(0x1004, 1, {{"rbx", 2}}, {}).has_value());
+  ASSERT_TRUE(b.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {1}}}).has_value());
+  ASSERT_TRUE(b.record_step(0x1004, 1, {{"rbx", 2}}, {}).has_value());
+
+  const TraceDiff same = diff_traces(a, b);
+  EXPECT_TRUE(same.identical);
+  EXPECT_EQ(same.common_prefix_steps, 2u);
+  EXPECT_FALSE(same.first_divergence_step.has_value());
+  EXPECT_EQ(same.divergence_kind, TraceDivergenceKind::None);
+  EXPECT_TRUE(same.pcs_only_in_a.empty());
+  EXPECT_TRUE(same.pcs_only_in_b.empty());
+  EXPECT_EQ(same.pcs_in_both, (std::vector<std::uint64_t>{0x1000, 0x1004}));
+
+  {
+    TraceLog pc_diff;
+    ASSERT_TRUE(pc_diff.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {1}}}).has_value());
+    ASSERT_TRUE(pc_diff.record_step(0x2008, 1, {{"rbx", 2}}, {}).has_value());
+    const TraceDiff d = diff_traces(a, pc_diff);
+    EXPECT_FALSE(d.identical);
+    EXPECT_EQ(d.common_prefix_steps, 1u);
+    EXPECT_EQ(d.first_divergence_step, 1u);
+    EXPECT_EQ(d.divergence_kind, TraceDivergenceKind::PcMismatch);
+    EXPECT_EQ(d.pc_a, 0x1004u);
+    EXPECT_EQ(d.pc_b, 0x2008u);
+    EXPECT_EQ(d.pcs_only_in_a, (std::vector<std::uint64_t>{0x1004}));
+    EXPECT_EQ(d.pcs_only_in_b, (std::vector<std::uint64_t>{0x2008}));
+    EXPECT_EQ(d.pcs_in_both, (std::vector<std::uint64_t>{0x1000}));
+  }
+  {
+    TraceLog tid_diff;
+    ASSERT_TRUE(tid_diff.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {1}}}).has_value());
+    ASSERT_TRUE(tid_diff.record_step(0x1004, 2, {{"rbx", 2}}, {}).has_value());
+    const TraceDiff d = diff_traces(a, tid_diff);
+    EXPECT_FALSE(d.identical);
+    EXPECT_EQ(d.divergence_kind, TraceDivergenceKind::ThreadMismatch);
+    EXPECT_EQ(d.first_divergence_step, 1u);
+  }
+  {
+    TraceLog reg_diff;
+    ASSERT_TRUE(reg_diff.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {1}}}).has_value());
+    ASSERT_TRUE(reg_diff.record_step(0x1004, 1, {{"rbx", 99}}, {}).has_value());
+    const TraceDiff d = diff_traces(a, reg_diff);
+    EXPECT_FALSE(d.identical);
+    EXPECT_EQ(d.divergence_kind, TraceDivergenceKind::RegisterMismatch);
+    EXPECT_EQ(d.first_divergence_step, 1u);
+  }
+  {
+    TraceLog mem_diff;
+    ASSERT_TRUE(mem_diff.record_step(0x1000, 1, {{"rax", 1}}, {{0x2000, {0}, {2}}}).has_value());
+    ASSERT_TRUE(mem_diff.record_step(0x1004, 1, {{"rbx", 2}}, {}).has_value());
+    const TraceDiff d = diff_traces(a, mem_diff);
+    EXPECT_FALSE(d.identical);
+    EXPECT_EQ(d.divergence_kind, TraceDivergenceKind::MemoryWriteMismatch);
+    EXPECT_EQ(d.first_divergence_step, 0u);
+  }
+  {
+    TraceLog len_diff = a;
+    ASSERT_TRUE(len_diff.record_step(0x1008, 1).has_value());
+    const TraceDiff d = diff_traces(a, len_diff);
+    EXPECT_FALSE(d.identical);
+    EXPECT_EQ(d.common_prefix_steps, 2u);
+    EXPECT_EQ(d.first_divergence_step, 2u);
+    EXPECT_EQ(d.divergence_kind, TraceDivergenceKind::LengthMismatch);
+    EXPECT_FALSE(d.pc_a.has_value());
+    EXPECT_EQ(d.pc_b, 0x1008u);
+    EXPECT_EQ(d.pcs_only_in_b, (std::vector<std::uint64_t>{0x1008}));
+  }
+}
+
+TEST(TraceLog, JsonRoundTripPreservesStateAndEnforcesBounds) {
+  TraceLog orig;
+  ASSERT_TRUE(orig.record_step(0x1000, 7, {{"rax", 0xdeadbeefULL}, {"rsp", 0x7fff0000ULL}},
+                               {{0x2000, {0x00, 0x11}, {0xaa, 0xbb}}})
+                  .has_value());
+  ASSERT_TRUE(orig.record_step(0x1004, 7, {{"rax", 0x0ULL}}, {}).has_value());
+  const std::string json = serialize_trace_json(orig);
+
+  auto round = parse_trace_json(json);
+  ASSERT_TRUE(round.has_value()) << round.diagnostic().message;
+  const TraceLog& restored = round.value();
+  EXPECT_EQ(restored.size(), 2u);
+  EXPECT_EQ(restored.cursor(), 0u);
+  EXPECT_TRUE(diff_traces(orig, restored).identical);
+  EXPECT_EQ(restored.registers_at(1).at("rax"), 0x0ULL);
+  EXPECT_EQ(restored.registers_at(0).at("rax"), 0xdeadbeefULL);
+  EXPECT_EQ(restored.memory_at(1).at(0x2001), 0xbbu);
+
+  // Empty trace round-trip.
+  TraceLog empty;
+  auto empty_round = parse_trace_json(serialize_trace_json(empty));
+  ASSERT_TRUE(empty_round.has_value());
+  EXPECT_TRUE(empty_round.value().empty());
+  EXPECT_EQ(empty_round.value().cursor(), 0u);
+
+  // Unsupported format.
+  auto bad_fmt = parse_trace_json(R"({"format":"other.v1","steps":[]})");
+  ASSERT_FALSE(bad_fmt.has_value());
+  EXPECT_EQ(bad_fmt.status(), Status::Unsupported);
+  EXPECT_EQ(bad_fmt.diagnostic().code, "trace.unsupported_format");
+
+  // Missing format.
+  auto missing_fmt = parse_trace_json(R"({"steps":[]})");
+  ASSERT_FALSE(missing_fmt.has_value());
+  EXPECT_EQ(missing_fmt.status(), Status::Unsupported);
+
+  // Non-sequential index.
+  auto bad_idx = parse_trace_json(
+      R"({"format":"donkey.trace.v1","steps":[{"index":1,"pc":"0x1000","thread_id":0,"reg_deltas":[],"mem_writes":[]}]})");
+  ASSERT_FALSE(bad_idx.has_value());
+  EXPECT_EQ(bad_idx.diagnostic().code, "trace.malformed");
+
+  // Bad 0x hex (uppercase / leading zero).
+  auto bad_hex = parse_trace_json(
+      R"({"format":"donkey.trace.v1","steps":[{"index":0,"pc":"0x0100","thread_id":0,"reg_deltas":[],"mem_writes":[]}]})");
+  ASSERT_FALSE(bad_hex.has_value());
+  EXPECT_EQ(bad_hex.diagnostic().code, "trace.malformed");
+
+  // Odd-length hex byte string.
+  auto odd_hex = parse_trace_json(
+      R"({"format":"donkey.trace.v1","steps":[{"index":0,"pc":"0x1000","thread_id":0,"reg_deltas":[],"mem_writes":[{"address":"0x2000","old":"a","new":"b"}]}]})");
+  ASSERT_FALSE(odd_hex.has_value());
+  EXPECT_EQ(odd_hex.diagnostic().code, "trace.malformed");
+
+  // Mismatched old/new lengths.
+  auto mismatch = parse_trace_json(
+      R"({"format":"donkey.trace.v1","steps":[{"index":0,"pc":"0x1000","thread_id":0,"reg_deltas":[],"mem_writes":[{"address":"0x2000","old":"00","new":"0102"}]}]})");
+  ASSERT_FALSE(mismatch.has_value());
+  EXPECT_EQ(mismatch.diagnostic().code, "trace.mem_write_size_mismatch");
+
+  // Wrapping address at UINT64_MAX.
+  auto wrap = parse_trace_json(
+      R"({"format":"donkey.trace.v1","steps":[{"index":0,"pc":"0x1000","thread_id":0,"reg_deltas":[],"mem_writes":[{"address":"0xffffffffffffffff","old":"0000","new":"0102"}]}]})");
+  ASSERT_FALSE(wrap.has_value());
+  EXPECT_EQ(wrap.diagnostic().code, "trace.mem_write_address_overflow");
+
+  // TraceLimits enforced.
+  TraceLimits step_lim;
+  step_lim.max_steps = 1;
+  auto over_steps = parse_trace_json(json, step_lim);
+  ASSERT_FALSE(over_steps.has_value());
+  EXPECT_EQ(over_steps.status(), Status::ResourceLimit);
+  EXPECT_EQ(over_steps.diagnostic().code, "trace.step_limit");
+
+  TraceLimits byte_lim;
+  byte_lim.max_mem_write_bytes = 1;
+  auto over_bytes = parse_trace_json(json, byte_lim);
+  ASSERT_FALSE(over_bytes.has_value());
+  EXPECT_EQ(over_bytes.status(), Status::ResourceLimit);
+  EXPECT_EQ(over_bytes.diagnostic().code, "trace.mem_write_bytes_limit");
+}
+
 }  // namespace
 }  // namespace donkey::debug
