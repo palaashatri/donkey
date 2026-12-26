@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,6 +21,8 @@
 #include "donkey/core/result.h"
 
 namespace donkey {
+
+struct AnalysisResult;
 
 inline constexpr char kSignatureFormat[] = "donkey.signatures.v1";
 
@@ -38,6 +41,9 @@ struct Signature {
   std::vector<std::byte> prefix;
   std::vector<SignatureWildcard> wildcards;  ///< sorted by offset, non-overlapping, within length
   std::uint32_t crc32 = 0;
+  /// Optional known direct callee names used for sound reference-based disambiguation when
+  /// byte-identical signatures share different names. Omitted from JSON when empty.
+  std::vector<std::string> callees;
 };
 
 /// A library's signatures for one architecture, with the provenance every match reports.
@@ -60,7 +66,8 @@ struct SignatureSet {
                                                        const JsonLimits& limits = {});
 
 /// The canonical JSON of a set: fixed key order, one signature per line. Reading it back gives the
-/// same set.
+/// same set when caller-supplied fields satisfy the parser's contract (in particular, `callees`
+/// must contain at most 256 unique non-empty names of at most 4096 bytes each).
 [[nodiscard]] std::string write_signature_set(const SignatureSet& set);
 
 /// A function to identify: its start address and the address just past its last byte.
@@ -94,5 +101,36 @@ struct SignatureMatch {
 [[nodiscard]] Result<std::vector<SignatureMatch>> identify_at_starts(
     const SignatureSet& set, const BinaryImage& image, std::span<const std::byte> file,
     std::span<const std::uint64_t> starts, std::span<const std::uint64_t> user_named);
+
+/// Controls for fixed-point callee-reference disambiguation (#265 slice 3).
+struct SignatureDisambiguationOptions {
+  /// Maximum fixed-point iterations (capped internally at 64).
+  std::size_t max_iterations = 8;
+};
+
+struct SignatureDisambiguationResult {
+  std::vector<SignatureMatch> matches;
+  std::size_t resolved_by_references = 0;
+  std::size_t iterations = 0;
+};
+
+/// Like `identify_at_starts`, but also performs sound fixed-point callee-reference disambiguation
+/// for ambiguous byte-identical matches whose candidate signatures specify `callees`. When
+/// `analysis.partial` is true, reference pruning is skipped conservatively and the base
+/// byte-matched results are returned unchanged (`resolved_by_references == 0`, `iterations == 0`).
+/// A candidate is eliminated only when its `callees` list is non-empty, contains a name absent
+/// from the known names of the function's outgoing targets, the function has no unresolved indirect
+/// calls or jumps (checked in both `call_graph.unresolved` and `analysis.instructions` over the
+/// matched byte range), and every outgoing direct target has at least one known name and is no
+/// longer an ambiguous signature group (so target name sets cannot grow after pruning). Candidates
+/// with empty `callees` are never eliminated, and an ambiguous group is promoted only when the
+/// surviving candidates share one name AND at least one surviving candidate has non-empty `callees`
+/// (positive callee confirmation).
+[[nodiscard]] Result<SignatureDisambiguationResult> identify_with_references(
+    const SignatureSet& set, const BinaryImage& image, std::span<const std::byte> file,
+    const AnalysisResult& analysis, std::span<const std::uint64_t> starts,
+    std::span<const std::uint64_t> user_named,
+    const std::map<std::uint64_t, std::string>& known_names = {},
+    const SignatureDisambiguationOptions& options = {});
 
 }  // namespace donkey

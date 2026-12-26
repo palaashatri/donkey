@@ -187,6 +187,7 @@ add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
   unit/dyld_cache_test.cpp
+  unit/fingerprint_test.cpp
   unit/firmware_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
@@ -196,6 +197,7 @@ add_executable(donkey_unit_tests
   unit/demangle_swift_test.cpp
   unit/rtti_test.cpp
   unit/signatures_test.cpp
+  unit/call_paths_test.cpp
   unit/coverage_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
@@ -251,6 +253,7 @@ add_executable(donkey_unit_tests
   unit/json_test.cpp
   unit/typelib_test.cpp
   unit/typelib_make_test.cpp
+  unit/trace_test.cpp
   unit/typelib_apply_test.cpp
   unit/library_call_test.cpp
   unit/format_string_test.cpp
@@ -270,6 +273,7 @@ add_executable(donkey_unit_tests
   unit/patch_test.cpp
   unit/plugin_test.cpp
   unit/project_test.cpp
+  unit/equates_test.cpp
   unit/symbol_export_test.cpp
   unit/scheduler_test.cpp
   unit/search_test.cpp

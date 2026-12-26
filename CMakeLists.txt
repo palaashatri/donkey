@@ -148,6 +148,7 @@ donkey_apply_warnings(donkey_decode)
 add_library(donkey_analysis STATIC
   src/analysis/analysis.cpp
   src/analysis/analysis_cache.cpp
+  src/analysis/call_paths.cpp
   src/analysis/cfg.cpp
   src/analysis/coverage.cpp
   src/analysis/report_export.cpp
@@ -171,6 +172,7 @@ donkey_apply_warnings(donkey_analysis)
 add_library(donkey_ir STATIC
   src/ir/abi.cpp
   src/ir/eval.cpp
+  src/ir/fingerprint.cpp
   src/ir/format_string.cpp
   src/ir/libc_models.cpp
   src/ir/ir.cpp
@@ -201,6 +203,7 @@ donkey_apply_warnings(donkey_ir)
 add_library(donkey_project STATIC
   src/project/carry.cpp
   src/project/cdecl.cpp
+  src/project/equates.cpp
   src/project/interchange.cpp
   src/project/local_types.cpp
   src/project/project.cpp
@@ -233,6 +236,7 @@ add_library(donkey_debug STATIC
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp
   src/debug/native_windows.cpp
+  src/debug/trace.cpp
 )
 add_library(donkey::debug ALIAS donkey_debug)
 if(APPLE)

@@ -439,7 +439,6 @@ TEST(SimdShuffle, VerifierAndEvaluatorRejectInvalidWidthsAndOperands) {
   const IrFunction bad_verify[] = {
       one_statement_function(
           make_stmt(IrOp::PackedShuffleDwords, 8, 4, IrOperand::register_ref("xmm0", 8), imm1)),
-      one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 32, 4, ymm1, imm1)),
       one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 16, 2, xmm1, imm1)),
       one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 16, 8, xmm1, imm1)),
       one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 16, 4, xmm1, xmm0)),
@@ -450,8 +449,6 @@ TEST(SimdShuffle, VerifierAndEvaluatorRejectInvalidWidthsAndOperands) {
       one_statement_function(make_stmt(IrOp::PackedUnpackLow, 8, 1,
                                        IrOperand::register_ref("xmm0", 8),
                                        IrOperand::register_ref("xmm1", 8))),
-      one_statement_function(make_stmt(IrOp::PackedUnpackLow, 32, 4, ymm1, ymm1)),
-      one_statement_function(make_stmt(IrOp::PackedUnpackHigh, 32, 8, ymm1, ymm1)),
       one_statement_function(make_stmt(IrOp::PackedUnpackLow, 16, 0, xmm0, xmm1)),
       one_statement_function(make_stmt(IrOp::PackedUnpackLow, 16, 3, xmm0, xmm1)),
       one_statement_function(make_stmt(IrOp::PackedUnpackHigh, 16, 16, xmm0, xmm1)),
@@ -468,9 +465,12 @@ TEST(SimdShuffle, VerifierAndEvaluatorRejectInvalidWidthsAndOperands) {
     EXPECT_FALSE(eval.has_value());
   }
 
-  // Valid statements verify.
+  // Valid width-16 and width-32 statements verify.
   EXPECT_TRUE(donkey::verify_ir(
                   one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 16, 4, xmm1, imm1)))
+                  .has_value());
+  EXPECT_TRUE(donkey::verify_ir(
+                  one_statement_function(make_stmt(IrOp::PackedShuffleDwords, 32, 4, ymm1, imm1)))
                   .has_value());
   for (std::uint8_t lane : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{4}, std::uint8_t{8}}) {
     EXPECT_TRUE(donkey::verify_ir(
@@ -479,31 +479,211 @@ TEST(SimdShuffle, VerifierAndEvaluatorRejectInvalidWidthsAndOperands) {
     EXPECT_TRUE(donkey::verify_ir(
                     one_statement_function(make_stmt(IrOp::PackedUnpackHigh, 16, lane, xmm0, xmm1)))
                     .has_value());
+    EXPECT_TRUE(donkey::verify_ir(
+                    one_statement_function(make_stmt(IrOp::PackedUnpackLow, 32, lane, ymm1, ymm1)))
+                    .has_value());
+    EXPECT_TRUE(donkey::verify_ir(
+                    one_statement_function(make_stmt(IrOp::PackedUnpackHigh, 32, lane, ymm1, ymm1)))
+                    .has_value());
   }
 }
 
-TEST(SimdShuffle, MmxAndVexShuffleUnpackFormsStayUnsupported) {
+TEST(SimdShuffle, MmxShuffleUnpackFormsStayUnsupported) {
   const std::vector<std::byte> unsupported[] = {
       // punpcklbw mm0, mm1; ret
       {std::byte{0x0f}, std::byte{0x60}, std::byte{0xc1}, std::byte{0xc3}},
       // punpckhbw mm0, mm1; ret
       {std::byte{0x0f}, std::byte{0x68}, std::byte{0xc1}, std::byte{0xc3}},
-      // vpshufd xmm0, xmm1, 0x1b; ret
-      {std::byte{0xc5}, std::byte{0xf9}, std::byte{0x70}, std::byte{0xc1}, std::byte{0x1b},
-       std::byte{0xc3}},
-      // vpshufd ymm0, ymm1, 0x1b; ret
-      {std::byte{0xc5}, std::byte{0xfd}, std::byte{0x70}, std::byte{0xc1}, std::byte{0x1b},
-       std::byte{0xc3}},
-      // vpunpcklbw xmm0, xmm1, xmm2; ret
-      {std::byte{0xc5}, std::byte{0xf1}, std::byte{0x60}, std::byte{0xc2}, std::byte{0xc3}},
-      // vpunpckhbw ymm0, ymm1, ymm2; ret
-      {std::byte{0xc5}, std::byte{0xf5}, std::byte{0x68}, std::byte{0xc2}, std::byte{0xc3}},
   };
   for (const auto& code : unsupported) {
     const IrFunction fn = lift_x86_64(code);
     EXPECT_TRUE(fn.partial);
     EXPECT_TRUE(has_unsupported(fn));
   }
+}
+
+namespace {
+
+using Bytes32 = std::array<std::uint8_t, 32>;
+
+constexpr Bytes32 kPatternA32{0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa,
+                              0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x10, 0x21, 0x32, 0x43, 0x54, 0x65,
+                              0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f};
+constexpr Bytes32 kPatternB32{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba,
+                              0x98, 0x76, 0x54, 0x32, 0x10, 0x02, 0x24, 0x46, 0x68, 0x8a, 0xac,
+                              0xce, 0xe0, 0xf1, 0xd3, 0xb5, 0x97, 0x79, 0x5b, 0x3d, 0x1f};
+
+Bytes32 eval_ymm_sequence(const std::vector<std::byte>& middle, const Bytes32& a, const Bytes32& b,
+                          const Bytes32& initial_dst) {
+  // vmovups ymm0, [rcx]; vmovups ymm1, [rdi]; vmovups ymm2, [rsi]; <middle>;
+  // vmovups [rdx], ymm0; ret
+  std::vector<std::byte> code = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x01},  // vmovups ymm0, [rcx]
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f},  // vmovups ymm1, [rdi]
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x16},  // vmovups ymm2, [rsi]
+  };
+  code.insert(code.end(), middle.begin(), middle.end());
+  const std::vector<std::byte> tail = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11}, std::byte{0x02},  // vmovups [rdx], ymm0
+      std::byte{0xc3},                                                     // ret
+  };
+  code.insert(code.end(), tail.begin(), tail.end());
+
+  const IrFunction fn = lift_x86_64(code);
+  EXPECT_FALSE(has_unsupported(fn));
+  const auto verified = donkey::verify_ir(fn);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+
+  constexpr std::uint64_t kA = 0x20000;
+  constexpr std::uint64_t kB = 0x21000;
+  constexpr std::uint64_t kOut = 0x22000;
+  constexpr std::uint64_t kInit = 0x23000;
+  IrEvalMemory mem;
+  EXPECT_TRUE(mem.add_region(kA, std::vector<std::uint8_t>(a.begin(), a.end()), false));
+  EXPECT_TRUE(mem.add_region(kB, std::vector<std::uint8_t>(b.begin(), b.end()), false));
+  EXPECT_TRUE(mem.add_region(kOut, std::vector<std::uint8_t>(32, 0xCC), true));
+  EXPECT_TRUE(mem.add_region(
+      kInit, std::vector<std::uint8_t>(initial_dst.begin(), initial_dst.end()), false));
+
+  IrEvalOptions opts;
+  opts.architecture = Architecture::X86_64;
+  opts.convention = IrCallingConvention::SysV64;
+  const std::uint64_t args[] = {kA, kB, kOut, kInit};
+  const auto res = donkey::evaluate_ir(fn, args, mem, opts);
+  EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.diagnostic().message);
+
+  Bytes32 out{};
+  if (const auto* written = mem.region(kOut)) {
+    std::copy_n(written->begin(), 32, out.begin());
+  }
+  return out;
+}
+
+Bytes32 ref_vpshufd(const Bytes32& src, std::uint8_t imm, bool vex256) {
+  Bytes32 out{};
+  const std::size_t halves = vex256 ? 2 : 1;
+  for (std::size_t h = 0; h < halves; ++h) {
+    for (std::size_t d = 0; d < 4; ++d) {
+      const std::size_t sel = (imm >> (d * 2)) & 0x3U;
+      for (std::size_t k = 0; k < 4; ++k) {
+        out[h * 16 + d * 4 + k] = src[h * 16 + sel * 4 + k];
+      }
+    }
+  }
+  return out;
+}
+
+Bytes32 ref_vpunpck(const Bytes32& a, const Bytes32& b, std::size_t lw, bool high, bool vex256) {
+  Bytes32 out{};
+  const std::size_t halves = vex256 ? 2 : 1;
+  const std::size_t pairs = 8 / lw;
+  for (std::size_t h = 0; h < halves; ++h) {
+    const std::size_t src_base = h * 16 + (high ? 8 : 0);
+    for (std::size_t p = 0; p < pairs; ++p) {
+      for (std::size_t k = 0; k < lw; ++k) {
+        out[h * 16 + p * 2 * lw + k] = a[src_base + p * lw + k];
+        out[h * 16 + (p * 2 + 1) * lw + k] = b[src_base + p * lw + k];
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(SimdShuffle, VexPshufdAndPunpck128And256MatchSpecAndZeroUpper) {
+  Bytes32 sentinel;
+  sentinel.fill(0xA5);
+
+  // VEX.128 vpshufd xmm0, xmm1, 0x1b -> upper 128 bits must be zeroed.
+  EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf9}, std::byte{0x70}, std::byte{0xc1},
+                               std::byte{0x1b}},
+                              kPatternA32, kPatternB32, sentinel),
+            ref_vpshufd(kPatternA32, 0x1b, false));
+
+  // VEX.256 vpshufd ymm0, ymm1, 0x93 -> independent per-128-bit-lane shuffle.
+  EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xfd}, std::byte{0x70}, std::byte{0xc1},
+                               std::byte{0x93}},
+                              kPatternA32, kPatternB32, sentinel),
+            ref_vpshufd(kPatternA32, 0x93, true));
+
+  // All 8 vpunpckl*/vpunpckh* at both VEX.128 and VEX.256.
+  struct Case {
+    std::uint8_t opcode;
+    std::size_t lane_width;
+    bool high;
+  };
+  const Case cases[] = {
+      {0x60, 1, false}, {0x61, 2, false}, {0x62, 4, false}, {0x6c, 8, false},
+      {0x68, 1, true},  {0x69, 2, true},  {0x6a, 4, true},  {0x6d, 8, true},
+  };
+  for (const Case& c : cases) {
+    // VEX.128: vpunpck* xmm0, xmm1, xmm2 (zeros bits 255:128)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf1}, static_cast<std::byte>(c.opcode),
+                                 std::byte{0xc2}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_vpunpck(kPatternA32, kPatternB32, c.lane_width, c.high, false));
+    // VEX.256: vpunpck* ymm0, ymm1, ymm2
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf5}, static_cast<std::byte>(c.opcode),
+                                 std::byte{0xc2}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_vpunpck(kPatternA32, kPatternB32, c.lane_width, c.high, true));
+  }
+}
+
+TEST(SimdShuffle, LegacySsePreservesUpperLaneBeforeVex256Read) {
+  // Load ymm0 with kPatternA32, run legacy pshufd xmm0, xmm0, 0x1b (must preserve bits 255:128),
+  // then read ymm0 with VEX.256 vpshufd ymm0, ymm0, 0xe4 (identity) and verify the upper lane.
+  const std::vector<std::byte> code = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x07},  // vmovups ymm0, [rdi]
+      std::byte{0x66}, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0},
+      std::byte{0x1b},  // pshufd xmm0, xmm0, 0x1b
+      std::byte{0xc5}, std::byte{0xfd}, std::byte{0x70}, std::byte{0xc0},
+      std::byte{0xe4},  // vpshufd ymm0, ymm0, 0xe4
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11}, std::byte{0x02},  // vmovups [rdx], ymm0
+      std::byte{0xc3},                                                     // ret
+  };
+  const IrFunction fn = lift_x86_64(code);
+  ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+  EXPECT_FALSE(has_unsupported(fn));
+  IrEvalMemory mem;
+  ASSERT_TRUE(mem.add_region(
+      0x20000, std::vector<std::uint8_t>(kPatternA32.begin(), kPatternA32.end()), false));
+  ASSERT_TRUE(mem.add_region(0x22000, std::vector<std::uint8_t>(32, 0), true));
+  IrEvalOptions opts;
+  opts.architecture = Architecture::X86_64;
+  opts.convention = IrCallingConvention::SysV64;
+  const std::uint64_t args[] = {0x20000, 0, 0x22000};
+  ASSERT_TRUE(donkey::evaluate_ir(fn, args, mem, opts).has_value());
+  const auto* out = mem.region(0x22000);
+  ASSERT_NE(out, nullptr);
+  Bytes16 low_in{};
+  std::copy_n(kPatternA32.begin(), 16, low_in.begin());
+  const Bytes16 expected_low = sdm_pshufd(low_in, 0x1b);
+  Bytes32 expected{};
+  std::copy_n(expected_low.begin(), 16, expected.begin());
+  std::copy_n(kPatternA32.begin() + 16, 16, expected.begin() + 16);
+  Bytes32 actual{};
+  std::copy_n(out->begin(), 32, actual.begin());
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(SimdShuffle, EvexBroadcastIsNotLiftedAsVexShuffleOrUnpack) {
+  // vpshufd ymm0, dword ptr [rsi]{1to8}, 0x1b
+  const std::vector<std::byte> evex_shuf = {
+      std::byte{0x62}, std::byte{0xf1}, std::byte{0x7d}, std::byte{0x38},
+      std::byte{0x70}, std::byte{0x06}, std::byte{0x1b}, std::byte{0xc3},
+  };
+  const IrFunction fn_shuf = lift_x86_64(evex_shuf);
+  EXPECT_TRUE(has_unsupported(fn_shuf));
+
+  // vpunpckldq ymm0, ymm1, dword ptr [rsi]{1to8}
+  const std::vector<std::byte> evex_unpack = {
+      std::byte{0x62}, std::byte{0xf1}, std::byte{0x75}, std::byte{0x38},
+      std::byte{0x62}, std::byte{0x06}, std::byte{0xc3},
+  };
+  const IrFunction fn_unpack = lift_x86_64(evex_unpack);
+  EXPECT_TRUE(has_unsupported(fn_unpack));
 }
 
 }  // namespace

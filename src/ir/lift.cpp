@@ -859,6 +859,15 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vmulpd",
       "vdivps",
       "vdivpd",
+      "vpshufd",
+      "vpunpcklbw",
+      "vpunpcklwd",
+      "vpunpckldq",
+      "vpunpcklqdq",
+      "vpunpckhbw",
+      "vpunpckhwd",
+      "vpunpckhdq",
+      "vpunpckhqdq",
       "vpaddb",
       "vpaddw",
       "vpaddd",
@@ -2775,6 +2784,22 @@ struct Lifter {
     // requires. A memory source is loaded whole before the write. Every
     // other VEX form stays Unsupported.
     if (vex) {
+      // Reject EVEX-encoded instructions (prefix 0x62 after any legacy prefixes): the VEX
+      // branches below assume full-width memory loads and do not model EVEX broadcast/masking.
+      const std::size_t encoded_len =
+          std::min<std::size_t>(instruction.length, instruction.bytes.size());
+      for (std::size_t i = 0; i < encoded_len; ++i) {
+        const std::uint8_t byte = instruction.bytes[i];
+        if (byte == 0x66 || byte == 0xf2 || byte == 0xf3 || byte == 0x67 || byte == 0x26 ||
+            byte == 0x2e || byte == 0x36 || byte == 0x3e || byte == 0x64 || byte == 0x65 ||
+            byte == 0xf0) {
+          continue;
+        }
+        if (byte == 0x62) {
+          return false;
+        }
+        break;
+      }
       if (m == "vzeroupper") {
         // Modelled as a no-op on values (the stage 4 definition): compiled
         // code emits it after the last 256-bit use, where the upper bits
@@ -2944,6 +2969,65 @@ struct Lifter {
           push(block, std::move(statement));
           return true;
         }
+        // VEX dword shuffle (vpshufd) and low/high interleaves (vpunpckl*/vpunpckh*):
+        // width 16 (XMM, zeroes bits 255:128) or width 32 (YMM, per 128-bit lane).
+        if (m == "vpshufd") {
+          if (ops.size() != 3 || !is_vector_register(ops[0]) ||
+              (!is_vector_register(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+              ops[2].kind != OperandKind::Immediate) {
+            return false;
+          }
+          const std::uint8_t width = vector_width(ops[0]);
+          if (is_vector_register(ops[1]) && vector_width(ops[1]) != width) {
+            return false;
+          }
+          const auto source = sse_source(block, instruction, ops[1], width);
+          if (!source) {
+            return false;
+          }
+          const IrOperand order =
+              IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+          IrStatement statement =
+              statement_of(IrOp::PackedShuffleDwords, IrOperand::register_ref(ops[0].reg, width),
+                           *source, order, width, instruction);
+          statement.lane_width = 4;
+          push(block, std::move(statement));
+          return true;
+        }
+        struct VexUnpackForm {
+          const char* mnemonic;
+          IrOp op;
+          std::uint8_t lane_width;
+        };
+        static const VexUnpackForm kVexUnpack[] = {
+            {"vpunpcklbw", IrOp::PackedUnpackLow, 1},  {"vpunpcklwd", IrOp::PackedUnpackLow, 2},
+            {"vpunpckldq", IrOp::PackedUnpackLow, 4},  {"vpunpcklqdq", IrOp::PackedUnpackLow, 8},
+            {"vpunpckhbw", IrOp::PackedUnpackHigh, 1}, {"vpunpckhwd", IrOp::PackedUnpackHigh, 2},
+            {"vpunpckhdq", IrOp::PackedUnpackHigh, 4}, {"vpunpckhqdq", IrOp::PackedUnpackHigh, 8},
+        };
+        for (const VexUnpackForm& form : kVexUnpack) {
+          if (m == form.mnemonic) {
+            if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+                vector_width(ops[1]) != vector_width(ops[0]) ||
+                (!is_vector_register(ops[2]) && ops[2].kind != OperandKind::Memory)) {
+              return false;
+            }
+            const std::uint8_t width = vector_width(ops[0]);
+            if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[2], width);
+            if (!source) {
+              return false;
+            }
+            IrStatement statement = statement_of(
+                form.op, IrOperand::register_ref(ops[0].reg, width),
+                IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+            statement.lane_width = form.lane_width;
+            push(block, std::move(statement));
+            return true;
+          }
+        }
       }
       // The VEX forms of the G08-T2 remainder slice: the three-operand
       // saturating add/subtract, the low multiplies (pmullw, pmulld), the
@@ -3099,6 +3183,7 @@ struct Lifter {
       IrStatement statement = statement_of(op, destination, destination, *source, 16, instruction);
       statement.lane_width = packed_single ? 4 : 8;
       statement.float_model = IrFloatModel::X86;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
@@ -3135,6 +3220,7 @@ struct Lifter {
       const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
       IrStatement statement = statement_of(op, destination, destination, *source, 16, instruction);
       statement.lane_width = lane_width;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
@@ -3210,6 +3296,7 @@ struct Lifter {
       IrStatement statement =
           statement_of(remainder_form->op, destination, destination, *source, 16, instruction);
       statement.lane_width = remainder_form->lane_width;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
@@ -3273,6 +3360,7 @@ struct Lifter {
       IrStatement statement =
           statement_of(shift_form->op, destination, destination, count, 16, instruction);
       statement.lane_width = shift_form->lane_width;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
@@ -3288,15 +3376,16 @@ struct Lifter {
       IrStatement statement = statement_of(IrOp::PackedShuffleBytes, destination, destination,
                                            *source, 16, instruction);
       statement.lane_width = 1;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
     // Legacy SSE2 dword shuffle (pshufd) and low/high interleaves
     // (punpcklbw/wd/dq/qdq, punpckhbw/wd/dq/qdq): whole 16-byte statements
-    // only (VEX forms remain Unsupported). pshufd ignores the prior value of
-    // its destination register and reads `ops[1]` (register or 16-byte memory
-    // operand) whole before writing `ops[0]`. MMX forms (non-XMM operands)
-    // stay Unsupported.
+    // that preserve bits 255:128 of the destination register. pshufd ignores
+    // the prior low 128 bits of its destination and reads `ops[1]` (register
+    // or 16-byte memory operand) whole before writing `ops[0]`. MMX forms
+    // (non-XMM operands) stay Unsupported.
     if (m == "pshufd") {
       if (ops.size() != 3 || !is_xmm(ops[0]) ||
           (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
@@ -3313,6 +3402,7 @@ struct Lifter {
           statement_of(IrOp::PackedShuffleDwords, IrOperand::register_ref(ops[0].reg, 16), *source,
                        order, 16, instruction);
       statement.lane_width = 4;
+      statement.preserve_upper_lane = true;
       push(block, std::move(statement));
       return true;
     }
@@ -3340,6 +3430,7 @@ struct Lifter {
         IrStatement statement =
             statement_of(form.op, destination, destination, *source, 16, instruction);
         statement.lane_width = form.lane_width;
+        statement.preserve_upper_lane = true;
         push(block, std::move(statement));
         return true;
       }
@@ -3393,16 +3484,20 @@ struct Lifter {
     if (m == "movaps" || m == "movapd" || m == "movups" || m == "movupd" || m == "movdqa" ||
         m == "movdqu") {
       if (is_xmm(ops[0]) && is_xmm(ops[1])) {
-        push(block, statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 16),
-                                 IrOperand::register_ref(ops[1].reg, 16), IrOperand::none(), 16,
-                                 instruction));
+        IrStatement statement = statement_of(IrOp::Assign, IrOperand::register_ref(ops[0].reg, 16),
+                                             IrOperand::register_ref(ops[1].reg, 16),
+                                             IrOperand::none(), 16, instruction);
+        statement.preserve_upper_lane = true;
+        push(block, std::move(statement));
         return true;
       }
       if (is_xmm(ops[0]) && ops[1].kind == OperandKind::Memory) {
         IrOperand address = memory_operand(ops[1], instruction);
         address.width = 16;
-        push(block, statement_of(IrOp::Load, IrOperand::register_ref(ops[0].reg, 16), address,
-                                 IrOperand::none(), 16, instruction));
+        IrStatement statement = statement_of(IrOp::Load, IrOperand::register_ref(ops[0].reg, 16),
+                                             address, IrOperand::none(), 16, instruction);
+        statement.preserve_upper_lane = true;
+        push(block, std::move(statement));
         return true;
       }
       if (ops[0].kind == OperandKind::Memory && is_xmm(ops[1])) {

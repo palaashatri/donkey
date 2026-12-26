@@ -151,16 +151,16 @@ enum class IrOp : std::uint8_t {
   /// the lane. Whole 16- or 32-byte statements only, lane width 2 or 4.
   PackedHorizontalAdd,
   PackedHorizontalSub,
-  /// Packed dword shuffle (pshufd): each 32-bit result lane is selected from
-  /// `a` by the corresponding 2-bit field of the 8-bit immediate constant `b`
-  /// (`(b >> (2 * lane)) & 3`). Legacy SSE2 16-byte form only (width 16, lane
-  /// width 4); VEX forms are not implemented.
+  /// Packed dword shuffle (pshufd / vpshufd): each 32-bit result lane is
+  /// selected within its 128-bit lane from `a` by the corresponding 2-bit
+  /// field of the 8-bit immediate constant `b` (`(b >> (2 * lane)) & 3`).
+  /// Width 16 (legacy SSE2 or VEX.128) or width 32 (VEX.256), lane width 4.
   PackedShuffleDwords,
-  /// Packed interleave low/high (punpcklbw/wd/dq/qdq and punpckhbw/wd/dq/qdq):
-  /// interleaves lanes from the low (PackedUnpackLow) or high
-  /// (PackedUnpackHigh) 64-bit half of `a` (even result lanes) and `b` (odd
-  /// result lanes). Legacy SSE2 16-byte form only (width 16, lane width 1, 2,
-  /// 4 or 8); VEX forms are not implemented.
+  /// Packed interleave low/high (punpckl*/punpckh* and vpunpckl*/vpunpckh*):
+  /// within each 128-bit lane, interleaves lanes from the low (PackedUnpackLow)
+  /// or high (PackedUnpackHigh) 64-bit half of `a` (even result lanes) and `b`
+  /// (odd result lanes). Width 16 (legacy SSE2 or VEX.128) or width 32
+  /// (VEX.256), lane width 1, 2, 4 or 8.
   PackedUnpackLow,
   PackedUnpackHigh,
 };
@@ -339,6 +339,9 @@ struct IrStatement {
   /// or every possible one joined by " | " when the dynamic type is not one value. Display only:
   /// the call stays indirect and the IR is not changed.
   std::string virtual_call_name;
+  /// True for legacy SSE width-16 register writes, which leave bits 255:128
+  /// unmodified. False (default) for VEX.128 writes, which zero bits 255:128.
+  bool preserve_upper_lane = false;
 };
 
 /// The `signature_source` of a call of a no-return import with a fixed C prototype (G21-T5): its

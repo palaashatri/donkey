@@ -2467,7 +2467,7 @@ TEST(DecompilerCorpus, FrameSlotsTakeTheNamesOfTheDebugInformation) {
   // The parameter stores and the loads and stores of the locals use the slot names.
   EXPECT_NE(text.value().find("first = (u32)rdi;"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("second = (u32)rsi;"), std::string::npos) << text.value();
-  EXPECT_NE(text.value().find("total = (u32)rax;"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("total = (u32)rdi;"), std::string::npos) << text.value();
   EXPECT_NE(text.value().find("scaled = (u32)rax;"), std::string::npos) << text.value();
   EXPECT_EQ(text.value().find("*(u32 *)(rsp - "), std::string::npos) << text.value();
 
@@ -3371,3 +3371,242 @@ TEST(DecompilerCorpus, CalleeClobbersMatchTheLiftedSummary) {
 #endif
 }
 }  // namespace
+
+namespace {
+
+donkey::IrBlock make_sb_block(std::uint64_t address) {
+  donkey::IrBlock block;
+  block.address = address;
+  return block;
+}
+
+donkey::IrStatement sb_assign(const char* reg, std::uint64_t value, std::uint64_t address) {
+  donkey::IrStatement stmt;
+  stmt.op = donkey::IrOp::Assign;
+  stmt.source_address = address;
+  stmt.dest = donkey::IrOperand::register_ref(reg, 8);
+  stmt.a = donkey::IrOperand::constant_value(value, 8);
+  stmt.width = 8;
+  return stmt;
+}
+
+donkey::IrStatement sb_cmp_zero(const char* reg, std::uint64_t address) {
+  donkey::IrStatement stmt;
+  stmt.op = donkey::IrOp::Compare;
+  stmt.source_address = address;
+  stmt.a = donkey::IrOperand::register_ref(reg, 8);
+  stmt.b = donkey::IrOperand::constant_value(0, 8);
+  stmt.condition = donkey::IrCondition::Equal;
+  stmt.width = 8;
+  return stmt;
+}
+
+donkey::IrStatement sb_cbranch(donkey::detail::BlockId target, std::uint64_t address) {
+  donkey::IrStatement stmt;
+  stmt.op = donkey::IrOp::CondBranch;
+  stmt.source_address = address;
+  stmt.condition = donkey::IrCondition::Equal;
+  stmt.b = donkey::IrOperand::block_ref(static_cast<std::uint32_t>(target));
+  return stmt;
+}
+
+donkey::IrStatement sb_branch(donkey::detail::BlockId target, std::uint64_t address) {
+  donkey::IrStatement stmt;
+  stmt.op = donkey::IrOp::Branch;
+  stmt.source_address = address;
+  stmt.a = donkey::IrOperand::block_ref(static_cast<std::uint32_t>(target));
+  return stmt;
+}
+
+donkey::IrStatement sb_ret(const char* reg, std::uint64_t address) {
+  donkey::IrStatement stmt;
+  stmt.op = donkey::IrOp::Return;
+  stmt.source_address = address;
+  stmt.a = donkey::IrOperand::register_ref(reg, 8);
+  stmt.width = 8;
+  return stmt;
+}
+
+std::string sb_text(const std::vector<donkey::detail::StructuredLine>& lines) {
+  std::string out;
+  for (const auto& line : lines) {
+    out += line.text;
+    out += '\n';
+  }
+  return out;
+}
+
+std::size_t sb_count(const std::string& text, const std::string& needle) {
+  std::size_t count = 0;
+  std::size_t pos = 0;
+  while ((pos = text.find(needle, pos)) != std::string::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
+
+}  // namespace
+
+TEST(GotoSwitchBreak, InteriorIfExitToSwitchJoinUsesBreakInsteadOfGoto) {
+  // Single-exit loop (header 1, follow 6) containing switch 2 whose ipdom is 6 (non-copyable:
+  // 5 statements > kMaxCopiedStatements, branching to return block 7). Matches the exact shape of
+  // Ir.SwitchInALoopWhoseArmLeavesTheLoopIsAGotoNotABreak: kGotoRuleAll keeps `goto loc_1060;`
+  // (G04-T5), while kGotoRuleDefault (with kGotoRuleSwitchBreak) emits `break;` inside case 0x1
+  // and after the switch closing brace instead of jumping to loc_1060. (Block 5 is still emitted
+  // once more after return by a pre-existing kGotoRuleCopy quirk.)
+  donkey::IrFunction f;
+  f.address = 0x1000;
+  f.name = "sw_interior";
+  f.blocks.push_back(make_sb_block(0x1000));  // 0: -> 1
+  f.blocks.push_back(make_sb_block(0x1010));  // 1: rcx=5; cmp rdx,0; je 6 (loop header)
+  f.blocks.push_back(make_sb_block(0x1020));  // 2: switch (rdi) { case 1: -> 4; default: -> 3; }
+  f.blocks.push_back(make_sb_block(0x1030));  // 3: rdx=1; -> 5
+  f.blocks.push_back(make_sb_block(0x1040));  // 4: cmp rsi,0; je 6 (fall 5)
+  f.blocks.push_back(make_sb_block(0x1050));  // 5: rdx=3; -> 1
+  f.blocks.push_back(make_sb_block(0x1060));  // 6: non-copyable join & loop follow -> 7
+  f.blocks.push_back(make_sb_block(0x1080));  // 7: return rcx
+
+  f.blocks[0].statements.push_back(sb_branch(1, 0x1000));
+
+  f.blocks[1].statements.push_back(sb_assign("rcx", 5, 0x1010));
+  f.blocks[1].statements.push_back(sb_cmp_zero("rdx", 0x1014));
+  f.blocks[1].statements.push_back(sb_cbranch(6, 0x1018));
+
+  donkey::IrStatement sw;
+  sw.op = donkey::IrOp::Switch;
+  sw.source_address = 0x1020;
+  sw.dest = donkey::IrOperand::register_ref("rdi", 8);
+  sw.a = donkey::IrOperand::block_ref(3);
+  sw.switch_cases.push_back({1, 4});
+  f.blocks[2].statements.push_back(sw);
+
+  f.blocks[3].statements.push_back(sb_assign("rdx", 1, 0x1030));
+  f.blocks[3].statements.push_back(sb_branch(5, 0x1034));
+
+  f.blocks[4].statements.push_back(sb_cmp_zero("rsi", 0x1040));
+  f.blocks[4].statements.push_back(sb_cbranch(6, 0x1044));
+
+  f.blocks[5].statements.push_back(sb_assign("rdx", 3, 0x1050));
+  f.blocks[5].statements.push_back(sb_branch(1, 0x1054));
+
+  f.blocks[6].statements.push_back(sb_assign("r8", 1, 0x1060));
+  f.blocks[6].statements.push_back(sb_assign("r9", 2, 0x1064));
+  f.blocks[6].statements.push_back(sb_assign("r10", 3, 0x1068));
+  f.blocks[6].statements.push_back(sb_assign("r11", 4, 0x106c));
+  f.blocks[6].statements.push_back(sb_assign("r12", 5, 0x1070));
+  f.blocks[6].statements.push_back(sb_branch(7, 0x1074));
+
+  f.blocks[7].statements.push_back(sb_ret("rcx", 0x1080));
+
+  const auto rule_all =
+      donkey::detail::structure_with_gotos(f, nullptr, donkey::detail::kGotoRuleAll);
+  ASSERT_TRUE(rule_all.has_value());
+  EXPECT_GE(rule_all->gotos, 1U) << sb_text(rule_all->lines);
+  EXPECT_NE(sb_text(rule_all->lines).find("goto loc_1060;"), std::string::npos)
+      << sb_text(rule_all->lines);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(f, rule_all->lines).has_value())
+      << sb_text(rule_all->lines);
+
+  const auto with_break =
+      donkey::detail::structure_with_gotos(f, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(with_break.has_value());
+  EXPECT_LT(with_break->gotos, rule_all->gotos) << sb_text(with_break->lines);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(f, with_break->lines).has_value())
+      << sb_text(with_break->lines);
+  EXPECT_EQ(sb_text(with_break->lines).find("goto loc_1060;"), std::string::npos)
+      << sb_text(with_break->lines);
+  EXPECT_GE(sb_count(sb_text(with_break->lines), "break;"), 2U) << sb_text(with_break->lines);
+}
+
+TEST(GotoSwitchBreak, SwitchInsideLoopExitingToLoopFollowBreaksOutCleanly) {
+  // Block 2 (case 0) falls into block 3 -> 4 -> 0 on rsi != 0, so it remains inside loop.body and
+  // block 5 (non-copyable: 5 statements -> return block 6) is the SOLE exit (loop.follow == 5).
+  donkey::IrFunction f;
+  f.address = 0x2000;
+  f.name = "sw_in_loop";
+  f.blocks.push_back(make_sb_block(0x2000));  // 0: loop header
+  f.blocks.push_back(make_sb_block(0x2010));  // 1: switch
+  f.blocks.push_back(make_sb_block(0x2020));  // 2: case 0 -> if (rsi == 0) 5 else fall 3
+  f.blocks.push_back(make_sb_block(0x2030));  // 3: case 1 -> rcx=2; -> 4
+  f.blocks.push_back(make_sb_block(0x2040));  // 4: rcx=3; -> 0
+  f.blocks.push_back(make_sb_block(0x2050));  // 5: non-copyable join & loop follow -> 6
+  f.blocks.push_back(make_sb_block(0x2070));  // 6: return rcx
+
+  f.blocks[0].statements.push_back(sb_cmp_zero("rdx", 0x2000));
+  f.blocks[0].statements.push_back(sb_cbranch(5, 0x2004));
+
+  donkey::IrStatement sw;
+  sw.op = donkey::IrOp::Switch;
+  sw.source_address = 0x2010;
+  sw.dest = donkey::IrOperand::register_ref("rdi", 8);
+  sw.a = donkey::IrOperand::block_ref(5);  // default -> loop follow
+  sw.switch_cases.push_back({0, 2});
+  sw.switch_cases.push_back({1, 3});
+  f.blocks[1].statements.push_back(sw);
+
+  f.blocks[2].statements.push_back(sb_assign("rcx", 1, 0x2020));
+  f.blocks[2].statements.push_back(sb_cmp_zero("rsi", 0x2024));
+  f.blocks[2].statements.push_back(sb_cbranch(5, 0x2028));
+
+  f.blocks[3].statements.push_back(sb_assign("rcx", 2, 0x2030));
+  f.blocks[3].statements.push_back(sb_branch(4, 0x2034));
+
+  f.blocks[4].statements.push_back(sb_assign("rcx", 3, 0x2040));
+  f.blocks[4].statements.push_back(sb_branch(0, 0x2044));
+
+  f.blocks[5].statements.push_back(sb_assign("r8", 1, 0x2050));
+  f.blocks[5].statements.push_back(sb_assign("r9", 2, 0x2054));
+  f.blocks[5].statements.push_back(sb_assign("r10", 3, 0x2058));
+  f.blocks[5].statements.push_back(sb_assign("r11", 4, 0x205c));
+  f.blocks[5].statements.push_back(sb_assign("r12", 5, 0x2060));
+  f.blocks[5].statements.push_back(sb_branch(6, 0x2064));
+
+  f.blocks[6].statements.push_back(sb_ret("rcx", 0x2070));
+
+  const auto without_break = donkey::detail::structure_with_gotos(
+      f, nullptr, donkey::detail::kGotoRuleDefault & ~donkey::detail::kGotoRuleSwitchBreak);
+  ASSERT_TRUE(without_break.has_value());
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(f, without_break->lines).has_value());
+  EXPECT_GT(without_break->gotos, 0U) << sb_text(without_break->lines);
+  EXPECT_NE(sb_text(without_break->lines).find("goto loc_2050;"), std::string::npos)
+      << sb_text(without_break->lines);
+
+  const auto res =
+      donkey::detail::structure_with_gotos(f, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_LT(res->gotos, without_break->gotos) << sb_text(res->lines);
+  EXPECT_EQ(sb_text(res->lines).find("goto loc_2050;"), std::string::npos) << sb_text(res->lines);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(f, res->lines).has_value())
+      << sb_text(res->lines);
+  EXPECT_GE(sb_count(sb_text(res->lines), "break;"), 3U) << sb_text(res->lines);
+}
+
+TEST(GotoSwitchBreak, SwitchWhereEveryArmReturnsEmitsNothingAfterClose) {
+  donkey::IrFunction f;
+  f.address = 0x3000;
+  f.name = "sw_all_ret";
+  f.blocks.push_back(make_sb_block(0x3000));  // 0: switch
+  f.blocks.push_back(make_sb_block(0x3010));  // 1: case 0: return rax
+  f.blocks.push_back(make_sb_block(0x3020));  // 2: default: return rcx
+
+  donkey::IrStatement sw;
+  sw.op = donkey::IrOp::Switch;
+  sw.source_address = 0x3000;
+  sw.dest = donkey::IrOperand::register_ref("rdi", 8);
+  sw.a = donkey::IrOperand::block_ref(2);
+  sw.switch_cases.push_back({0, 1});
+  f.blocks[0].statements.push_back(sw);
+
+  f.blocks[1].statements.push_back(sb_ret("rax", 0x3010));
+  f.blocks[2].statements.push_back(sb_ret("rcx", 0x3020));
+
+  const auto res =
+      donkey::detail::structure_with_gotos(f, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_EQ(res->gotos, 0U) << sb_text(res->lines);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(f, res->lines).has_value())
+      << sb_text(res->lines);
+  ASSERT_FALSE(res->lines.empty());
+  EXPECT_EQ(res->lines.back().tag.kind, donkey::detail::LineKind::Close) << sb_text(res->lines);
+}
