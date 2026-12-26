@@ -569,7 +569,6 @@ struct UiState {
   std::uint64_t debug_followed_revision = 0;  ///< last stop the code views jumped to
   char debug_memory_address[32] = {};
   char debug_import_name[128] = {};
-  std::string debug_import_status;
 
   // --- Script console (G31-T2) ------------------------------------------------
   // The runner lives here so the console view, the UI tests and the

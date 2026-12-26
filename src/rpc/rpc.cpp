@@ -848,7 +848,7 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
                        "register preset value for '" + regs_val->keys[i] +
                            "' must be an unsigned integer or hex string");
       }
-      reg_presets.push_back(IrRegisterValue{regs_val->keys[i], v, 8});
+      reg_presets.push_back(IrRegisterValue{regs_val->keys[i], v, 8});  // width set after the lift
     }
   }
 
@@ -889,6 +889,12 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
   const BinaryImage& image = lift.snapshot.loaded->image;
   IrEmulationOptions emu_opts;
   emu_opts.eval.architecture = image.architecture;
+  for (IrRegisterValue& preset : reg_presets) {
+    preset.width = ir_preset_width(preset.name, image.architecture);
+  }
+  if (image.architecture == Architecture::X86) {
+    emu_opts.eval.stack_top = 0x7fff'f000ULL;  // 32-bit addresses reach only below 2^32
+  }
   if (image.architecture == Architecture::AArch64) {
     emu_opts.eval.convention = IrCallingConvention::Aapcs64;
   } else if (image.architecture == Architecture::X86) {

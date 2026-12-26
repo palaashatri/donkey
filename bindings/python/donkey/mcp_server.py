@@ -511,6 +511,17 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _u64_value(key: str, value: Any) -> str:
+    """An address or immediate value: a non-empty string or a u64 integer, as a string."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 0 or value > MAX_U64:
+            raise ValueError(f"argument {key} out of range (0..{MAX_U64})")
+        return _address(value)
+    if isinstance(value, str) and value:
+        return value
+    raise ValueError(f"argument {key} must be a non-empty string or non-negative integer")
+
+
 def _validate_and_convert_args(spec: ToolSpec, arguments: Any) -> dict[str, Any]:
     if not isinstance(arguments, dict):
         raise ValueError("arguments must be a JSON object")
@@ -526,19 +537,7 @@ def _validate_and_convert_args(spec: ToolSpec, arguments: Any) -> dict[str, Any]
     for key, value in arguments.items():
         field = props[key]
         if "oneOf" in field:
-            # Address or immediate value: non-empty string or non-negative u64 integer.
-            if isinstance(value, bool):
-                raise ValueError(f"argument {key} must be a string or non-negative integer")
-            if isinstance(value, int):
-                if value < 0 or value > MAX_U64:
-                    raise ValueError(f"argument {key} out of range (0..{MAX_U64})")
-                out[key] = _address(value)
-            elif isinstance(value, str):
-                if not value:
-                    raise ValueError(f"argument {key} must not be empty")
-                out[key] = value
-            else:
-                raise ValueError(f"argument {key} must be a string or non-negative integer")
+            out[key] = _u64_value(key, value)
         elif field.get("type") == "string":
             if not isinstance(value, str):
                 raise ValueError(f"argument {key} must be a string")
@@ -554,6 +553,16 @@ def _validate_and_convert_args(spec: ToolSpec, arguments: Any) -> dict[str, Any]
             if value < field["minimum"] or value > field["maximum"]:
                 raise ValueError(f"argument {key} out of range ({field['minimum']}..{field['maximum']})")
             out[key] = value
+        elif field.get("type") == "array":
+            if not isinstance(value, list) or len(value) > field["maxItems"]:
+                raise ValueError(f"argument {key} must be a list of at most {field['maxItems']} values")
+            out[key] = [_u64_value(key, item) for item in value]
+        elif field.get("type") == "object":
+            if not isinstance(value, dict) or len(value) > field["maxProperties"]:
+                raise ValueError(
+                    f"argument {key} must be an object of at most {field['maxProperties']} entries"
+                )
+            out[key] = {name: _u64_value(key, item) for name, item in value.items()}
         elif field.get("type") == "boolean":
             if not isinstance(value, bool):
                 raise ValueError(f"argument {key} must be a boolean")

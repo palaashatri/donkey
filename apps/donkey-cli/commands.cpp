@@ -1285,59 +1285,6 @@ std::string bytes_hex(const std::vector<std::uint8_t>& bytes) {
   return out;
 }
 
-/// The width in bytes a `--register NAME=VALUE` preset writes, from the name
-/// on this architecture: the sub-register spellings keep their own width.
-std::uint8_t emulate_preset_width(const std::string& name, Architecture architecture) {
-  const auto all_digits = [](const std::string& text, std::size_t begin) {
-    return text.size() > begin &&
-           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
-                       [](char c) { return c >= '0' && c <= '9'; });
-  };
-  if (architecture == Architecture::AArch64) {
-    if (name == "wsp") {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
-      return 4;
-    }
-    return 8;
-  }
-  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
-                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
-  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
-  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
-                                              "esi", "edi", "ebp", "esp"};
-  if (kOne.count(name) != 0) {
-    return 1;
-  }
-  if (kTwo.count(name) != 0) {
-    return 2;
-  }
-  if (kFour.count(name) != 0) {
-    return 4;
-  }
-  // r8d..r15d, r8w..r15w and r8b..r15b: a digit run and one width suffix. The
-  // digit run is checked by the evaluator, which refuses names that are no
-  // register at all.
-  if (name.size() >= 3 && name[0] == 'r' &&
-      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
-    switch (name.back()) {
-      case 'd':
-        return 4;
-      case 'w':
-        return 2;
-      case 'b':
-        return 1;
-      default:
-        break;
-    }
-  }
-  return 8;
-}
-
 /// The calling convention the lifter derives for this image (G27-T1): AArch64
 /// is AAPCS64, a PE x86-64 image Win64, x86-32 cdecl, everything else SysV64.
 IrCallingConvention emulate_convention(const BinaryImage& image) {
@@ -3275,7 +3222,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   }
   for (const auto& [name, value] : request.registers) {
     emulate_options.initial_registers.push_back(
-        IrRegisterValue{name, value, emulate_preset_width(name, loaded.image.architecture)});
+        IrRegisterValue{name, value, ir_preset_width(name, loaded.image.architecture)});
   }
   auto outcome = emulate_ir(lifted.value(), std::span(request.arguments), memory, emulate_options);
   if (!outcome) {
@@ -4716,6 +4663,7 @@ int command_export(const std::vector<std::string_view>& arguments) {
       out += "  \"format\": " + quote(format) + ",\n";
       out += "  \"out\": " + quote(out_path) + ",\n";
       out += "  \"bytes\": " + std::to_string(rendered.value().size()) + ",\n";
+      out += "  \"partial\": " + std::string(analysis.value().partial ? "true" : "false") + ",\n";
       out += "  \"instructions\": " + std::to_string(analysis.value().instructions.size()) + "\n";
       out += "}\n";
       std::fwrite(out.data(), 1, out.size(), stdout);
@@ -7091,7 +7039,10 @@ int command_debug_remote(const std::vector<std::string_view>& arguments) {
   auto regs_res = adapter->read_registers();
   auto threads_res = adapter->threads();
   auto frames_res = adapter->call_stack();
-  (void)adapter->detach();
+  // An unconfirmed release is a failure: the server may still hold the target.
+  if (auto detached = adapter->detach(); !detached) {
+    return fail(detached.diagnostic());
+  }
 
   const std::string host_port_display =
       endpoint.host.find(':') != std::string::npos
@@ -8467,7 +8418,7 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
   if (!load(binary_path, loaded, load_options)) {
     return kExitFailure;
   }
-  AnalysisOptions options;
+  AnalysisOptions options = analysis_options();
   options.max_instructions = max_instructions;
   auto analysis = analyze(loaded.image, loaded.data, options);
   if (!analysis) {
@@ -8479,9 +8430,13 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
   const ImageCoverage cov1 =
       map_drcov_to_analysis(trace1.value(), loaded.image, analysis.value(), match_opts);
   std::optional<CoverageDiff> diff;
+  bool diff_matched = false;
+  std::string diff_matched_by;
   if (trace2.has_value()) {
     const ImageCoverage cov2 =
         map_drcov_to_analysis(*trace2, loaded.image, analysis.value(), match_opts);
+    diff_matched = cov2.matched;
+    diff_matched_by = cov2.matched_by;
     diff = diff_coverage(cov1, cov2);
   }
 
@@ -8518,6 +8473,8 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
     out += "]";
     if (diff.has_value()) {
       out += ",\n  \"diff\": {\n";
+      out += "    \"matched\": " + std::string(diff_matched ? "true" : "false") + ",\n";
+      out += "    \"matched_by\": " + quote(diff_matched_by) + ",\n";
       out += "    \"blocks_only_in_a\": ";
       print_u64_hex_array(out, diff->blocks_only_in_a);
       out += ",\n    \"blocks_only_in_b\": ";
@@ -8551,6 +8508,7 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
     std::printf("Unmatched modules: %zu\n", cov1.unmatched_modules.size());
   }
   if (diff.has_value()) {
+    std::printf("Diff matched: %s (%s)\n", diff_matched ? "yes" : "no", diff_matched_by.c_str());
     std::printf("Diff: only_a=%zu only_b=%zu both=%zu changed_functions=%zu\n",
                 diff->blocks_only_in_a.size(), diff->blocks_only_in_b.size(),
                 diff->blocks_in_both.size(), diff->changed_functions.size());

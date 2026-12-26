@@ -96,6 +96,9 @@ class GdbRemoteAdapter : public DebugAdapter {
 
  private:
   [[nodiscard]] Result<StopInfo> filter_conditional_stop(const StopInfo& info);
+  /// Re-arm the breakpoint a silent step disarmed, once its stop is in; with
+  /// `resume_after`, a completed step continues the target.
+  [[nodiscard]] Result<StopInfo> finish_silent_step(bool resume_after);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

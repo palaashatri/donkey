@@ -387,6 +387,9 @@ struct GdbRemoteAdapter::Impl {
   // resets to false if that packet later gets an empty reply or on close.
   std::array<bool, 3> watchpoint_supported{};
   bool pending_step = false;
+  /// The conditional breakpoint a silent step has disarmed and not yet armed
+  /// again. It outlives a step that timed out, so the later stop re-arms it.
+  std::optional<std::uint64_t> silent_step_address;
 
   void forget_breakpoint(std::uint64_t address) {
     const auto id = breakpoint_addresses.find(address);
@@ -828,6 +831,19 @@ struct GdbRemoteAdapter::Impl {
   }
 };
 
+namespace {
+
+std::optional<std::uint64_t> program_counter(const std::vector<RegisterValue>& registers) {
+  for (const RegisterValue& reg : registers) {
+    if (reg.name == "rip" || reg.name == "eip" || reg.name == "pc") {
+      return reg.value;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
 GdbRemoteAdapter::GdbRemoteAdapter(GdbRemoteEndpoint endpoint) : impl_(std::make_unique<Impl>()) {
   impl_->endpoint = std::move(endpoint);
 }
@@ -881,6 +897,7 @@ Result<bool> GdbRemoteAdapter::connect(const GdbRemoteEndpoint& endpoint) {
   d.architecture.clear();
   d.vcont = false;
   d.pending_step = false;
+  d.silent_step_address.reset();
   if (endpoint.port == 0) {
     d.state = SessionState::Error;
     return make_error<bool>(Status::InvalidInput, "debug.invalid_endpoint",
@@ -1058,6 +1075,9 @@ Result<bool> GdbRemoteAdapter::pause() {
     return make_error<bool>(Status::InternalError, "debug.rsp_timeout",
                             "the target did not stop after an interrupt");
   }
+  if (auto finished = finish_silent_step(false); !finished) {
+    return Result<bool>(finished.diagnostic());
+  }
   return true;
 }
 
@@ -1122,22 +1142,58 @@ Result<bool> GdbRemoteAdapter::step_over() {
     return step_into();
   }
   const std::uint64_t return_address = pc + instruction.value().length;
-  auto armed = d.client->request("Z0," + remote::hex_encode(return_address) + ",1");
-  if (!armed || armed.value() != "OK") {
-    return step_into();
+  // A user breakpoint at the return address already stops there and stays.
+  const bool own_breakpoint = d.breakpoint_addresses.count(return_address) == 0;
+  if (own_breakpoint) {
+    auto armed = d.client->request("Z0," + remote::hex_encode(return_address) + ",1");
+    if (!armed || armed.value() != "OK") {
+      return step_into();
+    }
   }
+  const auto disarm = [&] {
+    if (own_breakpoint && d.client) {
+      (void)d.client->request("z0," + remote::hex_encode(return_address) + ",1");
+    }
+  };
   auto reply = d.client->request_stop(d.vcont ? "vCont;c" : "c", d.endpoint.timeout_ms);
-  (void)d.client->request("z0," + remote::hex_encode(return_address) + ",1");
   if (!reply) {
+    disarm();
     d.state = SessionState::Running;
     return Result<bool>(reply.diagnostic());
   }
   auto parsed = remote::parse_stop_reply(reply.value());
   if (!parsed) {
+    disarm();
     d.state = SessionState::Error;
     return Result<bool>(parsed.diagnostic());
   }
   d.apply_stop(parsed.value());
+
+  // A conditional breakpoint inside the callee whose condition is false is
+  // stepped past here too, and the wait for the return goes on.
+  while (d.state == SessionState::Stopped && d.stop.reason == StopReason::Breakpoint &&
+         !d.breakpoint_conditions.empty()) {
+    auto now = read_registers();
+    if (now && program_counter(now.value()) == return_address) {
+      break;
+    }
+    auto filtered = filter_conditional_stop(d.stop);
+    if (!filtered) {
+      disarm();
+      return Result<bool>(filtered.diagnostic());
+    }
+    if (d.state != SessionState::Running) {
+      break;
+    }
+    auto next = d.receive_stop(d.endpoint.timeout_ms);
+    if (!next || next.value().reason == StopReason::None) {
+      disarm();
+      return next ? make_error<bool>(Status::InternalError, "debug.rsp_timeout",
+                                     "the target did not stop after stepping over")
+                  : Result<bool>(next.diagnostic());
+    }
+  }
+  disarm();
   return true;
 }
 
@@ -1242,6 +1298,9 @@ Result<bool> GdbRemoteAdapter::remove_breakpoint(std::uint64_t id_or_address) {
     d.breakpoint_addresses.erase(id);
   }
   d.breakpoint_conditions.erase(address);
+  if (d.silent_step_address == address) {
+    d.silent_step_address.reset();
+  }
   return true;
 }
 
@@ -1763,27 +1822,24 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   if (d.breakpoint_conditions.empty()) {
     return info;
   }
+  // The expedited registers of a stop reply are in target byte order and their
+  // numbers are the target's, so the program counter comes from a register
+  // read through the target description. The reply's address is the fallback.
   std::uint64_t bp_address = info.address;
   std::optional<std::vector<RegisterValue>> regs;
+  auto read_all = read_registers();
+  if (read_all) {
+    regs = std::move(read_all.value());
+    if (const auto pc = program_counter(*regs)) {
+      bp_address = *pc;
+    }
+  }
   if (bp_address == 0) {
-    auto read = read_registers();
-    if (!read) {
-      d.stop.description +=
-          " (its condition could not be evaluated: " + read.diagnostic().message + ")";
-      return d.stop;
-    }
-    regs = std::move(read.value());
-    for (const RegisterValue& reg : *regs) {
-      if (reg.name == "rip" || reg.name == "eip" || reg.name == "pc") {
-        bp_address = reg.value;
-        break;
-      }
-    }
-    if (bp_address == 0) {
-      d.stop.description +=
-          " (its condition could not be evaluated: the program counter register is unavailable)";
-      return d.stop;
-    }
+    d.stop.description +=
+        read_all ? std::string(" (its condition could not be evaluated: the program counter "
+                               "register is unavailable)")
+                 : " (its condition could not be evaluated: " + read_all.diagnostic().message + ")";
+    return d.stop;
   }
   const auto found = d.breakpoint_conditions.find(bp_address);
   if (found == d.breakpoint_conditions.end()) {
@@ -1851,6 +1907,7 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   }
 
   d.pending_step = true;
+  d.silent_step_address = bp_address;
   std::string step_packet;
   if (d.vcont && d.current_thread != 0) {
     step_packet = "vCont;s:" + remote::hex_encode(d.current_thread);
@@ -1861,8 +1918,7 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   }
   auto step_reply = d.client->request_stop(step_packet, d.endpoint.timeout_ms);
   if (!step_reply) {
-    d.pending_step = false;
-    d.state = SessionState::Running;
+    d.state = SessionState::Running;  // the step was sent; its stop may still arrive
     return Result<StopInfo>(step_reply.diagnostic());
   }
   auto parsed_step = remote::parse_stop_reply(step_reply.value());
@@ -1872,21 +1928,20 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
     return Result<StopInfo>(parsed_step.diagnostic());
   }
   d.apply_stop(parsed_step.value());
-  if (d.stop.reason != StopReason::SingleStep) {
-    if (d.state == SessionState::Stopped) {
-      auto rearm = d.client->request("Z0," + addr_hex + ",1");
-      if (!rearm) {
-        d.invalidate_connection();
-        return Result<StopInfo>(rearm.diagnostic());
-      }
-      if (rearm.value() != "OK") {
-        d.forget_breakpoint(bp_address);
-        d.stop.description += " (could not re-arm conditional breakpoint at 0x" + addr_hex + ")";
-      }
-    }
+  return finish_silent_step(true);
+}
+
+Result<StopInfo> GdbRemoteAdapter::finish_silent_step(bool resume_after) {
+  Impl& d = *impl_;
+  if (!d.silent_step_address || d.state == SessionState::Running) {
     return d.stop;
   }
-
+  const std::uint64_t bp_address = *d.silent_step_address;
+  d.silent_step_address.reset();
+  if (d.state != SessionState::Stopped) {
+    return d.stop;
+  }
+  const std::string addr_hex = remote::hex_encode(bp_address);
   auto rearm = d.client->request("Z0," + addr_hex + ",1");
   if (!rearm) {
     d.invalidate_connection();
@@ -1894,7 +1949,10 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   }
   if (rearm.value() != "OK") {
     d.forget_breakpoint(bp_address);
-    d.stop.description = "could not re-arm conditional breakpoint at 0x" + addr_hex;
+    d.stop.description += " (could not re-arm conditional breakpoint at 0x" + addr_hex + ")";
+    return d.stop;
+  }
+  if (d.stop.reason != StopReason::SingleStep || !resume_after) {
     return d.stop;
   }
 
@@ -1913,7 +1971,13 @@ Result<StopInfo> GdbRemoteAdapter::poll_events() {
     return d.stop;
   }
   auto event = d.receive_stop(0);
-  if (!event || event.value().reason != StopReason::Breakpoint) {
+  if (!event || event.value().reason == StopReason::None) {
+    return event;
+  }
+  if (d.silent_step_address) {
+    return finish_silent_step(true);
+  }
+  if (event.value().reason != StopReason::Breakpoint) {
     return event;
   }
   return filter_conditional_stop(event.value());
@@ -1936,7 +2000,12 @@ Result<StopInfo> GdbRemoteAdapter::wait_for_event(int timeout_ms) {
     if (!event) {
       return event;
     }
-    if (event.value().reason == StopReason::Breakpoint) {
+    if (event.value().reason != StopReason::None && d.silent_step_address) {
+      event = finish_silent_step(true);
+      if (!event) {
+        return event;
+      }
+    } else if (event.value().reason == StopReason::Breakpoint) {
       event = filter_conditional_stop(event.value());
       if (!event) {
         return event;

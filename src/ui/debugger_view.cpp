@@ -138,7 +138,9 @@ void draw_controls(const Document& document, UiState& state, const DebugSnapshot
   }
 }
 
-void draw_breakpoints(const Document& document, UiState& state, const DebugSnapshot& snap) {
+void draw_breakpoints(const std::shared_ptr<const Document>& document_snapshot, UiState& state,
+                      const DebugSnapshot& snap) {
+  const Document& document = *document_snapshot;
   if (ImGui::Button("Toggle breakpoint at selection") && state.selected_address != 0) {
     controller(state).toggle_breakpoint(state.selected_address);
   }
@@ -148,33 +150,15 @@ void draw_breakpoints(const Document& document, UiState& state, const DebugSnaps
       sizeof(state.debug_import_name), ImGuiInputTextFlags_EnterReturnsTrue);
   ImGui::SameLine();
   if (ImGui::Button("Break on import") || import_enter) {
-    const auto resolved = debug::resolve_executable_import_addresses(
-        document.loaded.image, document.analysis, state.debug_import_name);
-    if (!resolved) {
-      state.debug_import_status = resolved.diagnostic().code + ": " + resolved.diagnostic().message;
-    } else {
-      std::size_t added = 0;
-      std::size_t already_set = 0;
-      std::string addrs;
-      for (const std::uint64_t addr : resolved.value()) {
-        if (!addrs.empty()) {
-          addrs += ", ";
-        }
-        addrs += components::format_address(addr);
-        if (std::find(snap.breakpoints.begin(), snap.breakpoints.end(), addr) !=
-            snap.breakpoints.end()) {
-          ++already_set;
-        } else {
-          controller(state).toggle_breakpoint(addr);
-          ++added;
-        }
-      }
-      state.debug_import_status = "Added " + std::to_string(added) + " breakpoint(s), " +
-                                  std::to_string(already_set) + " already set (" + addrs + ").";
-    }
+    // The scan over imports and functions runs on the controller's thread.
+    controller(state).add_breakpoints(
+        [snapshot = document_snapshot, query = std::string(state.debug_import_name)] {
+          return debug::resolve_executable_import_addresses(snapshot->loaded.image,
+                                                            snapshot->analysis, query);
+        });
   }
-  if (!state.debug_import_status.empty()) {
-    ImGui::TextDisabled("%s", state.debug_import_status.c_str());
+  if (!snap.breakpoint_report.empty()) {
+    ImGui::TextDisabled("%s", snap.breakpoint_report.c_str());
   }
   if (snap.breakpoints.empty()) {
     ImGui::TextDisabled("No breakpoints. Select an instruction and toggle one.");
@@ -330,7 +314,8 @@ void draw_emulate_from_stop(UiState& state, const DebugSnapshot& snap) {
 
 }  // namespace
 
-void debugger(const Document& document, UiState& state) {
+void debugger(const std::shared_ptr<const Document>& document_snapshot, UiState& state) {
+  const Document& document = *document_snapshot;
   // Reading the snapshot is a copy under a short lock; nothing here waits for
   // the target.
   const DebugSnapshot snap = controller(state).snapshot();
@@ -398,7 +383,7 @@ void debugger(const Document& document, UiState& state) {
   ImGui::Separator();
   draw_emulate_from_stop(state, snap);
   ImGui::Separator();
-  draw_breakpoints(document, state, snap);
+  draw_breakpoints(document_snapshot, state, snap);
   ImGui::Separator();
 
   if (ImGui::BeginTabBar("##debug_tabs")) {

@@ -263,6 +263,8 @@ struct LocalDebugAdapter::Impl {
   bool attaching = false;
   bool pause_requested = false;
   bool stepping = false;
+  DWORD stepping_thread = 0;            ///< the thread a user step is pending on
+  std::uint64_t stepping_over = 0;      ///< breakpoint that step has taken out, or 0
   bool silent_step = false;
   DWORD silent_step_thread = 0;
   std::vector<DWORD> suspended_for_step;
@@ -397,13 +399,14 @@ struct LocalDebugAdapter::Impl {
     }
   }
 
+  // Ends the silent step only: a user step pending on another thread stays pending.
   void finish_silent_step(bool reinsert_breakpoints) {
-    stepping = false;
     silent_step = false;
     silent_step_thread = 0;
     if (reinsert_breakpoints && pid != 0) {
       for (auto& candidate : breakpoints) {
-        if (candidate.info.enabled && !candidate.inserted) {
+        const bool under_user_step = stepping && candidate.info.address == stepping_over;
+        if (candidate.info.enabled && !candidate.inserted && !under_user_step) {
           insert(candidate);
         }
       }
@@ -558,6 +561,11 @@ struct LocalDebugAdapter::Impl {
         return false;
       case EXIT_THREAD_DEBUG_EVENT:
         thread_handles.erase(event.dwThreadId);
+        // The stepped instruction may end its thread, and no single-step
+        // exception follows. Re-arm and resume the threads held for it.
+        if (silent_step && event.dwThreadId == silent_step_thread) {
+          finish_silent_step(true);
+        }
         return false;
       case LOAD_DLL_DEBUG_EVENT: {
         const auto& info = event.u.LoadDll;
@@ -705,7 +713,7 @@ struct LocalDebugAdapter::Impl {
         return false;  // resume silently past the false-condition breakpoint
       }
     }
-    const bool was_stepping = stepping && tid == current_thread;
+    const bool was_stepping = stepping && tid == stepping_thread;
 
     if (code == EXCEPTION_BREAKPOINT || code == 0x4000001f /* STATUS_WX86_BREAKPOINT */) {
       if (!loader_breakpoint_seen) {
@@ -733,7 +741,20 @@ struct LocalDebugAdapter::Impl {
         }
         const TrapVerdict verdict = trap_verdict(address, context, have_regs);
         if (verdict.pass) {
-          uninsert(*bp);
+          if (!uninsert(*bp)) {
+            // Continuing would run the same trap again, for ever.
+            if (have_regs) {
+              set_context(context);  // the PC names the trap, for a retry
+            }
+            char where[32];
+            std::snprintf(where, sizeof(where), "0x%llx", static_cast<unsigned long long>(address));
+            return hold(event,
+                        StopInfo{StopReason::Breakpoint, tid, address,
+                                 std::string("a breakpoint's condition is false, but the trap at ") +
+                                     where + " could not be removed",
+                                 0},
+                        DBG_CONTINUE);
+          }
           if (have_regs) {
             enable_single_step(context);
           }
@@ -756,7 +777,6 @@ struct LocalDebugAdapter::Impl {
               suspended_for_step.push_back(other_tid);
             }
           }
-          stepping = true;
           silent_step = true;
           silent_step_thread = tid;
           return false;
@@ -802,6 +822,7 @@ struct LocalDebugAdapter::Impl {
     if ((code == EXCEPTION_SINGLE_STEP || code == 0x4000001e /* STATUS_WX86_SINGLE_STEP */) &&
         was_stepping) {
       stepping = false;
+      current_thread = tid;
       return hold(event, StopInfo{StopReason::SingleStep, tid, address, "single step", 0},
                   DBG_CONTINUE);
     }
@@ -830,6 +851,8 @@ struct LocalDebugAdapter::Impl {
       return false;
     }
     stepping = true;
+    stepping_thread = current_thread;
+    stepping_over = bp != nullptr ? bp->info.address : 0;
     state = SessionState::Running;
     release_event();
     const bool finished = wait(timeout_ms);

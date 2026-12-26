@@ -146,7 +146,11 @@ std::vector<ImportBreakpointMatch> collect_all_imports(const BinaryImage& image,
     m.import_name = sym.name;
     m.display_name = sym.module.empty() ? sym.name : (sym.module + "!" + sym.name);
     m.library = sym.module;
-    m.executable = image.is_executable_address(sym.address);
+    // A PE import symbol, and any address the analysis knows as an import slot,
+    // is a pointer cell. Execute permission does not make it code: a trap there
+    // would overwrite the pointer.
+    m.executable = image.format != BinaryFormat::Pe && analysis.import_slots.count(sym.address) == 0 &&
+                   image.is_executable_address(sym.address);
     add_match(std::move(m));
   }
 
@@ -159,7 +163,7 @@ std::vector<ImportBreakpointMatch> collect_all_imports(const BinaryImage& image,
     m.import_name = slot_name;
     m.library = lookup_import_library(image, slot_addr, slot_name);
     m.display_name = m.library.empty() ? slot_name : (m.library + "!" + slot_name);
-    m.executable = image.is_executable_address(slot_addr);
+    m.executable = false;  // a slot holds a pointer, never an instruction
     add_match(std::move(m));
   }
 

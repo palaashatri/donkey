@@ -182,6 +182,15 @@ IrStatement add_register(const std::string& reg, std::uint64_t source_address) {
 
 }  // namespace
 
+TEST(Emulation, APresetWritesTheWidthItsRegisterNameSpells) {
+  EXPECT_EQ(donkey::ir_preset_width("ah", Architecture::X86_64), 1);
+  EXPECT_EQ(donkey::ir_preset_width("r9w", Architecture::X86_64), 2);
+  EXPECT_EQ(donkey::ir_preset_width("eax", Architecture::X86), 4);
+  EXPECT_EQ(donkey::ir_preset_width("rax", Architecture::X86_64), 8);
+  EXPECT_EQ(donkey::ir_preset_width("w3", Architecture::AArch64), 4);
+  EXPECT_EQ(donkey::ir_preset_width("x3", Architecture::AArch64), 8);
+}
+
 TEST(Emulation, ReturnsTheSameValueAndMemoryAsEvaluateIr) {
   // mov rax, rdi; add rax, rsi; mov [rdx], rax; ret
   const auto data = bytes_of({0x48, 0x89, 0xf8, 0x48, 0x01, 0xf0, 0x48, 0x89, 0x02, 0xc3});

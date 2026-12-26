@@ -167,45 +167,6 @@ std::string_view trimmed_text(std::string_view text) {
   return text;
 }
 
-/// The width a `name=value` register preset writes, from the name on this
-/// architecture (the CLI's `emulate_preset_width`): sub-register spellings
-/// keep their own width, everything else writes the whole register.
-std::uint8_t emulate_preset_width(const std::string& name, Architecture architecture) {
-  const auto all_digits = [](const std::string& text, std::size_t begin) {
-    return text.size() > begin &&
-           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
-                       [](char c) { return c >= '0' && c <= '9'; });
-  };
-  if (architecture == Architecture::AArch64) {
-    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
-      return 4;
-    }
-    return 8;
-  }
-  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
-                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
-  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
-  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
-                                              "esi", "edi", "ebp", "esp"};
-  if (kOne.count(name) != 0) {
-    return 1;
-  }
-  if (kTwo.count(name) != 0) {
-    return 2;
-  }
-  if (kFour.count(name) != 0) {
-    return 4;
-  }
-  if (name.size() >= 3 && name[0] == 'r' && name.back() == 'd' &&
-      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
-    return 4;
-  }
-  return 8;
-}
-
 /// The calling convention the lifter derives for this image (the CLI's
 /// `emulate_convention`): AArch64 is AAPCS64, a PE x86-64 image Win64, x86-32
 /// cdecl, everything else SysV64.
@@ -457,7 +418,7 @@ EmulateOutput run_emulation(const Document& document, const EmulateRequest& requ
       }
       const std::string name(trimmed_text(line.substr(0, equal)));
       presets.push_back(IrRegisterValue{
-          name, value, emulate_preset_width(name, document.loaded.image.architecture)});
+          name, value, ir_preset_width(name, document.loaded.image.architecture)});
     }
   }
 

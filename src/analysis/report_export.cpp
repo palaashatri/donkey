@@ -128,6 +128,11 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     out += "; Architecture: " + std::string(architecture_name(image.architecture)) + "\n\n";
   }
 
+  if (analysis.partial) {
+    const std::string note = "; partial analysis: instructions or cross-references may be missing";
+    out += html ? "<div class=\"cmt\">" + escape_html(note) + "</div>\n" : note + "\n";
+  }
+
   auto emit_label_and_bookmark = [&](std::uint64_t address, bool is_function) {
     if (!is_function) {
       if (const auto ren_it = options.renames.find(address); ren_it != options.renames.end()) {

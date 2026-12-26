@@ -129,6 +129,17 @@ def test_read_only_tools_end_to_end_and_preserve_honesty_fields():
         assert "partial" in ir and "notes" in ir and ir["blocks"]
 
         emu = _call_tool(server, 110, "donkey_emulate", {"address": "0x400100"})["result"]["structuredContent"]
+        preset = _call_tool(
+            server,
+            111,
+            "donkey_emulate",
+            {"address": "0x400100", "args": [1], "registers": {"rax": "0x1"}},
+        )["result"]
+        assert not preset["isError"], preset
+        refused = _call_tool(
+            server, 112, "donkey_emulate", {"address": "0x400100", "args": [True]}
+        )
+        assert "mcp.invalid_params" in json.dumps(refused)
         assert "stop" in emu and "steps" in emu and "partial" in emu and "notes" in emu
 
         assert _call_tool(server, 12, "donkey_bytes", {"address": 0x400100, "count": 1})["result"]["structuredContent"]["hex"] == "55"

@@ -103,6 +103,22 @@ TEST(ImportBreakpoints, ResolvesPeThunksAndFiltersLibraryCaseInsensitively) {
   }
 }
 
+TEST(ImportBreakpoints, APeImportSlotInAnExecutableSectionTakesNoBreakpoint) {
+  Analyzed fx = analyze_fixture("stubs_x86_64.exe");
+  for (auto& section : fx.binary.image.sections) {
+    section.executable = true;
+  }
+  const auto matches =
+      donkey::debug::resolve_import_breakpoints(fx.binary.image, fx.analysis, "puts");
+  ASSERT_TRUE(matches.has_value()) << matches.diagnostic().message;
+  for (const auto& match : matches.value()) {
+    EXPECT_TRUE(!match.executable || fx.analysis.import_slots.count(match.address) == 0);
+    for (const auto& symbol : fx.binary.image.symbols) {
+      EXPECT_TRUE(!match.executable || !symbol.imported || symbol.address != match.address);
+    }
+  }
+}
+
 TEST(ImportBreakpoints, RejectsInvalidQueries) {
   const Analyzed fx = analyze_fixture("stubs_x86_64");
   for (const char* q : {"", "   ", "libc.so.6!", "@plt", "libc.so.6!@got"}) {

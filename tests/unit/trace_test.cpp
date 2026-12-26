@@ -385,6 +385,25 @@ TEST(TraceLog, RejectsInvalidRegisterNamesAndRoundTripsValidUtf8) {
   EXPECT_EQ(round.value().find_next_register_write(utf8_4, 0), 0u);
 }
 
+TEST(TraceReplayRegisters, BelongToTheThreadOfTheCurrentStep) {
+  TraceLog log;
+  ASSERT_TRUE(log.record_step(0x1000, 1, {{"rax", 1}}, {}).has_value());
+  ASSERT_TRUE(log.record_step(0x2000, 2, {{"rax", 9}}, {}).has_value());
+  ASSERT_TRUE(log.record_step(0x1004, 1, {{"rbx", 2}}, {}).has_value());
+  EXPECT_EQ(log.registers_at(2).at("rax"), 1U);
+  EXPECT_EQ(log.registers_at(2).at("rbx"), 2U);
+  EXPECT_EQ(log.registers_at(1).at("rax"), 9U);
+}
+
+TEST(TraceTenet, FoldsTheCaseOfRegisterNames) {
+  auto parsed = parse_tenet_trace("rip=1000,rax=1\nRIP=1004,RAX=2\n");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  const auto registers = parsed.value().registers_at(1);
+  EXPECT_EQ(registers.size(), 2U);
+  EXPECT_EQ(registers.at("rip"), 0x1004U);
+  EXPECT_EQ(registers.at("rax"), 2U);
+}
+
 TEST(TraceTenet, ParsesDeltasCommentsAndShadowMemoryAndRejectsBadInputs) {
   const std::string_view input =
       "# Tenet sample trace\r\n"

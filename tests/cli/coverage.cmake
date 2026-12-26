@@ -21,7 +21,7 @@ Columns: id, base, end, entry, checksum, timestamp, path\n\
 0, 0x000055aa00000000, 0x000055aa00010000, 0x000055aa00001000, 0x00000000, 0x00000000, /tmp/tiny-elf-x86_64\n\
 BB Table: 1 bbs\n\
 module id, start, size:\n\
-module[  0]: 0x00000000,   4\n")
+module[  0]: 0x00000100,   4\n")
 
 file(WRITE "${TRACE2}"
 "DRCOV VERSION: 2\n\
@@ -31,7 +31,7 @@ Columns: id, base, end, entry, checksum, timestamp, path\n\
 0, 0x000055bb00000000, 0x000055bb00010000, 0x000055bb00001000, 0x00000000, 0x00000000, /tmp/tiny-elf-x86_64\n\
 BB Table: 1 bbs\n\
 module id, start, size:\n\
-module[  0]: 0x00000004,   4\n")
+module[  0]: 0x00000109,   4\n")
 
 file(WRITE "${BAD}" "NOT A DRCOV FILE\n")
 
@@ -54,6 +54,13 @@ endif()
 string(FIND "${out}" "\"diff\":" DIFF_POS)
 if(DIFF_POS EQUAL -1)
   message(FATAL_ERROR "expected diff object in coverage JSON output:\n${out}")
+endif()
+string(JSON hit GET "${out}" hit_blocks)
+string(JSON only_a LENGTH "${out}" diff blocks_only_in_a)
+string(JSON only_b LENGTH "${out}" diff blocks_only_in_b)
+string(JSON second GET "${out}" diff matched)
+if(hit EQUAL 0 OR only_a EQUAL 0 OR only_b EQUAL 0 OR NOT second)
+  message(FATAL_ERROR "the two traces cover different code blocks:\n${out}")
 endif()
 
 execute_process(COMMAND "${DONKEY_CLI}" coverage "${BINARY}" "${BAD}"

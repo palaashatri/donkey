@@ -2199,6 +2199,90 @@ TEST_F(GdbRemoteTest, ConditionalBreakpointSkipsFalseHitsAndStopsWhenTrue) {
   target_.interceptor = nullptr;
 }
 
+// The stop reply's register field is in target byte order: the condition is
+// looked up by the program counter the register read gives, not by that field.
+TEST_F(GdbRemoteTest, ConditionalBreakpointIgnoresByteOrderOfTheExpeditedPc) {
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rax = continue_count.fetch_add(1) == 0 ? 1U : 2U;
+      MockReply r;
+      r.payload = "T05thread:1;10:1010000000000000;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().address, 0x1010U);
+  EXPECT_EQ(continue_count.load(), 2);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, ATimedOutSilentStepStillReArmsTheBreakpoint) {
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    MockReply r;
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rax = 1U;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    if (packet.rfind("vCont;s", 0) == 0) {
+      r.send = false;
+      return r;
+    }
+    if (packet == std::string("\x03", 1)) {
+      r.payload = "T02thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter(200);
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  EXPECT_FALSE(adapter->wait_for_event(1000));
+  EXPECT_EQ(adapter->state(), SessionState::Running);
+  ASSERT_TRUE(adapter->pause());
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z0,1010,1"), 2);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, StepOverSkipsAFalseConditionalBreakpointInTheCallee) {
+  // call +0x2b at 0x1010: the callee is 0x1040, the return address 0x1015.
+  const std::uint8_t call[] = {0xe8, 0x2b, 0x00, 0x00, 0x00};
+  for (std::size_t i = 0; i < sizeof(call); ++i) {
+    target_.memory[0x10 + i] = static_cast<std::byte>(call[i]);
+  }
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rip = continue_count.fetch_add(1) == 0 ? 0x1040U : 0x1015U;
+      target_.rax = 1U;
+      MockReply r;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1040, "rax == 2"));
+  auto stepped = adapter->step_over();
+  ASSERT_TRUE(stepped) << stepped.diagnostic().message;
+  EXPECT_EQ(continue_count.load(), 2);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z0,1040,1"), 2);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "z0,1015,1"), 1);
+  target_.interceptor = nullptr;
+}
+
 TEST_F(GdbRemoteTest, ConditionalBreakpointEvaluatesMemoryCondition) {
   std::atomic<int> continue_count{0};
   auto write_word = [&](std::uint64_t value) {

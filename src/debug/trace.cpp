@@ -376,7 +376,12 @@ std::map<std::string, std::uint64_t> TraceLog::registers_at(std::size_t index) c
     return regs;
   }
   const std::size_t last = index < steps_.size() ? index : steps_.size() - 1;
+  // Registers belong to a thread: only the current step's thread is replayed.
+  const std::uint64_t thread = steps_[last].thread_id;
   for (std::size_t i = 0; i <= last; ++i) {
+    if (steps_[i].thread_id != thread) {
+      continue;
+    }
     for (const TraceRegisterDelta& d : steps_[i].reg_deltas) {
       regs[d.name] = d.value;
     }
@@ -861,7 +866,7 @@ Result<TraceLog> parse_tenet_trace(std::string_view text, TraceLimits limits,
         if (key_low == "rip" || key_low == "eip" || key_low == "pc") {
           step_pc = value;
         }
-        reg_deltas.push_back(TraceRegisterDelta{std::string(key_raw), value});
+        reg_deltas.push_back(TraceRegisterDelta{key_low, value});
       }
 
       if (comma == std::string_view::npos) {
