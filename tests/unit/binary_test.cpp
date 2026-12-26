@@ -587,6 +587,144 @@ TEST(Binary, LoadsFatMachOSlicesAndRejectsMissingSlice) {
   EXPECT_EQ(missing_slice.diagnostic().code, "macho.slice_not_found");
 }
 
+TEST(Binary, LoadsFat64BigEndianMachOSlicesAndRespectsPreferredArch) {
+  const auto x86_bytes = read_fixture("tiny-macho-i386");
+  const auto arm64_bytes = read_fixture("tiny-macho-arm64");
+  const std::uint64_t x86_offset = 0x1000;
+  const std::uint64_t arm64_offset = 0x1000 + ((x86_bytes.size() + 0xFFFU) & ~std::size_t{0xFFFU});
+  std::vector<std::byte> fat(0x1000, std::byte{0});
+  auto put_be32 = [&fat](std::size_t at, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      fat.at(at + i) = static_cast<std::byte>((value >> (8 * (3 - i))) & 0xFFU);
+    }
+  };
+  auto put_be64 = [&fat](std::size_t at, std::uint64_t value) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      fat.at(at + i) = static_cast<std::byte>((value >> (8 * (7 - i))) & 0xFFU);
+    }
+  };
+  put_be32(0, 0xCAFEBABFU);  // FAT_MAGIC_64
+  put_be32(4, 2);
+  // fat_arch_64[0]: x86
+  put_be32(8, 7);
+  put_be64(16, x86_offset);
+  put_be64(24, x86_bytes.size());
+  put_be32(32, 12);
+  // fat_arch_64[1]: arm64
+  put_be32(40, 0x0100000CU);
+  put_be64(48, arm64_offset);
+  put_be64(56, arm64_bytes.size());
+  put_be32(64, 12);
+  fat.insert(fat.end(), x86_bytes.begin(), x86_bytes.end());
+  fat.resize(static_cast<std::size_t>(arm64_offset), std::byte{0});
+  fat.insert(fat.end(), arm64_bytes.begin(), arm64_bytes.end());
+
+  auto default_slice = donkey::parse_binary(fat, "tiny-macho-fat64-be");
+  ASSERT_TRUE(default_slice.has_value()) << default_slice.diagnostic().message;
+  EXPECT_EQ(default_slice.value().format, donkey::BinaryFormat::MachO);
+  EXPECT_EQ(default_slice.value().architecture, donkey::Architecture::AArch64);
+  EXPECT_EQ(default_slice.value().bits, 64U);
+  ASSERT_EQ(default_slice.value().fat_architectures.size(), 2U);
+  EXPECT_EQ(default_slice.value().fat_architectures[0], donkey::Architecture::X86);
+  EXPECT_EQ(default_slice.value().fat_architectures[1], donkey::Architecture::AArch64);
+  auto arm64_off = default_slice.value().va_to_file_offset(0x100000F00);
+  ASSERT_TRUE(arm64_off.has_value());
+  EXPECT_EQ(arm64_off.value(), arm64_offset + 0xF00U);
+
+  donkey::LoadOptions x86_options;
+  x86_options.preferred_architecture = donkey::Architecture::X86;
+  auto x86_slice = donkey::parse_binary(fat, "tiny-macho-fat64-be", x86_options);
+  ASSERT_TRUE(x86_slice.has_value()) << x86_slice.diagnostic().message;
+  EXPECT_EQ(x86_slice.value().architecture, donkey::Architecture::X86);
+  EXPECT_EQ(x86_slice.value().bits, 32U);
+  auto x86_off = x86_slice.value().va_to_file_offset(0x00001F00);
+  ASSERT_TRUE(x86_off.has_value());
+  EXPECT_EQ(x86_off.value(), x86_offset + 0xF00U);
+
+  donkey::LoadOptions missing_options;
+  missing_options.preferred_architecture = donkey::Architecture::RiscV64;
+  auto missing_slice = donkey::parse_binary(fat, "tiny-macho-fat64-be", missing_options);
+  ASSERT_FALSE(missing_slice.has_value());
+  EXPECT_EQ(missing_slice.diagnostic().code, "macho.slice_not_found");
+}
+
+TEST(Binary, LoadsFat64LittleEndianMachOSlice) {
+  const auto arm64_bytes = read_fixture("tiny-macho-arm64");
+  const std::uint64_t arm64_offset = 0x1000;
+  std::vector<std::byte> fat(0x1000, std::byte{0});
+  auto put_le32 = [&fat](std::size_t at, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      fat.at(at + i) = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+    }
+  };
+  auto put_le64 = [&fat](std::size_t at, std::uint64_t value) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      fat.at(at + i) = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+    }
+  };
+  put_le32(0, 0xCAFEBABFU);  // FAT_CIGAM_64
+  put_le32(4, 1);
+  put_le32(8, 0x0100000CU);  // CPU_TYPE_ARM64
+  put_le64(16, arm64_offset);
+  put_le64(24, arm64_bytes.size());
+  put_le32(32, 12);
+  fat.insert(fat.end(), arm64_bytes.begin(), arm64_bytes.end());
+
+  auto parsed = donkey::parse_binary(fat, "tiny-macho-fat64-le");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().format, donkey::BinaryFormat::MachO);
+  EXPECT_EQ(parsed.value().architecture, donkey::Architecture::AArch64);
+  EXPECT_EQ(parsed.value().bits, 64U);
+  ASSERT_EQ(parsed.value().fat_architectures.size(), 1U);
+  EXPECT_EQ(parsed.value().fat_architectures[0], donkey::Architecture::AArch64);
+  auto off = parsed.value().va_to_file_offset(0x100000F00);
+  ASSERT_TRUE(off.has_value());
+  EXPECT_EQ(off.value(), arm64_offset + 0xF00U);
+}
+
+TEST(Binary, RefusesTruncatedAndOutOfBoundsFat64Headers) {
+  auto put_be32 = [](std::vector<std::byte>& buf, std::size_t at, std::uint32_t value) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      buf.at(at + i) = static_cast<std::byte>((value >> (8 * (3 - i))) & 0xFFU);
+    }
+  };
+  auto put_be64 = [](std::vector<std::byte>& buf, std::size_t at, std::uint64_t value) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      buf.at(at + i) = static_cast<std::byte>((value >> (8 * (7 - i))) & 0xFFU);
+    }
+  };
+
+  // Truncated fat_arch_64 table (declares 2 entries = 64 bytes, only 32 present).
+  std::vector<std::byte> truncated(8 + 32, std::byte{0});
+  put_be32(truncated, 0, 0xCAFEBABFU);
+  put_be32(truncated, 4, 2);
+  auto bad_table = donkey::parse_binary(truncated, "truncated-fat64");
+  ASSERT_FALSE(bad_table.has_value());
+  EXPECT_EQ(bad_table.diagnostic().code, "macho.truncated_fat_header");
+
+  // 64-bit offset + size overflows uint64_t.
+  std::vector<std::byte> overflowing(8 + 32, std::byte{0});
+  put_be32(overflowing, 0, 0xCAFEBABFU);
+  put_be32(overflowing, 4, 1);
+  put_be32(overflowing, 8, 0x0100000CU);
+  put_be64(overflowing, 16, 0xFFFFFFFFFFFFF000ULL);
+  put_be64(overflowing, 24, 0x2000ULL);
+  auto bad_range = donkey::parse_binary(overflowing, "overflow-fat64");
+  ASSERT_FALSE(bad_range.has_value());
+  EXPECT_EQ(bad_range.diagnostic().code, "macho.fat_slice_out_of_bounds");
+
+  // Valid table entry whose 64-bit slice size exceeds the file.
+  std::vector<std::byte> past_eof(8 + 32, std::byte{0});
+  put_be32(past_eof, 0, 0xCAFEBABFU);
+  put_be32(past_eof, 4, 1);
+  put_be32(past_eof, 8, 0x0100000CU);
+  put_be64(past_eof, 16, 40);
+  put_be64(past_eof, 24, 0x100000000ULL);
+  auto bad_size = donkey::parse_binary(past_eof, "past-eof-fat64");
+  ASSERT_FALSE(bad_size.has_value());
+  EXPECT_EQ(bad_size.diagnostic().code, "macho.fat_slice_out_of_bounds");
+}
+
 TEST(Binary, RawImportWithExplicitMetadata) {
   const std::vector<std::byte> raw_code{
       std::byte{0x55}, std::byte{0x48}, std::byte{0x89}, std::byte{0xE5}, std::byte{0xC3},

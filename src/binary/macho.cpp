@@ -648,8 +648,10 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
   const bool thin64_big = big.value() == 0xFEEDFACFU;
   const bool thin32_little = little.value() == 0xFEEDFACEU;
   const bool thin32_big = big.value() == 0xFEEDFACEU;
-  const bool fat_big = big.value() == 0xCAFEBABEU;
-  const bool fat_little = little.value() == 0xCAFEBABEU;
+  const bool fat32_big = big.value() == 0xCAFEBABEU;
+  const bool fat32_little = little.value() == 0xCAFEBABEU;
+  const bool fat64_big = big.value() == 0xCAFEBABFU;
+  const bool fat64_little = little.value() == 0xCAFEBABFU;
 
   if (thin64_little || thin64_big) {
     image.endian = thin64_little ? Endian::Little : Endian::Big;
@@ -660,11 +662,13 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
     return parse_thin(reader, image, MachoContainerContext{}, false, false);
   }
 
-  if (!fat_big && !fat_little) {
+  if (!fat32_big && !fat32_little && !fat64_big && !fat64_little) {
     return macho_error(Status::InvalidInput, "macho.bad_magic", "unrecognized Mach-O magic", 0);
   }
 
-  const Endian fat_endian = fat_big ? Endian::Big : Endian::Little;
+  const bool is_fat64 = fat64_big || fat64_little;
+  const Endian fat_endian = (fat32_big || fat64_big) ? Endian::Big : Endian::Little;
+  const std::uint64_t entry_size = is_fat64 ? 32U : 20U;
   auto architecture_count = reader.u32(4, fat_endian);
   if (!architecture_count) {
     return architecture_count.diagnostic();
@@ -672,6 +676,11 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
   if (architecture_count.value() == 0 || architecture_count.value() > kMaxFatArchitectures) {
     return macho_error(Status::ResourceLimit, "macho.bad_fat_count",
                        "fat architecture count is invalid", 4);
+  }
+  if (!checked::in_range(8, static_cast<std::uint64_t>(architecture_count.value()) * entry_size,
+                         reader.size())) {
+    return macho_error(Status::InvalidInput, "macho.truncated_fat_header",
+                       "fat architecture header table is truncated", 8);
   }
 
   struct Slice {
@@ -683,20 +692,35 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
   std::vector<Slice> slices;
   slices.reserve(architecture_count.value());
   for (std::uint64_t i = 0; i < architecture_count.value(); ++i) {
-    const std::uint64_t at = 8 + i * 20;
+    const std::uint64_t at = 8 + i * entry_size;
     auto cpu = reader.u32(at, fat_endian);
-    auto offset = reader.u32(at + 8, fat_endian);
-    auto size = reader.u32(at + 12, fat_endian);
-    if (!cpu || !offset || !size) {
-      return macho_error(Status::InternalError, "macho.fat_arch_read",
-                         "failed to read a validated fat architecture", at);
+    std::uint64_t slice_offset = 0;
+    std::uint64_t slice_size = 0;
+    if (is_fat64) {
+      auto offset = reader.u64(at + 8, fat_endian);
+      auto size = reader.u64(at + 16, fat_endian);
+      if (!cpu || !offset || !size) {
+        return macho_error(Status::InternalError, "macho.fat_arch_read",
+                           "failed to read a validated fat architecture", at);
+      }
+      slice_offset = offset.value();
+      slice_size = size.value();
+    } else {
+      auto offset = reader.u32(at + 8, fat_endian);
+      auto size = reader.u32(at + 12, fat_endian);
+      if (!cpu || !offset || !size) {
+        return macho_error(Status::InternalError, "macho.fat_arch_read",
+                           "failed to read a validated fat architecture", at);
+      }
+      slice_offset = offset.value();
+      slice_size = size.value();
     }
-    if (!checked::in_range(offset.value(), size.value(), reader.size())) {
+    if (!checked::in_range(slice_offset, slice_size, reader.size())) {
       return macho_error(Status::InvalidInput, "macho.fat_slice_out_of_bounds",
-                         "fat slice extends past end of file", offset.value());
+                         "fat slice extends past end of file", slice_offset);
     }
     const Architecture arch = cpu_to_architecture(cpu.value());
-    slices.push_back(Slice{cpu.value(), arch, offset.value(), size.value()});
+    slices.push_back(Slice{cpu.value(), arch, slice_offset, slice_size});
     image.fat_architectures.push_back(arch);
   }
   if (slices.empty()) {
