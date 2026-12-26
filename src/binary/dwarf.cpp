@@ -78,6 +78,8 @@ constexpr std::uint16_t kAtAddrBase = 0x73;
 constexpr std::uint16_t kAtRnglistsBase = 0x74;
 constexpr std::uint16_t kAtMipsLinkageName = 0x2007;
 constexpr std::size_t kMaxRangeEntries = 4096;
+/// Range-list entries decoded over a whole file: many functions may name one long list.
+constexpr std::size_t kMaxRangeWork = 4'000'000;
 
 enum Form : std::uint16_t {
   kFormAddr = 0x01,
@@ -187,8 +189,13 @@ class Cursor {
     unsigned shift = 0;
     while (ok_) {
       const std::uint8_t byte = u8();
+      const auto payload = static_cast<std::uint64_t>(byte & 0x7FU);
+      if ((shift >= 64 && payload != 0) || (shift == 63 && payload > 1)) {
+        ok_ = false;  // bits beyond 64 would be lost
+        return 0;
+      }
       if (shift < 64) {
-        value |= static_cast<std::uint64_t>(byte & 0x7FU) << shift;
+        value |= payload << shift;
       }
       if ((byte & 0x80U) == 0) {
         return value;
@@ -322,8 +329,6 @@ class Reader {
     Cursor info(s_.info, s_.big_endian);
     while (!info.at_end()) {
       if (options_.cancellation_token.is_cancelled()) {
-        diag(Status::Cancelled, "dwarf.cancelled", "reading debug information was cancelled",
-             info.offset());
         break;
       }
       // PE sections are padded with zeros to the file alignment.
@@ -333,6 +338,14 @@ class Reader {
       if (!read_unit(info)) {
         break;
       }
+    }
+    if (options_.cancellation_token.is_cancelled()) {
+      diag(Status::Cancelled, "dwarf.cancelled", "reading debug information was cancelled",
+           info.offset());
+    }
+    if (range_work_ > kMaxRangeWork) {
+      diag(Status::ResourceLimit, "dwarf.range_limit",
+           "too many address range entries; some functions were not read", first_ranged_function_);
     }
     if (ranged_functions_ != 0) {
       diag(Status::Partial, "dwarf.ranges_unsupported",
@@ -601,6 +614,9 @@ class Reader {
         unit.address_size == 4 ? 0xffffffffULL : std::numeric_limits<std::uint64_t>::max();
     std::uint64_t base = unit.base_address;
     for (std::size_t i = 0; i < kMaxRangeEntries; ++i) {
+      if (++range_work_ > kMaxRangeWork) {
+        return false;
+      }
       const std::uint64_t begin = c.unsigned_bytes(unit.address_size);
       const std::uint64_t end = c.unsigned_bytes(unit.address_size);
       if (!c.ok()) {
@@ -712,6 +728,9 @@ class Reader {
     }
     std::uint64_t base = unit.base_address;
     for (std::size_t i = 0; i < kMaxRangeEntries; ++i) {
+      if (++range_work_ > kMaxRangeWork) {
+        return false;
+      }
       const std::uint8_t kind = c.u8();
       if (!c.ok()) {
         return false;
@@ -1151,6 +1170,9 @@ class Reader {
 
       const std::uint16_t parent_tag = parent_tags.empty() ? 0 : parent_tags.back();
       const std::uint64_t parent = parents.empty() ? 0 : parents.back();
+      if ((++entries_read_ % 1024U) == 0U && options_.cancellation_token.is_cancelled()) {
+        break;
+      }
       record(e, unit, parent_tag, parent);
 
       if (abbrev.has_children) {
@@ -1300,7 +1322,12 @@ class Reader {
 
     switch (e.tag) {
       case kTagSubprogram: {
-        if (e.declaration) {
+        if (e.declaration || (!e.low_pc.has_value() && !e.ranges.has_value())) {
+          return;
+        }
+        // Before the range list is decoded, so the limit also bounds that work.
+        if (out_.functions.size() >= options_.max_functions) {
+          diag(Status::ResourceLimit, "dwarf.function_limit", "too many functions", e.offset);
           return;
         }
         DebugFunction f;
@@ -1343,10 +1370,6 @@ class Reader {
               f.size = e.high_pc->u;
             }
           }
-        }
-        if (out_.functions.size() >= options_.max_functions) {
-          diag(Status::ResourceLimit, "dwarf.function_limit", "too many functions", e.offset);
-          return;
         }
         f.name = e.name;
         f.linkage_name = e.linkage_name;
@@ -1598,6 +1621,8 @@ class Reader {
   std::map<std::uint64_t, AbbrevTable> abbrev_cache_;
   std::map<std::uint64_t, std::string> names_;
   std::uint64_t ranged_functions_ = 0;
+  mutable std::size_t range_work_ = 0;
+  std::size_t entries_read_ = 0;
   std::size_t retained_ranges_ = 0;
   bool range_limit_reported_ = false;
   std::uint64_t first_ranged_function_ = 0;

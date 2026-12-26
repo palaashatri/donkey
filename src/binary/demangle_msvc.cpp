@@ -3,6 +3,7 @@
 // corpus (tests/fixtures/msvc) records llvm-undname's output, which is the spelling used here.
 // Anything outside the supported grammar is rejected as `demangle.unsupported`.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -716,6 +717,15 @@ class MsvcParser {
         append_escaped_unit(out, unit, /*wide=*/true);
       }
     } else {
+      // char16_t and char32_t literals share the `_0` form. Zero code units in an even-length
+      // string mean the width is not known to be one byte, so nothing is decoded.
+      const bool has_zero_unit =
+          byte_length > 32U  // the encoding keeps only the first 32 bytes
+              ? std::find(bytes.begin(), bytes.end(), 0U) != bytes.end()
+              : bytes.size() >= 2U && bytes.back() == 0U && bytes[bytes.size() - 2U] == 0U;
+      if (byte_length % 2U == 0U && has_zero_unit) {
+        return fail("demangle.unsupported", "UTF-16 and UTF-32 string literals are not decoded");
+      }
       if (!truncated && !bytes.empty() && bytes.back() == 0U) {
         bytes.pop_back();
       }

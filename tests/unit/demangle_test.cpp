@@ -156,3 +156,12 @@ TEST(Demangle, TemplateArgumentExpressionsAndGenericLambdas) {
   ASSERT_FALSE(unsupported.has_value());
   EXPECT_EQ(unsupported.diagnostic().code, "demangle.unsupported");
 }
+
+TEST(Demangle, ExpressionParametersAreNotSubstitutionsAndEmptyPacksAddNoComma) {
+  const auto repeated = donkey::demangle_itanium("_Z1hILi1EEv1AIXT_EES1_");
+  ASSERT_TRUE(repeated.has_value()) << repeated.diagnostic().message;
+  EXPECT_EQ(repeated.value(), "void h<1>(A<1>, A<1>)");
+  const auto empty_pack = donkey::demangle_itanium("_ZZ5emptyvENKUliDpT_E_clIJEEEDaiS0_");
+  ASSERT_TRUE(empty_pack.has_value()) << empty_pack.diagnostic().message;
+  EXPECT_EQ(empty_pack.value().find(", )"), std::string::npos) << empty_pack.value();
+}

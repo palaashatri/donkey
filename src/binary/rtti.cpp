@@ -476,7 +476,7 @@ Result<RttiInfo> read_itanium_rtti(const BinaryImage& image, std::span<const std
 
 std::vector<std::uint64_t> rtti_direct_bases(const RttiClass& cls) {
   if (cls.base_details.empty()) {
-    return cls.bases;
+    return cls.direct_bases.empty() ? cls.bases : cls.direct_bases;
   }
   std::vector<std::uint64_t> out;
   std::set<std::uint64_t> seen;

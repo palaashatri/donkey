@@ -72,6 +72,8 @@ struct RttiClass {
   /// A virtual base is shared and has no fixed offset, so it is not in `bases`; each appears once,
   /// in the order it first appears. Empty when there are none.
   std::vector<std::uint64_t> virtual_bases;
+  /// MSVC only: every direct base, virtual ones included, in declaration order.
+  std::vector<std::uint64_t> direct_bases;
   /// Detailed base-class records (populated by the Itanium reader; empty for MSVC). For classes
   /// with virtual bases, secondary-group vcall-offset prefixes before secondary headers are not
   /// yet separated from the preceding group's slots.

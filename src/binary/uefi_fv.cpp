@@ -70,7 +70,8 @@ bool is_all_byte(std::span<const std::byte> bytes, std::size_t off, std::size_t 
 }
 
 Result<UefiFirmwareVolume> parse_one_fv(std::span<const std::byte> data, std::uint64_t base_offset,
-                                        std::size_t max_files, const UefiFvLimits& limits) {
+                                        std::size_t max_files, const UefiFvLimits& limits,
+                                        std::size_t& files_built) {
   if (data.size() < kMinFvHeaderSize) {
     return Diagnostic::make(Status::InvalidInput, "uefi_fv.truncated",
                             "data is shorter than minimum UEFI firmware volume header",
@@ -174,7 +175,8 @@ Result<UefiFirmwareVolume> parse_one_fv(std::span<const std::byte> data, std::ui
       break;
     }
 
-    if (fv.files.size() >= max_files) {
+    // Rejected candidates overlap and build files too, so the work is bounded across them all.
+    if (fv.files.size() >= max_files || files_built++ >= 4U * limits.max_files + 1024U) {
       return Diagnostic::make(Status::ResourceLimit, "uefi_fv.limit_exceeded",
                               "UEFI FV FFS file count exceeds limit", base_offset + pos);
     }
@@ -237,7 +239,8 @@ Result<UefiFirmwareVolume> parse_uefi_fv(std::span<const std::byte> data,
     return Diagnostic::make(Status::ResourceLimit, "uefi_fv.too_large",
                             "UEFI FV input exceeds max_bytes limit");
   }
-  return parse_one_fv(data, 0, limits.max_files, limits);
+  std::size_t files_built = 0;
+  return parse_one_fv(data, 0, limits.max_files, limits, files_built);
 }
 
 Result<std::vector<UefiFirmwareVolume>> scan_uefi_fvs(std::span<const std::byte> data,
@@ -249,6 +252,7 @@ Result<std::vector<UefiFirmwareVolume>> scan_uefi_fvs(std::span<const std::byte>
   std::vector<UefiFirmwareVolume> volumes;
   std::size_t total_files = 0;
   std::size_t checksum_bytes = 0;
+  std::size_t files_built = 0;
   std::size_t off = 0;
   while (off + kMinFvHeaderSize <= data.size()) {
     if (read_u32_le(data, off + kFvSignatureOffset) == kFvSignature) {
@@ -260,7 +264,7 @@ Result<std::vector<UefiFirmwareVolume>> scan_uefi_fvs(std::span<const std::byte>
       }
       const std::size_t remaining_files =
           total_files < limits.max_files ? (limits.max_files - total_files) : 0;
-      auto parsed = parse_one_fv(data.subspan(off), off, remaining_files, limits);
+      auto parsed = parse_one_fv(data.subspan(off), off, remaining_files, limits, files_built);
       if (parsed.has_value()) {
         if (volumes.size() >= limits.max_volumes) {
           return Diagnostic::make(Status::ResourceLimit, "uefi_fv.limit_exceeded",

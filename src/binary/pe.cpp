@@ -557,13 +557,39 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
                              "TLS callback pointer could not be read", cb_field_at);
       } else if (callbacks_va != 0) {
-        auto cb_offset = image.va_to_file_offset(callbacks_va);
-        if (!cb_offset) {
+        // The file offset of `size` bytes at `va`, when one section (or the headers, which lie
+        // below the first section) backs all of them.
+        const auto backed = [&](std::uint64_t va,
+                                std::uint64_t size) -> std::optional<std::uint64_t> {
+          if (va < image.image_base) {
+            return std::nullopt;
+          }
+          const std::uint64_t rva = va - image.image_base;
+          std::uint64_t first_section = reader.size();
+          for (const Section& section : image.sections) {
+            const std::uint64_t start = section.address - image.image_base;
+            first_section = std::min(first_section, start);
+            if (section.has_file_data && rva >= start && rva - start < section.file_size) {
+              const std::uint64_t at = section.file_offset + (rva - start);
+              if (size <= section.file_size - (rva - start) &&
+                  checked::in_range(at, size, reader.size())) {
+                return at;
+              }
+              return std::nullopt;
+            }
+          }
+          if (rva < first_section && size <= first_section - rva &&
+              checked::in_range(rva, size, reader.size())) {
+            return rva;
+          }
+          return std::nullopt;
+        };
+        const std::uint64_t pointer_size = plus ? 8 : 4;
+        if (!backed(callbacks_va, pointer_size)) {
           image.partial = true;
           image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
                                "TLS callback array lies outside the image", callbacks_va);
         } else {
-          const std::uint64_t pointer_size = plus ? 8 : 4;
           bool terminated = false;
           std::set<std::pair<std::uint64_t, std::string>> existing_names;
           for (const Symbol& s : image.symbols) {
@@ -572,15 +598,19 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
             }
           }
           for (std::uint64_t k = 0; k < kMaxTlsCallbacks; ++k) {
-            std::uint64_t entry_off = 0;
-            if (checked::add_overflow(cb_offset.value(), k * pointer_size, entry_off) ||
-                !checked::in_range(entry_off, pointer_size, reader.size())) {
+            std::uint64_t entry_va = 0;
+            std::optional<std::uint64_t> backing;
+            if (!checked::add_overflow(callbacks_va, k * pointer_size, entry_va)) {
+              backing = backed(entry_va, pointer_size);
+            }
+            if (!backing) {
               image.partial = true;
               image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
-                                   "TLS callback array extends past end of file", entry_off);
+                                   "TLS callback array extends past its backing data", entry_va);
               terminated = true;
               break;
             }
+            const std::uint64_t entry_off = *backing;
             std::uint64_t cb_va = 0;
             if (plus) {
               auto v = reader.u64(entry_off, Endian::Little);
@@ -631,7 +661,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
             image.partial = true;
             image.add_diagnostic(Status::Partial, "pe.too_many_tls_callbacks",
                                  "TLS callback array exceeds the limit without a terminator",
-                                 cb_offset.value());
+                                 callbacks_va);
           }
         }
       }
@@ -763,6 +793,14 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
             image.partial = true;
             image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
                                  "delay-load import IAT address overflows", desc_off);
+            stopped = true;
+            break;
+          }
+          const Section* slot = image.section_for_va(sym_addr);
+          if (slot == nullptr || pointer_size > slot->virtual_size - (sym_addr - slot->address)) {
+            image.partial = true;
+            image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                 "delay-load import IAT slot is not mapped", sym_addr);
             stopped = true;
             break;
           }

@@ -353,6 +353,7 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
     cls.name = name.value();
     cls.typeinfo_address = type_descriptor;
     for (std::size_t j = 1; j < entries.size();) {
+      cls.direct_bases.push_back(entries[j].type);
       if (!entries[j].is_virtual) {
         cls.bases.push_back(entries[j].type);
       }

@@ -120,13 +120,8 @@ class Printer {
       }
       case Node::Kind::Function:
         return function_text(node);
-      case Node::Kind::Pack: {
-        std::string text;
-        for (std::size_t i = 0; i < node->children.size(); ++i) {
-          text += (i == 0 ? "" : ", ") + type(node->children[i], "");
-        }
-        return text;
-      }
+      case Node::Kind::Pack:
+        return joined(node, 0);
       default:
         return type(node, "");
     }
@@ -217,23 +212,22 @@ class Printer {
     return type(target, inner);
   }
 
-  std::string arguments(const Node* template_node) const {
+  // The children from `first` on, separated by ", "; an empty pack adds nothing.
+  std::string joined(const Node* node, std::size_t first) const {
     std::string text;
-    for (std::size_t i = 1; i < template_node->children.size(); ++i) {
-      text += (i == 1 ? "" : ", ") + type(template_node->children[i], "");
+    for (std::size_t i = first; i < node->children.size(); ++i) {
+      const std::string item = type(node->children[i], "");
+      if (!item.empty()) {
+        text += (text.empty() ? "" : ", ") + item;
+      }
     }
     return text;
   }
 
+  std::string arguments(const Node* template_node) const { return joined(template_node, 1); }
+
   std::string parameter_list(const Node* function, std::size_t first) const {
-    if (function->children.size() <= first) {
-      return "";
-    }
-    std::string text;
-    for (std::size_t i = first; i < function->children.size(); ++i) {
-      text += (i == first ? "" : ", ") + type(function->children[i], "");
-    }
-    return text;
+    return joined(function, first);
   }
 
   std::string function_text(const Node* node, bool with_return = true) const {
@@ -1225,7 +1219,11 @@ class Parser {
       return found->second;
     }
     Node* result = node;
-    Node* pack = node->kind == Node::Kind::LambdaPack ? pack_of(node->children[0], 0) : nullptr;
+    Node* pack = nullptr;
+    if (node->kind == Node::Kind::LambdaPack) {
+      Visited visited;
+      pack = pack_of(node->children[0], 0, visited);
+    }
     if (pack != nullptr && element == nullptr) {
       std::vector<Node*> expansions;
       for (Node* item : pack->children) {
@@ -1254,8 +1252,23 @@ class Parser {
     return result;
   }
 
+  // Nodes are shared, so a search remembers the shallowest depth it has seen each one at: a
+  // deeper visit can find nothing more, a shallower one may still.
+  using Visited = std::unordered_map<const Node*, int>;
+  static bool seen_at(Visited& visited, const Node* node, int depth) {
+    const auto [entry, added] = visited.emplace(node, depth);
+    if (!added && entry->second <= depth) {
+      return true;
+    }
+    entry->second = depth;
+    return false;
+  }
+
   // The argument pack an `auto...` pattern names, if it has one.
-  Node* pack_of(const Node* pattern, int depth) const {
+  Node* pack_of(const Node* pattern, int depth, Visited& visited) const {
+    if (seen_at(visited, pattern, depth)) {
+      return nullptr;
+    }
     if (pattern->kind == Node::Kind::LambdaParam) {
       if (pattern->param_index >= template_args_.size() ||
           template_args_[pattern->param_index]->kind != Node::Kind::Pack) {
@@ -1265,7 +1278,7 @@ class Parser {
     }
     for (const Node* child : pattern->children) {
       if (depth < 64) {
-        if (Node* pack = pack_of(child, depth + 1); pack != nullptr) {
+        if (Node* pack = pack_of(child, depth + 1, visited); pack != nullptr) {
           return pack;
         }
       }
@@ -1273,19 +1286,23 @@ class Parser {
     return nullptr;
   }
 
-  static bool names_lambda_parameter(const Node* node, int depth) {
+  static bool names_lambda_parameter(const Node* node, int depth, Visited& visited) {
     if (node->kind == Node::Kind::LambdaParam) {
       return true;
     }
+    if (seen_at(visited, node, depth)) {
+      return false;
+    }
     for (const Node* child : node->children) {
-      if (depth < 64 && names_lambda_parameter(child, depth + 1)) {
+      if (depth < 64 && names_lambda_parameter(child, depth + 1, visited)) {
         return true;
       }
     }
     return false;
   }
 
-  Node* parse_template_param() {
+  // `substitutable` is false for a parameter used as an expression, which is no type.
+  Node* parse_template_param(bool substitutable = true) {
     if (!eat('T')) {
       return fail_node("demangle.syntax", "a template parameter does not start with T");
     }
@@ -1303,7 +1320,9 @@ class Parser {
     if (in_lambda_parameters_) {
       Node* param = make(Node::Kind::LambdaParam);
       param->param_index = index;
-      add_candidate(param);
+      if (substitutable) {
+        add_candidate(param);
+      }
       return param;
     }
     if (index >= template_args_.size()) {
@@ -1317,7 +1336,9 @@ class Parser {
     if (argument->kind == Node::Kind::Pack) {
       last_pack_ = argument;
     }
-    add_candidate(argument);
+    if (substitutable) {
+      add_candidate(argument);
+    }
     return argument;
   }
 
@@ -1474,7 +1495,7 @@ class Parser {
       return parse_literal();
     }
     if (c == 'T') {
-      return parse_template_param();
+      return parse_template_param(false);
     }
     if (c == 's' && peek(1) == 'r') {
       pos_ += 2;
@@ -1592,7 +1613,8 @@ class Parser {
       return nullptr;
     }
     if (pack == nullptr) {
-      if (in_lambda_parameters_ && names_lambda_parameter(first, 0)) {
+      Visited visited;
+      if (in_lambda_parameters_ && names_lambda_parameter(first, 0, visited)) {
         Node* expansion = make(Node::Kind::LambdaPack, "", {first});
         add_candidate(expansion);
         return expansion;
@@ -1617,7 +1639,9 @@ class Parser {
     }
     pos_ = end;
     candidates_ = after_first;
-    return make(Node::Kind::Pack, "", std::move(expansions));
+    Node* result = make(Node::Kind::Pack, "", std::move(expansions));
+    add_candidate(result);  // the expansion is itself a substitutable type
+    return result;
   }
   Printer printer_;
 };

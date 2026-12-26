@@ -891,6 +891,17 @@ TEST(Analysis, PeDelayLoadImportsAreParsedByNameAndOrdinal) {
   EXPECT_TRUE(found_named);
   EXPECT_TRUE(found_ord);
 
+  // An IAT that no section maps names no import.
+  auto unmapped_iat = pe;
+  unmapped_iat.at(0x400 + 13) = std::byte{0x90};  // rvaIAT 0x2090 -> 0x9090
+  auto unmapped = donkey::parse_binary(unmapped_iat, "delay-unmapped.exe");
+  ASSERT_TRUE(unmapped.has_value()) << unmapped.diagnostic().message;
+  EXPECT_TRUE(unmapped.value().partial);
+  EXPECT_TRUE(image_has_diagnostic(unmapped.value(), "pe.delay_import_out_of_bounds"));
+  for (const auto& symbol : unmapped.value().symbols) {
+    EXPECT_NE(symbol.module, "DELAY.DLL");
+  }
+
   // The declared size bounds the descriptors: one slot leaves no room for the terminator.
   auto one_slot = build_minimal_pe64(13, 0x2000, 32);
   std::copy(pe.begin() + 0x400, pe.end(), one_slot.begin() + 0x400);

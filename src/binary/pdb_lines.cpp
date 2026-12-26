@@ -109,13 +109,14 @@ Result<PdbLineTable> parse_codeview_c13_lines(std::span<const std::byte> c13_sub
   // Pass 1: collect DEBUG_S_FILECHKSMS mapping from subsection byte offset -> file name.
   std::map<std::uint32_t, std::string> file_names;
   std::size_t retained_string_bytes = 0;
+  std::size_t checksum_records = 0;  // over all subsections, which reuse the same offsets
   for (const Subsection& sub : subsections) {
     if (sub.type != kDebugSFileChksms) {
       continue;
     }
     std::size_t off = 0;
     while (off < sub.payload.size()) {
-      if (file_names.size() >= limits.max_file_checksums) {
+      if (checksum_records++ >= limits.max_file_checksums) {
         return Diagnostic::make(Status::ResourceLimit, "pdb_lines.too_many_files",
                                 "DEBUG_S_FILECHKSMS exceeds max_file_checksums");
       }
