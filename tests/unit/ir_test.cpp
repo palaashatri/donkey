@@ -1426,6 +1426,56 @@ TEST(Ir, LiftsSyntheticBranchyX86Function) {
   EXPECT_EQ(code.find("goto "), std::string::npos) << code;
 }
 
+/// The pseudocode of one x86-64 function made of `code`.
+std::string printed_x86_64(std::initializer_list<unsigned> code) {
+  std::vector<std::byte> data;
+  for (const unsigned byte : code) {
+    data.push_back(static_cast<std::byte>(byte));
+  }
+  const auto image = synthetic_image(data.size());
+  auto analyzed = donkey::analyze(image, data);
+  if (!analyzed.has_value() || analyzed.value().functions.empty()) {
+    return "analysis failed";
+  }
+  auto lifted = donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+  if (!lifted.has_value()) {
+    return lifted.diagnostic().message;
+  }
+  auto text = donkey::format_pseudocode(lifted.value());
+  return text.has_value() ? text.value() : text.diagnostic().message;
+}
+
+// The sign flag is clear for zero as well as for a positive value, so `jns` after a `test`
+// prints `>= 0`. Printed as `> 0`, the C took the wrong arm for zero (#396).
+TEST(Ir, PrintsSignFlagClearAsZeroOrMore) {
+  // test edi, edi; jns/js over `mov eax, 7; ret`; mov eax, 3; ret
+  const std::string jns =
+      printed_x86_64({0x85, 0xFF, 0x79, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(jns.find("((i32)rdi & (i32)rdi) >= 0"), std::string::npos) << jns;
+  EXPECT_EQ(jns.find("> 0"), std::string::npos) << jns;
+
+  const std::string js =
+      printed_x86_64({0x85, 0xFF, 0x78, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(js.find("((i32)rdi & (i32)rdi) < 0"), std::string::npos) << js;
+
+  EXPECT_STREQ(donkey::ir_condition_operator(IrCondition::Positive), ">=");
+  EXPECT_STREQ(donkey::ir_condition_operator(IrCondition::Negative), "<");
+}
+
+// An arithmetic right shift copies the sign bit, so its operand prints as signed; the result is
+// cut back to the shift's width. A logical shift stays unsigned (#396).
+TEST(Ir, PrintsArithmeticRightShiftAsSigned) {
+  // mov eax, edi; sar eax, 31; ret
+  const std::string sar32 = printed_x86_64({0x89, 0xF8, 0xC1, 0xF8, 0x1F, 0xC3});
+  EXPECT_NE(sar32.find("= (u32)((i32)rdi >> 0x1f);"), std::string::npos) << sar32;
+  // mov rax, rdi; sar rax, 63; ret
+  const std::string sar64 = printed_x86_64({0x48, 0x89, 0xF8, 0x48, 0xC1, 0xF8, 0x3F, 0xC3});
+  EXPECT_NE(sar64.find("= (u64)((i64)rdi >> 0x3f);"), std::string::npos) << sar64;
+  // mov eax, edi; shr eax, 31; ret
+  const std::string shr32 = printed_x86_64({0x89, 0xF8, 0xC1, 0xE8, 0x1F, 0xC3});
+  EXPECT_NE(shr32.find("= (u32)rdi >> 0x1f;"), std::string::npos) << shr32;
+}
+
 TEST(Ir, LiftsElfEntryPointIntoVerifiedIr) {
   auto loaded = donkey::load_binary(fixture_path("tiny-elf-x86_64"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
