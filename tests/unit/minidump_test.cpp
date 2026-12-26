@@ -360,3 +360,136 @@ TEST(MinidumpReader, ReadsX86ThreadContextRegistersAndRefusesShortContext) {
   EXPECT_EQ(just_short_res.value().diagnostics[0].code, "minidump.context_short");
   EXPECT_TRUE(just_short_res.value().threads[0].registers.empty());
 }
+
+namespace {
+
+std::vector<std::byte> make_single_stream_dump(std::uint32_t stream_type,
+                                               std::uint32_t declared_size,
+                                               const std::vector<std::byte>& payload) {
+  constexpr std::size_t kDirOff = 32;
+  constexpr std::size_t kStreamOff = kDirOff + 12;
+  std::vector<std::byte> dump(kStreamOff, std::byte{0});
+  put_u32(dump, 0, 0x504d444dU);  // "MDMP"
+  put_u32(dump, 8, 1U);           // stream count
+  put_u32(dump, 12, static_cast<std::uint32_t>(kDirOff));
+  put_u32(dump, kDirOff + 0, stream_type);
+  put_u32(dump, kDirOff + 4, declared_size);
+  put_u32(dump, kDirOff + 8, static_cast<std::uint32_t>(kStreamOff));
+  dump.insert(dump.end(), payload.begin(), payload.end());
+  return dump;
+}
+
+bool has_diagnostic(const donkey::MinidumpInfo& info, const char* code) {
+  for (const auto& d : info.diagnostics) {
+    if (d.code == code) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+// Regression: stream records and headers must be bounded by the stream's declared size, not just
+// the file size, so a short stream cannot read into subsequent bytes or spin on huge counts.
+TEST(MinidumpReader, StreamRecordsDoNotReadPastDeclaredStreamSize) {
+  // ThreadList (type 3): shorter than 4-byte count header, and count=1 with only 20 bytes left.
+  {
+    std::vector<std::byte> payload(256, std::byte{0});
+    put_u32(payload, 0, 1U);
+    auto short_hdr = make_single_stream_dump(3U, 2U, payload);
+    auto res_hdr = donkey::read_minidump(short_hdr);
+    ASSERT_TRUE(res_hdr.has_value());
+    EXPECT_TRUE(res_hdr.value().partial);
+    EXPECT_TRUE(res_hdr.value().threads.empty());
+    EXPECT_TRUE(has_diagnostic(res_hdr.value(), "minidump.thread_list"));
+
+    auto short_rec = make_single_stream_dump(3U, 24U, payload);
+    auto res_rec = donkey::read_minidump(short_rec);
+    ASSERT_TRUE(res_rec.has_value());
+    EXPECT_TRUE(res_rec.value().partial);
+    EXPECT_TRUE(res_rec.value().threads.empty());
+    EXPECT_TRUE(has_diagnostic(res_rec.value(), "minidump.thread_list"));
+  }
+
+  // ModuleList (type 4): shorter than 4-byte count header, and count=1 with only 10 bytes left.
+  {
+    std::vector<std::byte> payload(256, std::byte{0});
+    put_u32(payload, 0, 1U);
+    auto short_hdr = make_single_stream_dump(4U, 2U, payload);
+    auto res_hdr = donkey::read_minidump(short_hdr);
+    ASSERT_TRUE(res_hdr.has_value());
+    EXPECT_TRUE(res_hdr.value().partial);
+    EXPECT_TRUE(res_hdr.value().modules.empty());
+    EXPECT_TRUE(has_diagnostic(res_hdr.value(), "minidump.module_list"));
+
+    auto short_rec = make_single_stream_dump(4U, 14U, payload);
+    auto res_rec = donkey::read_minidump(short_rec);
+    ASSERT_TRUE(res_rec.has_value());
+    EXPECT_TRUE(res_rec.value().partial);
+    EXPECT_TRUE(res_rec.value().modules.empty());
+    EXPECT_TRUE(has_diagnostic(res_rec.value(), "minidump.module_list"));
+  }
+
+  // Memory64List (type 9): shorter than 16-byte header, and huge count with 0 descriptor bytes.
+  {
+    std::vector<std::byte> payload(256, std::byte{0});
+    put_u64(payload, 0, UINT64_MAX);
+    put_u64(payload, 8, 0ULL);
+    auto short_hdr = make_single_stream_dump(9U, 8U, payload);
+    auto res_hdr = donkey::read_minidump(short_hdr);
+    ASSERT_TRUE(res_hdr.has_value());
+    EXPECT_TRUE(res_hdr.value().partial);
+    EXPECT_TRUE(res_hdr.value().memory.empty());
+    EXPECT_TRUE(has_diagnostic(res_hdr.value(), "minidump.memory64"));
+
+    auto short_rec = make_single_stream_dump(9U, 16U, payload);
+    auto res_rec = donkey::read_minidump(short_rec);
+    ASSERT_TRUE(res_rec.has_value());
+    EXPECT_TRUE(res_rec.value().partial);
+    EXPECT_TRUE(res_rec.value().memory.empty());
+    EXPECT_TRUE(has_diagnostic(res_rec.value(), "minidump.memory64"));
+  }
+
+  // MemoryList (type 5): shorter than 4-byte count header, and count=1 with only 8 bytes left.
+  {
+    std::vector<std::byte> payload(256, std::byte{0});
+    put_u32(payload, 0, 1U);
+    auto short_hdr = make_single_stream_dump(5U, 2U, payload);
+    auto res_hdr = donkey::read_minidump(short_hdr);
+    ASSERT_TRUE(res_hdr.has_value());
+    EXPECT_TRUE(res_hdr.value().partial);
+    EXPECT_TRUE(res_hdr.value().memory.empty());
+    EXPECT_TRUE(has_diagnostic(res_hdr.value(), "minidump.memory_list"));
+
+    auto short_rec = make_single_stream_dump(5U, 12U, payload);
+    auto res_rec = donkey::read_minidump(short_rec);
+    ASSERT_TRUE(res_rec.has_value());
+    EXPECT_TRUE(res_rec.value().partial);
+    EXPECT_TRUE(res_rec.value().memory.empty());
+    EXPECT_TRUE(has_diagnostic(res_rec.value(), "minidump.memory_list"));
+  }
+}
+
+// Regression: MemoryListStream must bound descriptor iteration by max_memory_ranges before
+// reporting out-of-file ranges so crafted dumps cannot amplify diagnostics.
+TEST(MinidumpReader, MemoryListCapsIterationOnOutOfRangeDescriptors) {
+  constexpr std::uint32_t kCount = 5;
+  std::vector<std::byte> payload(4 + kCount * 16, std::byte{0});
+  put_u32(payload, 0, kCount);
+  for (std::uint32_t i = 0; i < kCount; ++i) {
+    const std::size_t at = 4 + i * 16;
+    put_u64(payload, at + 0, 0x100000ULL + i * 0x1000ULL);  // start VA
+    put_u32(payload, at + 8, 64U);                          // size
+    put_u32(payload, at + 12, 0xFFFF0000U);                 // rva past file end
+  }
+  auto dump = make_single_stream_dump(5U, static_cast<std::uint32_t>(payload.size()), payload);
+  donkey::MinidumpLimits limits;
+  limits.max_memory_ranges = 2;
+  auto res = donkey::read_minidump(dump, limits);
+  ASSERT_TRUE(res.has_value());
+  EXPECT_TRUE(res.value().partial);
+  EXPECT_TRUE(res.value().memory.empty());
+  EXPECT_TRUE(has_diagnostic(res.value(), "minidump.memory_limit"));
+  EXPECT_LE(res.value().diagnostics.size(), 4U);
+}
