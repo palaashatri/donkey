@@ -1,5 +1,6 @@
 #include "donkey/binary/plt.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/core/checked.h"
 #include "elf_dynamic.h"
 
 namespace donkey {
@@ -302,6 +304,223 @@ std::map<std::uint64_t, std::string> plt_stub_targets(const BinaryImage& image,
 std::map<std::uint64_t, std::string> got_import_slots(const BinaryImage& image,
                                                       std::span<const std::byte> data) {
   return glob_dat_slots(image, data, false);
+}
+
+std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image,
+                                                        std::span<const std::byte> data) {
+  std::map<std::uint64_t, std::string> stubs;
+  if (image.format != BinaryFormat::MachO || data.size() < 28U) {
+    return stubs;
+  }
+  const ByteReader reader(data);
+  const auto raw_magic = reader.u32(0, Endian::Big);
+  if (!raw_magic) {
+    return stubs;
+  }
+  bool wide = false;
+  Endian endian = Endian::Little;
+  std::uint64_t header_size = 0;
+  switch (raw_magic.value()) {
+    case 0xFEEDFACEU:
+      wide = false;
+      endian = Endian::Big;
+      header_size = 28U;
+      break;
+    case 0xCEFAEDFEU:
+      wide = false;
+      endian = Endian::Little;
+      header_size = 28U;
+      break;
+    case 0xFEEDFACFU:
+      wide = true;
+      endian = Endian::Big;
+      header_size = 32U;
+      break;
+    case 0xCFFAEDFEU:
+      wide = true;
+      endian = Endian::Little;
+      header_size = 32U;
+      break;
+    default:
+      return stubs;
+  }
+  if (data.size() < header_size) {
+    return stubs;
+  }
+  const auto ncmds = reader.u32(16, endian);
+  const auto sizeofcmds = reader.u32(20, endian);
+  constexpr std::uint32_t kMaxMachoLoadCommands = 4096U;
+  constexpr std::size_t kMaxStubEntries = 65'536U;
+  constexpr std::uint64_t kMaxSymbolNameLen = 4096U;
+  if (!ncmds || !sizeofcmds || ncmds.value() > kMaxMachoLoadCommands ||
+      !checked::in_range(header_size, sizeofcmds.value(), data.size())) {
+    return stubs;
+  }
+
+  constexpr std::uint32_t kLcSegment = 0x01U;
+  constexpr std::uint32_t kLcSymtab = 0x02U;
+  constexpr std::uint32_t kLcDysymtab = 0x0BU;
+  constexpr std::uint32_t kLcSegment64 = 0x19U;
+  constexpr std::uint32_t kSectionTypeMask = 0xFFU;
+  constexpr std::uint32_t kSymbolStubsType = 0x08U;
+  constexpr std::uint32_t kIndirectSymbolLocal = 0x80000000U;
+  constexpr std::uint32_t kIndirectSymbolAbs = 0x40000000U;
+
+  struct StubSection {
+    std::uint64_t addr = 0;
+    std::uint64_t size = 0;
+    std::uint32_t reserved1 = 0;
+    std::uint32_t reserved2 = 0;
+  };
+
+  bool has_symtab = false;
+  std::uint32_t symoff = 0;
+  std::uint32_t nsyms = 0;
+  std::uint32_t stroff = 0;
+  std::uint32_t strsize = 0;
+
+  bool has_dysymtab = false;
+  std::uint32_t indirectsymoff = 0;
+  std::uint32_t nindirectsyms = 0;
+
+  std::vector<StubSection> stub_sections;
+  std::uint64_t cursor = header_size;
+  const std::uint64_t end = header_size + sizeofcmds.value();
+  for (std::uint32_t i = 0; i < ncmds.value(); ++i) {
+    if (cursor > end || end - cursor < 8U) {
+      break;
+    }
+    const auto cmd = reader.u32(cursor, endian);
+    const auto cmdsize = reader.u32(cursor + 4U, endian);
+    if (!cmd || !cmdsize || cmdsize.value() < 8U || cmdsize.value() > end - cursor) {
+      break;
+    }
+    const std::uint32_t c = cmd.value();
+    const std::uint32_t sz = cmdsize.value();
+    if (c == kLcSymtab && sz >= 24U) {
+      const auto so = reader.u32(cursor + 8U, endian);
+      const auto ns = reader.u32(cursor + 12U, endian);
+      const auto sto = reader.u32(cursor + 16U, endian);
+      const auto sts = reader.u32(cursor + 20U, endian);
+      if (so && ns && sto && sts) {
+        has_symtab = true;
+        symoff = so.value();
+        nsyms = ns.value();
+        stroff = sto.value();
+        strsize = sts.value();
+      }
+    } else if (c == kLcDysymtab && sz >= 64U) {
+      const auto io = reader.u32(cursor + 56U, endian);
+      const auto ni = reader.u32(cursor + 60U, endian);
+      if (io && ni) {
+        has_dysymtab = true;
+        indirectsymoff = io.value();
+        nindirectsyms = ni.value();
+      }
+    } else if (c == kLcSegment64 && sz >= 72U) {
+      const auto nsects = reader.u32(cursor + 64U, endian);
+      if (nsects) {
+        const std::uint64_t avail = sz - 72U;
+        const std::uint64_t max_sects = avail / 80U;
+        const std::uint64_t count = std::min<std::uint64_t>(nsects.value(), max_sects);
+        for (std::uint64_t s = 0; s < count; ++s) {
+          const std::uint64_t sec_at = cursor + 72U + s * 80U;
+          const auto addr = reader.u64(sec_at + 32U, endian);
+          const auto size = reader.u64(sec_at + 40U, endian);
+          const auto flags = reader.u32(sec_at + 64U, endian);
+          const auto r1 = reader.u32(sec_at + 68U, endian);
+          const auto r2 = reader.u32(sec_at + 72U, endian);
+          if (addr && size && flags && r1 && r2 &&
+              (flags.value() & kSectionTypeMask) == kSymbolStubsType && r2.value() > 0U &&
+              size.value() >= r2.value()) {
+            stub_sections.push_back(
+                StubSection{addr.value(), size.value(), r1.value(), r2.value()});
+          }
+        }
+      }
+    } else if (c == kLcSegment && sz >= 56U) {
+      const auto nsects = reader.u32(cursor + 48U, endian);
+      if (nsects) {
+        const std::uint64_t avail = sz - 56U;
+        const std::uint64_t max_sects = avail / 68U;
+        const std::uint64_t count = std::min<std::uint64_t>(nsects.value(), max_sects);
+        for (std::uint64_t s = 0; s < count; ++s) {
+          const std::uint64_t sec_at = cursor + 56U + s * 68U;
+          const auto addr = reader.u32(sec_at + 32U, endian);
+          const auto size = reader.u32(sec_at + 36U, endian);
+          const auto flags = reader.u32(sec_at + 56U, endian);
+          const auto r1 = reader.u32(sec_at + 60U, endian);
+          const auto r2 = reader.u32(sec_at + 64U, endian);
+          if (addr && size && flags && r1 && r2 &&
+              (flags.value() & kSectionTypeMask) == kSymbolStubsType && r2.value() > 0U &&
+              size.value() >= r2.value()) {
+            stub_sections.push_back(
+                StubSection{addr.value(), size.value(), r1.value(), r2.value()});
+          }
+        }
+      }
+    }
+    cursor += sz;
+  }
+
+  if (!has_symtab || !has_dysymtab || stub_sections.empty()) {
+    return stubs;
+  }
+  const std::uint64_t nlist_size = wide ? 16U : 12U;
+  std::uint64_t sym_bytes = 0;
+  std::uint64_t ind_bytes = 0;
+  if (checked::mul_overflow(nsyms, nlist_size, sym_bytes) ||
+      !checked::in_range(symoff, sym_bytes, data.size()) ||
+      !checked::in_range(stroff, strsize, data.size()) ||
+      checked::mul_overflow(nindirectsyms, 4U, ind_bytes) ||
+      !checked::in_range(indirectsymoff, ind_bytes, data.size())) {
+    return stubs;
+  }
+
+  for (const StubSection& sect : stub_sections) {
+    const std::uint64_t entry_count = sect.size / sect.reserved2;
+    for (std::uint64_t k = 0; k < entry_count && stubs.size() < kMaxStubEntries; ++k) {
+      std::uint64_t ind_idx = 0;
+      if (checked::add_overflow(sect.reserved1, k, ind_idx) || ind_idx >= nindirectsyms) {
+        break;
+      }
+      const auto sym_idx_opt = reader.u32(indirectsymoff + ind_idx * 4U, endian);
+      if (!sym_idx_opt) {
+        break;
+      }
+      const std::uint32_t sym_idx = sym_idx_opt.value();
+      if ((sym_idx & (kIndirectSymbolLocal | kIndirectSymbolAbs)) != 0U || sym_idx >= nsyms) {
+        continue;
+      }
+      const std::uint64_t nlist_at = symoff + static_cast<std::uint64_t>(sym_idx) * nlist_size;
+      const auto n_strx = reader.u32(nlist_at, endian);
+      const auto n_type = reader.u8(nlist_at + 4U);
+      if (!n_strx || !n_type) {
+        continue;
+      }
+      // Reject STAB debug symbols (bits 7:5) and defined symbols (keep only N_UNDF == 0).
+      if ((n_type.value() & 0xE0U) != 0U || (n_type.value() & 0x0EU) != 0U) {
+        continue;
+      }
+      if (n_strx.value() >= strsize) {
+        continue;
+      }
+      const std::uint64_t str_avail = strsize - n_strx.value();
+      const auto name = reader.c_string(stroff + n_strx.value(),
+                                        std::min<std::uint64_t>(kMaxSymbolNameLen, str_avail));
+      if (!name || name.value().empty()) {
+        continue;
+      }
+      std::uint64_t stub_offset = 0;
+      std::uint64_t stub_addr = 0;
+      if (checked::mul_overflow(k, sect.reserved2, stub_offset) ||
+          checked::add_overflow(sect.addr, stub_offset, stub_addr)) {
+        continue;
+      }
+      stubs.emplace(stub_addr, std::string(name.value()));
+    }
+  }
+  return stubs;
 }
 
 }  // namespace donkey

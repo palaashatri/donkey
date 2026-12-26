@@ -35,4 +35,11 @@ namespace donkey {
 [[nodiscard]] std::map<std::uint64_t, std::string> got_import_slots(
     const BinaryImage& image, std::span<const std::byte> data);
 
+/// The symbol stubs (`S_SYMBOL_STUBS`, such as `__TEXT,__stubs` or `__TEXT,__auth_stubs`) of a
+/// Mach-O image, keyed by stub address, each with the imported undefined symbol name its
+/// `LC_DYSYMTAB` indirect symbol entry names. Returns empty for non-Mach-O or malformed
+/// headers/tables; never guesses.
+[[nodiscard]] std::map<std::uint64_t, std::string> macho_stub_imports(
+    const BinaryImage& image, std::span<const std::byte> data);
+
 }  // namespace donkey
