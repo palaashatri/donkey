@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,6 +35,9 @@ inline constexpr std::size_t kObjcMaxClasses = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxCategories = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxMethodsPerClass = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxTotalMethods = std::size_t{1} << 20;
+inline constexpr std::size_t kObjcMaxProtocolsPerOwner = std::size_t{1} << 12;
+inline constexpr std::size_t kObjcMaxIvarsPerClass = std::size_t{1} << 16;
+inline constexpr std::size_t kObjcMaxPropertiesPerClass = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxSelectorRefs = std::size_t{1} << 20;
 /// Class, category and selector strings are kept only when printable ASCII within this length.
 inline constexpr std::size_t kObjcMaxNameLength = 1024;
@@ -43,6 +47,9 @@ struct ObjcReadLimits {
   std::size_t max_categories = kObjcMaxCategories;
   std::size_t max_methods_per_class = kObjcMaxMethodsPerClass;
   std::size_t max_total_methods = kObjcMaxTotalMethods;
+  std::size_t max_protocols_per_owner = kObjcMaxProtocolsPerOwner;
+  std::size_t max_ivars_per_class = kObjcMaxIvarsPerClass;
+  std::size_t max_properties_per_class = kObjcMaxPropertiesPerClass;
   std::size_t max_selector_refs = kObjcMaxSelectorRefs;
 };
 
@@ -57,12 +64,43 @@ struct ObjcMethod {
   bool is_class_method = false;
 };
 
+struct ObjcIvar {
+  std::string name;
+  /// The ObjC type encoding string; empty when absent or unreadable.
+  std::string type;
+  /// Log2 byte alignment from `ivar_t::alignmentRaw`.
+  std::uint32_t alignment_log2 = 0;
+  std::uint32_t size = 0;
+  /// Virtual address of the `int32_t` offset variable (`ivar_t::offset`).
+  std::uint64_t offset_var_address = 0;
+  /// Mapped value of the offset variable when readable in the image.
+  std::optional<std::int32_t> offset;
+};
+
+struct ObjcProperty {
+  std::string name;
+  /// The raw ObjC property attribute string (e.g. `T@"NSString",C,N,V_title`).
+  std::string attributes;
+};
+
 struct ObjcClass {
   std::string name;
   /// The `class_t` address named by the class list.
   std::uint64_t address = 0;
   /// Instance methods first, then class methods, each in list order.
   std::vector<ObjcMethod> methods;
+  /// The `class_t::superclass` pointer as read; 0 for a root class.
+  std::uint64_t superclass_address = 0;
+  /// Resolved against `__objc_classlist`; empty when external/unlisted (never guessed).
+  std::string superclass_name;
+  std::uint32_t instance_start = 0;
+  std::uint32_t instance_size = 0;
+  /// Adopted protocol names from `class_ro_t::baseProtocols`.
+  std::vector<std::string> protocols;
+  /// Instance variables from `class_ro_t::ivars`.
+  std::vector<ObjcIvar> ivars;
+  /// Properties from `class_ro_t::baseProperties`.
+  std::vector<ObjcProperty> properties;
 };
 
 struct ObjcCategory {
@@ -75,6 +113,8 @@ struct ObjcCategory {
   std::uint64_t class_address = 0;
   /// Instance methods first, then class methods, each in list order.
   std::vector<ObjcMethod> methods;
+  /// Adopted protocol names from `category_t::protocols`.
+  std::vector<std::string> protocols;
 };
 
 struct ObjcMetadata {
