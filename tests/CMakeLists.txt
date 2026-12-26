@@ -221,6 +221,7 @@ add_executable(donkey_unit_tests
   unit/debug_compressed_test.cpp
   unit/debug_separate_test.cpp
   unit/pdb_test.cpp
+  unit/pdb_lines_test.cpp
   unit/minidump_test.cpp
   unit/relocate_got_test.cpp
   unit/relocate_common_test.cpp
