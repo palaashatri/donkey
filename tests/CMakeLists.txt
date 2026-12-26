@@ -201,6 +201,7 @@ add_executable(donkey_unit_tests
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/call_paths_test.cpp
+  unit/container_scan_test.cpp
   unit/coverage_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
