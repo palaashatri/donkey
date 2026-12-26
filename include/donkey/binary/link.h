@@ -61,6 +61,24 @@ struct ElfLibraryNames {
 [[nodiscard]] ElfLibraryNames read_library_names(const BinaryImage& image,
                                                  std::span<const std::byte> data);
 
+/// The library identity (`LC_ID_DYLIB`) and loaded dylibs (`LC_LOAD_DYLIB`,
+/// `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_LAZY_LOAD_DYLIB`,
+/// `LC_LOAD_UPWARD_DYLIB`) of a Mach-O image.
+struct MachoLibraryNames {
+  std::string install_name;
+  std::vector<std::string> needed;
+  /// True when `data` started with a recognised 32- or 64-bit Mach-O header.
+  bool has_header = false;
+  /// False when load commands were truncated, malformed or hit the command limit.
+  bool complete = true;
+};
+
+/// Reads the dylib identity and dependencies from a Mach-O image's load commands.
+/// Returns an empty struct (`has_header == false`) for non-Mach-O images or buffers
+/// without a recognised Mach-O header.
+[[nodiscard]] MachoLibraryNames read_macho_library_names(const BinaryImage& image,
+                                                         std::span<const std::byte> data);
+
 /// The index of an import that no image exports.
 inline constexpr std::size_t kUnboundImport = static_cast<std::size_t>(-1);
 
@@ -81,7 +99,9 @@ struct LinkResult {
 /// Binds every import of every input. A null image is skipped. A provider must export the name
 /// with a non-zero address, and must be one of the libraries the importer names: an ELF import
 /// is matched by the DT_NEEDED entries (against the provider's soname or file name), a PE import
-/// by its DLL name (against the provider's file name), and any other format by name alone.
+/// by its DLL name (against the provider's file name), a Mach-O import by its `LC_LOAD_*DYLIB`
+/// dependencies (against the provider's `LC_ID_DYLIB` install name or file name), and any other
+/// format by name alone.
 [[nodiscard]] LinkResult resolve_imports(std::span<const LinkInput> inputs);
 
 }  // namespace donkey
