@@ -245,8 +245,8 @@ bool read_format_list(Reader& r, std::vector<FormatPair>& out) {
 }
 
 bool read_v5_form_value(Reader& r, std::uint64_t form, bool is_dwarf64,
-                        std::span<const std::byte> line_str, std::string& str_out,
-                        std::uint64_t& u64_out, bool& is_str) {
+                        std::span<const std::byte> line_str, std::span<const std::byte> debug_str,
+                        std::string& str_out, std::uint64_t& u64_out, bool& is_str) {
   is_str = false;
   str_out.clear();
   u64_out = 0;
@@ -263,10 +263,16 @@ bool read_v5_form_value(Reader& r, std::uint64_t form, bool is_dwarf64,
       return true;
     }
     case kFormStrp: {
-      // Optional `.debug_str` is not supplied to this slice; skip offset cleanly.
       std::uint64_t off = 0;
       if (!r.read_offset(is_dwarf64, off)) {
         return false;
+      }
+      if (!debug_str.empty()) {
+        if (!read_cstr_at(debug_str, off, str_out)) {
+          return false;
+        }
+        is_str = true;
+        return true;
       }
       u64_out = off;
       return true;
@@ -424,7 +430,7 @@ bool add_i64_checked(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept
 
 Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
     std::span<const std::byte> debug_line, std::span<const std::byte> debug_line_str,
-    const DwarfLineLimits& limits) {
+    const DwarfLineLimits& limits, std::span<const std::byte> debug_str) {
   if (debug_line.size() > limits.max_bytes) {
     return make_error<std::vector<DwarfLineTable>>(Status::InvalidInput, "dwarf_line.limit",
                                                    ".debug_line exceeds max_bytes limit");
@@ -569,7 +575,8 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
           std::string sval;
           std::uint64_t uval = 0;
           bool is_str = false;
-          if (!read_v5_form_value(hr, fmt.form, is_dwarf64, debug_line_str, sval, uval, is_str)) {
+          if (!read_v5_form_value(hr, fmt.form, is_dwarf64, debug_line_str, debug_str, sval, uval,
+                                  is_str)) {
             return make_error<std::vector<DwarfLineTable>>(
                 Status::InvalidInput, "dwarf_line.malformed", "invalid DWARF5 directory entry");
           }
@@ -609,7 +616,8 @@ Result<std::vector<DwarfLineTable>> parse_dwarf_line_tables(
           std::string sval;
           std::uint64_t uval = 0;
           bool is_str = false;
-          if (!read_v5_form_value(hr, fmt.form, is_dwarf64, debug_line_str, sval, uval, is_str)) {
+          if (!read_v5_form_value(hr, fmt.form, is_dwarf64, debug_line_str, debug_str, sval, uval,
+                                  is_str)) {
             return make_error<std::vector<DwarfLineTable>>(
                 Status::InvalidInput, "dwarf_line.malformed", "invalid DWARF5 file entry");
           }

@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <iterator>
@@ -583,4 +584,174 @@ TEST(PdbTypes, MapsAVariadicMethod) {
   EXPECT_EQ(parameter->kind, donkey::TypeKind::Pointer);
   auto valid = table.validate();
   EXPECT_TRUE(valid.has_value()) << valid.diagnostic().code << ": " << valid.diagnostic().message;
+}
+
+namespace {
+
+void pdb_push_u8(std::vector<std::byte>& out, std::uint8_t v) {
+  out.push_back(static_cast<std::byte>(v));
+}
+
+void pdb_push_u16(std::vector<std::byte>& out, std::uint16_t v) {
+  pdb_push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+  pdb_push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void pdb_push_u32(std::vector<std::byte>& out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) {
+    pdb_push_u8(out, static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+  }
+}
+
+void pdb_pad4(std::vector<std::byte>& out) {
+  while ((out.size() % 4U) != 0U) {
+    pdb_push_u8(out, 0);
+  }
+}
+
+void pdb_append_record(std::vector<std::byte>& tpi, std::uint16_t kind,
+                       std::vector<std::byte> body) {
+  pdb_pad4(body);
+  pdb_push_u16(tpi, static_cast<std::uint16_t>(2 + body.size()));
+  pdb_push_u16(tpi, kind);
+  tpi.insert(tpi.end(), body.begin(), body.end());
+}
+
+std::vector<std::byte> make_lf_class_body(std::uint32_t derived_list, const char* name) {
+  std::vector<std::byte> body;
+  pdb_push_u16(body, 0);             // count
+  pdb_push_u16(body, 0);             // property
+  pdb_push_u32(body, 0);             // field_list
+  pdb_push_u32(body, derived_list);  // derived_list
+  pdb_push_u32(body, 0);             // vtshape
+  pdb_push_u16(body, 8);             // size (LF_USHORT-free inline numeric < 0x8000)
+  for (const char* p = name; *p != '\0'; ++p) {
+    pdb_push_u8(body, static_cast<std::uint8_t>(*p));
+  }
+  pdb_push_u8(body, 0);
+  return body;
+}
+
+std::vector<std::byte> build_synthetic_pdb(const std::vector<std::byte>& tpi_records) {
+  constexpr std::uint32_t kBlockSize = 512;
+  constexpr std::uint32_t kBlockCount = 6;  // 0=sb, 1=bmap, 2=dir, 3=info, 4=tpi, 5=dbi
+  std::vector<std::byte> file(kBlockSize * kBlockCount, std::byte{0});
+
+  auto write_u32 = [&](std::size_t off, std::uint32_t v) {
+    for (int i = 0; i < 4; ++i) {
+      file[off + static_cast<std::size_t>(i)] = static_cast<std::byte>((v >> (i * 8)) & 0xFFU);
+    }
+  };
+
+  // Stream 1: PDB Info (28 bytes).
+  std::vector<std::byte> info_stream;
+  pdb_push_u32(info_stream, 20000404);
+  pdb_push_u32(info_stream, 0);
+  pdb_push_u32(info_stream, 1);  // age
+  for (int i = 0; i < 16; ++i) pdb_push_u8(info_stream, static_cast<std::uint8_t>(i));
+
+  // Stream 2: TPI (56-byte header + records).
+  std::vector<std::byte> tpi_stream;
+  pdb_push_u32(tpi_stream, 20040203);
+  pdb_push_u32(tpi_stream, 56);      // header_size
+  pdb_push_u32(tpi_stream, 0x1000);  // type_index_begin
+  tpi_stream.resize(56, std::byte{0});
+  tpi_stream.insert(tpi_stream.end(), tpi_records.begin(), tpi_records.end());
+  EXPECT_LE(tpi_stream.size(), kBlockSize);
+
+  // Stream 3: minimal 64-byte DBI header (symbols stream = 0xffff).
+  std::vector<std::byte> dbi_stream(64, std::byte{0});
+  dbi_stream[20] = std::byte{0xff};
+  dbi_stream[21] = std::byte{0xff};
+
+  // Stream directory (4 streams: 0=nil, 1=info@blk3, 2=tpi@blk4, 3=dbi@blk5).
+  std::vector<std::byte> dir;
+  pdb_push_u32(dir, 4);  // stream count
+  pdb_push_u32(dir, 0xffff'ffffU);
+  pdb_push_u32(dir, static_cast<std::uint32_t>(info_stream.size()));
+  pdb_push_u32(dir, static_cast<std::uint32_t>(tpi_stream.size()));
+  pdb_push_u32(dir, static_cast<std::uint32_t>(dbi_stream.size()));
+  pdb_push_u32(dir, 3);  // stream 1 block
+  pdb_push_u32(dir, 4);  // stream 2 block
+  pdb_push_u32(dir, 5);  // stream 3 block
+
+  static constexpr char kMagic[32] = {'M', 'i', 'c',  'r',  'o',  's', 'o', 'f', 't', ' ', 'C',
+                                      '/', 'C', '+',  '+',  ' ',  'M', 'S', 'F', ' ', '7', '.',
+                                      '0', '0', '\r', '\n', 0x1a, 'D', 'S', 0,   0,   0};
+  for (std::size_t i = 0; i < 32; ++i) {
+    file[i] = static_cast<std::byte>(kMagic[i]);
+  }
+  write_u32(32, kBlockSize);
+  write_u32(36, 1);            // free block map
+  write_u32(40, kBlockCount);  // block count
+  write_u32(44, static_cast<std::uint32_t>(dir.size()));
+  write_u32(48, 0);
+  write_u32(52, 1);  // block map at block 1
+
+  // Block 1: directory block map -> [2]
+  write_u32(kBlockSize * 1, 2);
+  // Block 2: directory
+  std::copy(dir.begin(), dir.end(), file.begin() + kBlockSize * 2);
+  // Block 3: PDB info stream
+  std::copy(info_stream.begin(), info_stream.end(), file.begin() + kBlockSize * 3);
+  // Block 4: TPI stream
+  std::copy(tpi_stream.begin(), tpi_stream.end(), file.begin() + kBlockSize * 4);
+  // Block 5: DBI stream
+  std::copy(dbi_stream.begin(), dbi_stream.end(), file.begin() + kBlockSize * 5);
+  return file;
+}
+
+}  // namespace
+
+TEST(PdbReader, ReadsValidLfDerivedList) {
+  std::vector<std::byte> tpi;
+  pdb_append_record(tpi, 0x1504, make_lf_class_body(0x1003, "Base"));  // 0x1000
+  pdb_append_record(tpi, 0x1504, make_lf_class_body(0, "ChildA"));     // 0x1001
+  pdb_append_record(tpi, 0x1504, make_lf_class_body(0, "ChildB"));     // 0x1002
+  std::vector<std::byte> derived;
+  pdb_push_u32(derived, 2);
+  pdb_push_u32(derived, 0x1001);
+  pdb_push_u32(derived, 0x1002);
+  pdb_append_record(tpi, 0x1204, std::move(derived));  // 0x1003 (LF_DERIVED)
+
+  const auto pdb = build_synthetic_pdb(tpi);
+  auto res = donkey::read_pdb(pdb);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().code << ": " << res.diagnostic().message;
+  EXPECT_FALSE(res.value().partial);
+  const donkey::PdbType* base = complete_type_named(res.value(), "Base");
+  ASSERT_NE(base, nullptr);
+  EXPECT_EQ(base->derived, (std::vector<std::uint32_t>{0x1001U, 0x1002U}));
+}
+
+TEST(PdbReader, ReportsTruncatedAndMissingLfDerivedLists) {
+  {
+    std::vector<std::byte> tpi;
+    std::vector<std::byte> bad_derived;
+    pdb_push_u32(bad_derived, 4);       // claims 4 derived indices
+    pdb_push_u32(bad_derived, 0x1001);  // only 1 present
+    pdb_append_record(tpi, 0x1204, std::move(bad_derived));
+
+    const auto pdb = build_synthetic_pdb(tpi);
+    auto res = donkey::read_pdb(pdb);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value().partial);
+    bool reported = false;
+    for (const auto& d : res.value().diagnostics) {
+      reported = reported || d.code == "pdb.derived_list";
+    }
+    EXPECT_TRUE(reported);
+  }
+  {
+    std::vector<std::byte> tpi;
+    pdb_append_record(tpi, 0x1504, make_lf_class_body(0x1099, "OrphanBase"));  // missing index
+    const auto pdb = build_synthetic_pdb(tpi);
+    auto res = donkey::read_pdb(pdb);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value().partial);
+    bool reported = false;
+    for (const auto& d : res.value().diagnostics) {
+      reported = reported || d.code == "pdb.derived_list";
+    }
+    EXPECT_TRUE(reported);
+  }
 }

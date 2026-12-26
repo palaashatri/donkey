@@ -12,6 +12,7 @@
 
 #include "donkey/binary/byte_reader.h"
 #include "donkey/binary/image.h"
+#include "donkey/core/checked.h"
 
 namespace donkey {
 namespace {
@@ -57,10 +58,14 @@ Diagnostic diagnostic(const char* code, std::string message) {
                           std::nullopt);
 }
 
-/// The contents of a file, or nothing when it cannot be read.
+/// The contents of a file, or nothing when it cannot be read or exceeds the file-size cap.
 std::optional<std::vector<std::byte>> read_file(const std::filesystem::path& path) {
   std::error_code error;
   if (!std::filesystem::is_regular_file(path, error) || error) {
+    return std::nullopt;
+  }
+  const std::uint64_t size = std::filesystem::file_size(path, error);
+  if (error || size > LoadOptions{}.max_file_bytes) {
     return std::nullopt;
   }
   std::ifstream file(path, std::ios::binary);
@@ -75,6 +80,28 @@ std::optional<std::vector<std::byte>> read_file(const std::filesystem::path& pat
     bytes.push_back(static_cast<std::byte>(c));
   }
   return bytes;
+}
+
+bool align4_u64(std::uint64_t value, std::uint64_t& out) noexcept {
+  std::uint64_t bumped = 0;
+  if (checked::add_overflow(value, std::uint64_t{3}, bumped)) {
+    return false;
+  }
+  out = bumped & ~std::uint64_t{3};
+  return true;
+}
+
+/// Only plain single-component file names are allowed in `.gnu_debuglink`.
+bool is_safe_debuglink_name(std::string_view name) noexcept {
+  if (name.empty() || name == "." || name == "..") {
+    return false;
+  }
+  for (const char c : name) {
+    if (c == '/' || c == '\\' || c == ':' || c == '\0') {
+      return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -96,15 +123,39 @@ std::string build_id_hex(const BinaryImage& image, std::span<const std::byte> da
     return {};
   }
   const ByteReader reader(*notes);
-  const auto name_size = reader.u32(0, image.endian);
-  const auto desc_size = reader.u32(4, image.endian);
-  const auto type = reader.u32(8, image.endian);
-  if (!name_size || !desc_size || !type || type.value() != kNtGnuBuildId) {
-    return {};
+  const std::uint64_t total = notes->size();
+  std::uint64_t at = 0;
+  while (at <= total && total - at >= 12) {
+    const auto name_size = reader.u32(at, image.endian);
+    const auto desc_size = reader.u32(at + 4, image.endian);
+    const auto type = reader.u32(at + 8, image.endian);
+    if (!name_size || !desc_size || !type) {
+      break;
+    }
+    std::uint64_t name_at = 0;
+    std::uint64_t name_padded = 0;
+    std::uint64_t desc_at = 0;
+    std::uint64_t desc_padded = 0;
+    std::uint64_t next = 0;
+    if (checked::add_overflow(at, std::uint64_t{12}, name_at) ||
+        !align4_u64(static_cast<std::uint64_t>(name_size.value()), name_padded) ||
+        checked::add_overflow(name_at, name_padded, desc_at) ||
+        !align4_u64(static_cast<std::uint64_t>(desc_size.value()), desc_padded) ||
+        checked::add_overflow(desc_at, desc_padded, next) || desc_at > total || next > total) {
+      break;
+    }
+    if (type.value() == kNtGnuBuildId && desc_size.value() > 0) {
+      const auto name = reader.slice(name_at, name_size.value());
+      const auto desc = reader.slice(desc_at, desc_size.value());
+      if (name && desc &&
+          trim_nul(std::string_view(reinterpret_cast<const char*>(name.value().data()),
+                                    name.value().size())) == "GNU") {
+        return hex(desc.value());
+      }
+    }
+    at = next;
   }
-  const std::uint64_t desc_at = 12 + ((name_size.value() + 3U) & ~3U);
-  const auto desc = reader.slice(desc_at, desc_size.value());
-  return desc ? hex(desc.value()) : std::string();
+  return {};
 }
 
 namespace {
@@ -121,11 +172,17 @@ DebugLink read_debug_link(const BinaryImage& image, std::span<const std::byte> d
   if (const auto bytes = section_bytes(image, data, ".gnu_debuglink"); bytes) {
     const std::string name =
         trim_nul(std::string_view(reinterpret_cast<const char*>(bytes->data()), bytes->size()));
+    if (!is_safe_debuglink_name(name)) {
+      return link;
+    }
     // The name is NUL-terminated and padded to 4 bytes; the CRC-32 follows it.
-    const std::uint64_t crc_at = (name.size() + 1 + 3U) & ~std::uint64_t{3};
+    std::uint64_t crc_at = 0;
+    if (!align4_u64(static_cast<std::uint64_t>(name.size()) + 1U, crc_at)) {
+      return link;
+    }
     const ByteReader reader(*bytes);
     const auto crc = reader.u32(crc_at, image.endian);
-    if (!name.empty() && crc) {
+    if (crc) {
       link.present = true;
       link.name = name;
       link.crc = crc.value();

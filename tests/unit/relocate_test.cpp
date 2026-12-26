@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "donkey/binary/image.h"
+#include "donkey/binary/relocate.h"
 
 namespace {
 
@@ -143,4 +145,66 @@ TEST(Relocate, UndefinedCalleeIsReportedAndTheObjectStillLoads) {
     }
   }
   EXPECT_TRUE(reported);
+}
+
+TEST(Relocate, HugeSectionAlignmentRefusesWithLayoutOverflow) {
+  auto put16 = [](std::vector<std::byte>& buf, std::size_t at, std::uint16_t v) {
+    for (std::size_t i = 0; i < 2; ++i) {
+      buf[at + i] = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put32 = [](std::vector<std::byte>& buf, std::size_t at, std::uint32_t v) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      buf[at + i] = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put64 = [](std::vector<std::byte>& buf, std::size_t at, std::uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      buf[at + i] = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+
+  // Minimal 64-bit LE ET_REL x86-64 ELF: ehdr (64) + 2 shdrs (128) + .text (4).
+  std::vector<std::byte> elf(256, std::byte{0});
+  elf[0] = std::byte{0x7F};
+  elf[1] = std::byte{'E'};
+  elf[2] = std::byte{'L'};
+  elf[3] = std::byte{'F'};
+  elf[4] = std::byte{2};  // ELFCLASS64
+  elf[5] = std::byte{1};  // ELFDATA2LSB
+  elf[6] = std::byte{1};  // EV_CURRENT
+  put16(elf, 16, 1);      // ET_REL
+  put16(elf, 18, 62);     // EM_X86_64
+  put64(elf, 40, 64);     // e_shoff
+  put16(elf, 58, 64);     // e_shentsize
+  put16(elf, 60, 2);      // e_shnum
+
+  // Section 1 (.text): SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, overflowing sh_addralign.
+  constexpr std::size_t kSh1 = 64 + 64;
+  put32(elf, kSh1 + 4, 1);                   // SHT_PROGBITS
+  put64(elf, kSh1 + 8, 0x6);                 // SHF_ALLOC | SHF_EXECINSTR
+  put64(elf, kSh1 + 24, 192);                // sh_offset
+  put64(elf, kSh1 + 32, 4);                  // sh_size
+  put64(elf, kSh1 + 48, ~std::uint64_t{0});  // sh_addralign
+
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  donkey::Section null_sec;
+  null_sec.id = donkey::SectionId{1};
+  donkey::Section text_sec;
+  text_sec.id = donkey::SectionId{2};
+  text_sec.name = ".text";
+  text_sec.executable = true;
+  text_sec.has_file_data = true;
+  text_sec.file_offset = 192;
+  text_sec.file_size = 4;
+  text_sec.virtual_size = 4;
+  image.sections.push_back(null_sec);
+  image.sections.push_back(text_sec);
+
+  const auto linked = donkey::link_relocatable_object(elf, image);
+  ASSERT_FALSE(linked.has_value());
+  EXPECT_EQ(linked.diagnostic().code, "elf.layout_overflow");
 }

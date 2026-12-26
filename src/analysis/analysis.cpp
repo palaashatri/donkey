@@ -2506,7 +2506,7 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
           Diagnostic::make(Status::Partial, "analysis.objc_incomplete",
                            "the Objective-C metadata was not read in full (" +
                                std::to_string(objc.value().malformed) + " unreadable entries" +
-                               (objc.value().truncated ? ", method limit reached" : "") +
+                               (objc.value().truncated ? ", a size limit was reached" : "") +
                                "); method starts it names may be missing",
                            std::nullopt));
     }

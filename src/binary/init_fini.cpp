@@ -90,6 +90,10 @@ Relocations read_relocations(const Reader& reader) {
     if (out.truncated) {
       break;
     }
+    if (!checked::in_range(section.file_offset, section.file_size, reader.bytes.size())) {
+      out.truncated = true;
+      break;
+    }
     const std::uint64_t entry_size = (wide ? 8U : 4U) * (rela ? 3U : 2U);
     const std::uint64_t count = section.file_size / entry_size;
     for (std::uint64_t i = 0; i < count; ++i) {
@@ -151,7 +155,11 @@ void read_array(const Reader& reader, const Relocations& relocations, Range rang
     return;
   }
   for (std::uint64_t i = 0; i < count; ++i) {
-    const std::uint64_t place = range.address + i * reader.pointer;
+    std::uint64_t place = 0;
+    if (checked::add_overflow(range.address, i * reader.pointer, place)) {
+      ++unreadable;
+      continue;
+    }
     std::optional<std::uint64_t> value;
     if (relocations.failed.count(place) != 0) {
       ++unreadable;  // a RELATIVE relocation whose place could not be read
@@ -196,11 +204,16 @@ InitFiniStarts read_init_fini_of_image(const BinaryImage& image, std::span<const
     if (section.name != ".dynamic" || !section.has_file_data) {
       continue;
     }
+    if (!checked::in_range(section.file_offset, section.file_size, reader.bytes.size())) {
+      ++out.unreadable;
+      break;
+    }
     std::map<std::uint64_t, std::uint64_t> tags;
     const std::uint64_t entry_size = 2U * reader.pointer;
+    const std::uint64_t count =
+        std::min<std::uint64_t>(kMaxDynamicEntries, section.file_size / entry_size);
     bool ended = false;
-    for (std::uint64_t i = 0; i < kMaxDynamicEntries && (i + 1) * entry_size <= section.file_size;
-         ++i) {
+    for (std::uint64_t i = 0; i < count; ++i) {
       const auto tag = reader.word_at_file(section.file_offset + i * entry_size);
       const auto value = reader.word_at_file(section.file_offset + i * entry_size + reader.pointer);
       if (!tag || !value) {

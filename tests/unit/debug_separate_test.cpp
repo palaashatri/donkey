@@ -211,3 +211,102 @@ TEST(SeparateDebug, AMachOExecutableWithoutItsBundleIsNotFound) {
   EXPECT_EQ(found.diagnostic().code, "debug.not_found");
   fs::remove_all(dir);
 }
+
+namespace {
+
+void append_le32_bytes(std::vector<std::byte>& out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) {
+    out.push_back(static_cast<std::byte>((v >> (8U * static_cast<unsigned>(i))) & 0xffU));
+  }
+}
+
+void append_note_bytes(std::vector<std::byte>& out, std::string_view name_with_nul,
+                       std::uint32_t type, std::initializer_list<std::uint8_t> desc) {
+  append_le32_bytes(out, static_cast<std::uint32_t>(name_with_nul.size()));
+  append_le32_bytes(out, static_cast<std::uint32_t>(desc.size()));
+  append_le32_bytes(out, type);
+  for (const char c : name_with_nul) {
+    out.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+  }
+  while ((out.size() % 4U) != 0) {
+    out.push_back(std::byte{0});
+  }
+  for (const std::uint8_t b : desc) {
+    out.push_back(static_cast<std::byte>(b));
+  }
+  while ((out.size() % 4U) != 0) {
+    out.push_back(std::byte{0});
+  }
+}
+
+donkey::BinaryImage synthetic_section_image(const char* section_name, std::size_t size) {
+  donkey::BinaryImage img;
+  img.endian = donkey::Endian::Little;
+  donkey::Section sec;
+  sec.name = section_name;
+  sec.has_file_data = true;
+  sec.file_offset = 0;
+  sec.file_size = size;
+  img.sections.push_back(std::move(sec));
+  return img;
+}
+
+}  // namespace
+
+TEST(SeparateDebug, RefusesPathTraversalInDebugLink) {
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "donkey-debuglink-traversal-test";
+  fs::remove_all(dir);
+  fs::create_directories(dir / "sub");
+  const std::vector<std::byte> secret = {std::byte{0x7f}, std::byte{'E'}, std::byte{'L'},
+                                         std::byte{'F'}};
+  write_all(dir / "secret.debug", secret);
+  const std::uint32_t secret_crc = donkey::gnu_crc32(secret);
+
+  for (const std::string_view link_name :
+       {"../secret.debug", "sub/a.debug", "sub\\a.debug", "..", ".", "C:a.debug"}) {
+    std::vector<std::byte> link_data;
+    for (const char c : link_name) {
+      link_data.push_back(static_cast<std::byte>(static_cast<unsigned char>(c)));
+    }
+    link_data.push_back(std::byte{0});
+    while ((link_data.size() % 4U) != 0) {
+      link_data.push_back(std::byte{0});
+    }
+    append_le32_bytes(link_data, secret_crc);
+    const donkey::BinaryImage img = synthetic_section_image(".gnu_debuglink", link_data.size());
+    const auto found =
+        donkey::find_separate_debug_file(img, link_data, (dir / "sub" / "app").string());
+    ASSERT_FALSE(found.has_value()) << link_name;
+    EXPECT_EQ(found.diagnostic().code, "debug.no_link") << link_name;
+  }
+  fs::remove_all(dir);
+}
+
+TEST(SeparateDebug, BuildIdChecksGnuNameMultiNoteAndOverflow) {
+  // (a) name_size = 0xFFFFFFFE must not wrap around 32-bit alignment.
+  {
+    std::vector<std::byte> data;
+    append_le32_bytes(data, 0xFFFFFFFEU);
+    append_le32_bytes(data, 4U);
+    append_le32_bytes(data, 3U);
+    append_le32_bytes(data, 0x12345678U);
+    const donkey::BinaryImage img = synthetic_section_image(".note.gnu.build-id", data.size());
+    EXPECT_EQ(donkey::build_id_hex(img, data), "");
+  }
+  // (b) Leading non-GNU note skipped; subsequent GNU NT_GNU_BUILD_ID note returned.
+  {
+    std::vector<std::byte> data;
+    append_note_bytes(data, std::string_view("FOO\0", 4), 3U, {0xaa, 0xbb});
+    append_note_bytes(data, std::string_view("GNU\0", 4), 3U, {0x12, 0x34, 0x56, 0x78});
+    const donkey::BinaryImage img = synthetic_section_image(".note.gnu.build-id", data.size());
+    EXPECT_EQ(donkey::build_id_hex(img, data), "12345678");
+  }
+  // (c) Non-GNU note with type 3 only returns empty.
+  {
+    std::vector<std::byte> data;
+    append_note_bytes(data, std::string_view("FOO\0", 4), 3U, {0xaa, 0xbb, 0xcc, 0xdd});
+    const donkey::BinaryImage img = synthetic_section_image(".note.gnu.build-id", data.size());
+    EXPECT_EQ(donkey::build_id_hex(img, data), "");
+  }
+}

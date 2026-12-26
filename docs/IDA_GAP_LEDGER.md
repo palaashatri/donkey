@@ -1308,6 +1308,8 @@ own code.
 
 ### G07 Separate and compressed debug info
 
+`symserver.h` builds symbol-server (SymSrv) and debuginfod URLs and cache paths from a PDB or build identifier. It is library code only and performs no network I/O: nothing downloads a file.
+
 **G07-T1 Compressed DWARF**
 
 - **Steps:**

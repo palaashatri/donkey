@@ -401,3 +401,33 @@ TEST(EhFrame, FixtureFdeLsdaMatchesTheExceptTable) {
   }
   EXPECT_EQ(with_lsda, 1);
 }
+
+TEST(EhFrame, RejectsMisplacedEhAugmentationInsideZRecord) {
+  // "zReh" is not a leading "eh" augmentation; the CIE must be rejected instead of skipping a
+  // pointer-sized field before reading the augmentation data length.
+  std::vector<std::byte> cie;
+  append_u32(cie, 0);
+  for (const unsigned value : {0x00U, 0x00U, 0x00U, 0x00U,         // CIE id
+                               0x01U,                              // version
+                               0x7AU, 0x52U, 0x65U, 0x68U, 0x00U,  // augmentation "zReh"
+                               0x01U,                              // code alignment (uleb)
+                               0x78U,                              // data alignment (sleb -8)
+                               0x10U,                              // return register
+                               0x01U,                              // augmentation length
+                               0x1BU,                              // pcrel sdata4
+                               0x00U, 0x00U, 0x00U, 0x00U,         // padding bytes (8 bytes total)
+                               0x00U, 0x00U, 0x00U, 0x00U}) {
+    cie.push_back(static_cast<std::byte>(value & 0xFFU));
+  }
+  const auto length = static_cast<std::uint32_t>(cie.size() - 4);
+  for (std::size_t i = 0; i < 4; ++i) {
+    cie[i] = static_cast<std::byte>((length >> (8 * i)) & 0xFFU);
+  }
+  const auto id_field = static_cast<std::uint32_t>(cie.size() + 4);
+  const auto field_address = static_cast<std::uint32_t>(kBase + cie.size() + 8);
+  const auto section = concat({cie, fde_record(id_field, 0x401000U - field_address, 0x20)});
+  auto result = donkey::read_eh_frame(section, kBase, 8, Endian::Little);
+  ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+  EXPECT_TRUE(result.value().functions.empty());
+  EXPECT_EQ(result.value().malformed_records, 1U);
+}

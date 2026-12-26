@@ -84,7 +84,8 @@ SymbolValue symbol_value(const BinaryImage& image, std::span<const std::byte> fi
       break;
     }
   }
-  if (symbols == nullptr || !symbols->has_file_data) {
+  if (symbols == nullptr || !symbols->has_file_data ||
+      !checked::in_range(symbols->file_offset, symbols->file_size, file.size())) {
     return out;
   }
   const std::uint64_t entry_size = pointer == 8 ? kSymbolEntrySize : 16;
@@ -261,14 +262,15 @@ void read_pe_base_relocations(Collector& collector, const BinaryImage& image,
   const ByteReader reader(file);
   std::uint64_t processed = 0;
   std::uint64_t cursor = 0;
-  while (cursor + 8 <= table->file_size) {
+  while (table->file_size - cursor >= 8) {
     auto page = reader.u32(table->file_offset + cursor, Endian::Little);
     auto block = reader.u32(table->file_offset + cursor + 4, Endian::Little);
-    if (!page || !block || block.value() < 8 || cursor + block.value() > table->file_size) {
+    if (!page || !block || block.value() < 8 || block.value() > table->file_size - cursor) {
       collector.mark_unreadable();
       return;
     }
-    for (std::uint64_t entry = cursor + 8; entry + 2 <= cursor + block.value(); entry += 2) {
+    const std::uint64_t block_end = cursor + block.value();
+    for (std::uint64_t entry = cursor + 8; block_end - entry >= 2; entry += 2) {
       if (processed >= kMaxRelocationEntries) {
         collector.mark_capped();
         return;
@@ -360,7 +362,11 @@ void read_data_words(Collector& collector, const BinaryImage& image,
       if (*word == 0) {
         continue;
       }
-      if (!collector.add(*word, section.address + i * pointer, CodePointerSource::Word)) {
+      std::uint64_t place = 0;
+      if (checked::add_overflow(section.address, i * pointer, place)) {
+        break;
+      }
+      if (!collector.add(*word, place, CodePointerSource::Word)) {
         return;
       }
     }

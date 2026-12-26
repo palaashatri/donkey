@@ -56,6 +56,8 @@ Result<BinaryFormat> detect_format(std::span<const std::byte> data) {
         case 0xCFFAEDFEU:
         case 0xCAFEBABEU:
         case 0xBEBAFECAU:
+        case 0xCAFEBABFU:
+        case 0xBFBAFECAU:
           return BinaryFormat::MachO;
         default:
           break;

@@ -281,9 +281,18 @@ Result<DecodedRecords> decode_records(std::span<const std::byte> bytes, RecordFo
         }
         segments.push_back(std::move(segment));
       }
+    } else if (type == 5 || type == 6) {
+      if (data_length != 0) {
+        return fail(record_error(number, "records.length", "an S-record count record has data"));
+      }
     } else if (type == 7 || type == 8 || type == 9) {
+      if (data_length != 0) {
+        return fail(
+            record_error(number, "records.length", "an S-record termination record has data"));
+      }
       has_entry = true;
       entry = address;
+      ended = true;
     }
     // S0 (header) and S5/S6 (record counts) carry nothing the image needs.
   }

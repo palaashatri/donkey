@@ -57,6 +57,8 @@ TEST(Demangle, ItaniumCorpus) {
               unsupported);
   EXPECT_GE(checked, 300U);
   EXPECT_GE(matched, 300U);
+  EXPECT_EQ(unsupported, 0U);
+  EXPECT_EQ(matched, checked);
   for (std::size_t i = 0; i < failures.size() && i < 25; ++i) {
     ADD_FAILURE() << failures[i];
   }
@@ -120,4 +122,67 @@ TEST(Demangle, ThunksNameTheirTarget) {
     ASSERT_TRUE(result.has_value()) << mangled;
     EXPECT_EQ(result.value(), expected) << mangled;
   }
+}
+
+TEST(Demangle, TemplateArgumentExpressionsAndGenericLambdas) {
+  const auto ok = [](const char* mangled, const char* expected) {
+    const auto res = donkey::demangle_itanium(mangled);
+    ASSERT_TRUE(res.has_value()) << mangled << ": " << res.diagnostic().message;
+    EXPECT_EQ(res.value(), expected) << mangled;
+  };
+  ok("_Z1fILi1EEv1AIXT_EE", "void f<1>(A<1>)");
+  ok("_Z1fIiEv1AIXsrSt8is_arrayIT_E5valueEE", "void f<int>(A<std::is_array<int>::value>)");
+  ok("_Z1fIiEv1AIXntsrSt8is_arrayIT_E5valueEE", "void f<int>(A<!std::is_array<int>::value>)");
+  ok("_Z1fIiEv1AIX12my_trait_valIT_EEE", "void f<int>(A<my_trait_val<int> >)");
+  ok("_ZZ7lambdasiENKUlT_E_clIiEEDaS_",
+     "auto lambdas(int)::{lambda(auto:1)#1}::operator()<int>(int) const");
+  // A generic lambda's parameter inside a substituted type, and as a pack (GCC 11.5 names).
+  ok("_ZZ4refsvENKUlRT_E_clIiEEDaS0_",
+     "auto refs()::{lambda(auto:1&)#1}::operator()<int>(int&) const");
+  ok("_ZZ4ptrsvENKUlPT_E_clIiEEDaS0_",
+     "auto ptrs()::{lambda(auto:1*)#1}::operator()<int>(int*) const");
+  ok("_ZZ5packsvENKUlDpT_E_clIJicEEEDaS0_",
+     "auto packs()::{lambda((auto:1)...)#1}::operator()<int, char>(int, char) const");
+  ok("_ZZ5packsvENKUlDpRT_E_clIJicEEEDaS1_",
+     "auto packs()::{lambda((auto:1&)...)#1}::operator()<int, char>(int&, char&) const");
+  ok("_Z1fILi1EEv1AIXntplT_Li1EEE", "void f<1>(A<!((1)+(1))>)");
+  EXPECT_FALSE(donkey::demangle_itanium("_Z1fIiXLi1E").has_value());
+
+  const auto unclosed = donkey::demangle_itanium("_Z1fILi1EEv1AIXT_");
+  ASSERT_FALSE(unclosed.has_value());
+  EXPECT_EQ(unclosed.diagnostic().code, "demangle.syntax");
+
+  const auto unsupported = donkey::demangle_itanium("_Z1fILi1EEv1AIXszT_EE");
+  ASSERT_FALSE(unsupported.has_value());
+  EXPECT_EQ(unsupported.diagnostic().code, "demangle.unsupported");
+}
+
+TEST(Demangle, ExpressionParametersAreNotSubstitutionsAndEmptyPacksAddNoComma) {
+  const auto repeated = donkey::demangle_itanium("_Z1hILi1EEv1AIXT_EES1_");
+  ASSERT_TRUE(repeated.has_value()) << repeated.diagnostic().message;
+  EXPECT_EQ(repeated.value(), "void h<1>(A<1>, A<1>)");
+  const auto empty_pack = donkey::demangle_itanium("_ZZ5emptyvENKUliDpT_E_clIJEEEDaiS0_");
+  ASSERT_TRUE(empty_pack.has_value()) << empty_pack.diagnostic().message;
+  EXPECT_EQ(empty_pack.value().find(", )"), std::string::npos) << empty_pack.value();
+}
+
+// A chain of member pointers that reuse one another is a graph with 2^n paths. A truncated lambda
+// symbol reaches the search of its parameters before the missing end is found.
+TEST(Demangle, SearchesOverSharedNodesAreBounded) {
+  const auto substitution = [](int index) {
+    const std::string digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (index == 0) {
+      return std::string("S_");
+    }
+    const int value = index - 1;
+    const std::string high =
+        value >= 36 ? std::string(1, digits[static_cast<std::size_t>(value / 36)]) : std::string();
+    return "S" + high + digits[static_cast<std::size_t>(value % 36)] + "_";
+  };
+  std::string name = "_ZZ1fvENKUlMii";
+  for (int i = 0; i < 40; ++i) {
+    name += "M" + substitution(i) + substitution(i);
+  }
+  name += "Dp" + substitution(40);
+  EXPECT_FALSE(donkey::demangle_itanium(name).has_value());
 }
