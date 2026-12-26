@@ -159,3 +159,18 @@ TEST(SwiftDemangle, LimitsAreEnforced) {
   ASSERT_FALSE(too_deep);
   EXPECT_EQ(too_deep.diagnostic().code, "demangle.too_deep");
 }
+
+TEST(SwiftDemangle, DemanglesDestructorsAndPropertyAccessors) {
+  expect_demangled("$s4Test3FooCfd", "Test.Foo.deinit");
+  expect_demangled("$s4Test3FooCfD", "Test.Foo.__deallocating_deinit");
+  expect_demangled("_$s4Test3FooCfd", "Test.Foo.deinit");
+  expect_demangled("$s4main3fooSivM", "main.foo.modify : Swift.Int");
+  expect_demangled("$s4main3fooSivr", "main.foo.read : Swift.Int");
+  expect_demangled("$s4main3fooSivW", "main.foo.willset : Swift.Int");
+  expect_demangled("$s4main3fooSivD", "main.foo.didset : Swift.Int");
+  expect_demangled("$s4Test3FooVyySiciM", "Test.Foo.subscript.modify : (Swift.Int) -> ()");
+  expect_demangled("$s4Test3FooVyySicir", "Test.Foo.subscript.read : (Swift.Int) -> ()");
+  expect_refused("$s4Test3FooVyySiciW", "demangle.unsupported");
+  expect_refused("$s4Test3FooVyySiciD", "demangle.unsupported");
+  expect_refused("$sfd", "demangle.syntax");
+}
