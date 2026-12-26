@@ -1389,3 +1389,61 @@ TEST(AbiReturnWidth, UnreachableBlockDoesNotPolluteReturnWidth) {
   EXPECT_EQ(f.return_width, 4U);
   EXPECT_FALSE(f.return_floating_point);
 }
+
+TEST(AbiReturnWidth, SwitchSelectorDoesNotWidenReturnWidth) {
+  IrFunction f;
+  f.address = 0x5000;
+  f.blocks.resize(4);
+  f.blocks[0].address = 0x5000;
+  f.blocks[0].statements = {rw_assign("eax", 1, 4, 0x5000), rw_branch(2, 0x5004)};
+  f.blocks[1].address = 0x5010;
+  f.blocks[1].statements = {rw_ret("rax", 8, 0x5010)};
+  f.blocks[2].address = 0x5020;
+  IrStatement sw = make_statement(IrOp::Switch, 0x5020);
+  sw.dest = IrOperand::register_ref("rax", 8);
+  sw.a = IrOperand::block_ref(3);
+  sw.switch_cases.push_back({1, 1});
+  f.blocks[2].statements = {sw};
+  f.blocks[3].address = 0x5030;
+  f.blocks[3].statements = {rw_assign("eax", 2, 4, 0x5030), rw_ret("rax", 8, 0x5034)};
+
+  donkey::infer_signature(f, Architecture::X86_64);
+  EXPECT_EQ(f.return_width, 4U);
+  EXPECT_FALSE(f.return_floating_point);
+}
+
+TEST(AbiReturnWidth, CondAssignPreservesWiderPriorReturnWidthAndUnwrittenFlag) {
+  {
+    IrFunction f;
+    f.address = 0x6000;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x6000;
+    IrStatement cond = make_statement(IrOp::CondAssign, 0x6004);
+    cond.condition = donkey::IrCondition::Equal;
+    cond.dest = IrOperand::register_ref("eax", 4);
+    cond.a = IrOperand::constant_value(7, 4);
+    cond.width = 4;
+    f.blocks[0].statements = {rw_assign("rax", 0x100000001ULL, 8, 0x6000), cond,
+                              rw_ret("rax", 8, 0x6008)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    EXPECT_EQ(f.return_width, 8U);
+    EXPECT_FALSE(f.return_floating_point);
+  }
+  {
+    IrFunction f;
+    f.address = 0x6100;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x6100;
+    IrStatement cond = make_statement(IrOp::CondAssign, 0x6100);
+    cond.condition = donkey::IrCondition::Equal;
+    cond.dest = IrOperand::register_ref("eax", 4);
+    cond.a = IrOperand::constant_value(7, 4);
+    cond.width = 4;
+    f.blocks[0].statements = {cond, rw_ret("rax", 8, 0x6104)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    // Because eax may be unwritten when the condition is false, width falls back to the return
+    // operand width (8) rather than claiming 4.
+    EXPECT_EQ(f.return_width, 8U);
+    EXPECT_FALSE(f.return_floating_point);
+  }
+}

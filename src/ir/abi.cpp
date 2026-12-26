@@ -395,7 +395,7 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
     bool operator==(const ReturnState&) const = default;
   };
   const auto step_return_state = [&model](const IrStatement& statement, ReturnState& state) {
-    if (statement.op == IrOp::Return) {
+    if (statement.op == IrOp::Return || statement.op == IrOp::Switch) {
       return;
     }
     if (statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
@@ -414,7 +414,11 @@ Scan scan(const IrFunction& function, const AbiModel& model) {
       }
       if (width != 0) {
         ReturnTrack& track = is_fp_register(statement.dest.reg) ? state.fp : state.integer;
-        track = ReturnTrack{width, false};
+        if (statement.op == IrOp::CondAssign) {
+          track.max_written = std::max(track.max_written, width);
+        } else {
+          track = ReturnTrack{width, false};
+        }
       }
       return;
     }
