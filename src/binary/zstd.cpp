@@ -541,8 +541,11 @@ bool decode_literals(std::span<const std::byte> block, std::size_t& pos,
         size |= std::size_t{byte_at(block, pos + 2)} << 12U;
       }
     }
+    if (size > kMaxBlockSize) {
+      return fail(error, "zstd.literals", "the literals are larger than a block");
+    }
     if (type == 0) {
-      if (pos + header + size > block.size()) {
+      if (size > block.size() - pos - header) {
         return fail(error, "zstd.literals", "raw literals end early");
       }
       for (std::size_t i = 0; i < size; ++i) {
@@ -550,7 +553,7 @@ bool decode_literals(std::span<const std::byte> block, std::size_t& pos,
       }
       pos += header + size;
     } else {
-      if (pos + header + 1 > block.size()) {
+      if (pos + header >= block.size()) {
         return fail(error, "zstd.literals", "a run-length literal is missing its byte");
       }
       literals.insert(literals.end(), size, block[pos + header]);
@@ -801,11 +804,24 @@ bool decode_sequences(std::span<const std::byte> section, SequenceState& state,
 // Runs the sequences of one block into the frame output (RFC 8878, section 3.1.1.3.2.3).
 bool execute_block(const std::vector<std::byte>& literals, const std::vector<Sequence>& sequences,
                    SequenceState& state, std::uint64_t window, std::size_t frame_start,
-                   std::vector<std::byte>& out, Error& error) {
+                   std::size_t max_output_bytes, std::vector<std::byte>& out, Error& error) {
+  const std::size_t block_start = out.size();
+  auto check_room = [&](std::size_t count) -> bool {
+    if (count > max_output_bytes - out.size()) {
+      return fail(error, "zstd.limit", "the output is larger than the limit");
+    }
+    if (count > kMaxBlockSize - (out.size() - block_start)) {
+      return fail(error, "zstd.block", "a block is larger than the frame allows");
+    }
+    return true;
+  };
   std::size_t next_literal = 0;
   for (const Sequence& sequence : sequences) {
-    if (next_literal + sequence.literals > literals.size()) {
+    if (sequence.literals > literals.size() - next_literal) {
       return fail(error, "zstd.sequences", "a sequence takes more literals than the block has");
+    }
+    if (!check_room(sequence.literals)) {
+      return false;
     }
     out.insert(out.end(), literals.begin() + static_cast<std::ptrdiff_t>(next_literal),
                literals.begin() + static_cast<std::ptrdiff_t>(next_literal + sequence.literals));
@@ -838,9 +854,16 @@ bool execute_block(const std::vector<std::byte>& literals, const std::vector<Seq
     if (offset == 0 || offset > out.size() - frame_start || offset > window) {
       return fail(error, "zstd.offset", "a match reaches before the start of the output");
     }
+    if (!check_room(sequence.match)) {
+      return false;
+    }
     for (std::uint32_t i = 0; i < sequence.match; ++i) {
       out.push_back(out[out.size() - offset]);
     }
+  }
+  const std::size_t trailing = literals.size() - next_literal;
+  if (!check_room(trailing)) {
+    return false;
   }
   out.insert(out.end(), literals.begin() + static_cast<std::ptrdiff_t>(next_literal),
              literals.end());
@@ -993,6 +1016,9 @@ bool decode_frame(std::span<const std::byte> input, std::size_t& pos, std::vecto
   if (single_segment) {
     window = content_size;
   }
+  if (has_size && content_size > options.max_output_bytes - out.size()) {
+    return fail(error, "zstd.limit", "the output is larger than the limit");
+  }
 
   const std::size_t frame_start = out.size();
   SequenceState sequences_state;
@@ -1017,10 +1043,16 @@ bool decode_frame(std::span<const std::byte> input, std::size_t& pos, std::vecto
       return fail(error, "zstd.truncated", "a block is cut short");
     }
     if (type == 0) {
+      if (size > options.max_output_bytes - out.size()) {
+        return fail(error, "zstd.limit", "the output is larger than the limit");
+      }
       out.insert(out.end(), input.begin() + static_cast<std::ptrdiff_t>(pos),
                  input.begin() + static_cast<std::ptrdiff_t>(pos + size));
       pos += size;
     } else if (type == 1) {
+      if (size > options.max_output_bytes - out.size()) {
+        return fail(error, "zstd.limit", "the output is larger than the limit");
+      }
       out.insert(out.end(), size, input[pos]);
       pos += 1;
     } else {
@@ -1032,7 +1064,8 @@ bool decode_frame(std::span<const std::byte> input, std::size_t& pos, std::vecto
           !decode_sequences(block.subspan(at), sequences_state, sequences, error)) {
         return false;
       }
-      if (!execute_block(literals, sequences, sequences_state, window, frame_start, out, error)) {
+      if (!execute_block(literals, sequences, sequences_state, window, frame_start,
+                         options.max_output_bytes, out, error)) {
         return false;
       }
       pos += size;
