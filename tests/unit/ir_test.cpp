@@ -1556,9 +1556,10 @@ TEST(Ir, ConditionsKeepTheirOperandsAcrossAnOverwrite) {
 // A flag-neutral instruction between the compare and the branch leaves the condition as it is
 // (#400).
 TEST(Ir, ConditionsKeepTheirOperandsAcrossAFlagNeutralInstruction) {
-  // cmp esi, 1; mov edx, ecx; jg +6; mov eax, 7; ret; mov eax, 3; ret
+  // cmp esi, 1; mov edx, ecx; jg +3; mov eax, edx; ret; mov eax, 3; ret
   const std::string code = printed_x86_64(
-      {0x83, 0xFE, 0x01, 0x89, 0xCA, 0x7F, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+      {0x83, 0xFE, 0x01, 0x89, 0xCA, 0x7F, 0x03, 0x89, 0xD0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(code.find("rcx"), std::string::npos) << code;  // the neutral move is live
   EXPECT_NE(code.find("(i32)rsi > 0x1"), std::string::npos) << code;
   EXPECT_EQ(code.find("var_0"), std::string::npos) << code;
   EXPECT_EQ(code.find("flags >"), std::string::npos) << code;

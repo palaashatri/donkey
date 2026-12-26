@@ -4807,7 +4807,8 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
         continue;
       }
       IrStatement copy = pred.statements[at];
-      copy.text = "carried";  // the printer shows the compare once, where the code has it
+      copy.text = "carried";    // the printer shows the compare once, where the code has it
+      copy.source_address = 0;  // synthesized: no instruction of this block
       block.statements.insert(block.statements.begin(), std::move(copy));
       changed = true;
     }
