@@ -116,5 +116,43 @@ TEST(IrFingerprint, SortsCloselySpacedScoresWithStrictWeakOrdering) {
   EXPECT_GT(hits[1].score, hits[2].score);
 }
 
+TEST(IrFingerprint, DifferentParameterCountOrHistogramIsNotExactMatch) {
+  IrFunction fn_one_param = make_add_loop(0x1000, "one_param");
+  IrFunction fn_two_params = make_add_loop(0x2000, "two_params");
+  IrParameter p1;
+  p1.name = "a1";
+  fn_two_params.parameters.push_back(std::move(p1));
+
+  const IrFunctionFingerprint fp_one = fingerprint_ir_function(fn_one_param);
+  const IrFunctionFingerprint fp_two = fingerprint_ir_function(fn_two_params);
+  EXPECT_NE(fp_one.exact_hash, fp_two.exact_hash);
+  EXPECT_LT(ir_fingerprint_similarity(fp_one, fp_two), 1.0);
+
+  const std::vector<IrFunctionFingerprint> param_corpus = {fp_two};
+  const auto param_hits = search_similar_ir_functions(fp_one, param_corpus, 0.0, 10);
+  ASSERT_EQ(param_hits.size(), 1u);
+  EXPECT_FALSE(param_hits[0].exact_hash_match);
+  EXPECT_LT(param_hits[0].score, 1.0);
+
+  // Even on a synthetic hash collision, mismatched parameter count or op histogram must not
+  // produce an exact match.
+  IrFunctionFingerprint colliding_param = fp_one;
+  colliding_param.entry = 0x3000;
+  colliding_param.parameter_count = fp_one.parameter_count + 1;
+  EXPECT_LT(ir_fingerprint_similarity(fp_one, colliding_param), 1.0);
+
+  IrFunctionFingerprint colliding_hist = fp_one;
+  colliding_hist.entry = 0x4000;
+  colliding_hist.op_histogram[static_cast<std::size_t>(IrOp::Add)] = 0;
+  colliding_hist.op_histogram[static_cast<std::size_t>(IrOp::Xor)] = 1;
+  EXPECT_LT(ir_fingerprint_similarity(fp_one, colliding_hist), 1.0);
+
+  const std::vector<IrFunctionFingerprint> collision_corpus = {colliding_param, colliding_hist};
+  const auto collision_hits = search_similar_ir_functions(fp_one, collision_corpus, 0.0, 10);
+  ASSERT_EQ(collision_hits.size(), 2u);
+  EXPECT_FALSE(collision_hits[0].exact_hash_match);
+  EXPECT_FALSE(collision_hits[1].exact_hash_match);
+}
+
 }  // namespace
 }  // namespace donkey

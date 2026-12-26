@@ -270,11 +270,24 @@ inline constexpr std::uint32_t kGotoRuleCompound = 1U << 8;
 /// interior branch cannot fall out directly. Not in kGotoRuleAll, so the G04-T5 rule-level contract
 /// test keeps its meaning; structure_function tries it first via kGotoRuleDefault.
 inline constexpr std::uint32_t kGotoRuleSwitchBreak = 1U << 9;
-inline constexpr std::uint32_t kGotoRuleDefault =
-    kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound | kGotoRuleSwitchBreak;
-/// The most statements a copied block prints, and the most copies in one function.
+/// Generalise kGotoRuleCopy from 1-hop Return-only copying to bounded multi-hop chains of small
+/// non-loop blocks ending at a Return or an exit/walkable block (#105). Monotonic budgets ensure
+/// no hop falls back to a goto mid-chain.
+inline constexpr std::uint32_t kGotoRuleCopyChain = 1U << 10;
+/// Recover a merge join block for an `if` or `switch` whose `immediate_post_dominators()` entry is
+/// the virtual exit because one arm returns or does not return (#105). Bounded reachability over
+/// immediate-dominator children (or the enclosing falling `ctx.stop`) keeps the merge after the
+/// construct instead of jumping to it with a goto.
+inline constexpr std::uint32_t kGotoRuleFallbackJoin = 1U << 11;
+inline constexpr std::uint32_t kGotoRuleDefault = kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound |
+                                                  kGotoRuleSwitchBreak | kGotoRuleCopyChain |
+                                                  kGotoRuleFallbackJoin;
+/// The most statements a copied block prints, the most copies in one function, the longest copy
+/// chain, and the most printed statements across one chain.
 inline constexpr std::size_t kMaxCopiedStatements = 4;
 inline constexpr std::size_t kMaxBlockCopies = 64;
+inline constexpr std::size_t kMaxCopyChain = 4;
+inline constexpr std::size_t kMaxCopiedChainStatements = 8;
 
 struct GotoStructure {
   std::vector<StructuredLine> lines;
