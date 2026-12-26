@@ -1447,3 +1447,159 @@ TEST(AbiReturnWidth, CondAssignPreservesWiderPriorReturnWidthAndUnwrittenFlag) {
     EXPECT_FALSE(f.return_floating_point);
   }
 }
+
+TEST(Emulation, FromMockStopCapturesExtraMemoryAndMaps) {
+  auto adapter = launched_mock(0);
+  // MockDebugAdapter maps 0x10000..0x2ffff disjoint from the image and stack.
+  constexpr std::uint64_t kLiveBuf = 0x12000;
+  constexpr std::uint64_t kSynthRw = 0x400000;
+  constexpr std::uint64_t kSynthRo = 0x401000;
+  plant_stack_qword(*adapter, kLiveBuf, 41);
+  ASSERT_TRUE(adapter->write_register("rdi", kLiveBuf).has_value());
+  ASSERT_TRUE(adapter->write_register("rsi", kSynthRw).has_value());
+
+  const MockStopImage fixture = mock_stop_image(0);
+  // rax = *(u64 *)rdi; rax += 1; *(u64 *)rdi = rax; *(u64 *)rsi = rax; return rax
+  IrFunction function = hand_function();
+  function.address = 0x100001000;
+  IrStatement load = make_statement(IrOp::Load, 0x100001000);
+  load.dest = IrOperand::register_ref("rax", 8);
+  load.a = IrOperand::memory_reference("rdi", "", 1, 0, 8);
+  IrStatement inc = make_statement(IrOp::Add, 0x100001004);
+  inc.dest = IrOperand::register_ref("rax", 8);
+  inc.a = IrOperand::register_ref("rax", 8);
+  inc.b = IrOperand::constant_value(1, 8);
+  IrStatement store_live = make_statement(IrOp::Store, 0x100001008);
+  store_live.a = IrOperand::memory_reference("rdi", "", 1, 0, 8);
+  store_live.b = IrOperand::register_ref("rax", 8);
+  IrStatement store_rw = make_statement(IrOp::Store, 0x10000100c);
+  store_rw.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store_rw.b = IrOperand::register_ref("rax", 8);
+  function.blocks[0].statements = {load, inc, store_live, store_rw, return_rax(0x100001010)};
+
+  donkey::debug::EmulateFromStopOptions options;
+  options.stack_capture_bytes = 0;
+  options.extra_memory_captures.push_back({kLiveBuf, 16});
+  options.extra_maps.push_back({kSynthRw, std::vector<std::uint8_t>(16, 0), true});
+  auto ran =
+      donkey::debug::emulate_from_stop(*adapter, fixture.image, fixture.file, function, options);
+  ASSERT_TRUE(ran.has_value()) << (ran.has_value()
+                                       ? ""
+                                       : ran.diagnostic().code + ": " + ran.diagnostic().message);
+  ASSERT_EQ(ran.value().capture.extra_memory.size(), 1U);
+  EXPECT_EQ(ran.value().capture.extra_memory[0].address, kLiveBuf);
+  EXPECT_EQ(ran.value().capture.extra_memory[0].bytes.size(), 16U);
+  ASSERT_TRUE(ran.value().outcome.return_value.has_value());
+  EXPECT_EQ(*ran.value().outcome.return_value, 42U);
+
+  bool saw_live_write = false;
+  bool saw_synth_write = false;
+  for (const auto& write : ran.value().outcome.memory_writes) {
+    if (write.address == kLiveBuf && !write.bytes.empty() && write.bytes[0] == 42) {
+      saw_live_write = true;
+    }
+    if (write.address == kSynthRw && !write.bytes.empty() && write.bytes[0] == 42) {
+      saw_synth_write = true;
+    }
+  }
+  EXPECT_TRUE(saw_live_write);
+  EXPECT_TRUE(saw_synth_write);
+
+  // Live target memory and state remain unchanged.
+  EXPECT_EQ(adapter->state(), donkey::debug::SessionState::Stopped);
+  auto live_after = adapter->read_memory(kLiveBuf, 8);
+  ASSERT_TRUE(live_after.has_value());
+  EXPECT_EQ(static_cast<std::uint8_t>(live_after.value()[0]), 41);
+
+  // Read-only synthetic map refuses stores with ir.eval_memory.
+  IrFunction ro_fn = hand_function();
+  ro_fn.address = 0x100001000;
+  IrStatement store_ro = make_statement(IrOp::Store, 0x100001000);
+  store_ro.a = IrOperand::memory_reference("rsi", "", 1, 0, 8);
+  store_ro.b = IrOperand::constant_value(7, 8);
+  ro_fn.blocks[0].statements = {store_ro, return_rax(0x100001004)};
+  ASSERT_TRUE(adapter->write_register("rsi", kSynthRo).has_value());
+  donkey::debug::EmulateFromStopOptions ro_opts;
+  ro_opts.stack_capture_bytes = 0;
+  ro_opts.extra_maps.push_back({kSynthRo, std::vector<std::uint8_t>(16, 0x55), false});
+  auto ro_ran =
+      donkey::debug::emulate_from_stop(*adapter, fixture.image, fixture.file, ro_fn, ro_opts);
+  ASSERT_TRUE(ro_ran.has_value()) << (ro_ran.has_value() ? "" : ro_ran.diagnostic().message);
+  EXPECT_FALSE(ro_ran.value().outcome.return_value.has_value());
+  EXPECT_EQ(ro_ran.value().outcome.code, "ir.eval_memory");
+  EXPECT_EQ(adapter->state(), donkey::debug::SessionState::Stopped);
+}
+
+TEST(Emulation, FromMockStopRejectsInvalidOverlappingAndUnreadableExtraCaptures) {
+  auto adapter = launched_mock(0);
+  const MockStopImage fixture = mock_stop_image(0);
+  IrFunction fn = hand_function();
+  fn.address = 0x100001000;
+  fn.blocks[0].statements = {return_rax(0x100001000)};
+
+  const auto expect_code = [&](const donkey::debug::EmulateFromStopOptions& opts,
+                               const char* expected) {
+    auto res = donkey::debug::emulate_from_stop(*adapter, fixture.image, fixture.file, fn, opts);
+    ASSERT_FALSE(res.has_value()) << "expected " << expected;
+    EXPECT_EQ(res.diagnostic().code, expected);
+    EXPECT_EQ(adapter->state(), donkey::debug::SessionState::Stopped);
+  };
+
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_memory_captures.push_back({0x10000, 0});
+    expect_code(opts, "emulation.invalid_capture_range");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_memory_captures.push_back({std::numeric_limits<std::uint64_t>::max() - 3, 8});
+    expect_code(opts, "emulation.invalid_capture_range");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_memory_captures.push_back({0x10000, 32});
+    opts.extra_memory_captures.push_back({0x10010, 32});
+    expect_code(opts, "emulation.capture_ranges_overlap");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_memory_captures.push_back({0x10000, donkey::debug::kMaxStopExtraCaptureBytes + 1});
+    expect_code(opts, "emulation.capture_too_large");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    for (std::size_t i = 0; i <= donkey::debug::kMaxStopExtraCaptureRegions; ++i) {
+      opts.extra_memory_captures.push_back({0x10000 + i * 16, 8});
+    }
+    expect_code(opts, "emulation.capture_too_many_regions");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_memory_captures.push_back({0x500000, 16});  // unmapped in MockDebugAdapter
+    expect_code(opts, "emulation.memory_unreadable");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 4096;
+    opts.extra_memory_captures.push_back({0x7ffe0000, 16});  // overlaps captured stack
+    expect_code(opts, "emulation.capture_overlaps_memory");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_maps.push_back({0x400000, {}, true});
+    expect_code(opts, "emulation.invalid_map");
+  }
+  {
+    donkey::debug::EmulateFromStopOptions opts;
+    opts.stack_capture_bytes = 0;
+    opts.extra_maps.push_back({0x100002000, std::vector<std::uint8_t>(8, 1), true});
+    expect_code(opts, "emulation.map_overlaps_memory");
+  }
+}
