@@ -611,4 +611,194 @@ TEST(Interchange, RefusesShaMismatchMalformedTruncatedOversizedAndInvalidInputs)
   EXPECT_EQ(float_num.diagnostic().code, "interchange.invalid_image");
 }
 
+TEST(Interchange, DirectImportRejectsMalformedBundles) {
+  TempDb db_path("direct-bad");
+  auto db = Project::create(db_path.str());
+  ASSERT_TRUE(db.has_value());
+  const std::int64_t id = seed_image(db.value(), "/samples/app", kShaA);
+
+  AnnotationBundle base;
+  base.schema = std::string(donkey::kAnnotationInterchangeSchema);
+  base.image.sha256 = kShaA;
+  base.types = make_sample_types();
+
+  {
+    AnnotationBundle bad = base;
+    bad.local_names.push_back(LocalName{0x401000, "var_1", "bad"});
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.invalid_local_name");
+  }
+  {
+    AnnotationBundle bad = base;
+    bad.local_types.push_back(LocalType{0x401000, "reg:rax", "int __donkey_local_type__"});
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.invalid_local_type");
+  }
+  {
+    AnnotationBundle bad = base;
+    bad.local_names.push_back(LocalName{0x401000, "arg:0", "a"});
+    bad.local_names.push_back(LocalName{0x401000, "arg:0", "b"});
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.duplicate_local_name");
+  }
+  {
+    AnnotationBundle bad = base;
+    bad.type_applications.push_back(TypeApplication{TypeApplicationKind::FunctionPrototype,
+                                                    0x401000, TypeId(1), TypeProvenance::User});
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.type_not_function");
+  }
+  {
+    AnnotationBundle bad = base;
+    bad.type_applications.push_back(
+        TypeApplication{TypeApplicationKind::DataSlot, 0x401000, TypeId(1), TypeProvenance::User});
+    bad.type_applications.push_back(
+        TypeApplication{TypeApplicationKind::DataSlot, 0x401000, TypeId(1), TypeProvenance::User});
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.duplicate_type_application");
+  }
+  {
+    AnnotationBundle bad = base;
+    TypeLibraryRecord rec;
+    rec.id = 0;
+    bad.type_libraries.push_back(rec);
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.invalid_type_library");
+  }
+  {
+    AnnotationBundle bad = base;
+    TypeLibraryRecord rec;
+    rec.id = 1;
+    rec.body_sha256 = "NOT_HEX";
+    bad.type_libraries.push_back(rec);
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.invalid_type_library");
+  }
+  {
+    AnnotationBundle bad = base;
+    TypeLibraryRecord rec;
+    rec.id = 1;
+    bad.type_libraries.push_back(rec);
+    bad.type_libraries.push_back(rec);
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.duplicate_type_library");
+  }
+  {
+    AnnotationBundle bad = base;
+    TypeDefinition dangling;
+    dangling.id = TypeId(99);
+    dangling.kind = TypeKind::Integer;
+    dangling.name = "orphan";
+    dangling.size = 4;
+    dangling.library = 42;
+    bad.types.put(dangling);
+    auto res = donkey::import_annotations(db.value(), id, bad);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "interchange.dangling_type_library_ref");
+  }
+}
+
+TEST(Interchange, ThreeWayMergeHandlesDisjointEditsDeletionsTypeRemapAndConflicts) {
+  AnnotationBundle base;
+  base.schema = std::string(donkey::kAnnotationInterchangeSchema);
+  base.project_schema_version = 10;
+  base.image.sha256 = kShaA;
+  base.annotations = {
+      Annotation{AnnotationKind::Rename, 0x401000, "orig_name"},
+      Annotation{AnnotationKind::Comment, 0x401004, "to_delete"},
+      Annotation{AnnotationKind::Comment, 0x401008, "keep_vs_edit"},
+      Annotation{AnnotationKind::Comment, 0x40100c, "both_edit"},
+  };
+  base.local_names = {LocalName{0x401000, "arg:0", "param"}};
+  base.types = make_sample_types();
+
+  AnnotationBundle ours = base;
+  // Delete 0x401004 cleanly; edit 0x40100c differently; add 0x401020.
+  ours.annotations.erase(ours.annotations.begin() + 1);
+  ours.annotations[2].text = "ours_edit";
+  ours.annotations.push_back(Annotation{AnnotationKind::Bookmark, 0x401020, "ours_mark"});
+  // Edit 0x401008 in `ours` while `theirs` deletes it -> modify_delete conflict (keep ours).
+  ours.annotations[1].text = "ours_modified";
+  // Distinct colliding type id 20 in `ours`.
+  TypeDefinition our_u64;
+  our_u64.id = TypeId(20);
+  our_u64.kind = TypeKind::Integer;
+  our_u64.name = "u64";
+  our_u64.size = 8;
+  ours.types.put(our_u64);
+
+  AnnotationBundle theirs = base;
+  // Rename 0x401000 cleanly; delete 0x401008 (conflicts with ours_modified); edit 0x40100c.
+  theirs.annotations[0].text = "theirs_name";
+  theirs.annotations.erase(theirs.annotations.begin() + 2);
+  theirs.annotations[2].text = "theirs_edit";
+  theirs.annotations.push_back(Annotation{AnnotationKind::Bookmark, 0x401030, "theirs_mark"});
+  // Add a different type at colliding id 20 plus a function referencing it.
+  TypeDefinition their_f32;
+  their_f32.id = TypeId(20);
+  their_f32.kind = TypeKind::Float;
+  their_f32.name = "float";
+  their_f32.size = 4;
+  theirs.types.put(their_f32);
+  TypeDefinition their_fn;
+  their_fn.id = TypeId(21);
+  their_fn.kind = TypeKind::Function;
+  their_fn.name = "their_fn";
+  their_fn.target = TypeId(20);
+  theirs.types.put(their_fn);
+  theirs.type_applications.push_back(TypeApplication{TypeApplicationKind::FunctionPrototype,
+                                                     0x401030, TypeId(21), TypeProvenance::User});
+
+  auto merged_res = donkey::merge_annotation_bundles(base, ours, theirs);
+  ASSERT_TRUE(merged_res.has_value()) << merged_res.diagnostic().message;
+  const auto& merged = merged_res.value().merged;
+  const auto& conflicts = merged_res.value().conflicts;
+
+  ASSERT_EQ(conflicts.size(), 2U);
+  EXPECT_EQ(conflicts[0].address, 0x401008u);
+  EXPECT_EQ(conflicts[0].reason, "modify_delete");
+  EXPECT_EQ(conflicts[0].ours_value, "ours_modified");
+  EXPECT_FALSE(conflicts[0].theirs_value.has_value());
+  EXPECT_EQ(conflicts[1].address, 0x40100cu);
+  EXPECT_EQ(conflicts[1].reason, "modify_modify");
+  EXPECT_EQ(conflicts[1].ours_value, "ours_edit");
+  EXPECT_EQ(conflicts[1].theirs_value, "theirs_edit");
+
+  // 0x401000 took theirs, 0x401004 deleted, 0x401008 & 0x40100c kept ours, both bookmarks kept.
+  ASSERT_EQ(merged.annotations.size(), 5U);
+  EXPECT_EQ(merged.annotations[0].text, "theirs_name");
+  EXPECT_EQ(merged.annotations[1].address, 0x401008u);
+  EXPECT_EQ(merged.annotations[1].text, "ours_modified");
+  EXPECT_EQ(merged.annotations[2].address, 0x40100cu);
+  EXPECT_EQ(merged.annotations[2].text, "ours_edit");
+  EXPECT_EQ(merged.annotations[3].text, "ours_mark");
+  EXPECT_EQ(merged.annotations[4].text, "theirs_mark");
+
+  // Colliding id 20 preserved ours (`u64`) and remapped `their_fn`'s return type to `float`.
+  ASSERT_NE(merged.types.find(TypeId(20)), nullptr);
+  EXPECT_EQ(merged.types.find(TypeId(20))->name, "u64");
+  ASSERT_EQ(merged.type_applications.size(), 1U);
+  const TypeDefinition* merged_fn = merged.types.find(merged.type_applications[0].type_id);
+  ASSERT_NE(merged_fn, nullptr);
+  EXPECT_EQ(merged_fn->name, "their_fn");
+  ASSERT_NE(merged_fn->target, TypeId(20));
+  ASSERT_NE(merged.types.find(merged_fn->target), nullptr);
+  EXPECT_EQ(merged.types.find(merged_fn->target)->name, "float");
+
+  // SHA-256 mismatch refuses merge.
+  AnnotationBundle wrong = theirs;
+  wrong.image.sha256 = kShaB;
+  auto bad = donkey::merge_annotation_bundles(base, ours, wrong);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.diagnostic().code, "interchange.sha256_mismatch");
+}
+
 }  // namespace
