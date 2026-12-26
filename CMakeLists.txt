@@ -96,6 +96,7 @@ add_library(donkey_binary STATIC
   src/binary/lsda.cpp
   src/binary/init_fini.cpp
   src/binary/code_pointers.cpp
+  src/binary/container_scan.cpp
   src/binary/objc.cpp
   src/binary/elf.cpp
   src/binary/image.cpp
