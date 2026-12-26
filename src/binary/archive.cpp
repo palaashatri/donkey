@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/core/checked.h"
 
 namespace donkey {
 namespace {
@@ -188,6 +189,82 @@ Result<ArchiveIndex> read_archive(std::span<const std::byte> data, const Archive
     offset = body + *header_size + (*header_size & 1U);
   }
   return index;
+}
+
+Result<std::span<const std::byte>> extract_archive_member(std::span<const std::byte> archive_data,
+                                                          const ArchiveMember& member,
+                                                          std::uint64_t max_bytes) {
+  if (member.size > max_bytes) {
+    return make_error<std::span<const std::byte>>(
+        Status::ResourceLimit, "archive.member_too_large",
+        "the archive member exceeds the configured byte limit");
+  }
+  if (!checked::in_range(member.offset, member.size, archive_data.size())) {
+    return make_error<std::span<const std::byte>>(
+        Status::InvalidInput, "archive.member_out_of_bounds",
+        "the archive member lies outside the archive bytes");
+  }
+  return archive_data.subspan(static_cast<std::size_t>(member.offset),
+                              static_cast<std::size_t>(member.size));
+}
+
+Result<const ArchiveMember*> find_archive_member(const ArchiveIndex& index,
+                                                 std::string_view selector) {
+  if (selector.empty()) {
+    return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.invalid_selector",
+                                            "archive member selector must not be empty");
+  }
+  if (selector.starts_with('#')) {
+    const std::string_view digits = selector.substr(1);
+    if (digits.empty()) {
+      return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.invalid_selector",
+                                              "archive member index after '#' is missing");
+    }
+    std::size_t idx = 0;
+    const std::size_t max_idx = std::numeric_limits<std::size_t>::max();
+    for (const char c : digits) {
+      if (c < '0' || c > '9') {
+        return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.invalid_selector",
+                                                "archive member index must contain digits only");
+      }
+      const std::size_t digit = static_cast<std::size_t>(c - '0');
+      if (idx > (max_idx - digit) / 10U) {
+        return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.invalid_selector",
+                                                "archive member index overflows size_t");
+      }
+      idx = idx * 10U + digit;
+    }
+    if (idx >= index.members.size()) {
+      return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.member_not_found",
+                                              "the archive has no member #" + std::string(digits));
+    }
+    if (index.members[idx].kind != ArchiveMemberKind::Object) {
+      return make_error<const ArchiveMember*>(
+          Status::InvalidInput, "archive.not_an_object",
+          "archive member #" + std::string(digits) + " is not an object member");
+    }
+    return &index.members[idx];
+  }
+
+  const ArchiveMember* match = nullptr;
+  for (const ArchiveMember& member : index.members) {
+    if (member.kind != ArchiveMemberKind::Object || member.name != selector) {
+      continue;
+    }
+    if (match != nullptr) {
+      return make_error<const ArchiveMember*>(Status::InvalidInput, "archive.ambiguous_member",
+                                              "multiple object members share the name '" +
+                                                  std::string(selector) +
+                                                  "'; select one by #<index>");
+    }
+    match = &member;
+  }
+  if (match == nullptr) {
+    return make_error<const ArchiveMember*>(
+        Status::InvalidInput, "archive.member_not_found",
+        "the archive has no object member named '" + std::string(selector) + "'");
+  }
+  return match;
 }
 
 }  // namespace donkey
