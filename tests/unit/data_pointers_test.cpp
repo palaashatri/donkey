@@ -245,4 +245,33 @@ TEST(DataPointers, TheAnalysisCapStopsWithADiagnostic) {
   EXPECT_EQ(find(result, 0x1001 + 4096), nullptr);  // the first one past the cap
 }
 
+TEST(DataPointers, OverflowingSectionAndRelocBoundsDoNotCrashOrWrap) {
+  Fixture fixture;
+  fixture.data.assign(0x40, std::byte{0});
+  fixture.image.format = donkey::BinaryFormat::Elf;
+  fixture.image.architecture = donkey::Architecture::X86_64;
+  fixture.image.bits = 64;
+  fixture.image.sections.push_back(section(".text", 0x1000, 0x0, 0x10, true));
+  // .data sits 4 bytes below UINT64_MAX with 16 bytes, so the second word wraps past 0.
+  fixture.image.sections.push_back(section(".data", ~std::uint64_t{0} - 3U, 0x10, 16, false));
+  put64(fixture.data, 0x10, 0x1000);
+  put64(fixture.data, 0x18, 0x1004);
+  const auto elf_scan = donkey::read_code_pointers(fixture.image, fixture.data, 16);
+  EXPECT_EQ(elf_scan.pointers.size(), 1U);
+  EXPECT_EQ(elf_scan.pointers.at(0).place, ~std::uint64_t{0} - 3U);
+
+  // PE .reloc with overflowing block size is flagged unreadable without reading out of bounds.
+  Fixture pe;
+  pe.data.assign(0x20, std::byte{0});
+  pe.image.format = donkey::BinaryFormat::Pe;
+  pe.image.architecture = donkey::Architecture::X86_64;
+  pe.image.bits = 64;
+  pe.image.image_base = 0x140000000;
+  pe.image.sections.push_back(section(".reloc", 0x140002000, 0x0, 0x10, false));
+  put32(pe.data, 0, 0x1000);
+  put32(pe.data, 4, 0xFFFFFFFFU);
+  const auto pe_scan = donkey::read_code_pointers(pe.image, pe.data, 16);
+  EXPECT_TRUE(pe_scan.unreadable);
+}
+
 }  // namespace
