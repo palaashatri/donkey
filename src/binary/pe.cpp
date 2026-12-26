@@ -49,6 +49,28 @@ struct SectionRecord {
   std::uint32_t raw_size = 0;
 };
 
+// The file offset of `size` bytes at `rva`, when one section (or the headers, which lie below the
+// first section) backs all of them.
+std::optional<std::uint64_t> backed_offset(const BinaryImage& image, std::uint64_t rva,
+                                           std::uint64_t size, std::uint64_t length) {
+  std::uint64_t first_section = length;
+  for (const Section& section : image.sections) {
+    const std::uint64_t start = section.address - image.image_base;
+    first_section = std::min(first_section, start);
+    if (section.has_file_data && rva >= start && rva - start < section.file_size) {
+      const std::uint64_t at = section.file_offset + (rva - start);
+      if (size <= section.file_size - (rva - start) && checked::in_range(at, size, length)) {
+        return at;
+      }
+      return std::nullopt;
+    }
+  }
+  if (rva < first_section && size <= first_section - rva && checked::in_range(rva, size, length)) {
+    return rva;
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 Result<std::uint64_t> rva_to_file_offset(const BinaryImage& image, std::uint64_t rva) {
@@ -528,9 +550,9 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
   }
   // TLS callbacks (data directory index 9).
   if (directories.size() > 9 && directories[9].rva != 0) {
-    auto tls_offset = rva_to_file_offset(image, directories[9].rva);
     const std::size_t tls_dir_size = plus ? 40 : 24;
-    if (!tls_offset || !checked::in_range(tls_offset.value(), tls_dir_size, reader.size())) {
+    const auto tls_offset = backed_offset(image, directories[9].rva, tls_dir_size, reader.size());
+    if (!tls_offset) {
       image.partial = true;
       image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
                            "TLS directory lies outside the image file", directories[9].rva);
@@ -540,7 +562,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         image.add_diagnostic(Status::Partial, "pe.tls_short_directory",
                              "TLS directory declares less than its layout", directories[9].rva);
       }
-      const std::uint64_t cb_field_at = tls_offset.value() + (plus ? 24 : 12);
+      const std::uint64_t cb_field_at = *tls_offset + (plus ? 24 : 12);
       std::uint64_t callbacks_va = 0;
       bool cb_field_ok = false;
       if (plus) {
@@ -557,32 +579,12 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
                              "TLS callback pointer could not be read", cb_field_at);
       } else if (callbacks_va != 0) {
-        // The file offset of `size` bytes at `va`, when one section (or the headers, which lie
-        // below the first section) backs all of them.
         const auto backed = [&](std::uint64_t va,
                                 std::uint64_t size) -> std::optional<std::uint64_t> {
           if (va < image.image_base) {
             return std::nullopt;
           }
-          const std::uint64_t rva = va - image.image_base;
-          std::uint64_t first_section = reader.size();
-          for (const Section& section : image.sections) {
-            const std::uint64_t start = section.address - image.image_base;
-            first_section = std::min(first_section, start);
-            if (section.has_file_data && rva >= start && rva - start < section.file_size) {
-              const std::uint64_t at = section.file_offset + (rva - start);
-              if (size <= section.file_size - (rva - start) &&
-                  checked::in_range(at, size, reader.size())) {
-                return at;
-              }
-              return std::nullopt;
-            }
-          }
-          if (rva < first_section && size <= first_section - rva &&
-              checked::in_range(rva, size, reader.size())) {
-            return rva;
-          }
-          return std::nullopt;
+          return backed_offset(image, va - image.image_base, size, reader.size());
         };
         const std::uint64_t pointer_size = plus ? 8 : 4;
         if (!backed(callbacks_va, pointer_size)) {
@@ -689,17 +691,32 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         out = static_cast<std::uint32_t>(field - image_base);
         return true;
       };
+      // A name must end inside the data that backs its start.
+      const auto read_backed_string = [&](std::uint64_t rva, std::string& out) {
+        const auto offset = rva_to_file_offset(image, rva);
+        if (!offset) {
+          return false;
+        }
+        const auto text = reader.c_string(offset.value(), kMaxNameLength);
+        if (!text || !backed_offset(image, rva, text.value().size() + 1, reader.size())) {
+          return false;
+        }
+        out = sanitize_name(text.value());
+        return true;
+      };
       const std::uint64_t declared = directories[13].size / 32U;
       const std::uint64_t descriptor_limit = std::min(declared, kMaxDelayDescriptors);
       bool delay_ended = false;
       for (std::uint64_t i = 0; i < descriptor_limit; ++i) {
         delay_ended = true;  // every break below is a terminator or has its own diagnostic
         std::uint64_t desc_off = 0;
-        if (checked::add_overflow(delay_offset.value(), i * 32, desc_off) ||
-            !checked::in_range(desc_off, 32, reader.size())) {
+        const auto descriptor =
+            backed_offset(image, directories[13].rva + i * 32, 32, reader.size());
+        if (checked::add_overflow(delay_offset.value(), i * 32, desc_off) || !descriptor) {
           image.partial = true;
           image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
-                               "delay-load import descriptor extends past end of file", desc_off);
+                               "delay-load import descriptor extends past its backing data",
+                               desc_off);
           break;
         }
         auto desc = reader.slice(desc_off, 32);
@@ -740,7 +757,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
           break;
         }
         std::string module;
-        auto mod_res = read_c_string(dll_rva, module);
+        const bool mod_res = read_backed_string(dll_rva, module);
         auto thunk_offset = rva_to_file_offset(image, int_rva);
         if (!mod_res || !thunk_offset) {
           image.partial = true;
@@ -754,10 +771,10 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         for (std::uint64_t j = 0; j < kMaxThunks; ++j) {
           std::uint64_t thunk_at = 0;
           if (checked::add_overflow(thunk_offset.value(), j * pointer_size, thunk_at) ||
-              !checked::in_range(thunk_at, pointer_size, reader.size())) {
+              !backed_offset(image, int_rva + j * pointer_size, pointer_size, reader.size())) {
             image.partial = true;
             image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
-                                 "delay-load import thunk extends past end of file", thunk_at);
+                                 "delay-load import thunk extends past its backing data", thunk_at);
             stopped = true;
             break;
           }
@@ -829,7 +846,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
               break;
             }
             if (checked::add_overflow(name_rva, std::uint64_t{2}, name_rva) ||
-                !read_c_string(name_rva, symbol.name)) {
+                !read_backed_string(name_rva, symbol.name)) {
               image.partial = true;
               image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
                                    "delay-load import name lies outside the image", thunk_at);

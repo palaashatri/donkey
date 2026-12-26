@@ -165,3 +165,24 @@ TEST(Demangle, ExpressionParametersAreNotSubstitutionsAndEmptyPacksAddNoComma) {
   ASSERT_TRUE(empty_pack.has_value()) << empty_pack.diagnostic().message;
   EXPECT_EQ(empty_pack.value().find(", )"), std::string::npos) << empty_pack.value();
 }
+
+// A chain of member pointers that reuse one another is a graph with 2^n paths. A truncated lambda
+// symbol reaches the search of its parameters before the missing end is found.
+TEST(Demangle, SearchesOverSharedNodesAreBounded) {
+  const auto substitution = [](int index) {
+    const std::string digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if (index == 0) {
+      return std::string("S_");
+    }
+    const int value = index - 1;
+    const std::string high =
+        value >= 36 ? std::string(1, digits[static_cast<std::size_t>(value / 36)]) : std::string();
+    return "S" + high + digits[static_cast<std::size_t>(value % 36)] + "_";
+  };
+  std::string name = "_ZZ1fvENKUlMii";
+  for (int i = 0; i < 40; ++i) {
+    name += "M" + substitution(i) + substitution(i);
+  }
+  name += "Dp" + substitution(40);
+  EXPECT_FALSE(donkey::demangle_itanium(name).has_value());
+}

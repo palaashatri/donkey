@@ -201,7 +201,7 @@ class Cursor {
         return value;
       }
       shift += 7;
-      if (shift > 70) {  // longer than any 64-bit value: malformed
+      if (shift >= 64) {  // the tenth byte is the last a 64-bit value has
         ok_ = false;
       }
     }

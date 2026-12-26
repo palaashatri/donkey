@@ -1,6 +1,7 @@
 #include "donkey/binary/uefi_fv.h"
 
 #include <cstdio>
+#include <limits>
 #include <string>
 
 #include "donkey/core/checked.h"
@@ -67,6 +68,13 @@ bool is_all_byte(std::span<const std::byte> bytes, std::size_t off, std::size_t 
     }
   }
   return true;
+}
+
+/// Files that may be built over all candidates: four times the accepted limit, without wrapping.
+std::size_t file_work_limit(std::size_t max_files) {
+  constexpr std::size_t kSlack = 1024;
+  constexpr std::size_t kMost = std::numeric_limits<std::size_t>::max();
+  return max_files > (kMost - kSlack) / 4U ? kMost : 4U * max_files + kSlack;
 }
 
 Result<UefiFirmwareVolume> parse_one_fv(std::span<const std::byte> data, std::uint64_t base_offset,
@@ -176,7 +184,7 @@ Result<UefiFirmwareVolume> parse_one_fv(std::span<const std::byte> data, std::ui
     }
 
     // Rejected candidates overlap and build files too, so the work is bounded across them all.
-    if (fv.files.size() >= max_files || files_built++ >= 4U * limits.max_files + 1024U) {
+    if (fv.files.size() >= max_files || files_built++ >= file_work_limit(limits.max_files)) {
       return Diagnostic::make(Status::ResourceLimit, "uefi_fv.limit_exceeded",
                               "UEFI FV FFS file count exceeds limit", base_offset + pos);
     }

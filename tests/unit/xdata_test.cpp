@@ -891,6 +891,17 @@ TEST(Analysis, PeDelayLoadImportsAreParsedByNameAndOrdinal) {
   EXPECT_TRUE(found_named);
   EXPECT_TRUE(found_ord);
 
+  // A descriptor that runs past the data of its section is not read from the next bytes.
+  const auto straddling = build_minimal_pe64(13, 0x23F0, 32);
+  auto straddled = donkey::parse_binary(straddling, "delay-straddle.exe");
+  ASSERT_TRUE(straddled.has_value()) << straddled.diagnostic().message;
+  EXPECT_TRUE(image_has_diagnostic(straddled.value(), "pe.delay_import_out_of_bounds"));
+
+  const auto tls_straddling = build_minimal_pe64(9, 0x23F0, 40);
+  auto tls_straddled = donkey::parse_binary(tls_straddling, "tls-straddle.exe");
+  ASSERT_TRUE(tls_straddled.has_value()) << tls_straddled.diagnostic().message;
+  EXPECT_TRUE(image_has_diagnostic(tls_straddled.value(), "pe.tls_out_of_bounds"));
+
   // An IAT that no section maps names no import.
   auto unmapped_iat = pe;
   unmapped_iat.at(0x400 + 13) = std::byte{0x90};  // rvaIAT 0x2090 -> 0x9090
