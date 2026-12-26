@@ -848,6 +848,15 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "punpckhwd",
       "punpckhdq",
       "punpckhqdq",
+      // Legacy SSE/SSE2 word shuffles, two-operand FP shuffles and FP unpacks (#102).
+      "pshuflw",
+      "pshufhw",
+      "shufps",
+      "shufpd",
+      "unpcklps",
+      "unpckhps",
+      "unpcklpd",
+      "unpckhpd",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -860,6 +869,10 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vdivps",
       "vdivpd",
       "vpshufd",
+      "vpshuflw",
+      "vpshufhw",
+      "vshufps",
+      "vshufpd",
       "vpunpcklbw",
       "vpunpcklwd",
       "vpunpckldq",
@@ -868,6 +881,24 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vpunpckhwd",
       "vpunpckhdq",
       "vpunpckhqdq",
+      "vunpcklps",
+      "vunpckhps",
+      "vunpcklpd",
+      "vunpckhpd",
+      "vandps",
+      "vandpd",
+      "vorps",
+      "vorpd",
+      "vxorps",
+      "vxorpd",
+      "vandnps",
+      "vandnpd",
+      "vpbroadcastb",
+      "vpbroadcastw",
+      "vpbroadcastd",
+      "vpbroadcastq",
+      "vbroadcastss",
+      "vbroadcastsd",
       "vpaddb",
       "vpaddw",
       "vpaddd",
@@ -2772,8 +2803,11 @@ struct Lifter {
     // takes a third operand (its 8-bit lane order immediate), and vzeroupper
     // takes none.
     const bool vex = !m.empty() && m.front() == 'v';
+    const bool legacy_three_op =
+        m == "pshufd" || m == "pshuflw" || m == "pshufhw" || m == "shufps" || m == "shufpd";
+    const bool vex_four_op = vex && (m == "vshufps" || m == "vshufpd");
     if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3) &&
-        !(m == "pshufd" && ops.size() == 3)) {
+        !(legacy_three_op && ops.size() == 3) && !(vex_four_op && ops.size() == 4)) {
       return false;
     }
 
@@ -3004,6 +3038,8 @@ struct Lifter {
             {"vpunpckldq", IrOp::PackedUnpackLow, 4},  {"vpunpcklqdq", IrOp::PackedUnpackLow, 8},
             {"vpunpckhbw", IrOp::PackedUnpackHigh, 1}, {"vpunpckhwd", IrOp::PackedUnpackHigh, 2},
             {"vpunpckhdq", IrOp::PackedUnpackHigh, 4}, {"vpunpckhqdq", IrOp::PackedUnpackHigh, 8},
+            {"vunpcklps", IrOp::PackedUnpackLow, 4},   {"vunpckhps", IrOp::PackedUnpackHigh, 4},
+            {"vunpcklpd", IrOp::PackedUnpackLow, 8},   {"vunpckhpd", IrOp::PackedUnpackHigh, 8},
         };
         for (const VexUnpackForm& form : kVexUnpack) {
           if (m == form.mnemonic) {
@@ -3093,24 +3129,112 @@ struct Lifter {
           return true;
         }
       }
-      // The VEX integer logicals: dest = src1 OP src2 on the whole value, one
-      // wide statement at width 16 or 32. The bitwise rule is its own per-bit
-      // rule at every width; the wide And/Or/Xor cases of the interpreter
-      // apply it quarter by quarter.
-      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn") {
+      // VEX word shuffles (vpshuflw/vpshufhw), two-operand FP shuffles
+      // (vshufps/vshufpd) and scalar broadcasts (vpbroadcast*, vbroadcastss/sd).
+      if (m == "vpshuflw" || m == "vpshufhw") {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) ||
+            (!is_vector_register(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+            ops[2].kind != OperandKind::Immediate) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[1]) && vector_width(ops[1]) != width) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], width);
+        if (!source) {
+          return false;
+        }
+        const IrOperand order =
+            IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+        const IrOp op =
+            m == "vpshuflw" ? IrOp::PackedShuffleLowWords : IrOp::PackedShuffleHighWords;
+        IrStatement statement = statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                                             *source, order, width, instruction);
+        statement.lane_width = 2;
+        push(block, std::move(statement));
+        return true;
+      }
+      if (m == "vshufps" || m == "vshufpd") {
+        if (ops.size() != 4 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0]) ||
+            (!is_vector_register(ops[2]) && ops[2].kind != OperandKind::Memory) ||
+            ops[3].kind != OperandKind::Immediate) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        IrStatement statement =
+            statement_of(IrOp::PackedShuffleTwo, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.c =
+            IrOperand::constant_value(static_cast<std::uint64_t>(ops[3].immediate) & 0xffU, 1);
+        statement.lane_width = m == "vshufps" ? 4 : 8;
+        push(block, std::move(statement));
+        return true;
+      }
+      {
+        struct VexBroadcastForm {
+          const char* mnemonic;
+          std::uint8_t lane_width;
+          bool ymm_only;
+        };
+        static const VexBroadcastForm kVexBroadcast[] = {
+            {"vpbroadcastb", 1, false}, {"vpbroadcastw", 2, false}, {"vpbroadcastd", 4, false},
+            {"vpbroadcastq", 8, false}, {"vbroadcastss", 4, false}, {"vbroadcastsd", 8, true},
+        };
+        for (const VexBroadcastForm& form : kVexBroadcast) {
+          if (m == form.mnemonic) {
+            if (ops.size() != 2 || !is_vector_register(ops[0]) ||
+                (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory)) {
+              return false;
+            }
+            const std::uint8_t width = vector_width(ops[0]);
+            if (form.ymm_only && width != 32) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[1], form.lane_width);
+            if (!source) {
+              return false;
+            }
+            IrStatement statement =
+                statement_of(IrOp::PackedBroadcast, IrOperand::register_ref(ops[0].reg, width),
+                             *source, IrOperand::none(), width, instruction);
+            statement.lane_width = form.lane_width;
+            push(block, std::move(statement));
+            return true;
+          }
+        }
+      }
+      // The VEX integer and FP bitwise logicals: dest = src1 OP src2 on the
+      // whole value, one wide statement at width 16 or 32. The bitwise rule
+      // is its own per-bit rule at every width; the wide And/Or/Xor/AndNot
+      // cases of the interpreter apply it quarter by quarter.
+      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn" || m == "vandps" ||
+          m == "vandpd" || m == "vorps" || m == "vorpd" || m == "vxorps" || m == "vxorpd" ||
+          m == "vandnps" || m == "vandnpd") {
         if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
             vector_width(ops[1]) != vector_width(ops[0])) {
           return false;
         }
         const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+          return false;
+        }
         const auto source = sse_source(block, instruction, ops[2], width);
         if (!source) {
           return false;
         }
-        const IrOp op = m == "vpand"   ? IrOp::And
-                        : m == "vpor"  ? IrOp::Or
-                        : m == "vpxor" ? IrOp::Xor
-                                       : IrOp::AndNot;
+        const IrOp op = (m == "vpand" || m == "vandps" || m == "vandpd")   ? IrOp::And
+                        : (m == "vpor" || m == "vorps" || m == "vorpd")    ? IrOp::Or
+                        : (m == "vpxor" || m == "vxorps" || m == "vxorpd") ? IrOp::Xor
+                                                                           : IrOp::AndNot;
         push(block,
              statement_of(op, IrOperand::register_ref(ops[0].reg, width),
                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction));
@@ -3406,6 +3530,46 @@ struct Lifter {
       push(block, std::move(statement));
       return true;
     }
+    if (m == "pshuflw" || m == "pshufhw") {
+      if (ops.size() != 3 || !is_xmm(ops[0]) ||
+          (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+          ops[2].kind != OperandKind::Immediate) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand order =
+          IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+      const IrOp op = m == "pshuflw" ? IrOp::PackedShuffleLowWords : IrOp::PackedShuffleHighWords;
+      IrStatement statement = statement_of(op, IrOperand::register_ref(ops[0].reg, 16), *source,
+                                           order, 16, instruction);
+      statement.lane_width = 2;
+      statement.preserve_upper_lane = true;
+      push(block, std::move(statement));
+      return true;
+    }
+    if (m == "shufps" || m == "shufpd") {
+      if (ops.size() != 3 || !is_xmm(ops[0]) ||
+          (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+          ops[2].kind != OperandKind::Immediate) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(IrOp::PackedShuffleTwo, destination, destination, *source, 16, instruction);
+      statement.c =
+          IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+      statement.lane_width = m == "shufps" ? 4 : 8;
+      statement.preserve_upper_lane = true;
+      push(block, std::move(statement));
+      return true;
+    }
     struct PackedUnpackForm {
       const char* mnemonic;
       IrOp op;
@@ -3416,6 +3580,8 @@ struct Lifter {
         {"punpckldq", IrOp::PackedUnpackLow, 4},  {"punpcklqdq", IrOp::PackedUnpackLow, 8},
         {"punpckhbw", IrOp::PackedUnpackHigh, 1}, {"punpckhwd", IrOp::PackedUnpackHigh, 2},
         {"punpckhdq", IrOp::PackedUnpackHigh, 4}, {"punpckhqdq", IrOp::PackedUnpackHigh, 8},
+        {"unpcklps", IrOp::PackedUnpackLow, 4},   {"unpckhps", IrOp::PackedUnpackHigh, 4},
+        {"unpcklpd", IrOp::PackedUnpackLow, 8},   {"unpckhpd", IrOp::PackedUnpackHigh, 8},
     };
     for (const PackedUnpackForm& form : kPackedUnpack) {
       if (m == form.mnemonic) {

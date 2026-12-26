@@ -109,6 +109,11 @@ bool is_pure(IrOp op) {
     case IrOp::PackedShuffleDwords:
     case IrOp::PackedUnpackLow:
     case IrOp::PackedUnpackHigh:
+    // Word shuffles, two-operand FP shuffles and scalar broadcasts (G08-T2 #102).
+    case IrOp::PackedShuffleLowWords:
+    case IrOp::PackedShuffleHighWords:
+    case IrOp::PackedShuffleTwo:
+    case IrOp::PackedBroadcast:
       return true;
     default:
       return false;

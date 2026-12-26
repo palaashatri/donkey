@@ -163,6 +163,24 @@ enum class IrOp : std::uint8_t {
   /// (VEX.256), lane width 1, 2, 4 or 8.
   PackedUnpackLow,
   PackedUnpackHigh,
+  /// Packed word shuffle (pshuflw/pshufhw and vpshuflw/vpshufhw): within each
+  /// 128-bit lane, shuffles the low (PackedShuffleLowWords) or high
+  /// (PackedShuffleHighWords) four 16-bit lanes of `a` by the four 2-bit
+  /// fields of the 8-bit immediate constant `b` and copies the other four
+  /// 16-bit lanes unchanged. Width 16 or 32, lane width 2.
+  PackedShuffleLowWords,
+  PackedShuffleHighWords,
+  /// Two-operand packed shuffle (shufps/vshufps at lane width 4,
+  /// shufpd/vshufpd at lane width 8): within each 128-bit lane, selects the
+  /// low half of the lane from `a` and the high half from `b` using the 8-bit
+  /// immediate constant `c`. For 256-bit `vshufpd`, the upper 128-bit lane
+  /// uses bits 2 and 3 of `c`. Width 16 or 32, lane width 4 or 8.
+  PackedShuffleTwo,
+  /// Packed scalar broadcast (vpbroadcastb/w/d/q, vbroadcastss/sd): replicates
+  /// the scalar operand `a` (register, memory or constant of width
+  /// `lane_width`) across every lane of the destination. Width 16 or 32, lane
+  /// width 1, 2, 4 or 8.
+  PackedBroadcast,
 };
 
 const char* ir_op_name(IrOp op) noexcept;
@@ -286,8 +304,10 @@ struct IrStatement {
   /// for saturating add/subtract; 2 or 4 for a packed low multiply, whose
   /// `Mul` operation it shares; 4 for the widening unsigned dword multiply
   /// (the input lane width; result lanes are 8 bytes); 1, 2 or 4 for a
-  /// compare-to-mask; 4 for PackedShuffleDwords; 1, 2, 4 or 8 for
-  /// PackedUnpackLow/PackedUnpackHigh). Zero for every other statement.
+  /// compare-to-mask; 4 for PackedShuffleDwords; 2 for
+  /// PackedShuffleLowWords/PackedShuffleHighWords; 4 or 8 for
+  /// PackedShuffleTwo; 1, 2, 4 or 8 for PackedUnpackLow/PackedUnpackHigh and
+  /// PackedBroadcast). Zero for every other statement.
   std::uint8_t lane_width = 0;
   /// Address of the machine instruction this statement came from (0 for
   /// synthesized statements).

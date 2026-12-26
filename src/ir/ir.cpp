@@ -522,6 +522,21 @@ class Renderer {
                (statement.op == IrOp::PackedUnpackLow ? "v_unpacklo_epi" : "v_unpackhi_epi") +
                std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
                operand(statement.a) + ", " + operand(statement.b) + ");";
+      case IrOp::PackedShuffleLowWords:
+        return destination(statement.dest) + " = v_shufflelo_epi16(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::PackedShuffleHighWords:
+        return destination(statement.dest) + " = v_shufflehi_epi16(" + operand(statement.a) + ", " +
+               operand(statement.b) + ");";
+      case IrOp::PackedShuffleTwo:
+        return destination(statement.dest) + " = " +
+               (statement.lane_width == 4 ? "v_shuffle_ps(" : "v_shuffle_pd(") +
+               operand(statement.a) + ", " + operand(statement.b) + ", " + operand(statement.c) +
+               ");";
+      case IrOp::PackedBroadcast:
+        return destination(statement.dest) + " = v_broadcast_epi" +
+               std::to_string(static_cast<unsigned>(statement.lane_width) * 8U) + "(" +
+               operand(statement.a) + ");";
       case IrOp::ZeroExtend:
         return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
                operand(statement.a) + ";";
@@ -1044,6 +1059,14 @@ const char* ir_op_name(IrOp op) noexcept {
       return "packed_unpack_low";
     case IrOp::PackedUnpackHigh:
       return "packed_unpack_high";
+    case IrOp::PackedShuffleLowWords:
+      return "packed_shuffle_low_words";
+    case IrOp::PackedShuffleHighWords:
+      return "packed_shuffle_high_words";
+    case IrOp::PackedShuffleTwo:
+      return "packed_shuffle_two";
+    case IrOp::PackedBroadcast:
+      return "packed_broadcast";
   }
   return "unknown";
 }
@@ -1388,6 +1411,15 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           (statement.op == IrOp::PackedUnpackLow || statement.op == IrOp::PackedUnpackHigh) &&
           (statement.lane_width == 1 || statement.lane_width == 2 || statement.lane_width == 4 ||
            statement.lane_width == 8);
+      const bool packed_shuffle_words = wide &&
+                                        (statement.op == IrOp::PackedShuffleLowWords ||
+                                         statement.op == IrOp::PackedShuffleHighWords) &&
+                                        statement.lane_width == 2;
+      const bool packed_shuffle_two = wide && statement.op == IrOp::PackedShuffleTwo &&
+                                      (statement.lane_width == 4 || statement.lane_width == 8);
+      const bool packed_broadcast = wide && statement.op == IrOp::PackedBroadcast &&
+                                    (statement.lane_width == 1 || statement.lane_width == 2 ||
+                                     statement.lane_width == 4 || statement.lane_width == 8);
       // The VEX integer logicals (G08-T2 remainder, VEX forms): a bitwise
       // And/Or/Xor over the whole 16- or 32-byte value, with no lane width.
       const bool packed_logical = wide &&
@@ -1397,7 +1429,8 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
       const bool packed_remainder = packed_saturating || packed_mul_low || packed_mul_wide_dwords ||
                                     packed_compare_mask || packed_shift || packed_byte_shift ||
                                     packed_shuffle_bytes || packed_mul_high || packed_madd ||
-                                    packed_horizontal || packed_shuffle_dwords || packed_unpack;
+                                    packed_horizontal || packed_shuffle_dwords || packed_unpack ||
+                                    packed_shuffle_words || packed_shuffle_two || packed_broadcast;
       const bool vector_return = statement.op == IrOp::Return &&
                                  statement.a.kind == IrOperandKind::Register &&
                                  (statement.a.width == 16 || statement.a.width == 32);
@@ -1432,7 +1465,9 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           statement.op == IrOp::MultiplyHighUnsigned || statement.op == IrOp::MultiplyAddAdjacent ||
           statement.op == IrOp::PackedHorizontalAdd || statement.op == IrOp::PackedHorizontalSub ||
           statement.op == IrOp::PackedShuffleDwords || statement.op == IrOp::PackedUnpackLow ||
-          statement.op == IrOp::PackedUnpackHigh;
+          statement.op == IrOp::PackedUnpackHigh || statement.op == IrOp::PackedShuffleLowWords ||
+          statement.op == IrOp::PackedShuffleHighWords || statement.op == IrOp::PackedShuffleTwo ||
+          statement.op == IrOp::PackedBroadcast;
       // The packed shifts whose count operand may be an immediate (the
       // per-lane shifts and the byte shifts); pshufb's indices never are.
       const bool packed_shift_count = statement.op == IrOp::PackedShiftLeft ||
@@ -1440,12 +1475,14 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                                       statement.op == IrOp::PackedShiftRightArithmetic ||
                                       statement.op == IrOp::PackedByteShiftLeft ||
                                       statement.op == IrOp::PackedByteShiftRightLogical;
-      const bool packed_shuffle_imm = statement.op == IrOp::PackedShuffleDwords;
+      const bool packed_shuffle_imm = statement.op == IrOp::PackedShuffleDwords ||
+                                      statement.op == IrOp::PackedShuffleLowWords ||
+                                      statement.op == IrOp::PackedShuffleHighWords;
       if (packed_remainder_op && !packed_remainder) {
         return fail("ir.bad_width",
                     "saturating, widening-multiply, compare-to-mask, packed-shift, "
-                    "shuffle and unpack operations are only modelled as wide packed "
-                    "forms with a lane width (width 16 only for pshufd and punpck*)");
+                    "shuffle, unpack and broadcast operations are only modelled as wide "
+                    "packed forms with a valid lane width");
       }
       switch (statement.op) {
         case IrOp::Nop:
@@ -1666,6 +1703,50 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                         "add or subtract with carry has no flag writer earlier in its block");
           }
           break;
+        case IrOp::PackedShuffleTwo:
+          if (statement.dest.kind != IrOperandKind::Register ||
+              statement.dest.width != statement.width) {
+            return fail("ir.malformed_binary",
+                        "packed two-operand shuffle needs a register destination of statement "
+                        "width");
+          }
+          if ((statement.a.kind != IrOperandKind::Register &&
+               statement.a.kind != IrOperandKind::Memory) ||
+              statement.a.width != statement.width ||
+              (statement.b.kind != IrOperandKind::Register &&
+               statement.b.kind != IrOperandKind::Memory) ||
+              statement.b.width != statement.width) {
+            return fail("ir.type_width_mismatch",
+                        "packed two-operand shuffle sources must be register or memory operands "
+                        "of statement width");
+          }
+          if (statement.c.kind != IrOperandKind::Constant || statement.c.width != 1) {
+            return fail("ir.type_width_mismatch",
+                        "packed two-operand shuffle order must be a 1-byte immediate constant");
+          }
+          break;
+        case IrOp::PackedBroadcast: {
+          if (statement.dest.kind != IrOperandKind::Register ||
+              statement.dest.width != statement.width) {
+            return fail("ir.malformed_binary",
+                        "packed broadcast needs a register destination of statement width");
+          }
+          if (statement.b.kind != IrOperandKind::None || statement.c.kind != IrOperandKind::None) {
+            return fail("ir.malformed_binary", "packed broadcast takes a single scalar operand");
+          }
+          const bool reg_or_mem = (statement.a.kind == IrOperandKind::Register ||
+                                   statement.a.kind == IrOperandKind::Memory) &&
+                                  statement.a.width == statement.lane_width;
+          const bool constant_ok = statement.a.kind == IrOperandKind::Constant &&
+                                   statement.a.width != 0 &&
+                                   statement.a.width <= statement.lane_width;
+          if (!reg_or_mem && !constant_ok) {
+            return fail("ir.type_width_mismatch",
+                        "packed broadcast source must be a scalar register, memory operand or "
+                        "constant fitting lane width");
+          }
+          break;
+        }
         case IrOp::Add:
         case IrOp::Sub:
         case IrOp::Mul:
@@ -1699,6 +1780,8 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
         case IrOp::PackedHorizontalAdd:
         case IrOp::PackedHorizontalSub:
         case IrOp::PackedShuffleDwords:
+        case IrOp::PackedShuffleLowWords:
+        case IrOp::PackedShuffleHighWords:
         case IrOp::PackedUnpackLow:
         case IrOp::PackedUnpackHigh:
           if (statement.dest.kind != IrOperandKind::Register ||
@@ -1717,7 +1800,7 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
           // sources are registers or memory, loaded whole by the lifter.
           // The remainder slice's wide forms (a packed low multiply and
           // the saturating, widening and compare-to-mask forms) read the
-          // same way. The packed shifts and pshufd are the exception for
+          // same way. The packed shifts and pshuf* are the exception for
           // operand `b`: their immediate forms carry the count or lane order
           // as a constant (the value operand `a` is still a register or
           // memory, never a constant).
@@ -1737,10 +1820,10 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
             return fail("ir.type_width_mismatch",
                         "a packed byte shift count must be an immediate constant");
           }
-          if (statement.op == IrOp::PackedShuffleDwords &&
+          if (packed_shuffle_imm &&
               (statement.b.kind != IrOperandKind::Constant || statement.b.width != 1)) {
             return fail("ir.type_width_mismatch",
-                        "a packed dword shuffle order must be a 1-byte immediate constant");
+                        "a packed shuffle order must be a 1-byte immediate constant");
           }
           if ((statement.op == IrOp::PackedUnpackLow || statement.op == IrOp::PackedUnpackHigh) &&
               statement.b.kind == IrOperandKind::Memory && statement.b.width != statement.width) {
