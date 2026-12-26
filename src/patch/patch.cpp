@@ -1,5 +1,7 @@
 #include "donkey/patch/patch.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -291,12 +293,22 @@ Result<ExportResult> PatchManager::export_patched_binary(const std::string& sour
   const auto src_canon = std::filesystem::weakly_canonical(source_path, ec_src);
   const auto dst_canon = std::filesystem::weakly_canonical(destination_path, ec_dst);
   const bool same_path =
-      source_path == destination_path || (!ec_src && !ec_dst && src_canon == dst_canon);
+      source_path == destination_path || ec_src || ec_dst || src_canon == dst_canon;
 
   if (!force_overwrite && same_path) {
     return Diagnostic::make(Status::InvalidInput, "patch.refuse_overwrite_source",
-                            "ExportPatchedBinary refuses to overwrite source binary without "
-                            "force_overwrite = true");
+                            (ec_src || ec_dst)
+                                ? "ExportPatchedBinary cannot verify source and destination are "
+                                  "distinct without force_overwrite = true"
+                                : "ExportPatchedBinary refuses to overwrite source binary without "
+                                  "force_overwrite = true");
+  }
+
+  std::error_code ec_type;
+  const auto src_status = std::filesystem::status(source_path, ec_type);
+  if (!ec_type && std::filesystem::is_directory(src_status)) {
+    return Diagnostic::make(Status::InternalError, "patch.source_read_failed",
+                            "Source path is a directory: " + source_path);
   }
 
   constexpr std::uint64_t kMaxPatchFileBytes = 1ULL << 31;
@@ -313,13 +325,44 @@ Result<ExportResult> PatchManager::export_patched_binary(const std::string& sour
                             "Failed to open source binary: " + source_path);
   }
 
-  std::vector<uint8_t> buffer((std::istreambuf_iterator<char>(in)),
-                              std::istreambuf_iterator<char>());
-  if (in.bad()) {
-    return Diagnostic::make(Status::InternalError, "patch.source_read_failed",
-                            "Failed while reading source binary: " + source_path);
+  std::vector<uint8_t> buffer;
+  if (!ec_size && file_bytes > 0) {
+    constexpr std::uint64_t kMaxInitialReserve = 64ULL << 20;
+    buffer.reserve(static_cast<std::size_t>(std::min(file_bytes, kMaxInitialReserve)));
+  }
+  std::array<char, 65536> chunk{};
+  while (true) {
+    in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    const std::streamsize got = in.gcount();
+    if (in.bad()) {
+      return Diagnostic::make(Status::InternalError, "patch.source_read_failed",
+                              "Failed while reading source binary: " + source_path);
+    }
+    if (got > 0) {
+      if (static_cast<std::uint64_t>(got) > kMaxPatchFileBytes - buffer.size()) {
+        return Diagnostic::make(Status::ResourceLimit, "patch.source_too_large",
+                                "Source binary exceeds maximum patchable file size");
+      }
+      const auto* bytes = reinterpret_cast<const uint8_t*>(chunk.data());
+      buffer.insert(buffer.end(), bytes, bytes + got);
+    }
+    if (in.eof() || got == 0) {
+      break;
+    }
   }
   in.close();
+
+  bool signature_invalidated = false;
+  std::vector<std::string> warnings;
+  if (detect_macho_code_signature(buffer)) {
+    signature_invalidated = true;
+    warnings.push_back(
+        "Binary contains Mach-O LC_CODE_SIGNATURE; patching invalidates the existing signature.");
+  } else if (detect_pe_signature(buffer)) {
+    signature_invalidated = true;
+    warnings.push_back(
+        "Binary contains PE Certificate Directory; patching invalidates the existing signature.");
+  }
 
   // Validate and apply all patches marked applied
   for (const auto& p : history_) {
@@ -344,24 +387,36 @@ Result<ExportResult> PatchManager::export_patched_binary(const std::string& sour
                 p.replacement_bytes.size());
   }
 
-  bool signature_invalidated = false;
-  std::vector<std::string> warnings;
-
-  if (detect_macho_code_signature(buffer)) {
-    signature_invalidated = true;
-    warnings.push_back(
-        "Binary contains Mach-O LC_CODE_SIGNATURE; patching invalidates the existing signature.");
-  } else if (detect_pe_signature(buffer)) {
-    signature_invalidated = true;
-    warnings.push_back(
-        "Binary contains PE Certificate Directory; patching invalidates the existing signature.");
-  }
-
   std::string sha256 = Sha256::hex(std::as_bytes(std::span(buffer)));
 
   // Write to a temporary file with the source's permissions, then rename it
-  // into place so the destination is never partially written.
-  std::string temp_dest = destination_path + ".tmp";
+  // into place so the destination is never partially written. Avoid reusing
+  // source_path or an existing file as the temporary path.
+  std::string temp_dest;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    const std::string candidate = attempt == 0
+                                      ? destination_path + ".tmp"
+                                      : destination_path + ".donkey-tmp-" + std::to_string(attempt);
+    if (candidate == source_path) {
+      continue;
+    }
+    std::error_code ec_tmp;
+    const auto tmp_canon = std::filesystem::weakly_canonical(candidate, ec_tmp);
+    if (ec_tmp || ec_src || tmp_canon == src_canon) {
+      continue;
+    }
+    std::error_code ec_exists;
+    const bool exists = std::filesystem::exists(candidate, ec_exists);
+    if (!ec_exists && !exists) {
+      temp_dest = candidate;
+      break;
+    }
+  }
+  if (temp_dest.empty()) {
+    return Diagnostic::make(
+        Status::InternalError, "patch.dest_open_failed",
+        "Failed to choose a non-colliding temporary output file for: " + destination_path);
+  }
   auto discard_temp = [&]() {
     std::error_code ignored;
     std::filesystem::remove(temp_dest, ignored);

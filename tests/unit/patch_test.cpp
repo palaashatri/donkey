@@ -359,5 +359,85 @@ TEST(PatchTest, PeSignatureDetectionChecksMagicAndDataDirectoryCount) {
   EXPECT_FALSE(invalidated);
 }
 
+TEST(PatchTest, DetectsPeSignatureBeforeHeaderEdits) {
+  namespace fs = std::filesystem;
+  const fs::path src = fs::temp_directory_path() / "donkey_pe_hdr_patch_src.bin";
+  const fs::path dst = fs::temp_directory_path() / "donkey_pe_hdr_patch_dst.bin";
+  std::vector<uint8_t> data(0x200, 0);
+  data.at(0) = 'M';
+  data.at(1) = 'Z';
+  data.at(0x3c) = 0x40;
+  data.at(0x40) = 'P';
+  data.at(0x41) = 'E';
+  data.at(0x40 + 20) = 0xf0;
+  const size_t opt = 0x40 + 24;
+  data.at(opt) = 0x0b;
+  data.at(opt + 1) = 0x02;
+  data.at(opt + 108) = 16;
+  data.at(opt + 112 + 4 * 8 + 4) = 0x20;
+  {
+    std::ofstream out(src, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(data.data()),
+              static_cast<std::streamsize>(data.size()));
+  }
+  PatchManager manager;
+  const uint8_t orig[] = {16};
+  const uint8_t repl[] = {4};
+  auto st = manager.stage_patch(opt + 108, orig, repl);
+  ASSERT_TRUE(st.has_value());
+  auto* entry = const_cast<PatchEntry*>(manager.find_patch(st.value()));
+  ASSERT_NE(entry, nullptr);
+  entry->applied = true;
+
+  auto exp = manager.export_patched_binary(src.string(), dst.string(), false);
+  std::error_code ec;
+  fs::remove(src, ec);
+  fs::remove(dst, ec);
+  ASSERT_TRUE(exp.has_value()) << exp.diagnostic().message;
+  EXPECT_TRUE(exp.value().signature_invalidated);
+}
+
+TEST(PatchTest, ExportFromDotTmpSourceToBaseDoesNotClobberSource) {
+  namespace fs = std::filesystem;
+  const fs::path dst = fs::temp_directory_path() / "donkey_tmp_collision.bin";
+  const fs::path src = fs::path(dst.string() + ".tmp");
+  std::error_code ec;
+  fs::remove(src, ec);
+  fs::remove(dst, ec);
+  {
+    std::ofstream out(src, std::ios::binary | std::ios::trunc);
+    const char bytes[] = {0x11, 0x22, 0x33, 0x44};
+    out.write(bytes, sizeof(bytes));
+  }
+  PatchManager manager;
+  const uint8_t orig[] = {0x22};
+  const uint8_t repl[] = {0x99};
+  auto st = manager.stage_patch(1, orig, repl);
+  ASSERT_TRUE(st.has_value());
+  auto* entry = const_cast<PatchEntry*>(manager.find_patch(st.value()));
+  ASSERT_NE(entry, nullptr);
+  entry->applied = true;
+
+  auto exp = manager.export_patched_binary(src.string(), dst.string(), false);
+  ASSERT_TRUE(exp.has_value()) << exp.diagnostic().message;
+  const auto src_after = read_file_bytes(src.string());
+  const auto dst_after = read_file_bytes(dst.string());
+  fs::remove(src, ec);
+  fs::remove(dst, ec);
+  ASSERT_EQ(src_after.size(), 4U);
+  EXPECT_EQ(src_after.at(1), 0x22);
+  ASSERT_EQ(dst_after.size(), 4U);
+  EXPECT_EQ(dst_after.at(1), 0x99);
+}
+
+TEST(PatchTest, ExportFromDirectoryReturnsReadError) {
+  namespace fs = std::filesystem;
+  const fs::path dst = fs::temp_directory_path() / "donkey_dir_src_dst.bin";
+  PatchManager manager;
+  auto exp = manager.export_patched_binary(fs::temp_directory_path().string(), dst.string(), false);
+  ASSERT_FALSE(exp.has_value());
+  EXPECT_EQ(exp.diagnostic().code, "patch.source_read_failed");
+}
+
 }  // namespace
 }  // namespace donkey
