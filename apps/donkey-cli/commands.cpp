@@ -54,6 +54,7 @@
 #include "donkey/debug/condition.h"
 #include "donkey/debug/debug.h"
 #include "donkey/debug/emulate_start.h"
+#include "donkey/debug/gdb_remote.h"
 #include "donkey/decode/decode.h"
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/eval.h"
@@ -1466,6 +1467,7 @@ void print_usage(std::FILE* out) {
       "SYMBOL|ADDR CONDITION]... [--watch "
       "SYMBOL|ADDR[:LEN][:rw]]... [--watch-if SYMBOL|ADDR[:LEN][:rw] CONDITION]... [--run]"
       " [--emulate-at-stop] [--mock] [--json]\n"
+      "  donkey-cli debug remote <host:port> [--binary PATH] [--timeout-ms N] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
@@ -6661,13 +6663,211 @@ bool resolve_breakpoint(const BinaryImage* image, std::string_view spec, std::ui
 
 }  // namespace
 
+namespace {
+
+bool parse_host_port(std::string_view spec, std::string& host, std::uint16_t& port) {
+  std::string_view host_part;
+  std::string_view port_part;
+  if (!spec.empty() && spec.front() == '[') {
+    const std::size_t close = spec.find(']');
+    if (close == std::string_view::npos || close == 1 || close + 2 >= spec.size() ||
+        spec[close + 1] != ':') {
+      return false;
+    }
+    host_part = spec.substr(1, close - 1);
+    port_part = spec.substr(close + 2);
+  } else {
+    const std::size_t colon = spec.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size()) {
+      return false;
+    }
+    host_part = spec.substr(0, colon);
+    if (host_part.find(':') != std::string_view::npos) {
+      return false;
+    }
+    port_part = spec.substr(colon + 1);
+  }
+  if (host_part.empty() || port_part.empty()) {
+    return false;
+  }
+  std::uint64_t parsed = 0;
+  for (char ch : port_part) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    parsed = parsed * 10 + static_cast<std::uint64_t>(ch - '0');
+    if (parsed > 65535) {
+      return false;
+    }
+  }
+  if (parsed == 0) {
+    return false;
+  }
+  host = std::string(host_part);
+  port = static_cast<std::uint16_t>(parsed);
+  return true;
+}
+
+int command_debug_remote(const std::vector<std::string_view>& arguments) {
+  constexpr std::uint64_t kMaxTimeoutMs = 60'000;
+
+  std::string endpoint_spec;
+  std::string binary_path;
+  int timeout_ms = 5000;
+  bool json = false;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    if (arg == "--json") {
+      json = true;
+    } else if (arg == "--binary") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--binary needs a path");
+      }
+      binary_path = std::string(val);
+    } else if (arg == "--timeout-ms") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0 ||
+          parsed > kMaxTimeoutMs) {
+        return usage_error("--timeout-ms must be between 1 and 60000");
+      }
+      timeout_ms = static_cast<int>(parsed);
+    } else if (!arg.empty() && arg.front() == '-') {
+      return usage_error("unknown option for debug remote");
+    } else if (endpoint_spec.empty()) {
+      endpoint_spec = std::string(arg);
+    } else {
+      return usage_error("debug remote accepts exactly one <host:port>");
+    }
+  }
+
+  if (endpoint_spec.empty()) {
+    return usage_error("debug remote needs a <host:port> endpoint");
+  }
+  debug::GdbRemoteEndpoint endpoint;
+  if (!parse_host_port(endpoint_spec, endpoint.host, endpoint.port)) {
+    return usage_error("invalid <host:port> endpoint (expected host:port with port 1..65535)");
+  }
+  endpoint.timeout_ms = timeout_ms;
+
+  std::optional<BinaryImage> static_image;
+  if (!binary_path.empty()) {
+    auto loaded = load_binary_file(binary_path);
+    if (!loaded) {
+      return fail(loaded.diagnostic());
+    }
+    static_image = std::move(loaded.value());
+  }
+
+  auto adapter = debug::create_gdb_remote_adapter(endpoint);
+  auto conn = adapter->connect(endpoint);
+  if (!conn) {
+    return fail(conn.diagnostic());
+  }
+
+  const debug::SessionState state = adapter->state();
+  auto regs_res = adapter->read_registers();
+  auto threads_res = adapter->threads();
+  auto frames_res = adapter->call_stack();
+  (void)adapter->detach();
+
+  const std::string host_port_display =
+      endpoint.host.find(':') != std::string::npos
+          ? ("[" + endpoint.host + "]:" + std::to_string(endpoint.port))
+          : (endpoint.host + ":" + std::to_string(endpoint.port));
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"endpoint\": " + quote(host_port_display) + ",\n";
+    out += "  \"state\": " + quote(debug::session_state_name(state)) + ",\n";
+    if (static_image.has_value()) {
+      out += "  \"binary\": " + quote(binary_path) + ",\n";
+    }
+    out += "  \"registers\": [";
+    if (regs_res) {
+      const auto& regs = regs_res.value();
+      for (std::size_t i = 0; i < regs.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"name\": " + quote(regs[i].name) + ", \"value\": " + quote(hex(regs[i].value)) +
+               ", \"size\": " + std::to_string(regs[i].size) + "}";
+      }
+    }
+    out += "],\n  \"threads\": [";
+    if (threads_res) {
+      const auto& threads = threads_res.value();
+      for (std::size_t i = 0; i < threads.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"id\": " + std::to_string(threads[i].id) +
+               ", \"name\": " + quote(threads[i].name) +
+               ", \"current\": " + (threads[i].is_current ? "true" : "false") +
+               ", \"stop_reason\": " + quote(debug::stop_reason_name(threads[i].stop_reason)) + "}";
+      }
+    }
+    out += "],\n  \"frames\": [";
+    if (frames_res) {
+      const auto& frames = frames_res.value();
+      for (std::size_t i = 0; i < frames.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"index\": " + std::to_string(frames[i].index) +
+               ", \"pc\": " + quote(hex(frames[i].instruction_pointer)) +
+               ", \"sp\": " + quote(hex(frames[i].stack_pointer)) +
+               ", \"function\": " + quote(frames[i].function_name) + "}";
+      }
+    }
+    out += "]\n}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return kExitOk;
+  }
+
+  std::printf("Connected to %s (state: %s)\n", host_port_display.c_str(),
+              debug::session_state_name(state));
+  if (regs_res) {
+    std::printf("Registers: %zu\n", regs_res.value().size());
+    for (const auto& r : regs_res.value()) {
+      std::printf("  %-8s = %s\n", r.name.c_str(), hex(r.value).c_str());
+    }
+  } else {
+    std::printf("Registers unavailable [%s]: %s\n", regs_res.diagnostic().code.c_str(),
+                regs_res.diagnostic().message.c_str());
+  }
+  if (threads_res) {
+    std::printf("Threads: %zu\n", threads_res.value().size());
+    for (const auto& t : threads_res.value()) {
+      std::printf("  %" PRIu64 " %s%s (%s)\n", t.id, t.name.c_str(), t.is_current ? " *" : "",
+                  debug::stop_reason_name(t.stop_reason));
+    }
+  }
+  if (frames_res) {
+    std::printf("Frames: %zu\n", frames_res.value().size());
+    for (const auto& f : frames_res.value()) {
+      std::printf("  #%u %s %s\n", f.index, hex(f.instruction_pointer).c_str(),
+                  f.function_name.c_str());
+    }
+  }
+  return kExitOk;
+}
+
+}  // namespace
+
 int command_debug(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("debug needs a subcommand: launch");
+    return usage_error("debug needs a subcommand: launch, remote");
   }
   const std::string_view subcommand = arguments[0];
+  if (subcommand == "remote") {
+    return command_debug_remote(
+        std::vector<std::string_view>(arguments.begin() + 1, arguments.end()));
+  }
   if (subcommand != "launch") {
-    return usage_error("unknown debug subcommand; supported: launch");
+    return usage_error("unknown debug subcommand; supported: launch, remote");
   }
 
   bool json = false;
