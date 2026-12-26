@@ -95,6 +95,12 @@ void check_synthetic_fields(const donkey::GoBuildInfo& info) {
   EXPECT_EQ(info.main_module_path, "example.com/hello");
   EXPECT_EQ(info.main_module_version, "v1.2.3");
   EXPECT_EQ(info.main_module_sum, "h1:abc=");
+  EXPECT_FALSE(info.main_module_replace.has_value());
+  ASSERT_EQ(info.dependencies.size(), 1U);
+  EXPECT_EQ(info.dependencies[0].path, "example.com/dep");
+  EXPECT_EQ(info.dependencies[0].version, "v0.0.1");
+  EXPECT_EQ(info.dependencies[0].sum, "");
+  EXPECT_FALSE(info.dependencies[0].replace.has_value());
   ASSERT_EQ(info.settings.size(), 5U);
   expect_setting(info, "-buildmode", "exe");
   expect_setting(info, "GOOS", "plan9");
@@ -351,14 +357,64 @@ TEST(GoBuildInfo, AnImageWithoutABuildinfoSectionYieldsNothing) {
   EXPECT_FALSE(pe_read.value().present);
 }
 
+TEST(GoBuildInfo, ParsesDependenciesAndReplacements) {
+  const std::string inner =
+      "path\texample.com/app\n"
+      "mod\texample.com/app\tv1.0.0\th1:main=\n"
+      "=>\texample.com/app-fork\tv1.0.1\th1:fork=\n"
+      "dep\texample.com/a\tv0.2.0\th1:aaa=\n"
+      "=>\t../local-a\t\n"
+      "dep\texample.com/b\tv0.3.0\n";
+  const auto blob = inline_blob("go1.22.0", framed_modinfo(inner));
+  auto read = donkey::read_gobuildinfo(blob, 8, Endian::Little);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  const donkey::GoBuildInfo& info = read.value();
+  ASSERT_TRUE(info.main_module_replace.has_value());
+  EXPECT_EQ(info.main_module_replace->path, "example.com/app-fork");
+  EXPECT_EQ(info.main_module_replace->version, "v1.0.1");
+  EXPECT_EQ(info.main_module_replace->sum, "h1:fork=");
+  ASSERT_EQ(info.dependencies.size(), 2U);
+  EXPECT_EQ(info.dependencies[0].path, "example.com/a");
+  EXPECT_EQ(info.dependencies[0].version, "v0.2.0");
+  EXPECT_EQ(info.dependencies[0].sum, "h1:aaa=");
+  ASSERT_TRUE(info.dependencies[0].replace.has_value());
+  EXPECT_EQ(info.dependencies[0].replace->path, "../local-a");
+  EXPECT_EQ(info.dependencies[0].replace->version, "");
+  EXPECT_EQ(info.dependencies[0].replace->sum, "");
+  EXPECT_EQ(info.dependencies[1].path, "example.com/b");
+  EXPECT_EQ(info.dependencies[1].version, "v0.3.0");
+  EXPECT_EQ(info.dependencies[1].sum, "");
+  EXPECT_FALSE(info.dependencies[1].replace.has_value());
+}
+
 TEST(GoBuildInfo, MalformedModuleLinesAreRefused) {
-  for (const char* inner :
-       {"mod\tonlyonefield\n", "mod\ta\tb\tc\td\n", "build\tNOEQUALS\n", "build\t=v\n"}) {
+  for (const char* inner : {
+           "mod\tonlyonefield\n",
+           "mod\ta\tb\tc\td\n",
+           "dep\tonlyonefield\n",
+           "dep\ta\tb\tc\td\n",
+           "dep\t\tv1.0.0\n",
+           "=>\texample.com/orphan\tv1.0.0\n",
+           "dep\texample.com/a\tv1.0.0\n=>\texample.com/r1\tv1.0.1\n=>\texample.com/r2\tv1.0.2\n",
+           "mod\texample.com/m\tv1.0.0\n=>\texample.com/r1\tv1.0.1\n=>\texample.com/r2\tv1.0.2\n",
+           "dep\texample.com/a\tv1.0.0\n=>\tonlyonefield\n",
+           "build\tNOEQUALS\n",
+           "build\t=v\n",
+       }) {
     const auto blob = inline_blob("go1.22.0", framed_modinfo(inner));
     auto read = donkey::read_gobuildinfo(blob, 8, Endian::Little);
     ASSERT_FALSE(read.has_value()) << inner;
     EXPECT_EQ(read.diagnostic().code, "gobuildinfo.bad_modinfo") << inner;
   }
+
+  std::string too_many;
+  for (std::size_t i = 0; i <= donkey::kGoBuildInfoMaxDeps; ++i) {
+    too_many += "dep\texample.com/d\tv0.0.1\n";
+  }
+  const auto blob = inline_blob("go1.22.0", framed_modinfo(too_many));
+  auto read = donkey::read_gobuildinfo(blob, 8, Endian::Little);
+  ASSERT_FALSE(read.has_value());
+  EXPECT_EQ(read.diagnostic().code, "gobuildinfo.bad_modinfo");
 }
 
 TEST(GoBuildInfo, NoModuleInformationStillCarriesTheVersion) {

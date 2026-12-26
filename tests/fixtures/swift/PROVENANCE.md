@@ -74,8 +74,7 @@ All 50 pairs are expected to match; the recorded unsupported residual in
 Forms outside the implemented grammar stay refused (`demangle.unsupported` or
 `demangle.syntax`) rather than guessed, among them: the pre-4.2 `_T` mangling (by
 decision), type-metadata and thunk globals (`M`/`H`/`W`/`T` suffixes; type metadata is
-out of scope for G25-T4), extensions (`E`), closures and other `f` entities (`fU`, `fd`,
-…), associated types (`Q` forms), word substitutions and Punycode identifiers (`0…`),
+out of scope for G25-T4), extensions (`E`), closures and other `f` entities (`fU`, …), associated types (`Q` forms), word substitutions and Punycode identifiers (`0…`),
 operator identifiers (`o`), nested bound-generic types (more than one nesting level),
 consecutive substitution lists (`A` followed by lowercase letters), same-type/base-class
 and layout generic requirements (`Rs`/`Rb`/`Rl`…), differentiable and other function

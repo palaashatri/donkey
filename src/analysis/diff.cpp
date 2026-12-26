@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -55,10 +56,13 @@ std::optional<std::span<const std::byte>> function_bytes(const BinaryImage& imag
     location = &found;
   }
   if (location == nullptr) {
+    if (size - 1 > std::numeric_limits<std::uint64_t>::max() - address) {
+      return std::nullopt;
+    }
     auto offset = image.va_to_file_offset(address);
     auto last = image.va_to_file_offset(address + size - 1);
-    if (!offset || !last || last.value() != offset.value() + size - 1 ||
-        offset.value() > file.size() || size > file.size() - offset.value()) {
+    if (!offset || !last || offset.value() > file.size() || size > file.size() - offset.value() ||
+        last.value() != offset.value() + size - 1) {
       return std::nullopt;
     }
     return file.subspan(static_cast<std::size_t>(offset.value()), static_cast<std::size_t>(size));
@@ -339,6 +343,8 @@ std::optional<std::string> instruction_fingerprint(
       out += std::to_string(static_cast<unsigned>(operand.shift));
       out.push_back(':');
       out += std::to_string(static_cast<unsigned>(operand.shift_amount));
+      out.push_back(':');
+      out += operand.shift_register;
       out.push_back(':');
       out += std::to_string(static_cast<unsigned>(operand.extend));
       if (operand.kind == OperandKind::Memory) {

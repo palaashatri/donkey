@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <string.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -106,6 +107,106 @@ bool agree(const std::string& name, const ModelInput& run, std::string& why) {
   } else if (name == "strncat") {
     char* (*volatile host_strncat)(char*, const char*, std::size_t) = std::strncat;
     expected = as_address(host_strncat(pointer(0), pointer(1), n));
+  } else if (name == "stpcpy") {
+#if !defined(_WIN32)
+    char* (*volatile host_stpcpy)(char*, const char*) = ::stpcpy;
+    expected = as_address(host_stpcpy(pointer(0), pointer(1)));
+#else
+    const char* src = pointer(1);
+    const std::size_t len = std::strlen(src);
+    std::memcpy(pointer(0), src, len + 1);
+    expected = kBase + run.offsets[0] + len;
+#endif
+  } else if (name == "stpncpy") {
+#if !defined(_WIN32)
+    char* (*volatile host_stpncpy)(char*, const char*, std::size_t) = ::stpncpy;
+    expected = as_address(host_stpncpy(pointer(0), pointer(1), n));
+#else
+    const char* src = pointer(1);
+    const std::size_t copied = strnlen(src, n);
+    std::memcpy(pointer(0), src, copied);
+    std::memset(pointer(0) + copied, 0, n - copied);
+    expected = kBase + run.offsets[0] + copied;
+#endif
+  } else if (name == "strlcpy") {
+#if defined(__APPLE__) || \
+    (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))
+    std::size_t (*volatile host_strlcpy)(char*, const char*, std::size_t) = ::strlcpy;
+    expected = host_strlcpy(pointer(0), pointer(1), n);
+#else
+    const char* src = pointer(1);
+    const std::size_t src_len = std::strlen(src);
+    if (n > 0) {
+      const std::size_t copy_len = std::min<std::size_t>(src_len, n - 1);
+      std::memcpy(pointer(0), src, copy_len);
+      pointer(0)[copy_len] = '\0';
+    }
+    expected = src_len;
+#endif
+  } else if (name == "strlcat") {
+#if defined(__APPLE__) || \
+    (defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 38)))
+    std::size_t (*volatile host_strlcat)(char*, const char*, std::size_t) = ::strlcat;
+    expected = host_strlcat(pointer(0), pointer(1), n);
+#else
+    const char* src = pointer(1);
+    const std::size_t dlen = strnlen(pointer(0), n);
+    const std::size_t src_len = std::strlen(src);
+    if (dlen < n) {
+      const std::size_t copy_len = std::min<std::size_t>(src_len, n - dlen - 1);
+      std::memcpy(pointer(0) + dlen, src, copy_len);
+      pointer(0)[dlen + copy_len] = '\0';
+    }
+    expected = dlen + src_len;
+#endif
+  } else if (name == "mempcpy") {
+#if defined(__GLIBC__)
+    void* (*volatile host_mempcpy)(void*, const void*, std::size_t) = ::mempcpy;
+    expected = as_address(host_mempcpy(pointer(0), pointer(1), n));
+#else
+    if (n > 0) {
+      std::memcpy(pointer(0), pointer(1), n);
+    }
+    expected = kBase + run.offsets[0] + n;
+#endif
+  } else if (name == "memrchr") {
+#if defined(__GLIBC__)
+    const void* (*volatile host_memrchr)(const void*, int, std::size_t) = ::memrchr;
+    expected = as_address(host_memrchr(pointer(0), c, n));
+#else
+    const auto wanted = static_cast<std::uint8_t>(c);
+    expected = 0;
+    for (std::size_t i = n; i > 0; --i) {
+      if (base[run.offsets[0] + (i - 1)] == wanted) {
+        expected = kBase + run.offsets[0] + (i - 1);
+        break;
+      }
+    }
+#endif
+  } else if (name == "rawmemchr") {
+#if defined(__GLIBC__)
+    const void* (*volatile host_rawmemchr)(const void*, int) = ::rawmemchr;
+    expected = as_address(host_rawmemchr(pointer(0), c));
+#else
+    const auto wanted = static_cast<std::uint8_t>(c);
+    std::size_t i = 0;
+    while (base[run.offsets[0] + i] != wanted) {
+      ++i;
+    }
+    expected = kBase + run.offsets[0] + i;
+#endif
+  } else if (name == "strchrnul") {
+#if defined(__GLIBC__)
+    const char* (*volatile host_strchrnul)(const char*, int) = ::strchrnul;
+    expected = as_address(host_strchrnul(pointer(0), c));
+#else
+    const auto wanted = static_cast<std::uint8_t>(c);
+    std::size_t i = 0;
+    while (base[run.offsets[0] + i] != wanted && base[run.offsets[0] + i] != 0) {
+      ++i;
+    }
+    expected = kBase + run.offsets[0] + i;
+#endif
   } else if (name == "memcpy") {
     expected = as_address(std::memcpy(pointer(0), pointer(1), n));
   } else if (name == "memmove") {
@@ -160,8 +261,9 @@ TEST(LibcModels, AgreeWithTheHostCLibrary) {
         run.value = rng() % 128;
       }
       std::string why;
-      const bool searches = name == "strchr" || name == "strrchr" ||
-                            (name == "memchr" && (run.value & 0xffff'ffffU) > 0x7f);
+      const bool searches =
+          name == "strchr" || name == "strrchr" || name == "strchrnul" || name == "rawmemchr" ||
+          ((name == "memchr" || name == "memrchr") && (run.value & 0xffff'ffffU) > 0x7f);
       const bool outside_ascii = searches && (run.value & 0xffff'ffffU) > 0x7f;
       const auto ranges_overlap = [](std::size_t a, std::size_t na, std::size_t b, std::size_t nb) {
         if (na == 0 || nb == 0) {
@@ -171,14 +273,18 @@ TEST(LibcModels, AgreeWithTheHostCLibrary) {
       };
       bool overlapping = false;
       bool out_of_bounds = false;
-      if (name == "memcpy") {
+      if (name == "memcpy" || name == "mempcpy") {
         overlapping = ranges_overlap(run.offsets[0], run.value, run.offsets[1], run.value);
-      } else if (name == "strcpy") {
+      } else if (name == "rawmemchr" && !outside_ascii) {
+        const std::uint8_t wanted = static_cast<std::uint8_t>(run.value & 0xffU);
+        out_of_bounds = std::memchr(run.bytes.data() + run.offsets[0], wanted,
+                                    kSize - run.offsets[0]) == nullptr;
+      } else if (name == "strcpy" || name == "stpcpy") {
         const auto* src = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[1]);
         const std::size_t slen_nul = strnlen(src, kSize - run.offsets[1]) + 1;
         overlapping = ranges_overlap(run.offsets[0], slen_nul, run.offsets[1], slen_nul);
         out_of_bounds = run.offsets[0] + slen_nul > kSize;
-      } else if (name == "strncpy") {
+      } else if (name == "strncpy" || name == "stpncpy") {
         const auto* src = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[1]);
         const std::size_t src_read =
             run.value == 0
@@ -186,6 +292,26 @@ TEST(LibcModels, AgreeWithTheHostCLibrary) {
                 : std::min<std::size_t>(run.value, strnlen(src, kSize - run.offsets[1]) + 1);
         overlapping = ranges_overlap(run.offsets[0], run.value, run.offsets[1], src_read);
         out_of_bounds = run.offsets[0] + run.value > kSize;
+      } else if (name == "strlcpy") {
+        const auto* src = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[1]);
+        const std::size_t src_len = strnlen(src, kSize - run.offsets[1]);
+        if (run.value > 0) {
+          const std::size_t copy_len = std::min<std::size_t>(src_len, run.value - 1);
+          overlapping = ranges_overlap(run.offsets[0], copy_len + 1, run.offsets[1], src_len + 1);
+          out_of_bounds = run.offsets[0] + copy_len + 1 > kSize;
+        }
+      } else if (name == "strlcat") {
+        const auto* dst = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[0]);
+        const auto* src = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[1]);
+        const std::size_t dlen =
+            strnlen(dst, std::min<std::size_t>(run.value, kSize - run.offsets[0]));
+        const std::size_t src_len = strnlen(src, kSize - run.offsets[1]);
+        if (dlen < run.value) {
+          const std::size_t copy_len = std::min<std::size_t>(src_len, run.value - dlen - 1);
+          overlapping =
+              ranges_overlap(run.offsets[0], dlen + copy_len + 1, run.offsets[1], src_len + 1);
+          out_of_bounds = run.offsets[0] + dlen + copy_len + 1 > kSize;
+        }
       } else if (name == "strcat") {
         const auto* dst = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[0]);
         const auto* src = reinterpret_cast<const char*>(run.bytes.data() + run.offsets[1]);
@@ -203,8 +329,10 @@ TEST(LibcModels, AgreeWithTheHostCLibrary) {
         overlapping = ranges_overlap(run.offsets[0], dlen + src_len + 1, run.offsets[1], src_read);
         out_of_bounds = run.offsets[0] + dlen + src_len + 1 > kSize;
       }
-      const bool copy_overlap = name == "memcpy" || name == "strcpy" || name == "strncpy" ||
-                                name == "strcat" || name == "strncat";
+      const bool copy_overlap = name == "memcpy" || name == "mempcpy" || name == "strcpy" ||
+                                name == "stpcpy" || name == "strncpy" || name == "stpncpy" ||
+                                name == "strlcpy" || name == "strlcat" || name == "strcat" ||
+                                name == "strncat";
       if (agree(name, run, why)) {
         ++compared;
         EXPECT_FALSE(copy_overlap && overlapping) << "an overlapping " << name << " was run";
@@ -299,7 +427,7 @@ TEST(LibcModels, OnlyFullyDefinedFunctionsHaveModels) {
   }
   EXPECT_EQ(sign_only, 3U);
   const auto all = donkey::libc_models();
-  EXPECT_EQ(all.size(), 19U);
+  EXPECT_EQ(all.size(), 27U);
   for (std::size_t i = 1; i < all.size(); ++i) {
     EXPECT_LT(all[i - 1].name, all[i].name) << "models must be sorted by name";
   }
@@ -615,5 +743,207 @@ TEST(LibcModels, TheEvaluatorRunsStrstrAndStrcpyModels) {
     EXPECT_EQ((*dst)[0], 'o');
     EXPECT_EQ((*dst)[1], 'k');
     EXPECT_EQ((*dst)[2], 0);
+  }
+}
+
+TEST(LibcModels, PosixGnuAndBsdModelsCoverEdgeCasesAndRefusals) {
+  // mempcpy: normal copy returns dst+n, n==0 returns dst, overlap refused.
+  {
+    donkey::IrEvalMemory memory;
+    ASSERT_TRUE(memory.add_region(
+        kBase, std::vector<std::uint8_t>{'a', 'b', 'c', 'd', 0, 0, 0, 0, 'Z', 'Z', 'Z', 'Z', 'Z'}));
+    std::size_t steps = 0;
+    const auto* model = donkey::find_libc_model("mempcpy");
+    ASSERT_NE(model, nullptr);
+    const std::uint64_t args[3] = {kBase + 8, kBase, 4};
+    auto res = donkey::run_libc_model(*model, args, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 12);
+    const auto* after = memory.region(kBase);
+    EXPECT_EQ((*after)[8], 'a');
+    EXPECT_EQ((*after)[11], 'd');
+    EXPECT_EQ((*after)[12], 'Z');
+    const std::uint64_t zero_args[3] = {kBase + 8, kBase, 0};
+    res = donkey::run_libc_model(*model, zero_args, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 8);
+    const std::uint64_t overlap_args[3] = {kBase + 1, kBase, 4};
+    res = donkey::run_libc_model(*model, overlap_args, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+  }
+
+  // memrchr: finds last occurrence, returns 0 for n==0 or absent, refuses non-ASCII.
+  {
+    donkey::IrEvalMemory memory;
+    ASSERT_TRUE(memory.add_region(kBase, std::vector<std::uint8_t>{'a', 'b', 'a', 'c', 0}));
+    std::size_t steps = 0;
+    const auto* model = donkey::find_libc_model("memrchr");
+    ASSERT_NE(model, nullptr);
+    const std::uint64_t hit[3] = {kBase, 'a', 4};
+    auto res = donkey::run_libc_model(*model, hit, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 2);
+    const std::uint64_t empty[3] = {kBase, 'a', 0};
+    res = donkey::run_libc_model(*model, empty, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 0U);
+    const std::uint64_t miss[3] = {kBase, 'z', 4};
+    res = donkey::run_libc_model(*model, miss, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 0U);
+    const std::uint64_t non_ascii[3] = {kBase, 0x80, 4};
+    res = donkey::run_libc_model(*model, non_ascii, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+  }
+
+  // rawmemchr and strchrnul: match, terminator behavior, non-ASCII, unmapped, step limit.
+  {
+    donkey::IrEvalMemory memory;
+    ASSERT_TRUE(memory.add_region(kBase, std::vector<std::uint8_t>{'a', 'b', 0, 'c'}));
+    std::size_t steps = 0;
+    const auto* raw_model = donkey::find_libc_model("rawmemchr");
+    const auto* nul_model = donkey::find_libc_model("strchrnul");
+    ASSERT_NE(raw_model, nullptr);
+    ASSERT_NE(nul_model, nullptr);
+
+    const std::uint64_t raw_past_nul[2] = {kBase, 'c'};
+    auto res = donkey::run_libc_model(*raw_model, raw_past_nul, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 3);
+    const std::uint64_t raw_miss[2] = {kBase, 'z'};
+    res = donkey::run_libc_model(*raw_model, raw_miss, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_memory");
+    const std::uint64_t raw_non_ascii[2] = {kBase, 0x100 | 'a'};
+    res = donkey::run_libc_model(*raw_model, raw_non_ascii, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+
+    const std::uint64_t nul_hit[2] = {kBase, 'b'};
+    res = donkey::run_libc_model(*nul_model, nul_hit, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 1);
+    const std::uint64_t nul_miss[2] = {kBase, 'c'};
+    res = donkey::run_libc_model(*nul_model, nul_miss, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 2);
+    const std::uint64_t nul_non_ascii[2] = {kBase, 0x80};
+    res = donkey::run_libc_model(*nul_model, nul_non_ascii, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+
+    std::size_t tight_steps = 0;
+    res = donkey::run_libc_model(*raw_model, raw_past_nul, memory, tight_steps, 2);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_step_limit");
+  }
+
+  // stpcpy and stpncpy: return pointers, zero padding, n==0, truncation, overlap refusal.
+  {
+    donkey::IrEvalMemory memory;
+    std::vector<std::uint8_t> buf(24, 'Q');
+    buf[0] = 'h';
+    buf[1] = 'i';
+    buf[2] = 0;
+    ASSERT_TRUE(memory.add_region(kBase, buf));
+    std::size_t steps = 0;
+
+    const std::uint64_t cpy_args[2] = {kBase + 8, kBase};
+    auto res =
+        donkey::run_libc_model(*donkey::find_libc_model("stpcpy"), cpy_args, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 10);
+    const auto* after = memory.region(kBase);
+    EXPECT_EQ((*after)[8], 'h');
+    EXPECT_EQ((*after)[9], 'i');
+    EXPECT_EQ((*after)[10], 0);
+    EXPECT_EQ((*after)[11], 'Q');
+
+    const std::uint64_t ncpy_pad[3] = {kBase + 12, kBase, 5};
+    res =
+        donkey::run_libc_model(*donkey::find_libc_model("stpncpy"), ncpy_pad, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 14);
+    after = memory.region(kBase);
+    EXPECT_EQ((*after)[12], 'h');
+    EXPECT_EQ((*after)[13], 'i');
+    EXPECT_EQ((*after)[14], 0);
+    EXPECT_EQ((*after)[15], 0);
+    EXPECT_EQ((*after)[16], 0);
+    EXPECT_EQ((*after)[17], 'Q');
+
+    const std::uint64_t ncpy_trunc[3] = {kBase + 18, kBase, 1};
+    res = donkey::run_libc_model(*donkey::find_libc_model("stpncpy"), ncpy_trunc, memory, steps,
+                                 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), kBase + 19);
+
+    const std::uint64_t overlap_args[2] = {kBase + 1, kBase};
+    res = donkey::run_libc_model(*donkey::find_libc_model("stpcpy"), overlap_args, memory, steps,
+                                 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+  }
+
+  // strlcpy and strlcat: truncation, size==0, dlen==size no-write, overlap refusal, read-only.
+  {
+    donkey::IrEvalMemory memory;
+    std::vector<std::uint8_t> dst(16, 'Q');
+    dst[0] = 'h';
+    dst[1] = 'i';
+    dst[2] = 0;
+    const std::vector<std::uint8_t> src{'a', 'b', 'c', 'd', 0};
+    ASSERT_TRUE(memory.add_region(kBase, dst));
+    ASSERT_TRUE(memory.add_region(kBase + 0x1000, src));
+    std::size_t steps = 0;
+
+    // strlcpy size==0 writes nothing and returns strlen(src).
+    const std::uint64_t lcpy_zero[3] = {kBase, kBase + 0x1000, 0};
+    auto res =
+        donkey::run_libc_model(*donkey::find_libc_model("strlcpy"), lcpy_zero, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 4U);
+    EXPECT_EQ((*memory.region(kBase))[0], 'h');
+
+    // strlcpy truncates to size-1 and NUL-terminates.
+    const std::uint64_t lcpy_trunc[3] = {kBase + 8, kBase + 0x1000, 3};
+    res = donkey::run_libc_model(*donkey::find_libc_model("strlcpy"), lcpy_trunc, memory, steps,
+                                 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 4U);
+    EXPECT_EQ((*memory.region(kBase))[8], 'a');
+    EXPECT_EQ((*memory.region(kBase))[9], 'b');
+    EXPECT_EQ((*memory.region(kBase))[10], 0);
+    EXPECT_EQ((*memory.region(kBase))[11], 'Q');
+
+    // strlcat when dlen == size writes nothing and returns size + strlen(src).
+    const std::uint64_t lcat_full[3] = {kBase, kBase + 0x1000, 2};
+    res =
+        donkey::run_libc_model(*donkey::find_libc_model("strlcat"), lcat_full, memory, steps, 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 6U);
+    EXPECT_EQ((*memory.region(kBase))[0], 'h');
+    EXPECT_EQ((*memory.region(kBase))[2], 0);
+
+    // strlcat appends truncated bytes with NUL terminator.
+    const std::uint64_t lcat_trunc[3] = {kBase, kBase + 0x1000, 5};
+    res = donkey::run_libc_model(*donkey::find_libc_model("strlcat"), lcat_trunc, memory, steps,
+                                 1000);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value(), 6U);
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(memory.region(kBase)->data())), "hiab");
+    EXPECT_EQ((*memory.region(kBase))[5], 'Q');
+
+    // Overlapping strlcpy and strlcat refused.
+    const std::uint64_t lcpy_ov[3] = {kBase, kBase, 4};
+    res = donkey::run_libc_model(*donkey::find_libc_model("strlcpy"), lcpy_ov, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
+    const std::uint64_t lcat_ov[3] = {kBase, kBase, 8};
+    res = donkey::run_libc_model(*donkey::find_libc_model("strlcat"), lcat_ov, memory, steps, 1000);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "ir.eval_model");
   }
 }

@@ -724,7 +724,7 @@ void classes(const Document& document, UiState& state) {
     const std::uint64_t address =
         cls.vtable_address != 0 ? cls.vtable_address : cls.typeinfo_address;
     std::string bases;
-    for (const std::uint64_t base : cls.bases) {
+    for (const std::uint64_t base : rtti_direct_bases(cls)) {
       const RttiClass* found = find_rtti_class(info, base);
       if (!bases.empty()) {
         bases += ", ";

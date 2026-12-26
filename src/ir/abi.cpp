@@ -543,7 +543,15 @@ void infer_signature(IrFunction& function, Architecture architecture, BinaryForm
     }
     IrParameter parameter;
     parameter.name = "a" + std::to_string(function.parameters.size());
-    parameter.width = result.argument_width[index] == 0 ? 8 : result.argument_width[index];
+    std::uint8_t width = result.argument_width[index] == 0 ? 8 : result.argument_width[index];
+    // A library prototype can pass 3, 5, 6 or 7 bytes. A parameter has one of
+    // the widths the IR knows, so it takes the next one up.
+    if (width == 3) {
+      width = 4;
+    } else if (width > 4 && width < 8) {
+      width = 8;
+    }
+    parameter.width = width;
     // Integer arguments name their family's 64-bit register; an XMM argument names the
     // XMM register it was read from.
     const std::string& read_as = result.argument_register[index];

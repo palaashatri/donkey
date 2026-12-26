@@ -418,6 +418,18 @@ TEST(Diff, TinyAndTruncatedImagesAreCountedNotPaired) {
   ASSERT_TRUE(truncated.has_value()) << truncated.diagnostic().message;
   EXPECT_EQ(truncated.value().excluded_no_extent, 1U);
   EXPECT_TRUE(truncated.value().matches.empty());
+
+  // A function right at the top of the 64-bit address space is handled without overflow.
+  const BinaryImage high_image = make_image(Architecture::X86_64, 64, 0xfffffffffffffff8ULL, 4);
+  const std::vector<std::byte> high_file(4, std::byte{0xc3});
+  const AnalysisResult high_analysis = synthetic_analysis(
+      high_image, high_file,
+      {make_function("diff_high_va", 0xfffffffffffffff8ULL, 0xffffffffffffffffULL)});
+  auto high_res =
+      donkey::diff_images(high_image, high_file, high_analysis, new_image, file, new_analysis);
+  ASSERT_TRUE(high_res.has_value()) << high_res.diagnostic().message;
+  EXPECT_EQ(high_res.value().excluded_no_extent, 1U);
+  EXPECT_TRUE(high_res.value().matches.empty());
 }
 
 TEST(Diff, Crc32CollisionInMaskedTailDoesNotPairIdentical) {

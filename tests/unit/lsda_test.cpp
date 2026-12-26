@@ -210,3 +210,78 @@ TEST(Lsda, ReadsABigEndianTable) {
   EXPECT_EQ(result.value().call_sites[0].start, kFunctionStart + 0x10);
   EXPECT_EQ(result.value().call_sites[0].landing_pad, kFunctionStart + 0x40);
 }
+
+TEST(Lsda, RefusesOverflowingTenthByteLeb128) {
+  // 10-byte ULEB128 with 10th byte 0x02 overflows 64 bits.
+  {
+    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x01});
+    for (int i = 0; i < 9; ++i) {
+      bytes.push_back(std::byte{0x80});
+    }
+    bytes.push_back(std::byte{0x02});
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "lsda.truncated");
+  }
+  // 10-byte SLEB128 with invalid sign-extension 10th byte (0x02 and 0x7e), as LPStart.
+  for (const unsigned last_byte : {0x02U, 0x7eU}) {
+    std::vector<std::byte> bytes = bytes_of({0x09});
+    for (int i = 0; i < 9; ++i) {
+      bytes.push_back(std::byte{0xff});
+    }
+    bytes.push_back(static_cast<std::byte>(last_byte));
+    for (const std::byte b : bytes_of({0xff, 0x01, 0x00})) {
+      bytes.push_back(b);
+    }
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_FALSE(res.has_value()) << last_byte;
+    EXPECT_EQ(res.diagnostic().code, "lsda.truncated") << last_byte;
+  }
+  // Valid 10-byte SLEB128 LPStart values: -1 (0xff * 9, 0x7f) and 0 (0x80 * 9, 0x00).
+  for (const bool negative : {true, false}) {
+    std::vector<std::byte> bytes = bytes_of({0x09});
+    for (int i = 0; i < 9; ++i) {
+      bytes.push_back(negative ? std::byte{0xff} : std::byte{0x80});
+    }
+    bytes.push_back(negative ? std::byte{0x7f} : std::byte{0x00});
+    for (const std::byte b : bytes_of({0xff, 0x01, 0x00})) {
+      bytes.push_back(b);
+    }
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+    EXPECT_EQ(res.value().header.lpstart, negative ? ~std::uint64_t{0} : std::uint64_t{0});
+  }
+  // An action that overflows 64 bits is refused, whatever the call-site encoding.
+  {
+    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x01, 0x0d, 0x04, 0x10, 0x01});
+    for (int i = 0; i < 9; ++i) {
+      bytes.push_back(std::byte{0x80});
+    }
+    bytes.push_back(std::byte{0x02});
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "lsda.truncated");
+  }
+  // The action is ULEB128 even when the call sites are SLEB128: 0x7f is 127, not -1.
+  {
+    const auto bytes = bytes_of({0xff, 0xff, 0x09, 0x04, 0x10, 0x01, 0x02, 0x7f});
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+    ASSERT_EQ(res.value().call_sites.size(), 1U);
+    EXPECT_EQ(res.value().call_sites.at(0).action, 127U);
+  }
+}
+
+TEST(Lsda, RefusesUnsupportedFormatEncodingsAsBadEncoding) {
+  auto bad_cs = donkey::read_lsda(bytes_of({0xff, 0xff, 0x05, 0x00}), kAddress, kFunctionStart, 8,
+                                  donkey::Endian::Little);
+  ASSERT_FALSE(bad_cs.has_value());
+  EXPECT_EQ(bad_cs.status(), donkey::Status::Unsupported);
+  EXPECT_EQ(bad_cs.diagnostic().code, "lsda.bad_encoding");
+
+  auto bad_lp = donkey::read_lsda(bytes_of({0x07, 0xff, 0x01, 0x00}), kAddress, kFunctionStart, 8,
+                                  donkey::Endian::Little);
+  ASSERT_FALSE(bad_lp.has_value());
+  EXPECT_EQ(bad_lp.status(), donkey::Status::Unsupported);
+  EXPECT_EQ(bad_lp.diagnostic().code, "lsda.bad_encoding");
+}

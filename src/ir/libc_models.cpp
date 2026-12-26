@@ -19,10 +19,12 @@ constexpr std::array<LibcArgument, 3> kPPS{LibcArgument::Pointer, LibcArgument::
                                            LibcArgument::Size};
 
 // In name order (find_libc_model searches it in order).
-constexpr std::array<LibcModel, 19> kModels{{
+constexpr std::array<LibcModel, 27> kModels{{
     {"memchr", kPIS},        {"memcmp", kPPS, true}, {"memcpy", kPPS}, {"memmove", kPPS},
-    {"memset", kPIS},        {"strcat", kPP},        {"strchr", kPI},  {"strcmp", kPP, true},
-    {"strcpy", kPP},         {"strcspn", kPP},       {"strlen", kP},   {"strncat", kPPS},
+    {"mempcpy", kPPS},       {"memrchr", kPIS},      {"memset", kPIS}, {"rawmemchr", kPI},
+    {"stpcpy", kPP},         {"stpncpy", kPPS},      {"strcat", kPP},  {"strchr", kPI},
+    {"strchrnul", kPI},      {"strcmp", kPP, true},  {"strcpy", kPP},  {"strcspn", kPP},
+    {"strlcat", kPPS},       {"strlcpy", kPPS},      {"strlen", kP},   {"strncat", kPPS},
     {"strncmp", kPPS, true}, {"strncpy", kPPS},      {"strnlen", kPS}, {"strpbrk", kPP},
     {"strrchr", kPI},        {"strspn", kPP},        {"strstr", kPP},
 }};
@@ -173,6 +175,14 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
     }
     return true;
   };
+  const auto safe_addr = [&](std::uint64_t base, std::uint64_t offset, std::uint64_t& out) {
+    if (offset > std::numeric_limits<std::uint64_t>::max() - base) {
+      bytes.fail("ir.eval_memory", std::string(name) + " address wraps past 64-bit address space");
+      return false;
+    }
+    out = base + offset;
+    return true;
+  };
   if (name == "memchr") {
     if (!ascii(b)) {
       return bytes.error();
@@ -187,6 +197,59 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
       }
     }
     return std::uint64_t{0};
+  }
+  if (name == "memrchr") {
+    if (!ascii(b)) {
+      return bytes.error();
+    }
+    if (n == 0) {
+      return std::uint64_t{0};
+    }
+    std::uint64_t last_addr = 0;
+    if (!safe_addr(a, n - 1, last_addr)) {
+      return bytes.error();
+    }
+    const auto wanted = static_cast<std::uint8_t>(b);
+    for (std::uint64_t i = n; i > 0; --i) {
+      const std::uint64_t addr = a + (i - 1);
+      if (!bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      if (c == wanted) {
+        return addr;
+      }
+    }
+    return std::uint64_t{0};
+  }
+  if (name == "rawmemchr") {
+    if (!ascii(b)) {
+      return bytes.error();
+    }
+    const auto wanted = static_cast<std::uint8_t>(b);
+    for (std::uint64_t i = 0;; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      if (c == wanted) {
+        return addr;
+      }
+    }
+  }
+  if (name == "strchrnul") {
+    if (!ascii(b)) {
+      return bytes.error();
+    }
+    const auto wanted = static_cast<std::uint8_t>(b);
+    for (std::uint64_t i = 0;; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      if (c == wanted || c == 0) {
+        return addr;
+      }
+    }
   }
   if (name == "strchr" || name == "strrchr") {
     if (!ascii(b)) {
@@ -304,10 +367,11 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
       }
     }
   }
-  if (name == "strcpy") {
+  if (name == "strcpy" || name == "stpcpy") {
     std::vector<std::uint8_t> buffer;
     for (std::uint64_t i = 0;; ++i) {
-      if (!bytes.read(b + i, c)) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(b, i, addr) || !bytes.read(addr, c)) {
         return bytes.error();
       }
       buffer.push_back(c);
@@ -316,20 +380,61 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
       }
     }
     if (overlap_ranges(a, buffer.size(), b, buffer.size())) {
-      bytes.fail("ir.eval_model", "strcpy of overlapping bytes is undefined");
+      bytes.fail("ir.eval_model", std::string(name) + " of overlapping bytes is undefined");
       return bytes.error();
     }
     for (std::uint64_t i = 0; i < buffer.size(); ++i) {
-      if (!bytes.write(a + i, buffer[i])) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.write(addr, buffer[i])) {
         return bytes.error();
       }
     }
-    return a;
+    return name == "stpcpy" ? a + (buffer.size() - 1) : a;
   }
-  if (name == "strncpy") {
+  if (name == "strncpy" || name == "stpncpy") {
     std::vector<std::uint8_t> buffer;
+    bool saw_nul = false;
     for (std::uint64_t i = 0; i < n; ++i) {
-      if (!bytes.read(b + i, c)) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(b, i, addr) || !bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      buffer.push_back(c);
+      if (c == 0) {
+        saw_nul = true;
+        break;
+      }
+    }
+    if (overlap_ranges(a, n, b, buffer.size())) {
+      bytes.fail("ir.eval_model", std::string(name) + " of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    std::uint64_t stpncpy_ret = 0;
+    if (name == "stpncpy") {
+      const std::uint64_t copied = saw_nul ? buffer.size() - 1 : buffer.size();
+      if (!safe_addr(a, copied, stpncpy_ret)) {
+        return bytes.error();
+      }
+    }
+    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.write(addr, buffer[i])) {
+        return bytes.error();
+      }
+    }
+    for (std::uint64_t i = buffer.size(); i < n; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.write(addr, 0)) {
+        return bytes.error();
+      }
+    }
+    return name == "stpncpy" ? stpncpy_ret : a;
+  }
+  if (name == "strlcpy") {
+    std::vector<std::uint8_t> buffer;
+    for (std::uint64_t i = 0;; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(b, i, addr) || !bytes.read(addr, c)) {
         return bytes.error();
       }
       buffer.push_back(c);
@@ -337,21 +442,74 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
         break;
       }
     }
-    if (overlap_ranges(a, n, b, buffer.size())) {
-      bytes.fail("ir.eval_model", "strncpy of overlapping bytes is undefined");
+    const std::uint64_t src_len = buffer.size() - 1;
+    if (n == 0) {
+      return src_len;
+    }
+    const std::uint64_t copy_len = std::min<std::uint64_t>(src_len, n - 1);
+    if (overlap_ranges(a, copy_len + 1, b, buffer.size())) {
+      bytes.fail("ir.eval_model", "strlcpy of overlapping bytes is undefined");
       return bytes.error();
     }
-    for (std::uint64_t i = 0; i < buffer.size(); ++i) {
-      if (!bytes.write(a + i, buffer[i])) {
+    for (std::uint64_t i = 0; i < copy_len; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.write(addr, buffer[i])) {
         return bytes.error();
       }
     }
-    for (std::uint64_t i = buffer.size(); i < n; ++i) {
-      if (!bytes.write(a + i, 0)) {
+    std::uint64_t nul_addr = 0;
+    if (!safe_addr(a, copy_len, nul_addr) || !bytes.write(nul_addr, 0)) {
+      return bytes.error();
+    }
+    return src_len;
+  }
+  if (name == "strlcat") {
+    std::uint64_t dlen = 0;
+    while (dlen < n) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, dlen, addr) || !bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      if (c == 0) {
+        break;
+      }
+      ++dlen;
+    }
+    std::vector<std::uint8_t> buffer;
+    for (std::uint64_t i = 0;; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(b, i, addr) || !bytes.read(addr, c)) {
+        return bytes.error();
+      }
+      buffer.push_back(c);
+      if (c == 0) {
+        break;
+      }
+    }
+    const std::uint64_t src_len = buffer.size() - 1;
+    if (dlen > std::numeric_limits<std::uint64_t>::max() - src_len) {
+      bytes.fail("ir.eval_model", "strlcat return length overflows 64-bit size_t");
+      return bytes.error();
+    }
+    if (dlen == n) {
+      return dlen + src_len;
+    }
+    const std::uint64_t copy_len = std::min<std::uint64_t>(src_len, n - dlen - 1);
+    if (overlap_ranges(a, dlen + copy_len + 1, b, buffer.size())) {
+      bytes.fail("ir.eval_model", "strlcat of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    for (std::uint64_t i = 0; i < copy_len; ++i) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, dlen + i, addr) || !bytes.write(addr, buffer[i])) {
         return bytes.error();
       }
     }
-    return a;
+    std::uint64_t nul_addr = 0;
+    if (!safe_addr(a, dlen + copy_len, nul_addr) || !bytes.write(nul_addr, 0)) {
+      return bytes.error();
+    }
+    return dlen + src_len;
   }
   if (name == "strcat") {
     std::uint64_t dlen = 0;
@@ -420,25 +578,31 @@ Result<std::uint64_t> run_libc_model(const LibcModel& model,
     }
     return a;
   }
-  if (name == "memcpy" || name == "memmove") {
-    if (name == "memcpy" && overlap(a, b, n)) {
-      bytes.fail("ir.eval_model", "memcpy of overlapping bytes is undefined");
+  if (name == "memcpy" || name == "mempcpy" || name == "memmove") {
+    if ((name == "memcpy" || name == "mempcpy") && overlap(a, b, n)) {
+      bytes.fail("ir.eval_model", std::string(name) + " of overlapping bytes is undefined");
+      return bytes.error();
+    }
+    if (name == "mempcpy" && n > std::numeric_limits<std::uint64_t>::max() - a) {
+      bytes.fail("ir.eval_model", "mempcpy return pointer overflows 64-bit address space");
       return bytes.error();
     }
     // Read every byte before writing any: for memmove the copy is as if through a buffer.
     std::vector<std::uint8_t> buffer;
     for (std::uint64_t i = 0; i < n; ++i) {
-      if (!bytes.read(b + i, c)) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(b, i, addr) || !bytes.read(addr, c)) {
         return bytes.error();
       }
       buffer.push_back(c);
     }
     for (std::uint64_t i = 0; i < n; ++i) {
-      if (!bytes.write(a + i, buffer[i])) {
+      std::uint64_t addr = 0;
+      if (!safe_addr(a, i, addr) || !bytes.write(addr, buffer[i])) {
         return bytes.error();
       }
     }
-    return a;
+    return name == "mempcpy" ? a + n : a;
   }
   if (name == "memset") {
     for (std::uint64_t i = 0; i < n; ++i) {

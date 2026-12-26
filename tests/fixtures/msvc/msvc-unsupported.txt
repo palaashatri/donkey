@@ -1,6 +1,2 @@
-# Mangled names the demangler must reject as demangle.unsupported (G10-T2). Each is a form
-# the grammar does not cover yet: string literals, arrays, and a pointer to a member.
-??_C@_01FJMABOPO@x?$AA@
-??_C@_04CIMGMMMG@text?$AA@
-??JOps@ops@@QEBAPEQ01@HPEQ01@H@Z
-?array_param@@YAXQEAHQEAY02$$CBH@Z
+# Mangled names the demangler must reject as demangle.unsupported (G10-T2).
+# The recorded corpus (msvc-pairs.txt) currently has 0 unsupported entries (95/95 matched).

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,8 @@ struct Node {
     Pack,             // children: elements, printed separated by ", "
     Literal,          // text: the printed value
     Special,          // text: a prefix such as "vtable for "; children: the operand
+    LambdaParam,      // a generic lambda's own `auto:N` parameter (param_index is 0-based)
+    LambdaPack,       // `Dp` over such a parameter; children: the pattern
   };
   Kind kind = Kind::Text;
   std::string text;
@@ -33,6 +36,8 @@ struct Node {
   unsigned cv = 0;          // Qualified: 1 const, 2 volatile, 4 restrict; Function: member cv
   unsigned ref = 0;         // Function: 1 for `&`, 2 for `&&`
   bool has_return = false;  // Function: children[1] is the return type
+  bool compound = false;    // a binary expression, which an operator around it must parenthesise
+  std::size_t param_index = 0;
 };
 
 constexpr unsigned kConst = 1;
@@ -86,6 +91,8 @@ class Printer {
       case Node::Kind::Text:
       case Node::Kind::Literal:
         return node->text;
+      case Node::Kind::LambdaParam:
+        return "auto:" + std::to_string(node->param_index + 1);
       case Node::Kind::Scope: {
         // A local name prints its enclosing function without the return type:
         // `f<char const*>(char const*)::Guard::Guard()`.
@@ -113,13 +120,8 @@ class Printer {
       }
       case Node::Kind::Function:
         return function_text(node);
-      case Node::Kind::Pack: {
-        std::string text;
-        for (std::size_t i = 0; i < node->children.size(); ++i) {
-          text += (i == 0 ? "" : ", ") + type(node->children[i], "");
-        }
-        return text;
-      }
+      case Node::Kind::Pack:
+        return joined(node, 0);
       default:
         return type(node, "");
     }
@@ -176,11 +178,14 @@ class Printer {
         }
         return compose(type(node->children[1], ""), decl);
       }
+      case Node::Kind::LambdaPack:
+        return compose("(" + type(node->children[0], "") + ")...", inner);
       case Node::Kind::Template:
       case Node::Kind::Scope:
       case Node::Kind::Special:
       case Node::Kind::Literal:
       case Node::Kind::Pack:
+      case Node::Kind::LambdaParam:
         return compose(show(node), inner);
     }
     return inner;
@@ -207,23 +212,22 @@ class Printer {
     return type(target, inner);
   }
 
-  std::string arguments(const Node* template_node) const {
+  // The children from `first` on, separated by ", "; an empty pack adds nothing.
+  std::string joined(const Node* node, std::size_t first) const {
     std::string text;
-    for (std::size_t i = 1; i < template_node->children.size(); ++i) {
-      text += (i == 1 ? "" : ", ") + type(template_node->children[i], "");
+    for (std::size_t i = first; i < node->children.size(); ++i) {
+      const std::string item = type(node->children[i], "");
+      if (!item.empty()) {
+        text += (text.empty() ? "" : ", ") + item;
+      }
     }
     return text;
   }
 
+  std::string arguments(const Node* template_node) const { return joined(template_node, 1); }
+
   std::string parameter_list(const Node* function, std::size_t first) const {
-    if (function->children.size() <= first) {
-      return "";
-    }
-    std::string text;
-    for (std::size_t i = first; i < function->children.size(); ++i) {
-      text += (i == first ? "" : ", ") + type(function->children[i], "");
-    }
-    return text;
+    return joined(function, first);
   }
 
   std::string function_text(const Node* node, bool with_return = true) const {
@@ -512,8 +516,8 @@ class Parser {
       add_candidate(component);
     }
     std::vector<Node*> args = parse_template_args();
-    if (args.empty() && !error_.empty()) {
-      return nullptr;
+    if (!error_.empty()) {
+      return nullptr;  // a partial argument list is not the name's argument list
     }
     info.is_template = true;
     info.last_args = args;
@@ -1189,10 +1193,116 @@ class Parser {
     if (index >= candidates_.size()) {
       return fail_node("demangle.syntax", "a substitution refers to nothing");
     }
-    return candidates_[index];
+    Node* cand = candidates_[index];
+    if (in_lambda_parameters_) {
+      return cand;
+    }
+    std::unordered_map<const Node*, Node*> done;
+    return instantiate(cand, nullptr, done);
   }
 
-  Node* parse_template_param() {
+  // Outside a generic lambda's parameter list, a substitution that reaches one of its `auto`
+  // parameters means the template argument, however deep the parameter sits. `element` stands for
+  // the pack a LambdaPack is being expanded over. Nodes are shared, so each is rewritten once.
+  Node* instantiate(Node* node, Node* element, std::unordered_map<const Node*, Node*>& done) {
+    if (node->kind == Node::Kind::LambdaParam) {
+      if (node->param_index >= template_args_.size()) {
+        return node;
+      }
+      Node* arg = template_args_[node->param_index];
+      if (arg->kind == Node::Kind::Pack && element != nullptr) {
+        return element;
+      }
+      return arg == override_pack_ ? override_element_ : arg;
+    }
+    if (const auto found = done.find(node); found != done.end()) {
+      return found->second;
+    }
+    Node* result = node;
+    Node* pack = nullptr;
+    if (node->kind == Node::Kind::LambdaPack) {
+      Visited visited;
+      pack = pack_of(node->children[0], 0, visited);
+    }
+    if (pack != nullptr && element == nullptr) {
+      std::vector<Node*> expansions;
+      for (Node* item : pack->children) {
+        std::unordered_map<const Node*, Node*> inner;
+        expansions.push_back(instantiate(node->children[0], item, inner));
+      }
+      result = make(Node::Kind::Pack, "", std::move(expansions));
+    } else {
+      std::vector<Node*> children = node->children;
+      bool changed = false;
+      for (Node*& child : children) {
+        Node* next = instantiate(child, element, done);
+        changed = changed || next != child;
+        child = next;
+      }
+      if (changed) {
+        result = make(node->kind, node->text, std::move(children));
+        result->cv = node->cv;
+        result->ref = node->ref;
+        result->has_return = node->has_return;
+        result->param_index = node->param_index;
+        result->compound = node->compound;
+      }
+    }
+    done.emplace(node, result);
+    return result;
+  }
+
+  // Nodes are shared, so a search remembers the shallowest depth it has seen each one at: a
+  // deeper visit can find nothing more, a shallower one may still.
+  using Visited = std::unordered_map<const Node*, int>;
+  static bool seen_at(Visited& visited, const Node* node, int depth) {
+    const auto [entry, added] = visited.emplace(node, depth);
+    if (!added && entry->second <= depth) {
+      return true;
+    }
+    entry->second = depth;
+    return false;
+  }
+
+  // The argument pack an `auto...` pattern names, if it has one.
+  Node* pack_of(const Node* pattern, int depth, Visited& visited) const {
+    if (seen_at(visited, pattern, depth)) {
+      return nullptr;
+    }
+    if (pattern->kind == Node::Kind::LambdaParam) {
+      if (pattern->param_index >= template_args_.size() ||
+          template_args_[pattern->param_index]->kind != Node::Kind::Pack) {
+        return nullptr;
+      }
+      return template_args_[pattern->param_index];
+    }
+    for (const Node* child : pattern->children) {
+      if (depth < 64) {
+        if (Node* pack = pack_of(child, depth + 1, visited); pack != nullptr) {
+          return pack;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  static bool names_lambda_parameter(const Node* node, int depth, Visited& visited) {
+    if (node->kind == Node::Kind::LambdaParam) {
+      return true;
+    }
+    if (seen_at(visited, node, depth)) {
+      return false;
+    }
+    for (const Node* child : node->children) {
+      if (depth < 64 && names_lambda_parameter(child, depth + 1, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // `substitutable` is false for a parameter used as an expression, which is no type.
+  Node* parse_template_param(bool substitutable = true) {
     if (!eat('T')) {
       return fail_node("demangle.syntax", "a template parameter does not start with T");
     }
@@ -1208,8 +1318,12 @@ class Parser {
       return fail_node("demangle.syntax", "a template parameter is not closed");
     }
     if (in_lambda_parameters_) {
-      return fail_node("demangle.unsupported",
-                       "a generic lambda's template parameter is not supported");
+      Node* param = make(Node::Kind::LambdaParam);
+      param->param_index = index;
+      if (substitutable) {
+        add_candidate(param);
+      }
+      return param;
     }
     if (index >= template_args_.size()) {
       return fail_node("demangle.syntax", "a template parameter has no argument");
@@ -1222,7 +1336,9 @@ class Parser {
     if (argument->kind == Node::Kind::Pack) {
       last_pack_ = argument;
     }
-    add_candidate(argument);
+    if (substitutable) {
+      add_candidate(argument);
+    }
     return argument;
   }
 
@@ -1253,8 +1369,16 @@ class Parser {
         }
         arg = make(Node::Kind::Pack, "", pack);
       } else if (peek() == 'X') {
-        fail_node("demangle.unsupported", "an expression as a template argument");
-        return args;
+        ++pos_;
+        Node* expr = parse_expr();
+        if (expr == nullptr) {
+          return args;
+        }
+        if (!eat('E')) {
+          fail_node("demangle.syntax", "an expression template argument is not closed");
+          return args;
+        }
+        arg = expr;
       } else {
         arg = parse_type();
       }
@@ -1361,6 +1485,102 @@ class Parser {
     return make(Node::Kind::Literal, text);
   }
 
+  Node* parse_expr() {
+    DepthGuard guard(*this);
+    if (guard.too_deep()) {
+      return fail_node("demangle.too_deep", "the name nests too deeply");
+    }
+    const char c = peek();
+    if (c == 'L') {
+      return parse_literal();
+    }
+    if (c == 'T') {
+      return parse_template_param(false);
+    }
+    if (c == 's' && peek(1) == 'r') {
+      pos_ += 2;
+      Node* base = parse_type();
+      if (base == nullptr) {
+        return nullptr;
+      }
+      Node* member = parse_unqualified(std::string());
+      if (member == nullptr) {
+        return nullptr;
+      }
+      if (peek() == 'I') {
+        NameInfo info;
+        member = finish_template(member, info, false);
+        if (member == nullptr) {
+          return nullptr;
+        }
+      }
+      return make(Node::Kind::Scope, "", {base, member});
+    }
+    const char c1 = peek(1);
+    const char* unary = nullptr;
+    if (c == 'n' && c1 == 't') {
+      unary = "!";
+    } else if (c == 'n' && c1 == 'g') {
+      unary = "-";
+    } else if (c == 'p' && c1 == 's') {
+      unary = "+";
+    } else if (c == 'c' && c1 == 'o') {
+      unary = "~";
+    }
+    if (unary != nullptr) {
+      pos_ += 2;
+      Node* operand = parse_expr();
+      if (operand == nullptr) {
+        return nullptr;
+      }
+      if (operand->compound) {
+        operand = text_node("(" + printer_.show(operand) + ")");
+      }
+      return make(Node::Kind::Special, unary, {operand});
+    }
+    static const struct {
+      char first;
+      char second;
+      const char* text;
+    } kBinaryOps[] = {
+        {'p', 'l', "+"},  {'m', 'i', "-"},  {'m', 'l', "*"},  {'d', 'v', "/"}, {'r', 'm', "%"},
+        {'e', 'q', "=="}, {'n', 'e', "!="}, {'l', 't', "<"},  {'g', 't', ">"}, {'l', 'e', "<="},
+        {'g', 'e', ">="}, {'a', 'a', "&&"}, {'o', 'o', "||"}, {'a', 'n', "&"}, {'o', 'r', "|"},
+        {'e', 'o', "^"},  {'l', 's', "<<"}, {'r', 's', ">>"},
+    };
+    for (const auto& op : kBinaryOps) {
+      if (c == op.first && c1 == op.second) {
+        pos_ += 2;
+        Node* lhs = parse_expr();
+        Node* rhs = lhs != nullptr ? parse_expr() : nullptr;
+        if (rhs == nullptr) {
+          return nullptr;
+        }
+        Node* binary =
+            text_node("(" + printer_.show(lhs) + ")" + op.text + "(" + printer_.show(rhs) + ")");
+        binary->compound = true;
+        return binary;
+      }
+    }
+    if (c >= '0' && c <= '9') {
+      Node* name = parse_unqualified(std::string());
+      if (name == nullptr) {
+        return nullptr;
+      }
+      if (peek() == 'I') {
+        std::vector<Node*> targs = parse_template_args();
+        if (targs.empty() && !error_.empty()) {
+          return nullptr;
+        }
+        std::vector<Node*> children{name};
+        children.insert(children.end(), targs.begin(), targs.end());
+        return make(Node::Kind::Template, "", std::move(children));
+      }
+      return name;
+    }
+    return fail_node("demangle.unsupported", "an expression as a template argument");
+  }
+
   std::string_view input_;
   DemangleOptions options_;
   std::size_t pos_ = 0;
@@ -1393,6 +1613,12 @@ class Parser {
       return nullptr;
     }
     if (pack == nullptr) {
+      Visited visited;
+      if (in_lambda_parameters_ && names_lambda_parameter(first, 0, visited)) {
+        Node* expansion = make(Node::Kind::LambdaPack, "", {first});
+        add_candidate(expansion);
+        return expansion;
+      }
       return first;  // no pack is named: the pattern is the expansion
     }
     const std::size_t end = pos_;
@@ -1413,7 +1639,9 @@ class Parser {
     }
     pos_ = end;
     candidates_ = after_first;
-    return make(Node::Kind::Pack, "", std::move(expansions));
+    Node* result = make(Node::Kind::Pack, "", std::move(expansions));
+    add_candidate(result);  // the expansion is itself a substitutable type
+    return result;
   }
   Printer printer_;
 };

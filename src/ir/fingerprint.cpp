@@ -30,6 +30,12 @@ double count_similarity(std::uint32_t a, std::uint32_t b) noexcept {
   return static_cast<double>(lo) / static_cast<double>(hi);
 }
 
+bool is_exact_match(const IrFunctionFingerprint& a, const IrFunctionFingerprint& b) noexcept {
+  return a.exact_hash == b.exact_hash && a.statement_count == b.statement_count &&
+         a.block_count == b.block_count && a.parameter_count == b.parameter_count &&
+         a.op_histogram == b.op_histogram;
+}
+
 }  // namespace
 
 IrFunctionFingerprint fingerprint_ir_function(const IrFunction& function) {
@@ -41,12 +47,16 @@ IrFunctionFingerprint fingerprint_ir_function(const IrFunction& function) {
 
   std::uint64_t hash = kFnvOffset;
   fnv_mix_u32(hash, fp.block_count);
+  fnv_mix_u32(hash, fp.parameter_count);
 
   for (const IrBlock& block : function.blocks) {
     fnv_mix_u32(hash, static_cast<std::uint32_t>(block.statements.size()));
     for (const IrStatement& stmt : block.statements) {
       ++fp.statement_count;
-      ++fp.op_histogram[static_cast<std::size_t>(stmt.op)];
+      const std::size_t op_index = static_cast<std::size_t>(stmt.op);
+      if (op_index < IrFunctionFingerprint::kOpBuckets) {
+        ++fp.op_histogram[op_index];
+      }
 
       switch (stmt.op) {
         case IrOp::Call:
@@ -106,8 +116,7 @@ double ir_op_cosine_similarity(const IrFunctionFingerprint& a,
 
 double ir_fingerprint_similarity(const IrFunctionFingerprint& a,
                                  const IrFunctionFingerprint& b) noexcept {
-  if (a.exact_hash == b.exact_hash && a.statement_count == b.statement_count &&
-      a.block_count == b.block_count) {
+  if (is_exact_match(a, b)) {
     return 1.0;
   }
 
@@ -143,9 +152,7 @@ std::vector<IrSimilarityMatch> search_similar_ir_functions(
     m.name = candidate.name;
     m.op_cosine = op_cos;
     m.score = score;
-    m.exact_hash_match = (query.exact_hash == candidate.exact_hash &&
-                          query.statement_count == candidate.statement_count &&
-                          query.block_count == candidate.block_count);
+    m.exact_hash_match = is_exact_match(query, candidate);
     matches.push_back(std::move(m));
   }
 
@@ -164,6 +171,12 @@ std::vector<IrSimilarityMatch> search_similar_ir_functions(
     matches.resize(max_results);
   }
   return matches;
+}
+
+bool is_exact_match(const IrFunctionFingerprint& a, const IrFunctionFingerprint& b) noexcept {
+  return a.exact_hash == b.exact_hash && a.statement_count == b.statement_count &&
+         a.block_count == b.block_count && a.parameter_count == b.parameter_count &&
+         a.op_histogram == b.op_histogram;
 }
 
 }  // namespace donkey
