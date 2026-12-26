@@ -186,6 +186,7 @@ endif()
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
+  unit/bsim_index_test.cpp
   unit/dyld_cache_test.cpp
   unit/fingerprint_test.cpp
   unit/firmware_test.cpp
@@ -258,7 +259,10 @@ add_executable(donkey_unit_tests
   unit/library_call_test.cpp
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
+  unit/bitfields_test.cpp
+  unit/ghidra_xml_test.cpp
   unit/interchange_test.cpp
+  unit/struct_synth_test.cpp
   unit/ir_test.cpp
   unit/simd_shuffle_test.cpp
   unit/emulation_test.cpp
@@ -276,6 +280,7 @@ add_executable(donkey_unit_tests
   unit/equates_test.cpp
   unit/symbol_export_test.cpp
   unit/scheduler_test.cpp
+  unit/sarif_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
   unit/rpc_backend_test.cpp
@@ -1838,6 +1843,12 @@ add_test(NAME cli.export_c
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -DBINARY=$<TARGET_FILE:donkey_diff_v1>
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/export_c.cmake)
+add_test(NAME cli.project_export_symbols
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_export_symbols.cmake)
 
 # Open annotation interchange (`donkey.annotations.v1`, #257 Slice 1).
 add_test(NAME cli.project_annotations_roundtrip

@@ -201,17 +201,22 @@ target_compile_features(donkey_ir PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_ir)
 
 add_library(donkey_project STATIC
+  src/project/bsim_index.cpp
   src/project/carry.cpp
   src/project/cdecl.cpp
   src/project/equates.cpp
   src/project/interchange.cpp
   src/project/local_types.cpp
   src/project/project.cpp
+  src/project/sarif.cpp
   src/project/string_literals.cpp
   src/project/symbol_export.cpp
   src/project/typelib.cpp
   src/project/typelib_gen.cpp
   src/project/typelib_apply.cpp
+  src/project/bitfields.cpp
+  src/project/struct_synth.cpp
+  src/project/ghidra_xml.cpp
   src/project/types.cpp
 )
 add_library(donkey::project ALIAS donkey_project)
@@ -220,7 +225,7 @@ target_include_directories(donkey_project
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 target_link_libraries(donkey_project
-  PUBLIC donkey::analysis donkey::sqlite
+  PUBLIC donkey::analysis donkey::ir donkey::sqlite
 )
 target_compile_features(donkey_project PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_project)
@@ -443,6 +448,12 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_json PRIVATE cxx_std_20)
   target_compile_options(fuzz_json PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_json PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_ghidra_xml fuzz/fuzz_ghidra_xml.cpp)
+  target_link_libraries(fuzz_ghidra_xml PRIVATE donkey::project)
+  target_compile_features(fuzz_ghidra_xml PRIVATE cxx_std_20)
+  target_compile_options(fuzz_ghidra_xml PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_ghidra_xml PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_zstd fuzz/fuzz_zstd.cpp)
   target_link_libraries(fuzz_zstd PRIVATE donkey::binary)
   target_compile_features(fuzz_zstd PRIVATE cxx_std_20)

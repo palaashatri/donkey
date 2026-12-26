@@ -151,7 +151,6 @@ Result<std::vector<Token>> tokenize(std::string_view text) {
           if (text[i] == '\n') {
             ++line;
             line_start = i + 1;
-            at_line_start = true;
           }
           ++i;
         }

@@ -148,4 +148,31 @@ struct AnnotationImportReport {
                                                                std::string_view database = {},
                                                                std::string_view input_path = {});
 
+/// One entry where `ours` and `theirs` diverged relative to `base` (either both modified it
+/// differently or one modified an entry the other deleted). `merged` preserves `ours`.
+struct AnnotationMergeConflict {
+  /// "annotation", "local_name", "local_type", "type_application", or "type_library".
+  std::string kind;
+  std::optional<std::uint64_t> address;
+  std::string key;
+  std::optional<std::string> base_value;
+  std::optional<std::string> ours_value;
+  std::optional<std::string> theirs_value;
+  /// "modify_modify" or "modify_delete".
+  std::string reason;
+};
+
+struct AnnotationMergeResult {
+  AnnotationBundle merged;
+  std::vector<AnnotationMergeConflict> conflicts;
+};
+
+/// Deterministic 3-way merge of three `donkey.annotations.v1` bundles sharing the same image
+/// SHA-256. Validates all three bundles (same rules as `import_annotations`), applies disjoint
+/// additions, edits, and deletions, structurally deduplicates and remaps `TypeId`s via
+/// `CrossTableTypeComparer`, and records any concurrent differing edit or edit-vs-delete in
+/// `conflicts` while keeping `ours`.
+[[nodiscard]] Result<AnnotationMergeResult> merge_annotation_bundles(
+    const AnnotationBundle& base, const AnnotationBundle& ours, const AnnotationBundle& theirs);
+
 }  // namespace donkey

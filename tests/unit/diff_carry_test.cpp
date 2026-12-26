@@ -544,4 +544,30 @@ TEST(DiffCarry, FailedApplyRollsBackEveryWrite) {
       << "a failed apply left the helper comment behind (not all-or-nothing)";
 }
 
+TEST(DiffCarry, WrappingInteriorTargetIsSkippedSafely) {
+  Fixture fixture;
+  ASSERT_TRUE(fixture.setup());
+  const std::uint64_t helper_old = fixture.old_function("diff_helper");
+  const donkey::DiffPair* helper_pair = pair_of(fixture.diff, "diff_helper");
+  ASSERT_NE(helper_pair, nullptr);
+  ASSERT_GE(helper_pair->old_size, 2U);
+  const std::uint64_t interior_old = helper_old + 1U;
+  fixture.seed_annotation(fixture.old_id, donkey::AnnotationKind::Comment, interior_old,
+                          "wrapping interior");
+  donkey::DiffResult broken = fixture.diff;
+  for (donkey::DiffPair& pair : broken.matches) {
+    if (pair.old_address == helper_old) {
+      pair.status = donkey::DiffStatus::Identical;
+      pair.new_address = ~std::uint64_t{0};
+      pair.new_size = 0x10;
+    }
+  }
+  auto report = donkey::carry_annotations(fixture.project_ref(), fixture.old_id, fixture.new_id,
+                                          broken, fixture.old_analysis, false);
+  ASSERT_TRUE(report.has_value()) << report.diagnostic().message;
+  EXPECT_TRUE(report.value().carried.empty());
+  EXPECT_TRUE(
+      has_reason(report.value().skipped, "comment", interior_old, "interior_outside_new_function"));
+}
+
 #endif  // DONKEY_DIFF_V1_PATH
