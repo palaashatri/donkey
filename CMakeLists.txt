@@ -86,6 +86,7 @@ add_library(donkey_binary STATIC
   src/binary/dyld_cache.cpp
   src/binary/firmware.cpp
   src/binary/svd.cpp
+  src/binary/symserver.cpp
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp

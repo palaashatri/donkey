@@ -261,6 +261,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/interchange_test.cpp
+  unit/symserver_test.cpp
   unit/ir_test.cpp
   unit/simd_shuffle_test.cpp
   unit/emulation_test.cpp
