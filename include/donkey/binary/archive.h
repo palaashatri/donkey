@@ -49,10 +49,27 @@ struct ArchiveOptions {
 /// member data, so this is also the longest of those).
 inline constexpr std::uint64_t kMaxArchiveNameBytes = 4096;
 
+/// Default upper bound for `extract_archive_member`.
+inline constexpr std::uint64_t kDefaultMaxArchiveMemberBytes = 256ULL << 20;
+
 /// Lists the members of the archive in `data`. A file that does not start with the
 /// `!<arch>` magic is `InvalidInput` with the code `archive.bad_magic`. Any later
 /// problem gives a partial index rather than an error.
 [[nodiscard]] Result<ArchiveIndex> read_archive(std::span<const std::byte> data,
                                                 const ArchiveOptions& options = {});
+
+/// Returns a bounded view of one member's payload inside `archive_data`.
+/// Refuses oversized members (`archive.member_too_large`) and out-of-bounds or wrapping
+/// `(offset, size)` ranges (`archive.member_out_of_bounds`).
+[[nodiscard]] Result<std::span<const std::byte>> extract_archive_member(
+    std::span<const std::byte> archive_data, const ArchiveMember& member,
+    std::uint64_t max_bytes = kDefaultMaxArchiveMemberBytes);
+
+/// Selects one `ArchiveMemberKind::Object` member by 0-based `#<index>` or exact name.
+/// Refuses empty/malformed selectors (`archive.invalid_selector`), missing entries
+/// (`archive.member_not_found`), non-object members (`archive.not_an_object`), and
+/// duplicate object names (`archive.ambiguous_member`).
+[[nodiscard]] Result<const ArchiveMember*> find_archive_member(const ArchiveIndex& index,
+                                                               std::string_view selector);
 
 }  // namespace donkey

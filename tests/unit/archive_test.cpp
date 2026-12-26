@@ -2,11 +2,15 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "donkey/binary/archive.h"
+#include "donkey/binary/image.h"
 
 namespace {
 
@@ -186,4 +190,120 @@ TEST(Archive, NamesAreSanitized) {
   for (const char c : index.value().members.front().name) {
     EXPECT_GE(static_cast<unsigned char>(c), 0x20U);
   }
+}
+
+TEST(Archive, FindsAndExtractsSystemVGnuAndBsdMembers) {
+  const std::string text = archive_of({
+      member("/", std::string(4, '\0')),
+      member("//", "verylongobjectname.o/\n"),
+      member("/0", "gnu-payload"),
+      member("short.o/", "sysv-payload"),
+      header("#1/12", 12 + 11) + "bsd_object.o" + "bsd-payload" + "\n",
+  });
+  const auto bytes = bytes_of(text);
+  const auto index = donkey::read_archive(bytes);
+  ASSERT_TRUE(index.has_value()) << index.diagnostic().message;
+
+  auto to_string = [](std::span<const std::byte> s) {
+    return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+  };
+
+  auto gnu_m = donkey::find_archive_member(index.value(), "verylongobjectname.o");
+  ASSERT_TRUE(gnu_m.has_value()) << gnu_m.diagnostic().code;
+  auto gnu_bytes = donkey::extract_archive_member(bytes, *gnu_m.value());
+  ASSERT_TRUE(gnu_bytes.has_value()) << gnu_bytes.diagnostic().code;
+  EXPECT_EQ(to_string(gnu_bytes.value()), "gnu-payload");
+
+  auto sysv_m = donkey::find_archive_member(index.value(), "short.o");
+  ASSERT_TRUE(sysv_m.has_value());
+  auto sysv_bytes = donkey::extract_archive_member(bytes, *sysv_m.value());
+  ASSERT_TRUE(sysv_bytes.has_value());
+  EXPECT_EQ(to_string(sysv_bytes.value()), "sysv-payload");
+
+  auto bsd_m = donkey::find_archive_member(index.value(), "bsd_object.o");
+  ASSERT_TRUE(bsd_m.has_value());
+  auto bsd_bytes = donkey::extract_archive_member(bytes, *bsd_m.value());
+  ASSERT_TRUE(bsd_bytes.has_value());
+  EXPECT_EQ(to_string(bsd_bytes.value()), "bsd-payload");
+}
+
+TEST(Archive, ExtractsAndParsesRealFixtureObjectMember) {
+  const std::string path = std::string(DONKEY_FIXTURE_DIR) + "/sig/gen/libsigfuncs.a";
+  std::ifstream file(path, std::ios::binary);
+  ASSERT_TRUE(file.is_open()) << path;
+  const std::vector<char> raw((std::istreambuf_iterator<char>(file)),
+                              std::istreambuf_iterator<char>());
+  std::vector<std::byte> archive_bytes;
+  archive_bytes.reserve(raw.size());
+  for (const char c : raw) {
+    archive_bytes.push_back(static_cast<std::byte>(c));
+  }
+
+  const auto index = donkey::read_archive(archive_bytes);
+  ASSERT_TRUE(index.has_value()) << index.diagnostic().message;
+  const donkey::ArchiveMember* first_obj = nullptr;
+  for (const donkey::ArchiveMember& m : index.value().members) {
+    if (m.kind == donkey::ArchiveMemberKind::Object) {
+      first_obj = &m;
+      break;
+    }
+  }
+  ASSERT_NE(first_obj, nullptr);
+
+  auto found = donkey::find_archive_member(index.value(), first_obj->name);
+  ASSERT_TRUE(found.has_value()) << found.diagnostic().code;
+  auto payload = donkey::extract_archive_member(archive_bytes, *found.value());
+  ASSERT_TRUE(payload.has_value()) << payload.diagnostic().code;
+
+  auto parsed = donkey::parse_binary(payload.value(), first_obj->name);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().code << ": "
+                                  << parsed.diagnostic().message;
+  EXPECT_EQ(parsed.value().format, donkey::BinaryFormat::Elf);
+  EXPECT_EQ(parsed.value().architecture, donkey::Architecture::X86_64);
+  EXPECT_EQ(parsed.value().bits, 64U);
+  EXPECT_FALSE(parsed.value().sections.empty());
+}
+
+TEST(Archive, RefusesInvalidAmbiguousNonObjectAndOutOfBoundsExtraction) {
+  const std::string text = archive_of({
+      member("/", std::string(4, '\0')),
+      member("dup.o/", "one"),
+      member("dup.o/", "two"),
+  });
+  const auto bytes = bytes_of(text);
+  const auto index = donkey::read_archive(bytes);
+  ASSERT_TRUE(index.has_value());
+
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "").diagnostic().code,
+            "archive.invalid_selector");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "#").diagnostic().code,
+            "archive.invalid_selector");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "#abc").diagnostic().code,
+            "archive.invalid_selector");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "#999").diagnostic().code,
+            "archive.member_not_found");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "missing.o").diagnostic().code,
+            "archive.member_not_found");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "#0").diagnostic().code,
+            "archive.not_an_object");
+  EXPECT_EQ(donkey::find_archive_member(index.value(), "dup.o").diagnostic().code,
+            "archive.ambiguous_member");
+
+  auto m2 = donkey::find_archive_member(index.value(), "#2");
+  ASSERT_TRUE(m2.has_value());
+  auto p2 = donkey::extract_archive_member(bytes, *m2.value());
+  ASSERT_TRUE(p2.has_value());
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(p2.value().data()), p2.value().size()),
+            "two");
+
+  auto too_large = donkey::extract_archive_member(bytes, *m2.value(), 2);
+  EXPECT_FALSE(too_large.has_value());
+  EXPECT_EQ(too_large.diagnostic().code, "archive.member_too_large");
+
+  donkey::ArchiveMember bad_oob;
+  bad_oob.offset = std::numeric_limits<std::uint64_t>::max() - 1;
+  bad_oob.size = 4;
+  auto oob = donkey::extract_archive_member(bytes, bad_oob);
+  EXPECT_FALSE(oob.has_value());
+  EXPECT_EQ(oob.diagnostic().code, "archive.member_out_of_bounds");
 }
