@@ -1851,6 +1851,12 @@ add_test(NAME cli.coverage
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/coverage.cmake)
+add_test(NAME cli.export_listing
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=$<TARGET_FILE:donkey_diff_v1>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/export_listing.cmake)
 
 # Open annotation interchange (`donkey.annotations.v1`, #257 Slice 1).
 add_test(NAME cli.project_annotations_roundtrip
