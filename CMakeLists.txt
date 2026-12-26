@@ -328,6 +328,13 @@ donkey_apply_warnings(donkey_session)
 # Executables
 # ---------------------------------------------------------------------------
 
+if(WIN32)
+  add_executable(donkey-plugin-worker apps/donkey-plugin-worker/main.cpp)
+  target_link_libraries(donkey-plugin-worker PRIVATE donkey::plugin)
+  target_compile_features(donkey-plugin-worker PRIVATE cxx_std_20)
+  donkey_apply_warnings(donkey-plugin-worker)
+endif()
+
 add_subdirectory(apps/donkey-cli)
 
 # The R1 measurement (G20-T2): a developer tool, built for the tests and the r1 CI job, never

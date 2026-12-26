@@ -15,4 +15,12 @@ if(WIN32)
   configure_file(${PROJECT_SOURCE_DIR}/packaging/windows/donkey.rc.in
                  ${CMAKE_CURRENT_BINARY_DIR}/donkey-cli.rc @ONLY)
   target_sources(donkey-cli PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/donkey-cli.rc)
+  if(TARGET donkey-plugin-worker)
+    add_dependencies(donkey-cli donkey-plugin-worker)
+    add_custom_command(TARGET donkey-cli POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              $<TARGET_FILE:donkey-plugin-worker>
+              $<TARGET_FILE_DIR:donkey-cli>/donkey-plugin-worker.exe
+      VERBATIM)
+  endif()
 endif()

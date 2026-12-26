@@ -348,6 +348,14 @@ if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
 add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} donkey_diff_v1 donkey_diff_v2 test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
+if(WIN32 AND TARGET donkey-plugin-worker)
+  add_dependencies(donkey_unit_tests donkey-plugin-worker)
+  add_custom_command(TARGET donkey_unit_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:donkey-plugin-worker>
+            $<TARGET_FILE_DIR:donkey_unit_tests>/donkey-plugin-worker.exe
+    VERBATIM)
+endif()
 donkey_apply_warnings(donkey_unit_tests)
 
 gtest_discover_tests(donkey_unit_tests DISCOVERY_TIMEOUT 30)
@@ -1540,47 +1548,37 @@ set_tests_properties(cli.patch_refuses_overwrite_without_force PROPERTIES WILL_F
 # Plugin CLI
 # ---------------------------------------------------------------------------
 
-if(NOT WIN32)
-  add_test(NAME cli.plugin_info_json
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_valid> --json)
-  set_tests_properties(cli.plugin_info_json PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"id\": \"org.donkey.test.valid\".*\"abi_version\": \\{\"major\": 1, \"minor\": 0\\}")
+add_test(NAME cli.plugin_info_json
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_valid> --json)
+set_tests_properties(cli.plugin_info_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"id\": \"org.donkey.test.valid\".*\"abi_version\": \\{\"major\": 1, \"minor\": 0\\}")
 
-  add_test(NAME cli.plugin_run_isolated_json
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_json PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": true.*status.*ok")
+add_test(NAME cli.plugin_run_isolated_json
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": true.*status.*ok")
 
-  add_test(NAME cli.plugin_info_catches_ctor_crash
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
-  set_tests_properties(cli.plugin_info_catches_ctor_crash PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.crashed")
+add_test(NAME cli.plugin_info_catches_ctor_crash
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
+set_tests_properties(cli.plugin_info_catches_ctor_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "plugin\\.crashed")
 
-  add_test(NAME cli.plugin_run_isolated_catches_crash
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_crash> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_catches_crash PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": false.*\"error_code\": \"plugin.crashed\"")
+add_test(NAME cli.plugin_run_isolated_catches_crash
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_crash> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_catches_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": false.*\"error_code\": \"plugin.crashed\"")
 
-  add_test(NAME cli.plugin_run_isolated_non_terminated
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_non_terminated> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_non_terminated PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": true")
+add_test(NAME cli.plugin_run_isolated_non_terminated
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_non_terminated> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_non_terminated PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": true")
 
-  add_test(NAME cli.plugin_rejects_bad_abi
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_bad_abi>)
-  set_tests_properties(cli.plugin_rejects_bad_abi PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.abi_version_mismatch")
-else()
-  add_test(NAME cli.plugin_info_fails_closed_on_windows
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
-  set_tests_properties(cli.plugin_info_fails_closed_on_windows PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.isolation_unavailable")
+add_test(NAME cli.plugin_rejects_bad_abi
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_bad_abi>)
+set_tests_properties(cli.plugin_rejects_bad_abi PROPERTIES
+  PASS_REGULAR_EXPRESSION "plugin\\.abi_version_mismatch")
 
-  add_test(NAME cli.plugin_run_isolated_fails_closed_on_windows
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_fails_closed_on_windows PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.isolation_unavailable")
-
+if(WIN32)
   add_test(NAME cli.binary_isolated_fails_closed_on_windows
            COMMAND donkey-cli info $<TARGET_FILE:test_plugin_valid> --isolate --json)
   set_tests_properties(cli.binary_isolated_fails_closed_on_windows PROPERTIES
