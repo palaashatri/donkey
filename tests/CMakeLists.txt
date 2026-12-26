@@ -260,6 +260,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/bitfields_test.cpp
+  unit/ghidra_xml_test.cpp
   unit/interchange_test.cpp
   unit/struct_synth_test.cpp
   unit/ir_test.cpp

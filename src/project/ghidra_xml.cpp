@@ -1,0 +1,458 @@
+#include "donkey/project/ghidra_xml.h"
+
+#include <algorithm>
+#include <charconv>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace donkey {
+namespace {
+
+std::string hex_u64(std::uint64_t value) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(value));
+  return buf;
+}
+
+std::string xml_escape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
+    const auto b = static_cast<unsigned char>(ch);
+    switch (ch) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&apos;";
+        break;
+      default:
+        if (b < 0x20U && ch != '\t' && ch != '\n' && ch != '\r') {
+          continue;  // Strip invalid XML 1.0 control bytes.
+        }
+        out.push_back(ch);
+        break;
+    }
+  }
+  return out;
+}
+
+bool parse_hex_or_dec_u64(std::string_view text, std::uint64_t& out) {
+  int base = 10;
+  if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+    base = 16;
+    text.remove_prefix(2);
+  }
+  if (text.empty()) {
+    return false;
+  }
+  const auto res = std::from_chars(text.data(), text.data() + text.size(), out, base);
+  return res.ec == std::errc{} && res.ptr == text.data() + text.size();
+}
+
+bool is_ws(char ch) {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+bool is_name_char(char ch) {
+  return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+         ch == '_' || ch == '-' || ch == ':' || ch == '.';
+}
+
+Result<std::string> xml_unescape(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    if (raw[i] != '&') {
+      out.push_back(raw[i]);
+      continue;
+    }
+    const std::size_t semi = raw.find(';', i + 1);
+    if (semi == std::string_view::npos) {
+      return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
+                              "unterminated XML entity reference");
+    }
+    const std::string_view ent = raw.substr(i + 1, semi - (i + 1));
+    if (ent == "amp") {
+      out.push_back('&');
+    } else if (ent == "lt") {
+      out.push_back('<');
+    } else if (ent == "gt") {
+      out.push_back('>');
+    } else if (ent == "quot") {
+      out.push_back('"');
+    } else if (ent == "apos") {
+      out.push_back('\'');
+    } else if (ent.size() >= 2 && ent[0] == '#') {
+      std::uint32_t cp = 0;
+      std::string_view digits = ent.substr(1);
+      int base = 10;
+      if (!digits.empty() && (digits[0] == 'x' || digits[0] == 'X')) {
+        base = 16;
+        digits.remove_prefix(1);
+      }
+      if (digits.empty()) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
+                                "empty numeric XML character reference");
+      }
+      const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), cp, base);
+      if (r.ec != std::errc{} || r.ptr != digits.data() + digits.size() || cp == 0 || cp > 0x7FU) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
+                                "unsupported or invalid numeric XML character reference");
+      }
+      out.push_back(static_cast<char>(cp));
+    } else {
+      return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
+                              "unknown XML entity reference");
+    }
+    i = semi;
+  }
+  return out;
+}
+
+std::string_view find_attr(const std::map<std::string, std::string>& attrs, const char* key) {
+  const auto it = attrs.find(key);
+  return it == attrs.end() ? std::string_view{} : std::string_view{it->second};
+}
+
+}  // namespace
+
+std::string export_ghidra_xml(const AnnotationBundle& bundle) {
+  std::vector<const Annotation*> functions;
+  std::vector<const Annotation*> renames;
+  std::vector<const Annotation*> comments;
+  std::vector<const Annotation*> bookmarks;
+  for (const Annotation& ann : bundle.annotations) {
+    switch (ann.kind) {
+      case AnnotationKind::FunctionStart:
+        functions.push_back(&ann);
+        break;
+      case AnnotationKind::Rename:
+        renames.push_back(&ann);
+        break;
+      case AnnotationKind::Comment:
+        comments.push_back(&ann);
+        break;
+      case AnnotationKind::Bookmark:
+        bookmarks.push_back(&ann);
+        break;
+      default:
+        break;
+    }
+  }
+  auto by_addr_text = [](const Annotation* a, const Annotation* b) {
+    if (a->address != b->address) {
+      return a->address < b->address;
+    }
+    return a->text < b->text;
+  };
+  std::sort(functions.begin(), functions.end(), by_addr_text);
+  std::sort(renames.begin(), renames.end(), by_addr_text);
+  std::sort(comments.begin(), comments.end(), by_addr_text);
+  std::sort(bookmarks.begin(), bookmarks.end(), by_addr_text);
+
+  std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+  out += "<PROGRAM NAME=\"" + xml_escape(bundle.image.path) + "\" IMAGE_BASE=\"" +
+         hex_u64(bundle.image.image_base) + "\">\n";
+  out += "  <INFO_SOURCE TOOL=\"donkey\" VERSION=\"" + xml_escape(bundle.tool_version) + "\"/>\n";
+
+  out += "  <FUNCTIONS>\n";
+  for (const Annotation* fn : functions) {
+    out += "    <FUNCTION ENTRY_POINT=\"" + hex_u64(fn->address) + "\" NAME=\"" +
+           xml_escape(fn->text) + "\"/>\n";
+  }
+  out += "  </FUNCTIONS>\n";
+
+  out += "  <SYMBOL_TABLE>\n";
+  for (const Annotation* sym : renames) {
+    out += "    <SYMBOL ADDRESS=\"" + hex_u64(sym->address) + "\" NAME=\"" + xml_escape(sym->text) +
+           "\" TYPE=\"Function\"/>\n";
+  }
+  out += "  </SYMBOL_TABLE>\n";
+
+  out += "  <COMMENTS>\n";
+  for (const Annotation* cmt : comments) {
+    out += "    <COMMENT ADDRESS=\"" + hex_u64(cmt->address) + "\" TYPE=\"eol\">" +
+           xml_escape(cmt->text) + "</COMMENT>\n";
+  }
+  out += "  </COMMENTS>\n";
+
+  out += "  <BOOKMARKS>\n";
+  for (const Annotation* bm : bookmarks) {
+    out += "    <BOOKMARK ADDRESS=\"" + hex_u64(bm->address) +
+           "\" TYPE=\"Note\" CATEGORY=\"Donkey\" DESCRIPTION=\"" + xml_escape(bm->text) + "\"/>\n";
+  }
+  out += "  </BOOKMARKS>\n";
+  out += "</PROGRAM>\n";
+  return out;
+}
+
+Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlLimits& limits) {
+  if (xml.size() > limits.max_bytes) {
+    return Diagnostic::make(Status::ResourceLimit, "ghidra_xml.too_large",
+                            "Ghidra XML document exceeds max_bytes");
+  }
+
+  AnnotationBundle bundle;
+  bundle.schema = "ghidra.program.xml.subset";
+  struct Frame {
+    std::string tag;
+    std::map<std::string, std::string> attrs;
+    std::string text;
+  };
+  std::vector<Frame> stack;
+  bool saw_root = false;
+  std::size_t element_count = 0;
+  std::size_t pos = 0;
+
+  auto skip_ws = [&]() {
+    while (pos < xml.size() && is_ws(xml[pos])) {
+      ++pos;
+    }
+  };
+
+  auto add_annotation = [&](AnnotationKind kind, std::uint64_t addr,
+                            std::string text) -> Result<bool> {
+    if (bundle.annotations.size() >= limits.max_annotations) {
+      return Diagnostic::make(Status::ResourceLimit, "ghidra_xml.too_many_annotations",
+                              "Ghidra XML exceeded max_annotations");
+    }
+    Annotation ann;
+    ann.kind = kind;
+    ann.address = addr;
+    ann.text = std::move(text);
+    bundle.annotations.push_back(std::move(ann));
+    return true;
+  };
+
+  auto finish_element = [&](const Frame& frame) -> Result<bool> {
+    const std::string parent = stack.empty() ? std::string{} : stack.back().tag;
+    if (frame.tag == "PROGRAM" && parent.empty()) {
+      bundle.image.path = std::string(find_attr(frame.attrs, "NAME"));
+      const auto base_str = find_attr(frame.attrs, "IMAGE_BASE");
+      if (!base_str.empty() && !parse_hex_or_dec_u64(base_str, bundle.image.image_base)) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
+                                "invalid IMAGE_BASE attribute");
+      }
+    } else if (frame.tag == "INFO_SOURCE" && parent == "PROGRAM") {
+      bundle.tool = std::string(find_attr(frame.attrs, "TOOL"));
+      bundle.tool_version = std::string(find_attr(frame.attrs, "VERSION"));
+    } else if (frame.tag == "FUNCTION" && parent == "FUNCTIONS") {
+      std::uint64_t addr = 0;
+      if (!parse_hex_or_dec_u64(find_attr(frame.attrs, "ENTRY_POINT"), addr)) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
+                                "invalid FUNCTION ENTRY_POINT attribute");
+      }
+      auto r = add_annotation(AnnotationKind::FunctionStart, addr,
+                              std::string(find_attr(frame.attrs, "NAME")));
+      if (!r) {
+        return r.diagnostic();
+      }
+    } else if (frame.tag == "SYMBOL" && parent == "SYMBOL_TABLE") {
+      std::uint64_t addr = 0;
+      if (!parse_hex_or_dec_u64(find_attr(frame.attrs, "ADDRESS"), addr)) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
+                                "invalid SYMBOL ADDRESS attribute");
+      }
+      auto r =
+          add_annotation(AnnotationKind::Rename, addr, std::string(find_attr(frame.attrs, "NAME")));
+      if (!r) {
+        return r.diagnostic();
+      }
+    } else if (frame.tag == "COMMENT" && parent == "COMMENTS") {
+      std::uint64_t addr = 0;
+      if (!parse_hex_or_dec_u64(find_attr(frame.attrs, "ADDRESS"), addr)) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
+                                "invalid COMMENT ADDRESS attribute");
+      }
+      auto r = add_annotation(AnnotationKind::Comment, addr, frame.text);
+      if (!r) {
+        return r.diagnostic();
+      }
+    } else if (frame.tag == "BOOKMARK" && parent == "BOOKMARKS") {
+      std::uint64_t addr = 0;
+      if (!parse_hex_or_dec_u64(find_attr(frame.attrs, "ADDRESS"), addr)) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
+                                "invalid BOOKMARK ADDRESS attribute");
+      }
+      auto r = add_annotation(AnnotationKind::Bookmark, addr,
+                              std::string(find_attr(frame.attrs, "DESCRIPTION")));
+      if (!r) {
+        return r.diagnostic();
+      }
+    }
+    return true;
+  };
+
+  while (pos < xml.size()) {
+    const std::size_t lt = xml.find('<', pos);
+    if (lt == std::string_view::npos) {
+      if (!stack.empty()) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.unclosed_tag",
+                                "unclosed XML element at end of document");
+      }
+      break;
+    }
+    if (lt > pos && !stack.empty()) {
+      auto unescaped = xml_unescape(xml.substr(pos, lt - pos));
+      if (!unescaped) {
+        return unescaped.diagnostic();
+      }
+      stack.back().text += unescaped.value();
+    }
+    pos = lt;
+
+    if (xml.substr(pos).starts_with("<?")) {
+      const std::size_t end = xml.find("?>", pos + 2);
+      if (end == std::string_view::npos) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_prolog",
+                                "unterminated XML processing instruction");
+      }
+      pos = end + 2;
+      continue;
+    }
+    if (xml.substr(pos).starts_with("<!--")) {
+      const std::size_t end = xml.find("-->", pos + 4);
+      if (end == std::string_view::npos) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_comment",
+                                "unterminated XML comment");
+      }
+      pos = end + 3;
+      continue;
+    }
+    if (xml.substr(pos).starts_with("<!DOCTYPE") || xml.substr(pos).starts_with("<!ENTITY") ||
+        xml.substr(pos).starts_with("<!")) {
+      return Diagnostic::make(Status::InvalidInput, "ghidra_xml.dtd_forbidden",
+                              "DOCTYPE and ENTITY declarations are forbidden");
+    }
+    if (xml.substr(pos).starts_with("</")) {
+      pos += 2;
+      const std::size_t name_start = pos;
+      while (pos < xml.size() && is_name_char(xml[pos])) {
+        ++pos;
+      }
+      const std::string_view close_name = xml.substr(name_start, pos - name_start);
+      skip_ws();
+      if (pos >= xml.size() || xml[pos] != '>' || stack.empty() || stack.back().tag != close_name) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.mismatched_tag",
+                                "mismatched or malformed closing XML tag");
+      }
+      ++pos;
+      Frame finished = std::move(stack.back());
+      stack.pop_back();
+      auto r = finish_element(finished);
+      if (!r) {
+        return r.diagnostic();
+      }
+      continue;
+    }
+
+    // Start tag.
+    ++pos;
+    const std::size_t name_start = pos;
+    while (pos < xml.size() && is_name_char(xml[pos])) {
+      ++pos;
+    }
+    if (pos == name_start) {
+      return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_tag",
+                              "missing XML element name");
+    }
+    if (++element_count > limits.max_elements) {
+      return Diagnostic::make(Status::ResourceLimit, "ghidra_xml.too_many_elements",
+                              "Ghidra XML exceeded max_elements");
+    }
+    if (stack.size() >= limits.max_depth) {
+      return Diagnostic::make(Status::ResourceLimit, "ghidra_xml.too_deep",
+                              "Ghidra XML exceeded max_depth");
+    }
+    Frame frame;
+    frame.tag = std::string(xml.substr(name_start, pos - name_start));
+    if (stack.empty()) {
+      if (saw_root || frame.tag != "PROGRAM") {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_root",
+                                "root element must be a single <PROGRAM>");
+      }
+      saw_root = true;
+    }
+
+    bool self_closing = false;
+    while (true) {
+      skip_ws();
+      if (pos >= xml.size()) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.unclosed_tag",
+                                "unterminated XML start tag");
+      }
+      if (xml[pos] == '>') {
+        ++pos;
+        break;
+      }
+      if (xml.substr(pos).starts_with("/>")) {
+        pos += 2;
+        self_closing = true;
+        break;
+      }
+      const std::size_t attr_start = pos;
+      while (pos < xml.size() && is_name_char(xml[pos])) {
+        ++pos;
+      }
+      if (pos == attr_start) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "malformed XML attribute name");
+      }
+      const std::string attr_name(xml.substr(attr_start, pos - attr_start));
+      skip_ws();
+      if (pos >= xml.size() || xml[pos] != '=') {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "expected '=' after XML attribute name");
+      }
+      ++pos;
+      skip_ws();
+      if (pos >= xml.size() || (xml[pos] != '"' && xml[pos] != '\'')) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "expected quoted XML attribute value");
+      }
+      const char quote_ch = xml[pos++];
+      const std::size_t val_end = xml.find(quote_ch, pos);
+      if (val_end == std::string_view::npos) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "unterminated XML attribute value");
+      }
+      auto val = xml_unescape(xml.substr(pos, val_end - pos));
+      if (!val) {
+        return val.diagnostic();
+      }
+      frame.attrs[attr_name] = std::move(val.value());
+      pos = val_end + 1;
+    }
+
+    if (self_closing) {
+      auto r = finish_element(frame);
+      if (!r) {
+        return r.diagnostic();
+      }
+    } else {
+      stack.push_back(std::move(frame));
+    }
+  }
+
+  if (!saw_root || !stack.empty()) {
+    return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_root",
+                            "missing or unclosed <PROGRAM> root element");
+  }
+  return bundle;
+}
+
+}  // namespace donkey
