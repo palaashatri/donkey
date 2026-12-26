@@ -37,9 +37,11 @@ struct GraphLayout {
 
 /// Deterministic layered layout of one function's basic blocks: ranks come
 /// from a breadth-first walk of the function's direct edges starting at its
-/// lowest-addressed block, ranks advance left to right and blocks of a rank
-/// stack top to bottom. O((V + E) log V); not crossing-minimal.
-/// Unreachable blocks are placed one rank past the deepest.
+/// lowest-addressed block, ranks advance left to right, and blocks within each
+/// reachable rank are ordered by the mean vertical center of their predecessors
+/// in earlier ranks (ties broken by address) to reduce edge crossings.
+/// O((V + E) log V); not globally crossing-minimal.
+/// Unreachable blocks are placed one rank past the deepest, in address order.
 [[nodiscard]] GraphLayout layout_function_graph(const ControlFlowGraph& cfg, FunctionId function,
                                                 const GraphLayoutOptions& options = {});
 

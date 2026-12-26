@@ -68,6 +68,9 @@ struct Function {
   /// method list names it. `name` is then `-[Class selector]` or `+[Class selector]`, unless
   /// a symbol or stub name at the same address wins.
   bool from_objc = false;
+  /// The start was proven as the first (`main`) argument passed to `__libc_start_main` from the
+  /// ELF entry point (`_start`).
+  bool from_entry_main = false;
   bool estimated = true;
   /// The function is an import stub (G24-T4): a PLT entry (`.plt`, `.plt.sec`, `.plt.got`) whose
   /// relocation names the import it jumps to. `name` is then `<import>@plt`, and this field holds

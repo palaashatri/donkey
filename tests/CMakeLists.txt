@@ -199,6 +199,7 @@ add_executable(donkey_unit_tests
   unit/signatures_test.cpp
   unit/call_paths_test.cpp
   unit/coverage_test.cpp
+  unit/problems_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
   unit/diff_carry_test.cpp
@@ -230,6 +231,7 @@ add_executable(donkey_unit_tests
   unit/binary_test.cpp
   unit/cfg_test.cpp
   unit/eh_frame_test.cpp
+  unit/elf_main_discovery_test.cpp
   unit/lsda_test.cpp
   unit/gopclntab_test.cpp
   unit/gobuildinfo_test.cpp
@@ -239,6 +241,7 @@ add_executable(donkey_unit_tests
   unit/unwind_info_test.cpp
   unit/init_fini_test.cpp
   unit/data_pointers_test.cpp
+  unit/data_refs_test.cpp
   unit/objc_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
@@ -276,6 +279,7 @@ add_executable(donkey_unit_tests
   unit/equates_test.cpp
   unit/symbol_export_test.cpp
   unit/scheduler_test.cpp
+  unit/pattern_search_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
   unit/rpc_backend_test.cpp

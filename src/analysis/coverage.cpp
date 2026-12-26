@@ -181,9 +181,9 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                     "invalid versioned Module Table header");
     }
-    if (mod_table_version < 2 || mod_table_version > 4) {
+    if (mod_table_version < 2 || mod_table_version > 5) {
       return make_error<DrcovTrace>(Status::Unsupported, "drcov.unsupported_version",
-                                    "only Module Table versions 2-4 are supported");
+                                    "only Module Table versions 2-5 are supported");
     }
     // Consume optional "Columns: ..." line.
     const std::size_t saved = pos;
@@ -193,6 +193,10 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
       } else {
         pos = saved;
       }
+    }
+    if (mod_table_version == 5 && header_columns.empty()) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                    "Module Table version 5 requires a Columns header");
     }
   } else {
     if (!parse_u32_base(mod_header, 10, mod_count)) {
@@ -205,25 +209,50 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
                                   "Module Table count exceeds max_modules limit");
   }
 
-  // Determine fixed numeric column count from version (and Columns: header when present).
+  // Determine fixed numeric column indices from version (and Columns: header when present).
   std::size_t path_col = (mod_table_version == 2) ? 6 : (mod_table_version == 3 ? 7 : 8);
   bool has_containing_id = (mod_table_version >= 3);
+  bool has_offset = (mod_table_version == 4);
   bool has_checksum = true;
   bool has_timestamp = true;
+  std::size_t id_col = 0;
+  std::size_t containing_id_col = 1;
   std::size_t base_col = has_containing_id ? 2 : 1;
+  std::size_t end_col = base_col + 1;
+  std::size_t entry_col = base_col + 2;
+  std::size_t offset_col = 5;
   std::size_t checksum_col = (mod_table_version == 4) ? 6 : (base_col + 3);
   std::size_t timestamp_col = checksum_col + 1;
   if (!header_columns.empty()) {
     has_containing_id = false;
+    has_offset = false;
     has_checksum = false;
     has_timestamp = false;
-    std::size_t detected_path = 0;
+    bool found_id = false;
+    bool found_base = false;
+    bool found_end = false;
+    bool found_entry = false;
+    bool found_path = false;
     for (std::size_t ci = 0; ci < header_columns.size(); ++ci) {
       const std::string col = to_lower_ascii(header_columns[ci]);
-      if (col == "containing_id") {
+      if (col == "id") {
+        id_col = ci;
+        found_id = true;
+      } else if (col == "containing_id") {
+        containing_id_col = ci;
         has_containing_id = true;
       } else if (col == "base" || col == "start") {
         base_col = ci;
+        found_base = true;
+      } else if (col == "end") {
+        end_col = ci;
+        found_end = true;
+      } else if (col == "entry") {
+        entry_col = ci;
+        found_entry = true;
+      } else if (col == "offset") {
+        offset_col = ci;
+        has_offset = true;
       } else if (col == "checksum") {
         has_checksum = true;
         checksum_col = ci;
@@ -231,11 +260,19 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
         has_timestamp = true;
         timestamp_col = ci;
       } else if (col == "path") {
-        detected_path = ci;
+        path_col = ci;
+        found_path = true;
       }
     }
-    if (detected_path > 0) {
-      path_col = detected_path;
+    const bool indices_ok =
+        found_id && found_base && found_end && found_entry && found_path && path_col > 0 &&
+        id_col < path_col && base_col < path_col && end_col < path_col && entry_col < path_col &&
+        (!has_containing_id || containing_id_col < path_col) &&
+        (!has_offset || offset_col < path_col) && (!has_checksum || checksum_col < path_col) &&
+        (!has_timestamp || timestamp_col < path_col);
+    if (!indices_ok) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                    "Module Table Columns header is missing or misordered");
     }
   }
 
@@ -252,48 +289,31 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
     std::string_view path_suffix;
     std::size_t prefix_count = path_col;
     bool ok_split = split_prefix_fields(line, prefix_count, fields, path_suffix);
-    // Support Unix v2 rows (5 columns: id, base, end, entry, path) when no Columns: forced more.
-    if (!ok_split && header_columns.empty() && mod_table_version == 2) {
-      prefix_count = 4;
+    bool row_has_checksum = has_checksum;
+    bool row_has_timestamp = has_timestamp;
+    const bool can_try_unix_unheadered =
+        header_columns.empty() && mod_table_version >= 2 && mod_table_version <= 4;
+    const std::size_t unix_prefix_count = path_col >= 2 ? (path_col - 2) : 0;
+    // Support Unix v2/v3/v4 rows (omitting checksum and timestamp) when no Columns: forced more.
+    if (!ok_split && can_try_unix_unheadered) {
+      prefix_count = unix_prefix_count;
       ok_split = split_prefix_fields(line, prefix_count, fields, path_suffix);
+      row_has_checksum = false;
+      row_has_timestamp = false;
     }
-    if (!ok_split || path_suffix.empty() || fields.size() < base_col + 3) {
+    if (!ok_split || path_suffix.empty() || id_col >= fields.size() || base_col >= fields.size() ||
+        end_col >= fields.size() || entry_col >= fields.size()) {
       return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                     "malformed Module Table row");
     }
-    DrcovModule mod;
-    if (!parse_u32_base(fields[0], 10, mod.id)) {
-      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "invalid module id");
-    }
-    if (!module_index_by_id.emplace(mod.id, trace.modules.size()).second) {
-      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "duplicate module id");
-    }
-    if (has_containing_id) {
-      std::uint32_t cid = 0;
-      if (fields.size() <= 1 || !parse_u32_base(fields[1], 10, cid)) {
-        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
-                                      "invalid module containing_id");
-      }
-      mod.containing_id = cid;
-    }
-    if (!parse_u64_base(fields[base_col], 16, mod.base) ||
-        !parse_u64_base(fields[base_col + 1], 16, mod.end) || mod.end < mod.base) {
-      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
-                                    "invalid module base/end range");
-    }
-    if (!parse_u64_base(fields[base_col + 2], 16, mod.entry)) {
-      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
-                                    "invalid module entry address");
-    }
-    bool row_has_checksum = has_checksum;
-    bool row_has_timestamp = has_timestamp;
-    if (header_columns.empty() && mod_table_version == 2 && prefix_count == 6) {
+    if (can_try_unix_unheadered && prefix_count == path_col) {
       std::uint32_t probe_csum = 0;
       std::uint32_t probe_ts = 0;
       if (!parse_u32_base(fields[checksum_col], 16, probe_csum) ||
           !parse_u32_base(fields[timestamp_col], 16, probe_ts)) {
-        // Unheadered v2 row whose path contains commas (Unix 5-column layout).
-        if (!split_prefix_fields(line, 4, fields, path_suffix) || path_suffix.empty()) {
+        // Unheadered row whose path contains commas (Unix layout without checksum/timestamp).
+        if (!split_prefix_fields(line, unix_prefix_count, fields, path_suffix) ||
+            path_suffix.empty()) {
           return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                         "malformed Module Table row");
         }
@@ -301,14 +321,49 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
         row_has_timestamp = false;
       }
     }
-    if (row_has_checksum && checksum_col < fields.size()) {
-      if (!parse_u32_base(fields[checksum_col], 16, mod.checksum)) {
+    DrcovModule mod;
+    if (!parse_u32_base(fields[id_col], 10, mod.id)) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "invalid module id");
+    }
+    if (!module_index_by_id.emplace(mod.id, trace.modules.size()).second) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed", "duplicate module id");
+    }
+    if (has_containing_id) {
+      std::uint32_t cid = 0;
+      if (containing_id_col >= fields.size() ||
+          !parse_u32_base(fields[containing_id_col], 10, cid)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "invalid module containing_id");
+      }
+      mod.containing_id = cid;
+    }
+    if (!parse_u64_base(fields[base_col], 16, mod.base) ||
+        !parse_u64_base(fields[end_col], 16, mod.end) || mod.end < mod.base) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                    "invalid module base/end range");
+    }
+    if (!parse_u64_base(fields[entry_col], 16, mod.entry)) {
+      return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                    "invalid module entry address");
+    }
+    if (has_offset) {
+      std::uint64_t seg_offset = 0;
+      if (offset_col >= fields.size() || !parse_u64_base(fields[offset_col], 16, seg_offset)) {
+        return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
+                                      "invalid module offset");
+      }
+      mod.segment_offset = seg_offset;
+    }
+    if (row_has_checksum) {
+      if (checksum_col >= fields.size() ||
+          !parse_u32_base(fields[checksum_col], 16, mod.checksum)) {
         return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                       "invalid module checksum");
       }
     }
-    if (row_has_timestamp && timestamp_col < fields.size()) {
-      if (!parse_u32_base(fields[timestamp_col], 16, mod.timestamp)) {
+    if (row_has_timestamp) {
+      if (timestamp_col >= fields.size() ||
+          !parse_u32_base(fields[timestamp_col], 16, mod.timestamp)) {
         return make_error<DrcovTrace>(Status::InvalidInput, "drcov.malformed",
                                       "invalid module timestamp");
       }
@@ -356,27 +411,47 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
   const std::size_t min_entry_bytes = looks_text ? 14U : 8U;
   trace.blocks.reserve(std::min<std::size_t>(bb_count, remaining_bytes / min_entry_bytes));
 
+  std::unordered_map<std::uint32_t, std::vector<const DrcovModule*>> segments_by_container;
+  for (const DrcovModule& mod : trace.modules) {
+    const std::uint32_t container_id = mod.containing_id.value_or(mod.id);
+    segments_by_container[container_id].push_back(&mod);
+  }
+
   auto validate_block_span = [&](const DrcovBlock& block) -> bool {
     const auto it = module_index_by_id.find(block.module_id);
     if (it == module_index_by_id.end()) {
       return false;
     }
-    const DrcovModule* mod = &trace.modules[it->second];
-    // For v3/v4 segments, block offsets are relative to the containing module when present.
-    if (mod->containing_id.has_value()) {
-      const auto cit = module_index_by_id.find(*mod->containing_id);
+    const DrcovModule* entry = &trace.modules[it->second];
+    const std::uint32_t container_id = entry->containing_id.value_or(entry->id);
+    const DrcovModule* base_mod = entry;
+    // For v3/v4/v5 segments, block offsets are relative to the containing module when present.
+    if (entry->containing_id.has_value()) {
+      const auto cit = module_index_by_id.find(container_id);
       if (cit != module_index_by_id.end()) {
-        mod = &trace.modules[cit->second];
+        base_mod = &trace.modules[cit->second];
       }
     }
     std::uint64_t rt_start = 0;
     std::uint64_t rt_end = 0;
-    if (checked::add_overflow(mod->base, static_cast<std::uint64_t>(block.start_offset),
+    if (checked::add_overflow(base_mod->base, static_cast<std::uint64_t>(block.start_offset),
                               rt_start) ||
         checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end)) {
       return false;
     }
-    return rt_start >= mod->base && rt_end <= mod->end;
+    if (!entry->containing_id.has_value()) {
+      return rt_start >= entry->base && rt_end <= entry->end;
+    }
+    const auto seg_it = segments_by_container.find(container_id);
+    if (seg_it == segments_by_container.end()) {
+      return false;
+    }
+    for (const DrcovModule* seg : seg_it->second) {
+      if (rt_start >= seg->base && rt_end <= seg->end) {
+        return true;
+      }
+    }
+    return false;
   };
 
   if (looks_text) {
@@ -488,7 +563,6 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
 
   result.matched = true;
   result.matched_module = trace.modules[*matched_idx];
-  result.rebased_from = result.matched_module->base;
   const std::uint32_t matched_id = result.matched_module->id;
   const std::uint32_t matched_containing_id =
       result.matched_module->containing_id.value_or(matched_id);
@@ -496,40 +570,47 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
   matched_ids.insert(matched_id);
   std::unordered_map<std::uint32_t, const DrcovModule*> module_by_id;
   module_by_id.reserve(trace.modules.size());
+  std::vector<const DrcovModule*> matched_segments;
   for (std::size_t i = 0; i < trace.modules.size(); ++i) {
     module_by_id.emplace(trace.modules[i].id, &trace.modules[i]);
-    const bool same_container = trace.modules[i].containing_id.has_value() &&
-                                *trace.modules[i].containing_id == matched_containing_id;
+    const bool same_container = trace.modules[i].id == matched_containing_id ||
+                                (trace.modules[i].containing_id.has_value() &&
+                                 *trace.modules[i].containing_id == matched_containing_id);
     if (same_container) {
       matched_ids.insert(trace.modules[i].id);
+      matched_segments.push_back(&trace.modules[i]);
     } else if (i != *matched_idx) {
       result.unmatched_modules.push_back(trace.modules[i]);
     }
   }
+  const auto container_it = module_by_id.find(matched_containing_id);
+  result.rebased_from =
+      container_it != module_by_id.end() ? container_it->second->base : result.matched_module->base;
 
-  // Collect rebased [start, end) ranges for the matched module (and any v3/v4 sibling segments).
+  // Collect rebased [start, end) ranges for the matched module (and any v3/v4/v5 sibling segments).
   std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
   for (const DrcovBlock& block : trace.blocks) {
     if (matched_ids.count(block.module_id) == 0 || block.size == 0) {
       continue;
     }
-    const auto mod_it = module_by_id.find(block.module_id);
-    if (mod_it == module_by_id.end()) {
+    if (module_by_id.find(block.module_id) == module_by_id.end()) {
       continue;
-    }
-    const DrcovModule* span_mod = mod_it->second;
-    if (span_mod->containing_id.has_value()) {
-      const auto cit = module_by_id.find(*span_mod->containing_id);
-      if (cit != module_by_id.end()) {
-        span_mod = cit->second;
-      }
     }
     std::uint64_t rt_start = 0;
     std::uint64_t rt_end = 0;
-    if (checked::add_overflow(span_mod->base, static_cast<std::uint64_t>(block.start_offset),
+    if (checked::add_overflow(result.rebased_from, static_cast<std::uint64_t>(block.start_offset),
                               rt_start) ||
-        checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end) ||
-        rt_start < span_mod->base || rt_end > span_mod->end) {
+        checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end)) {
+      continue;
+    }
+    bool covered = false;
+    for (const DrcovModule* seg : matched_segments) {
+      if (rt_start >= seg->base && rt_end <= seg->end) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) {
       continue;
     }
     std::uint64_t start = 0;
@@ -680,6 +761,101 @@ CoverageDiff diff_coverage(const ImageCoverage& a, const ImageCoverage& b) {
               return x.address < y.address;
             });
   return diff;
+}
+
+ImageCoverage merge_coverage(std::span<const ImageCoverage> runs, const AnalysisResult& analysis) {
+  ImageCoverage result;
+  const ImageCoverage* first = nullptr;
+  std::unordered_set<std::uint64_t> union_blocks;
+  std::unordered_set<std::uint64_t> union_insns;
+  for (const ImageCoverage& run : runs) {
+    if (!run.matched) {
+      continue;
+    }
+    if (first == nullptr) {
+      first = &run;
+    }
+    union_blocks.insert(run.hit_block_addresses.begin(), run.hit_block_addresses.end());
+    union_insns.insert(run.hit_instruction_addresses.begin(), run.hit_instruction_addresses.end());
+  }
+  if (first == nullptr) {
+    result.matched = false;
+    result.matched_by = "none";
+    return result;
+  }
+
+  result.matched = true;
+  result.matched_by = "merged";
+  result.matched_module = first->matched_module;
+  result.rebased_from = first->rebased_from;
+  result.rebased_to = first->rebased_to;
+
+  std::unordered_set<std::uint64_t> hit_block_set;
+  std::unordered_set<std::uint64_t> hit_insn_set;
+  for (const Instruction& insn : analysis.instructions) {
+    if (union_insns.count(insn.address) != 0) {
+      hit_insn_set.insert(insn.address);
+    }
+  }
+
+  std::unordered_map<std::uint32_t, FunctionCoverage> by_func;
+  for (const Function& fn : analysis.functions) {
+    FunctionCoverage fc;
+    fc.address = fn.address;
+    fc.name = fn.name;
+    by_func.emplace(fn.id.value(), std::move(fc));
+  }
+
+  for (const BasicBlock& block : analysis.cfg.blocks) {
+    ++result.total_blocks;
+    const bool hit = union_blocks.count(block.address) != 0;
+    if (hit) {
+      hit_block_set.insert(block.address);
+      ++result.hit_blocks;
+    }
+    auto fn_it = by_func.find(block.function.value());
+    if (fn_it != by_func.end()) {
+      ++fn_it->second.total_blocks;
+      if (hit) {
+        ++fn_it->second.hit_blocks;
+      }
+      const std::size_t first_idx = block.first_instruction;
+      const std::size_t count = block.instruction_count;
+      if (first_idx <= analysis.instructions.size() &&
+          count <= analysis.instructions.size() - first_idx) {
+        fn_it->second.total_instructions += count;
+        for (std::size_t i = first_idx; i < first_idx + count; ++i) {
+          if (hit_insn_set.count(analysis.instructions[i].address) != 0) {
+            ++fn_it->second.hit_instructions;
+          }
+        }
+      }
+    }
+  }
+
+  result.total_instructions = analysis.instructions.size();
+  result.hit_instructions = hit_insn_set.size();
+  result.hit_block_addresses.assign(hit_block_set.begin(), hit_block_set.end());
+  std::sort(result.hit_block_addresses.begin(), result.hit_block_addresses.end());
+  result.hit_instruction_addresses.assign(hit_insn_set.begin(), hit_insn_set.end());
+  std::sort(result.hit_instruction_addresses.begin(), result.hit_instruction_addresses.end());
+
+  result.functions.reserve(by_func.size());
+  for (auto& [_, fc] : by_func) {
+    if (fc.total_blocks > 0) {
+      fc.block_coverage_pct =
+          100.0 * static_cast<double>(fc.hit_blocks) / static_cast<double>(fc.total_blocks);
+    }
+    if (fc.total_instructions > 0) {
+      fc.instruction_coverage_pct = 100.0 * static_cast<double>(fc.hit_instructions) /
+                                    static_cast<double>(fc.total_instructions);
+    }
+    result.functions.push_back(std::move(fc));
+  }
+  std::sort(
+      result.functions.begin(), result.functions.end(),
+      [](const FunctionCoverage& a, const FunctionCoverage& b) { return a.address < b.address; });
+  return result;
 }
 
 }  // namespace donkey
