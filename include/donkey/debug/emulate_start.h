@@ -19,6 +19,29 @@ namespace donkey::debug {
 /// 16 MiB ceiling as the emulation stack size. A capture is a bounded copy
 /// read out of the stopped target; it is never the target's own memory.
 inline constexpr std::size_t kMaxStopStackCaptureBytes = 16 * 1024 * 1024;
+/// The largest total size of explicit extra live-memory captures per stop (#118).
+inline constexpr std::size_t kMaxStopExtraCaptureBytes = 16 * 1024 * 1024;
+/// The maximum number of explicit extra live-memory capture ranges per stop (#118).
+inline constexpr std::size_t kMaxStopExtraCaptureRegions = 64;
+
+/// One explicit live-memory range to copy out of a stopped target (#118).
+struct StopMemoryCaptureRequest {
+  std::uint64_t address = 0;
+  std::size_t size = 0;
+};
+
+/// One copied live-memory range captured from a stopped target (#118).
+struct StopCapturedMemory {
+  std::uint64_t address = 0;
+  std::vector<std::uint8_t> bytes;
+};
+
+/// One synthetic caller-supplied region mapped into emulation memory (#118).
+struct StopMappedRegion {
+  std::uint64_t address = 0;
+  std::vector<std::uint8_t> bytes;
+  bool writable = true;
+};
 
 /// What one debugger stop contributes to an emulation run (G27-T4): the
 /// canonicalized register presets and flag bits, the PC translated to this
@@ -43,6 +66,7 @@ struct StopEmulationCapture {
   std::uint64_t stack_base = 0;
   std::vector<std::uint8_t> stack_bytes;
   bool has_stack = false;
+  std::vector<StopCapturedMemory> extra_memory;
 };
 
 /// Capture one stopped target's registers, flags and stack range for
@@ -60,7 +84,8 @@ struct StopEmulationCapture {
 /// by name before anything is emulated; segment and unknown registers are
 /// not preset but are named in `refused_registers`, never silently dropped.
 [[nodiscard]] Result<StopEmulationCapture> capture_emulation_from_stop(
-    DebugAdapter& adapter, Architecture architecture, std::size_t stack_capture_bytes = 64 * 1024);
+    DebugAdapter& adapter, Architecture architecture, std::size_t stack_capture_bytes = 64 * 1024,
+    std::span<const StopMemoryCaptureRequest> extra_captures = {});
 
 /// How `emulate_from_stop` runs: the evaluation knobs of `emulate_ir` that a
 /// stop start needs, plus the capture size. The convention is the caller's
@@ -74,6 +99,8 @@ struct EmulateFromStopOptions {
   std::optional<std::uint64_t> thread_canary;
   const std::function<const IrFunction*(std::uint64_t)>* callees = nullptr;
   const IrImportHook* import_hook = nullptr;
+  std::vector<StopMemoryCaptureRequest> extra_memory_captures;
+  std::vector<StopMappedRegion> extra_maps;
 };
 
 /// One emulation run from a debugger stop: the capture it started from, its
