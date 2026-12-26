@@ -476,6 +476,22 @@ TEST(DebugInfo, ReadsDwarf5DebugRnglistsViaRnglistx) {
   ASSERT_TRUE(refused.has_value());
   EXPECT_TRUE(refused.value().partial);
   EXPECT_TRUE(refused.value().functions.empty());
+
+  // A contribution whose length does not cover the list, or leaves the section, is refused.
+  rnglists[8] = std::byte{1};
+  for (const unsigned length : {0U, 12U, 0xff0000U}) {
+    for (unsigned i = 0; i < 4; ++i) {
+      rnglists[i] = static_cast<std::byte>((length >> (8U * i)) & 0xffU);
+    }
+    std::vector<std::byte> short_file;
+    const auto shortened = make_dwarf_image(
+        short_file,
+        {{".debug_info", info}, {".debug_abbrev", abbrev}, {".debug_rnglists", rnglists}});
+    auto result = donkey::read_debug_info(shortened, short_file);
+    ASSERT_TRUE(result.has_value()) << length;
+    EXPECT_TRUE(result.value().partial) << length;
+    EXPECT_TRUE(result.value().functions.empty()) << length;
+  }
 }
 
 TEST(DebugInfo, MissingOrTruncatedRangesReportPartialDiagnostic) {

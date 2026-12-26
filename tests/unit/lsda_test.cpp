@@ -251,6 +251,17 @@ TEST(Lsda, RefusesOverflowingTenthByteLeb128) {
     ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
     EXPECT_EQ(res.value().header.lpstart, negative ? ~std::uint64_t{0} : std::uint64_t{0});
   }
+  // An action that overflows 64 bits is refused, whatever the call-site encoding.
+  {
+    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x01, 0x0d, 0x04, 0x10, 0x01});
+    for (int i = 0; i < 9; ++i) {
+      bytes.push_back(std::byte{0x80});
+    }
+    bytes.push_back(std::byte{0x02});
+    auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.diagnostic().code, "lsda.truncated");
+  }
   // The action is ULEB128 even when the call sites are SLEB128: 0x7f is 127, not -1.
   {
     const auto bytes = bytes_of({0xff, 0xff, 0x09, 0x04, 0x10, 0x01, 0x02, 0x7f});

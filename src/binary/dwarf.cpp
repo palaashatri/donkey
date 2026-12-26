@@ -636,6 +636,18 @@ class Reader {
     } else if (v.form == kFormRnglistx) {
       std::uint64_t base = 0;
       std::uint8_t offset_size = unit.offset_size;
+      std::uint64_t contribution_end = 0;  // one past the last byte of the unit's contribution
+      // Reads the length field at `at` and sets the end; false if it leaves the section.
+      const auto read_length = [&](Cursor& hdr) {
+        std::uint64_t length = hdr.u32();
+        offset_size = 4;
+        if (length == 0xffffffffULL) {
+          length = hdr.u64();
+          offset_size = 8;
+        }
+        return hdr.ok() && !checked::add_overflow(hdr.offset(), length, contribution_end) &&
+               contribution_end <= s_.rnglists.size();
+      };
       if (unit.has_rnglists_base) {
         // `base` is just past the contribution's header, whose last fields are the version,
         // the address and selector sizes and the offset count the index must be below.
@@ -643,8 +655,16 @@ class Reader {
         if (base < 8 || base > s_.rnglists.size()) {
           return false;
         }
+        // The length field is 4 bytes, or 12 in a 64-bit contribution.
+        const std::uint64_t header_size = unit.offset_size == 8 ? 20 : 12;
+        if (base < header_size) {
+          return false;
+        }
         Cursor hdr(s_.rnglists, s_.big_endian);
-        hdr.seek(base - 8);
+        hdr.seek(base - header_size);
+        if (!read_length(hdr) || offset_size != unit.offset_size) {
+          return false;
+        }
         const std::uint16_t ver = hdr.u16();
         const std::uint8_t addr_size = hdr.u8();
         const std::uint8_t seg_size = hdr.u8();
@@ -655,11 +675,8 @@ class Reader {
         }
       } else {
         Cursor hdr(s_.rnglists, s_.big_endian);
-        std::uint64_t unit_len = hdr.u32();
-        offset_size = 4;
-        if (unit_len == 0xffffffffULL) {
-          unit_len = hdr.u64();
-          offset_size = 8;
+        if (!read_length(hdr)) {
+          return false;
         }
         const std::uint16_t ver = hdr.u16();
         const std::uint8_t addr_size = hdr.u8();
@@ -680,7 +697,8 @@ class Reader {
       Cursor tbl(s_.rnglists, s_.big_endian);
       tbl.seek(entry_off);
       const std::uint64_t rel = tbl.unsigned_bytes(offset_size);
-      if (!tbl.ok() || checked::add_overflow(base, rel, list_offset)) {
+      if (!tbl.ok() || checked::add_overflow(base, rel, list_offset) ||
+          list_offset >= contribution_end) {
         return false;
       }
     } else {

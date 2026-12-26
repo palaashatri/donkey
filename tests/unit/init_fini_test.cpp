@@ -200,7 +200,7 @@ TEST(InitFini, OverflowingDynamicAndArrayRangesAreCountedUnreadable) {
     image.format = donkey::BinaryFormat::Elf;
     image.architecture = donkey::Architecture::X86_64;
     image.bits = 64;
-    image.sections.push_back(section(".text", 0x0, 0x0, 8, true));
+    image.sections.push_back(section(".text", 0x4, 0x0, 8, true));
     image.sections.push_back(section(".dynamic", 0x2000, 0x100, 48));
     const auto read = donkey::read_init_fini_of_image(image, data);
     EXPECT_TRUE(read.starts.empty());
