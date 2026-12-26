@@ -1736,8 +1736,9 @@ Result<bool> verify_ir(const IrFunction& function, const IrVerifyContext& contex
                         "a packed dword shuffle order must be a 1-byte immediate constant");
           }
           if ((statement.op == IrOp::PackedUnpackLow || statement.op == IrOp::PackedUnpackHigh) &&
-              statement.b.kind == IrOperandKind::Memory && statement.b.width != 16) {
-            return fail("ir.type_width_mismatch", "packed unpack memory source must have width 16");
+              statement.b.kind == IrOperandKind::Memory && statement.b.width != statement.width) {
+            return fail("ir.type_width_mismatch",
+                        "packed unpack memory source width must match statement width");
           }
           if (statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar ||
               packed_shift_count) {

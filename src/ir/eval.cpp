@@ -1162,9 +1162,9 @@ class Machine {
   /// either name sees its half, above) and a width-32 read or write names
   /// the whole cell (`ymm0` is the same cell as `xmm0`). A width-16 write
   /// zeroes the upper 128 bits: that is the VEX.128 rule, and for a legacy
-  /// SSE write the upper bits are unspecified, so zeroing them claims
-  /// nothing a compiled program can observe there. A memory operand is one
-  /// region-checked access of the operand's width.
+  /// VEX.128 writes zero bits 255:128 (`preserve_upper == false`); legacy SSE
+  /// width-16 writes leave bits 255:128 unmodified (`preserve_upper == true`).
+  /// A memory operand is one region-checked access of the operand's width.
   IrWideValue read_wide_register(const std::string& name) {
     const Slot s = slot(name);
     if (s.zero) {
@@ -1173,14 +1173,21 @@ class Machine {
     return registers_[s.canonical];
   }
 
-  void write_wide_register(const std::string& name, IrWideValue value, std::uint8_t width) {
+  void write_wide_register(const std::string& name, IrWideValue value, std::uint8_t width,
+                           bool preserve_upper = false) {
     const Slot s = slot(name);
     if (s.zero) {
       return;
     }
     if (width == 16) {
-      value.upper_low = 0;
-      value.upper_high = 0;  // a VEX.128 (or legacy) write zeroes bits 255:128
+      if (preserve_upper) {
+        const IrWideValue previous = registers_[s.canonical];
+        value.upper_low = previous.upper_low;
+        value.upper_high = previous.upper_high;
+      } else {
+        value.upper_low = 0;
+        value.upper_high = 0;  // a VEX.128 write zeroes bits 255:128
+      }
     }
     registers_[s.canonical] = value;
   }
@@ -1217,13 +1224,13 @@ class Machine {
     return std::nullopt;
   }
 
-  bool assign_wide(const IrOperand& dest, IrWideValue value) {
+  bool assign_wide(const IrOperand& dest, IrWideValue value, bool preserve_upper = false) {
     if (dest.width != 16 && dest.width != 32) {
       fail("ir.eval_unsupported", "a wide move writes a 16- or 32-byte operand");
       return false;
     }
     if (dest.kind == IrOperandKind::Register) {
-      write_wide_register(dest.reg, value, dest.width);
+      write_wide_register(dest.reg, value, dest.width, preserve_upper);
       return true;
     }
     if (dest.kind == IrOperandKind::Memory) {
@@ -1840,7 +1847,7 @@ class Machine {
           case IrOp::Assign: {
             if (w >= 16) {
               const auto v = value_of_wide(s.a);
-              ok = v.has_value() && assign_wide(s.dest, *v);
+              ok = v.has_value() && assign_wide(s.dest, *v, s.preserve_upper_lane);
               break;
             }
             const auto v = value_of(s.a);
@@ -1850,7 +1857,7 @@ class Machine {
           case IrOp::Load: {
             if (w >= 16) {
               const auto v = value_of_wide(s.a);
-              ok = v.has_value() && assign_wide(s.dest, *v);
+              ok = v.has_value() && assign_wide(s.dest, *v, s.preserve_upper_lane);
               break;
             }
             const auto v = value_of(s.a);
@@ -1881,7 +1888,8 @@ class Machine {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_int_wide(s.op == IrOp::Add, *x, *y, s.lane_width, w));
+                   assign_wide(s.dest, packed_int_wide(s.op == IrOp::Add, *x, *y, s.lane_width, w),
+                               s.preserve_upper_lane);
             } else {
               ok = binary([add = s.op == IrOp::Add](std::uint64_t x, std::uint64_t y) {
                 return add ? x + y : x - y;
@@ -1897,7 +1905,8 @@ class Machine {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_mul_low_wide(*x, *y, s.lane_width, w));
+                   assign_wide(s.dest, packed_mul_low_wide(*x, *y, s.lane_width, w),
+                               s.preserve_upper_lane);
               break;
             }
             ok = binary([](std::uint64_t x, std::uint64_t y) { return x * y; });
@@ -1913,7 +1922,8 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_saturating_wide(s.op, *x, *y, s.lane_width, w));
+                 assign_wide(s.dest, packed_saturating_wide(s.op, *x, *y, s.lane_width, w),
+                             s.preserve_upper_lane);
             break;
           }
           case IrOp::MultiplyUnsignedDwords: {
@@ -1922,7 +1932,7 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_muludq_wide(*x, *y, w));
+                 assign_wide(s.dest, packed_muludq_wide(*x, *y, w), s.preserve_upper_lane);
             break;
           }
           case IrOp::CompareEqualMask: {
@@ -1931,7 +1941,8 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_compare_equal_wide(*x, *y, s.lane_width, w));
+                 assign_wide(s.dest, packed_compare_equal_wide(*x, *y, s.lane_width, w),
+                             s.preserve_upper_lane);
             break;
           }
           case IrOp::PackedShiftLeft:
@@ -1959,10 +1970,13 @@ class Machine {
             ok = x.has_value() && count.has_value();
             if (ok) {
               if (s.op == IrOp::PackedByteShiftLeft || s.op == IrOp::PackedByteShiftRightLogical) {
-                ok = assign_wide(s.dest, packed_byte_shift_wide(s.op == IrOp::PackedByteShiftLeft,
-                                                                *x, *count, w));
+                ok = assign_wide(
+                    s.dest,
+                    packed_byte_shift_wide(s.op == IrOp::PackedByteShiftLeft, *x, *count, w),
+                    s.preserve_upper_lane);
               } else {
-                ok = assign_wide(s.dest, packed_shift_wide(s.op, *x, *count, s.lane_width, w));
+                ok = assign_wide(s.dest, packed_shift_wide(s.op, *x, *count, s.lane_width, w),
+                                 s.preserve_upper_lane);
               }
             }
             break;
@@ -1973,7 +1987,7 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_shuffle_bytes_wide(*x, *y, w));
+                 assign_wide(s.dest, packed_shuffle_bytes_wide(*x, *y, w), s.preserve_upper_lane);
             break;
           }
           case IrOp::PackedShuffleDwords: {
@@ -1988,7 +2002,8 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto order = x ? value_of(s.b) : std::nullopt;
             ok = x.has_value() && order.has_value() &&
-                 assign_wide(s.dest, packed_shuffle_dwords_wide(*x, *order, w));
+                 assign_wide(s.dest, packed_shuffle_dwords_wide(*x, *order, w),
+                             s.preserve_upper_lane);
             break;
           }
           case IrOp::PackedUnpackLow:
@@ -2004,8 +2019,10 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_unpack_wide(s.op == IrOp::PackedUnpackHigh, *x, *y,
-                                                        s.lane_width, w));
+                 assign_wide(
+                     s.dest,
+                     packed_unpack_wide(s.op == IrOp::PackedUnpackHigh, *x, *y, s.lane_width, w),
+                     s.preserve_upper_lane);
             break;
           }
           case IrOp::MultiplyHighSigned:
@@ -2016,7 +2033,8 @@ class Machine {
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
                  assign_wide(s.dest,
-                             packed_mul_high_wide(*x, *y, s.op == IrOp::MultiplyHighSigned, w));
+                             packed_mul_high_wide(*x, *y, s.op == IrOp::MultiplyHighSigned, w),
+                             s.preserve_upper_lane);
             break;
           }
           case IrOp::MultiplyAddAdjacent: {
@@ -2024,7 +2042,8 @@ class Machine {
             // lane, wrapping, read whole before the write.
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
-            ok = x.has_value() && y.has_value() && assign_wide(s.dest, packed_madd_wide(*x, *y, w));
+            ok = x.has_value() && y.has_value() &&
+                 assign_wide(s.dest, packed_madd_wide(*x, *y, w), s.preserve_upper_lane);
             break;
           }
           case IrOp::PackedHorizontalAdd:
@@ -2034,8 +2053,10 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_horizontal_wide(s.op == IrOp::PackedHorizontalAdd, *x,
-                                                            *y, s.lane_width, w));
+                 assign_wide(s.dest,
+                             packed_horizontal_wide(s.op == IrOp::PackedHorizontalAdd, *x, *y,
+                                                    s.lane_width, w),
+                             s.preserve_upper_lane);
             break;
           }
           case IrOp::And:
@@ -2046,7 +2067,7 @@ class Machine {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w), s.preserve_upper_lane);
             } else {
               ok = binary([](std::uint64_t x, std::uint64_t y) { return x & y; });
             }
@@ -2056,7 +2077,7 @@ class Machine {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w), s.preserve_upper_lane);
             } else {
               ok = binary([](std::uint64_t x, std::uint64_t y) { return x | y; });
             }
@@ -2066,7 +2087,7 @@ class Machine {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
               ok = x.has_value() && y.has_value() &&
-                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+                   assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w), s.preserve_upper_lane);
             } else {
               ok = binary([](std::uint64_t x, std::uint64_t y) { return x ^ y; });
             }
@@ -2077,7 +2098,7 @@ class Machine {
             const auto x = value_of_wide(s.a);
             const auto y = value_of_wide(s.b);
             ok = x.has_value() && y.has_value() &&
-                 assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w));
+                 assign_wide(s.dest, packed_bitwise_wide(s.op, *x, *y, w), s.preserve_upper_lane);
             break;
           }
           case IrOp::Shl:
@@ -2368,9 +2389,9 @@ class Machine {
             if (w >= 16) {
               const auto x = value_of_wide(s.a);
               const auto y = value_of_wide(s.b);
-              ok =
-                  x.has_value() && y.has_value() &&
-                  assign_wide(s.dest, packed_fp_wide(s.op, *x, *y, s.lane_width, w, s.float_model));
+              ok = x.has_value() && y.has_value() &&
+                   assign_wide(s.dest, packed_fp_wide(s.op, *x, *y, s.lane_width, w, s.float_model),
+                               s.preserve_upper_lane);
               break;
             }
             const auto x = value_of(s.a);

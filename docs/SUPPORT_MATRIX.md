@@ -884,11 +884,13 @@ compare, because GCC's table code overwrites `x0`.
   statement kind at width 32 stays rejected
   (`Ir.Wide32BoundariesStayRejected`, `Ir.WideMemoryAccess32RoundTripsAndChecksBounds`).
   A VEX.128 write zeroes bits 255:128 of its destination (a width-16 write
-  zeroes the cell's upper quarters; for a legacy SSE write those bits are
-  unspecified, so the modelled zero claims nothing observable), checked
+  zeroes the cell's upper quarters when `IrStatement::preserve_upper_lane`
+  is false), whereas a legacy SSE width-16 write sets
+  `IrStatement::preserve_upper_lane` and preserves bits 255:128, checked
   against the native instructions bit for bit
   (`Ir.Wide32VexPackedFormsMatchNativeLanes`,
-  `Ir.Wide32Vex128WritesZeroTheUpperLane`), FP forms Partial for MXCSR as
+  `Ir.Wide32Vex128WritesZeroTheUpperLane`,
+  `SimdShuffle.LegacySsePreservesUpperLaneBeforeVex256Read`), FP forms Partial for MXCSR as
   before and the integer forms Complete. `vzeroupper` lifts as a no-op on
   values, as compiled code emits it after the last 256-bit use; a 256-bit
   read after one without a rewrite is not modelled. `__m128` and `__m256`
@@ -977,8 +979,9 @@ compare, because GCC's table code overwrites `x0`.
   `PackedUnpackLow`/`PackedUnpackHigh` at lane widths 1/2/4/8; printing
   `v_shuffle_epi32`, `v_unpacklo_epi*`, `v_unpackhi_epi*`; plus VEX.128 and
   VEX.256 `vpshufd`/`vpunpckl*`/`vpunpckh*` at widths 16/32 per 128-bit lane
-  with VEX.128 zeroing bits 255:128, tested via hand-encoded sequences; MMX
-  forms, other shuffles/broadcasts, FP logicals and NEON remain unimplemented),
+  with VEX.128 zeroing bits 255:128 and legacy SSE preserving them, EVEX
+  broadcasts rejected, tested via hand-encoded sequences; MMX forms, other
+  shuffles/broadcasts, FP logicals and NEON remain unimplemented),
   checked bit-for-bit against Intel SDM formulas and compiled SSE2 intrinsics
   on MinGW-w64 GCC 16.2.0 (`SimdShuffle.*`). Re-counted on this host, all 26
   static shuffle/unpack instructions in `libdonkey_corpus_O3.dll` (3,270

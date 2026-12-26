@@ -631,4 +631,59 @@ TEST(SimdShuffle, VexPshufdAndPunpck128And256MatchSpecAndZeroUpper) {
   }
 }
 
+TEST(SimdShuffle, LegacySsePreservesUpperLaneBeforeVex256Read) {
+  // Load ymm0 with kPatternA32, run legacy pshufd xmm0, xmm0, 0x1b (must preserve bits 255:128),
+  // then read ymm0 with VEX.256 vpshufd ymm0, ymm0, 0xe4 (identity) and verify the upper lane.
+  const std::vector<std::byte> code = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x07},  // vmovups ymm0, [rdi]
+      std::byte{0x66}, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0},
+      std::byte{0x1b},  // pshufd xmm0, xmm0, 0x1b
+      std::byte{0xc5}, std::byte{0xfd}, std::byte{0x70}, std::byte{0xc0},
+      std::byte{0xe4},  // vpshufd ymm0, ymm0, 0xe4
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11}, std::byte{0x02},  // vmovups [rdx], ymm0
+      std::byte{0xc3},                                                     // ret
+  };
+  const IrFunction fn = lift_x86_64(code);
+  ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+  EXPECT_FALSE(has_unsupported(fn));
+  IrEvalMemory mem;
+  ASSERT_TRUE(mem.add_region(
+      0x20000, std::vector<std::uint8_t>(kPatternA32.begin(), kPatternA32.end()), false));
+  ASSERT_TRUE(mem.add_region(0x22000, std::vector<std::uint8_t>(32, 0), true));
+  IrEvalOptions opts;
+  opts.architecture = Architecture::X86_64;
+  opts.convention = IrCallingConvention::SysV64;
+  const std::uint64_t args[] = {0x20000, 0, 0x22000};
+  ASSERT_TRUE(donkey::evaluate_ir(fn, args, mem, opts).has_value());
+  const auto* out = mem.region(0x22000);
+  ASSERT_NE(out, nullptr);
+  Bytes16 low_in{};
+  std::copy_n(kPatternA32.begin(), 16, low_in.begin());
+  const Bytes16 expected_low = sdm_pshufd(low_in, 0x1b);
+  Bytes32 expected{};
+  std::copy_n(expected_low.begin(), 16, expected.begin());
+  std::copy_n(kPatternA32.begin() + 16, 16, expected.begin() + 16);
+  Bytes32 actual{};
+  std::copy_n(out->begin(), 32, actual.begin());
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(SimdShuffle, EvexBroadcastIsNotLiftedAsVexShuffleOrUnpack) {
+  // vpshufd ymm0, dword ptr [rsi]{1to8}, 0x1b
+  const std::vector<std::byte> evex_shuf = {
+      std::byte{0x62}, std::byte{0xf1}, std::byte{0x7d}, std::byte{0x38},
+      std::byte{0x70}, std::byte{0x06}, std::byte{0x1b}, std::byte{0xc3},
+  };
+  const IrFunction fn_shuf = lift_x86_64(evex_shuf);
+  EXPECT_TRUE(has_unsupported(fn_shuf));
+
+  // vpunpckldq ymm0, ymm1, dword ptr [rsi]{1to8}
+  const std::vector<std::byte> evex_unpack = {
+      std::byte{0x62}, std::byte{0xf1}, std::byte{0x75}, std::byte{0x38},
+      std::byte{0x62}, std::byte{0x06}, std::byte{0xc3},
+  };
+  const IrFunction fn_unpack = lift_x86_64(evex_unpack);
+  EXPECT_TRUE(has_unsupported(fn_unpack));
+}
+
 }  // namespace
