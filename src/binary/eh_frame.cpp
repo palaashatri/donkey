@@ -77,8 +77,7 @@ class Cursor {
     std::uint64_t value = 0;
     switch (size) {
       case 1:
-        value = u8();
-        break;
+        return u8();
       case 2: {
         const auto v = reader_.u16(pos_, endian_);
         ok_ = ok_ && v.has_value();
@@ -334,7 +333,7 @@ Cie parse_cie_body(Cursor& cursor, unsigned pointer_size) {
       return cie;
     }
   }
-  if (augmentation.find("eh") != std::string::npos) {
+  if (augmentation.rfind("eh", 0) == 0) {
     cursor.skip(pointer_size);  // the old eh_data pointer
   }
   (void)cursor.uleb();  // code alignment factor
