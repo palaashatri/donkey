@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/binary/demangle.h"
 #include "donkey/binary/rtti.h"
 
 namespace donkey {
@@ -46,9 +47,14 @@ void note(RttiInfo& info, Status status, std::string code, std::string message,
   info.partial = true;
 }
 
-/// The name a decorated type name stands for: ".?AVName@@" is Name, ".?AVName@ns@@" is ns::Name. A
-/// name with anything but identifier characters (templates, operators, anonymous namespaces) is not
-/// shown, because guessing its readable form could show a wrong name.
+bool is_hex_char(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/// The name a decorated type name stands for: ".?AVName@@" is Name, ".?AVName@ns@@" is ns::Name,
+/// and ".?AVSecret@?A0xdeadbeef@ns@@" is ns::`anonymous namespace'::Secret. A name with anything
+/// else (templates, operators, malformed `?` scopes) is not shown, because guessing its readable
+/// form could show a wrong name.
 std::optional<std::string> class_name_from_descriptor(const std::string& decorated) {
   if (decorated.size() < 4 || decorated.compare(0, 2, ".?") != 0 ||
       (decorated[2] != 'A' ||
@@ -57,22 +63,35 @@ std::optional<std::string> class_name_from_descriptor(const std::string& decorat
   }
   std::vector<std::string> parts;
   std::string current;
+  bool saw_end = false;
   for (std::size_t i = 4; i < decorated.size(); ++i) {
     const char c = decorated[i];
     if (c == '@') {
       if (current.empty()) {
+        saw_end = true;
         break;  // the "@@" that ends the name
       }
-      parts.push_back(current);
+      if (current.rfind("?A0x", 0) == 0) {
+        const std::size_t hex_len = current.size() - 4;
+        if (hex_len == 0 || hex_len > 16 ||
+            !std::all_of(current.begin() + 4, current.end(), is_hex_char)) {
+          return std::nullopt;
+        }
+        parts.emplace_back("`anonymous namespace'");
+      } else {
+        if (!std::all_of(current.begin(), current.end(), [](char ch) {
+              return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+            })) {
+          return std::nullopt;
+        }
+        parts.push_back(current);
+      }
       current.clear();
       continue;
     }
-    if (std::isalnum(static_cast<unsigned char>(c)) == 0 && c != '_') {
-      return std::nullopt;
-    }
     current.push_back(c);
   }
-  if (parts.empty()) {
+  if (!saw_end || parts.empty()) {
     return std::nullopt;
   }
   std::string name;
@@ -96,11 +115,12 @@ struct ColRecord {
 
 Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::byte> data,
                                 const RttiOptions& options) {
-  const bool pe64 = image.is_64_bit() && image.architecture == Architecture::X86_64;
+  const bool pe64 = image.is_64_bit() && (image.architecture == Architecture::X86_64 ||
+                                          image.architecture == Architecture::AArch64);
   const bool pe32 = !image.is_64_bit() && image.architecture == Architecture::X86;
   if (image.format != BinaryFormat::Pe || !(pe64 || pe32)) {
     return make_error<RttiInfo>(Status::Unsupported, "rtti.unsupported_image",
-                                "MSVC RTTI is read from 32- and 64-bit x86 PE images");
+                                "MSVC RTTI is read from 32-bit x86 and 64-bit x64/ARM64 PE images");
   }
   const std::uint8_t pointer_size = pe64 ? 8 : 4;
   const std::uint32_t col_signature = pe64 ? kColSignatureX64 : kColSignatureX86;
@@ -226,6 +246,25 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
         if (value && is_col.count(value.value()) != 0) {
           vtables_of[value.value()].push_back(place + pointer_size);
         }
+      }
+    }
+  }
+
+  // Index image symbols by address so vtable slots can report readable names and pure-virtual
+  // markers (preferring non-imported function symbols when addresses collide).
+  std::unordered_map<std::uint64_t, const Symbol*> symbol_at;
+  for (const Symbol& symbol : image.symbols) {
+    if (symbol.address == 0 || symbol.name.empty()) {
+      continue;
+    }
+    auto [it, inserted] = symbol_at.emplace(symbol.address, &symbol);
+    if (!inserted) {
+      const Symbol* prev = it->second;
+      const auto rank = [](const Symbol& s) {
+        return (s.kind == SymbolKind::Function ? 2 : 0) + (!s.imported ? 1 : 0);
+      };
+      if (rank(symbol) > rank(*prev)) {
+        it->second = &symbol;
       }
     }
   }
@@ -362,6 +401,16 @@ Result<RttiInfo> read_msvc_rtti(const BinaryImage& image, std::span<const std::b
         }
         RttiSlot out;
         out.address = value.value();
+        if (const auto sym_it = symbol_at.find(out.address); sym_it != symbol_at.end()) {
+          const Symbol& sym = *sym_it->second;
+          out.pure_virtual = sym.name == "_purecall" || sym.name == "__purecall";
+          if (is_msvc_name(sym.name)) {
+            auto demangled = demangle_msvc(sym.name);
+            out.name = demangled.has_value() ? demangled.value() : sym.name;
+          } else {
+            out.name = sym.name;
+          }
+        }
         vtable_group.slots.push_back(out);
       }
       cls.groups.push_back(std::move(vtable_group));
