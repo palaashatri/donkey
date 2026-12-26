@@ -476,6 +476,14 @@ add_test(NAME cli.debuginfo_debug_file_mismatch
          COMMAND donkey-cli debuginfo ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dsym/dbg
                  --debug-file ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
 set_tests_properties(cli.debuginfo_debug_file_mismatch PROPERTIES WILL_FAIL TRUE)
+# #267 slice 2: DWARF line table CLI lookup via `donkey-cli lines`.
+add_test(NAME cli.lines_reports_absence
+         COMMAND donkey-cli lines ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
+set_tests_properties(cli.lines_reports_absence PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.lines_dsym_json
+         COMMAND donkey-cli lines ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dsym/dbg --json --max-items 5)
+set_tests_properties(cli.lines_dsym_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"tables\":[1-9][0-9]*,\"total_entries\":[1-9][0-9]*")
 # G15-T3: a Windows minidump is recognised by its signature and summarised: the architecture, the
 # exception and the threads it records.
 add_test(NAME cli.core_minidump
