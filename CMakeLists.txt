@@ -194,6 +194,7 @@ add_library(donkey_ir STATIC
   src/ir/stack_delta.cpp
   src/ir/slice.cpp
   src/ir/text_search.cpp
+  src/ir/stack_strings.cpp
   src/ir/vtable_calls.cpp
 )
 add_library(donkey::ir ALIAS donkey_ir)
