@@ -59,4 +59,11 @@ struct CallPathResult {
 [[nodiscard]] Result<std::vector<std::uint64_t>> find_reachable_callees(
     const CallGraph& call_graph, std::uint64_t source, const CallPathOptions& options = {});
 
+/// Compute all functions that can reach `target` within `max_depth` direct call edges
+/// (excluding `excluded_functions`), returned in sorted order. `target` itself is included
+/// when not excluded. Returns `Status::ResourceLimit` (`call_paths.expansion_limit`) if
+/// `max_expansions` stops traversal before all queued states are visited.
+[[nodiscard]] Result<std::vector<std::uint64_t>> find_reaching_callers(
+    const CallGraph& call_graph, std::uint64_t target, const CallPathOptions& options = {});
+
 }  // namespace donkey
