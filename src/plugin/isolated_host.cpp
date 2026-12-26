@@ -2,19 +2,437 @@
 
 #if defined(_WIN32)
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace donkey {
+namespace {
 
-Result<PluginExecutionResult> PluginHost::execute_isolated(const std::string&, const std::string&,
-                                                           uint64_t, uint32_t, size_t) {
-  return Diagnostic::make(Status::Unsupported, "plugin.isolation_unavailable",
-                          "Process-isolated plugin execution is not supported on Windows host");
+constexpr size_t kMaxPluginOutputBytes = 1024 * 1024;  // 1 MiB hard ceiling
+constexpr size_t kMaxWorkerFrameBytes = kMaxPluginOutputBytes + 4096;
+constexpr DWORD kStatusDllNotFound = 0xC0000135U;
+
+struct ScopedHandle {
+  HANDLE handle = nullptr;
+  ScopedHandle() = default;
+  explicit ScopedHandle(HANDLE h) : handle(h) {}
+  ~ScopedHandle() { reset(); }
+  ScopedHandle(const ScopedHandle&) = delete;
+  ScopedHandle& operator=(const ScopedHandle&) = delete;
+  void reset(HANDLE next = nullptr) {
+    if (handle != nullptr && handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+    }
+    handle = next;
+  }
+  HANDLE get() const noexcept { return handle; }
+  explicit operator bool() const noexcept {
+    return handle != nullptr && handle != INVALID_HANDLE_VALUE;
+  }
+};
+
+void append_bytes(std::vector<char>& buf, const void* src, size_t size) {
+  const char* ptr = static_cast<const char*>(src);
+  buf.insert(buf.end(), ptr, ptr + size);
 }
 
-Result<PluginManifest> PluginHost::inspect_manifest_isolated(const std::string&, uint32_t, size_t) {
-  return Diagnostic::make(Status::Unsupported, "plugin.isolation_unavailable",
-                          "Process-isolated plugin inspection is not supported on Windows host");
+void append_string(std::vector<char>& buf, const std::string& value) {
+  const uint32_t len = static_cast<uint32_t>(value.size());
+  append_bytes(buf, &len, sizeof(len));
+  if (len > 0) {
+    append_bytes(buf, value.data(), len);
+  }
+}
+
+bool read_buf_exact(std::span<const char> data, size_t& pos, void* dest, size_t size) {
+  if (pos > data.size() || size > data.size() - pos) {
+    return false;
+  }
+  std::memcpy(dest, data.data() + pos, size);
+  pos += size;
+  return true;
+}
+
+bool read_buf_string(std::span<const char> data, size_t& pos, std::string& out) {
+  uint32_t len = 0;
+  if (!read_buf_exact(data, pos, &len, sizeof(len)) || len > kMaxPluginOutputBytes) {
+    return false;
+  }
+  if (pos > data.size() || len > data.size() - pos) {
+    return false;
+  }
+  out.assign(data.data() + pos, len);
+  pos += len;
+  return true;
+}
+
+bool write_pipe_all(HANDLE pipe, std::span<const char> data) {
+  size_t done = 0;
+  while (done < data.size()) {
+    const size_t chunk = (data.size() - done) > 65536U ? 65536U : (data.size() - done);
+    DWORD written = 0;
+    if (!WriteFile(pipe, data.data() + done, static_cast<DWORD>(chunk), &written, nullptr) ||
+        written == 0) {
+      return false;
+    }
+    done += static_cast<size_t>(written);
+  }
+  return true;
+}
+
+Result<std::wstring> find_worker_executable() {
+  DWORD env_len = GetEnvironmentVariableW(L"DONKEY_PLUGIN_WORKER_PATH", nullptr, 0);
+  if (env_len > 1) {
+    std::wstring path(env_len, L'\0');
+    const DWORD got = GetEnvironmentVariableW(L"DONKEY_PLUGIN_WORKER_PATH", path.data(), env_len);
+    if (got > 0 && got < env_len) {
+      path.resize(got);
+      const DWORD attrs = GetFileAttributesW(path.c_str());
+      if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return path;
+      }
+    }
+    return Diagnostic::make(Status::InternalError, "plugin.worker_not_found",
+                            "DONKEY_PLUGIN_WORKER_PATH does not point to a worker executable");
+  }
+
+  std::wstring self(MAX_PATH, L'\0');
+  DWORD copied = 0;
+  while (true) {
+    copied = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+    if (copied == 0) {
+      return Diagnostic::make(Status::InternalError, "plugin.worker_not_found",
+                              "Failed to determine host executable directory");
+    }
+    if (copied < self.size()) {
+      self.resize(copied);
+      break;
+    }
+    if (self.size() >= 32768U) {
+      return Diagnostic::make(Status::InternalError, "plugin.worker_not_found",
+                              "Host executable path exceeds supported length");
+    }
+    self.resize(self.size() * 2U);
+  }
+
+  const size_t slash = self.find_last_of(L"\\/");
+  const std::wstring dir = slash == std::wstring::npos ? std::wstring() : self.substr(0, slash + 1);
+  const std::wstring worker = dir + L"donkey-plugin-worker.exe";
+  const DWORD attrs = GetFileAttributesW(worker.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return Diagnostic::make(Status::InternalError, "plugin.worker_not_found",
+                            "Sibling donkey-plugin-worker.exe was not found next to host binary");
+  }
+  return worker;
+}
+
+struct WorkerRunOutcome {
+  std::vector<char> response;
+  DWORD exit_code = 0;
+  bool timed_out = false;
+  bool output_limit_exceeded = false;
+};
+
+Result<WorkerRunOutcome> run_worker_process(std::span<const char> request, uint32_t timeout_seconds,
+                                            size_t max_memory_bytes) {
+  auto worker_path = find_worker_executable();
+  if (!worker_path) {
+    return worker_path.diagnostic();
+  }
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = nullptr;
+  sa.bInheritHandle = TRUE;
+
+  HANDLE raw_in_read = nullptr;
+  HANDLE raw_in_write = nullptr;
+  if (!CreatePipe(&raw_in_read, &raw_in_write, &sa, 0)) {
+    return Diagnostic::make(Status::InternalError, "plugin.pipe_failed",
+                            "Failed to create stdin pipe for isolated plugin worker");
+  }
+  ScopedHandle in_read(raw_in_read);
+  ScopedHandle in_write(raw_in_write);
+  SetHandleInformation(in_write.get(), HANDLE_FLAG_INHERIT, 0);
+
+  HANDLE raw_out_read = nullptr;
+  HANDLE raw_out_write = nullptr;
+  if (!CreatePipe(&raw_out_read, &raw_out_write, &sa, 0)) {
+    return Diagnostic::make(Status::InternalError, "plugin.pipe_failed",
+                            "Failed to create stdout pipe for isolated plugin worker");
+  }
+  ScopedHandle out_read(raw_out_read);
+  ScopedHandle out_write(raw_out_write);
+  SetHandleInformation(out_read.get(), HANDLE_FLAG_INHERIT, 0);
+
+  ScopedHandle nul_err(CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+
+  ScopedHandle job(CreateJobObjectW(nullptr, nullptr));
+  if (!job) {
+    return Diagnostic::make(Status::InternalError, "plugin.job_failed",
+                            "Failed to create Windows Job Object for plugin isolation");
+  }
+
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags =
+      JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+  limits.BasicLimitInformation.ActiveProcessLimit = 1;
+  if (max_memory_bytes > 0) {
+    limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limits.ProcessMemoryLimit = max_memory_bytes;
+  }
+  if (!SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits,
+                               sizeof(limits))) {
+    return Diagnostic::make(Status::InternalError, "plugin.job_failed",
+                            "Failed to configure Windows Job Object limits");
+  }
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = in_read.get();
+  si.hStdOutput = out_write.get();
+  si.hStdError = nul_err ? nul_err.get() : nullptr;
+
+  PROCESS_INFORMATION pi{};
+  std::wstring cmd = L"\"" + worker_path.value() + L"\"";
+  if (!CreateProcessW(worker_path.value().c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                      CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+    return Diagnostic::make(Status::InternalError, "plugin.spawn_failed",
+                            "Failed to spawn isolated plugin worker process");
+  }
+  ScopedHandle proc(pi.hProcess);
+  ScopedHandle thread(pi.hThread);
+
+  if (!AssignProcessToJobObject(job.get(), proc.get())) {
+    TerminateProcess(proc.get(), 1);
+    WaitForSingleObject(proc.get(), 1000);
+    return Diagnostic::make(Status::InternalError, "plugin.job_failed",
+                            "Failed to assign isolated plugin worker to Job Object");
+  }
+
+  in_read.reset();
+  out_write.reset();
+  nul_err.reset();
+
+  if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) {
+    TerminateJobObject(job.get(), 1);
+    WaitForSingleObject(proc.get(), 1000);
+    return Diagnostic::make(Status::InternalError, "plugin.spawn_failed",
+                            "Failed to resume isolated plugin worker thread");
+  }
+  thread.reset();
+
+  const bool wrote_ok = write_pipe_all(in_write.get(), request);
+  in_write.reset();
+  (void)wrote_ok;
+
+  const uint32_t wait_secs = timeout_seconds > 0 ? timeout_seconds : 5U;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_secs);
+
+  WorkerRunOutcome outcome;
+  while (true) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      outcome.timed_out = true;
+      break;
+    }
+    DWORD avail = 0;
+    if (!PeekNamedPipe(out_read.get(), nullptr, 0, nullptr, &avail, nullptr)) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE) {
+        break;
+      }
+      break;
+    }
+    if (avail == 0) {
+      Sleep(2);
+      continue;
+    }
+    char chunk[4096];
+    const DWORD to_read = avail > sizeof(chunk) ? static_cast<DWORD>(sizeof(chunk)) : avail;
+    DWORD got = 0;
+    if (!ReadFile(out_read.get(), chunk, to_read, &got, nullptr) || got == 0) {
+      break;
+    }
+    if (outcome.response.size() + static_cast<size_t>(got) > kMaxWorkerFrameBytes) {
+      outcome.output_limit_exceeded = true;
+      break;
+    }
+    outcome.response.insert(outcome.response.end(), chunk, chunk + got);
+  }
+  out_read.reset();
+
+  if (outcome.timed_out || outcome.output_limit_exceeded) {
+    TerminateJobObject(job.get(), 1);
+    WaitForSingleObject(proc.get(), 1000);
+    return outcome;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  const DWORD remaining_ms =
+      now >= deadline
+          ? 0U
+          : static_cast<DWORD>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+  const DWORD wait_rc = WaitForSingleObject(proc.get(), remaining_ms);
+  if (wait_rc == WAIT_TIMEOUT) {
+    TerminateJobObject(job.get(), 1);
+    WaitForSingleObject(proc.get(), 1000);
+    outcome.timed_out = true;
+    return outcome;
+  }
+
+  GetExitCodeProcess(proc.get(), &outcome.exit_code);
+  return outcome;
+}
+
+bool is_crash_exit(DWORD exit_code) noexcept {
+  if (exit_code == 0U || exit_code == 2U || exit_code == kStatusDllNotFound) {
+    return false;
+  }
+  return true;
+}
+
+Diagnostic parse_error_frame(std::span<const char> payload) {
+  size_t pos = 0;
+  int32_t st_val = 0;
+  std::string code;
+  std::string message;
+  if (!read_buf_exact(payload, pos, &st_val, sizeof(st_val)) ||
+      !read_buf_string(payload, pos, code) || !read_buf_string(payload, pos, message)) {
+    return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
+                            "Failed to read error diagnostic from plugin worker");
+  }
+  return Diagnostic::make(static_cast<Status>(st_val), code, message);
+}
+
+}  // namespace
+
+Result<PluginManifest> PluginHost::inspect_manifest_isolated(const std::string& library_path,
+                                                             uint32_t timeout_seconds,
+                                                             size_t max_memory_bytes) {
+  std::vector<char> req;
+  const uint8_t op = 1;
+  append_bytes(req, &op, 1);
+  append_string(req, library_path);
+
+  auto run = run_worker_process(req, timeout_seconds > 0 ? timeout_seconds : 3U, max_memory_bytes);
+  if (!run) {
+    return run.diagnostic();
+  }
+  if (run.value().timed_out) {
+    return Diagnostic::make(Status::ResourceLimit, "plugin.timeout",
+                            "Plugin manifest inspection exceeded timeout");
+  }
+  if (run.value().output_limit_exceeded) {
+    return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
+                            "Plugin worker exceeded maximum response size during inspection");
+  }
+  const auto& resp = run.value().response;
+  if (resp.empty()) {
+    if (is_crash_exit(run.value().exit_code)) {
+      return Diagnostic::make(Status::InternalError, "plugin.crashed",
+                              "Plugin worker crashed during manifest inspection (exit " +
+                                  std::to_string(run.value().exit_code) + ")");
+    }
+    return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
+                            "Plugin worker exited without returning a manifest response");
+  }
+
+  const uint8_t tag = static_cast<uint8_t>(resp[0]);
+  const std::span<const char> payload(resp.data() + 1, resp.size() - 1);
+  if (tag == 1) {
+    return parse_error_frame(payload);
+  }
+  if (tag != 0) {
+    return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
+                            "Plugin worker returned an unknown response tag");
+  }
+
+  size_t pos = 0;
+  PluginManifest m;
+  if (!read_buf_string(payload, pos, m.id) || !read_buf_string(payload, pos, m.name) ||
+      !read_buf_string(payload, pos, m.version) || !read_buf_string(payload, pos, m.author) ||
+      !read_buf_string(payload, pos, m.description) ||
+      !read_buf_exact(payload, pos, &m.abi_version_major, sizeof(m.abi_version_major)) ||
+      !read_buf_exact(payload, pos, &m.abi_version_minor, sizeof(m.abi_version_minor)) ||
+      !read_buf_exact(payload, pos, &m.requested_capabilities, sizeof(m.requested_capabilities))) {
+    return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
+                            "Failed to read complete manifest from plugin worker");
+  }
+  return m;
+}
+
+Result<PluginExecutionResult> PluginHost::execute_isolated(const std::string& library_path,
+                                                           const std::string& input_json,
+                                                           uint64_t granted_capabilities,
+                                                           uint32_t timeout_seconds,
+                                                           size_t max_memory_bytes) {
+  std::vector<char> req;
+  const uint8_t op = 2;
+  append_bytes(req, &op, 1);
+  append_string(req, library_path);
+  append_bytes(req, &granted_capabilities, sizeof(granted_capabilities));
+  append_string(req, input_json);
+
+  auto run = run_worker_process(req, timeout_seconds > 0 ? timeout_seconds : 5U, max_memory_bytes);
+  if (!run) {
+    return run.diagnostic();
+  }
+  if (run.value().timed_out) {
+    PluginExecutionResult res;
+    res.timed_out = true;
+    res.success = false;
+    res.error_code = "plugin.timeout";
+    res.error_message = "Plugin worker exceeded execution timeout (" +
+                        std::to_string(timeout_seconds) + " seconds)";
+    return res;
+  }
+  if (run.value().output_limit_exceeded) {
+    PluginExecutionResult res;
+    res.success = false;
+    res.error_code = "plugin.output_limit_exceeded";
+    res.error_message = "Plugin worker exceeded maximum output size limit (1 MiB)";
+    return res;
+  }
+
+  const auto& resp = run.value().response;
+  if (resp.empty()) {
+    PluginExecutionResult res;
+    res.success = false;
+    res.exit_code = static_cast<int>(run.value().exit_code);
+    if (is_crash_exit(run.value().exit_code)) {
+      res.crashed = true;
+      res.error_code = "plugin.crashed";
+      res.error_message =
+          "Plugin worker crashed (exit " + std::to_string(run.value().exit_code) + ")";
+    } else {
+      res.error_code = "plugin.worker_failed";
+      res.error_message = "Plugin worker exited without writing a response";
+    }
+    return res;
+  }
+
+  const uint8_t tag = static_cast<uint8_t>(resp[0]);
+  const std::span<const char> payload(resp.data() + 1, resp.size() - 1);
+  if (tag == 1) {
+    return parse_error_frame(payload);
+  }
+  if (tag != 0) {
+    PluginExecutionResult res;
+    res.success = false;
+    res.error_code = "plugin.ipc_error";
+    res.error_message = "Plugin worker returned an unknown response tag";
+    return res;
+  }
+  return parse_worker_response(0, payload, timeout_seconds);
 }
 
 Result<PluginExecutionResult> PluginHost::parse_worker_response(int wstatus,
