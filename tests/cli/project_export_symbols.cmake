@@ -1,0 +1,43 @@
+cmake_minimum_required(VERSION 3.25)
+
+set(DIR "${WORK_DIR}/cli-export-symbols")
+file(REMOVE_RECURSE "${DIR}")
+file(MAKE_DIRECTORY "${DIR}")
+
+function(run_ok label)
+  execute_process(COMMAND ${ARGN} RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+  if(NOT rc EQUAL 0)
+    message(FATAL_ERROR "${label} failed (${rc}): ${err}\n${out}")
+  endif()
+  set(out "${out}" PARENT_SCOPE)
+endfunction()
+
+set(DB "${DIR}/syms.db")
+run_ok("project save" "${DONKEY_CLI}" project save "${DB}" "${BINARY}" --json)
+string(REGEX MATCH "\"image_id\": ([0-9]+)" _m "${out}")
+set(IMG_ID "${CMAKE_MATCH_1}")
+if("${IMG_ID}" STREQUAL "")
+  message(FATAL_ERROR "missing image_id")
+endif()
+
+run_ok("project rename" "${DONKEY_CLI}" project rename "${DB}" "${IMG_ID}" "0x400100" "sym_alpha")
+set(OUT_ELF "${DIR}/symbols.elf")
+run_ok("project export-symbols" "${DONKEY_CLI}" project export-symbols "${DB}" "${IMG_ID}"
+       "${OUT_ELF}" --base 0x400000 --json)
+string(FIND "${out}" "\"exported\": 1" POS_EXP)
+if(POS_EXP EQUAL -1)
+  message(FATAL_ERROR "expected 1 exported symbol, got: ${out}")
+endif()
+if(NOT EXISTS "${OUT_ELF}")
+  message(FATAL_ERROR "exported symbol ELF was not created")
+endif()
+
+# Refuse overwriting the project database.
+execute_process(
+  COMMAND "${DONKEY_CLI}" project export-symbols "${DB}" "${IMG_ID}" "${DB}"
+  RESULT_VARIABLE bad_rc
+  OUTPUT_VARIABLE bad_out
+  ERROR_VARIABLE bad_err)
+if(bad_rc EQUAL 0)
+  message(FATAL_ERROR "export-symbols unexpectedly allowed overwriting the project database")
+endif()
