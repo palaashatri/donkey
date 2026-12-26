@@ -146,3 +146,83 @@ TEST(Zstd, BytesThatAreNotAFrameAreRefusedByMagic) {
 TEST(Zstd, AnEmptyInputHasNoFrame) {
   EXPECT_EQ(code_of(donkey::zstd_decompress(std::span<const std::byte>{})), "zstd.truncated");
 }
+
+TEST(Zstd, RleBlockEnforcesOutputLimitBeforeAllocation) {
+  // Valid Zstandard frame: no FCS, window=1024, last RLE block of 65536 'A' bytes.
+  const std::vector<std::byte> frame{
+      std::byte{0x28},
+      std::byte{0xB5},
+      std::byte{0x2F},
+      std::byte{0xFD},
+      std::byte{0x00},
+      std::byte{0x00},
+      std::byte{0x03},
+      std::byte{0x00},
+      std::byte{0x08},  // last=1, type=1 (RLE),
+                        // size=65536
+      std::byte{0x41},
+  };
+  donkey::ZstdOptions options;
+  options.max_output_bytes = 100;
+  EXPECT_EQ(code_of(donkey::zstd_decompress(frame, options)), "zstd.limit");
+
+  // Also test upfront frame-content-size rejection.
+  const std::vector<std::byte> sized_frame{
+      std::byte{0x28}, std::byte{0xB5}, std::byte{0x2F}, std::byte{0xFD},
+      std::byte{0xA0},  // FCS=4 bytes, single seg
+      std::byte{0x00}, std::byte{0x00}, std::byte{0x01}, std::byte{0x00},  // 65536
+      std::byte{0x03}, std::byte{0x00}, std::byte{0x08}, std::byte{0x41},
+  };
+  EXPECT_EQ(code_of(donkey::zstd_decompress(sized_frame, options)), "zstd.limit");
+}
+
+TEST(Zstd, CompressedBlockEnforcesOutputLimitAndMaxBlockSize) {
+  // Compressed block: 1 raw literal 'A' + 1 sequence using RLE FSE tables:
+  // LL=1 (1 literal), OF=0 (offset_value=1), ML=52 with extra 0xFFFF (match=131074 > 128 KiB).
+  const std::vector<std::byte> payload{
+      std::byte{0x08}, std::byte{0x41},                   // raw literals: size=1, 'A'
+      std::byte{0x01},                                    // 1 sequence
+      std::byte{0x54},                                    // modes: LL/OF/ML all RLE
+      std::byte{0x01}, std::byte{0x00}, std::byte{0x34},  // symbols: LL=1, OF=0, ML=52
+      std::byte{0xFF}, std::byte{0xFF}, std::byte{0x01},  // 16 extra bits + sentinel
+  };
+  const std::uint32_t hdr = (static_cast<std::uint32_t>(payload.size()) << 3U) | (2U << 1U) | 1U;
+  std::vector<std::byte> frame{
+      std::byte{0x28},
+      std::byte{0xB5},
+      std::byte{0x2F},
+      std::byte{0xFD},
+      std::byte{0x00},
+      std::byte{0x00},
+      static_cast<std::byte>(hdr & 0xFFU),
+      static_cast<std::byte>((hdr >> 8U) & 0xFFU),
+      static_cast<std::byte>((hdr >> 16U) & 0xFFU),
+  };
+  frame.insert(frame.end(), payload.begin(), payload.end());
+
+  donkey::ZstdOptions small_limit;
+  small_limit.max_output_bytes = 500;
+  EXPECT_EQ(code_of(donkey::zstd_decompress(frame, small_limit)), "zstd.limit");
+  EXPECT_EQ(code_of(donkey::zstd_decompress(frame)), "zstd.block");
+}
+
+TEST(Zstd, RleLiteralsRejectSizeOverMaxBlock) {
+  // Compressed block with a 3-byte RLE literal header claiming 131073 bytes (> 128 KiB).
+  const std::vector<std::byte> frame{
+      std::byte{0x28},
+      std::byte{0xB5},
+      std::byte{0x2F},
+      std::byte{0xFD},
+      std::byte{0x00},
+      std::byte{0x00},
+      std::byte{0x25},
+      std::byte{0x00},
+      std::byte{0x00},  // last=1, type=2 (comp),
+                        // size=4
+      std::byte{0x1D},
+      std::byte{0x00},
+      std::byte{0x20},  // RLE literal, 3-byte hdr, size=131073
+      std::byte{0x41},
+  };
+  EXPECT_EQ(code_of(donkey::zstd_decompress(frame)), "zstd.literals");
+}
