@@ -72,6 +72,9 @@ void symbols(const Document& document, UiState& state);
 [[nodiscard]] std::string symbol_shown_name(UiState& state, const Symbol& symbol);
 /// The Search window (G17): byte, immediate and regular expression searches of the open document.
 void search(const Document& document, UiState& state);
+/// The Diff window (#122 / G28): compares the open binary with a second image off the render
+/// thread using `diff_images`.
+void diff(const Document& document, UiState& state);
 /// The Types window (G05-T4): the open document's type store, filtered by name, with the
 /// selected type's declaration and ABI size and alignment, and "Set type..." for the selected
 /// local of the Decompiler. Up and Down move the selection while the window has focus.

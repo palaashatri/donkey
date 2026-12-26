@@ -30,6 +30,7 @@ constexpr const char* kDiagnosticsWindow = "Diagnostics";
 constexpr const char* kClassesWindow = "Classes";
 constexpr const char* kTypesWindow = "Types";
 constexpr const char* kSearchWindow = "Search";
+constexpr const char* kDiffWindow = "Diff";
 constexpr const char* kScriptConsoleWindow = "Script Console";
 constexpr const char* kSymbolsWindow = "Symbols";
 constexpr const char* kXrefGraphWindow = "Xref Graph";
@@ -918,6 +919,7 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
   show(kClassesWindow, &show_classes_);
   show(kTypesWindow, &show_types_);
   show(kSearchWindow, &show_search_);
+  show(kDiffWindow, &show_diff_);
   show(kScriptConsoleWindow, &show_script_console_);
   show(kSymbolsWindow, &show_symbols_);
   show(kXrefGraphWindow, &show_xref_graph_);
@@ -1138,6 +1140,7 @@ void Workspace::draw_menu_bar(bool& quit) {
     ImGui::MenuItem(kClassesWindow, nullptr, &show_classes_);
     ImGui::MenuItem(kTypesWindow, nullptr, &show_types_);
     ImGui::MenuItem(kSearchWindow, nullptr, &show_search_);
+    ImGui::MenuItem(kDiffWindow, nullptr, &show_diff_);
     ImGui::MenuItem(kScriptConsoleWindow, nullptr, &show_script_console_);
     ImGui::MenuItem(kSymbolsWindow, nullptr, &show_symbols_);
     ImGui::MenuItem(kXrefGraphWindow, nullptr, &show_xref_graph_);
@@ -1984,6 +1987,16 @@ void Workspace::draw_panels() {
     if (document) {
       state_.search_document_owner = document;
       views::search(*document, state_);
+    } else {
+      ImGui::TextDisabled("No document.");
+    }
+    ImGui::End();
+  }
+  if (show_diff_) {
+    ImGui::Begin(kDiffWindow, &show_diff_, panel_flags());
+    if (document) {
+      state_.diff_document_owner = document;
+      views::diff(*document, state_);
     } else {
       ImGui::TextDisabled("No document.");
     }
