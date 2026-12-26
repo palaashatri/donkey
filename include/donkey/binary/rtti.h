@@ -46,17 +46,36 @@ struct RttiVtableGroup {
   std::vector<RttiSlot> slots;
 };
 
+/// One base-class entry decoded from RTTI (Itanium `__si_class_type_info` /
+/// `__vmi_class_type_info` base table).
+struct RttiBaseDetail {
+  std::uint64_t typeinfo_address = 0;
+  /// Non-virtual: signed byte offset of the base subobject inside this class.
+  /// Itanium virtual: signed vtable offset relative to the primary vptr address point.
+  std::int64_t offset = 0;
+  /// For Itanium virtual bases whose vbase-offset slot lies strictly inside the primary vtable
+  /// prefix before `offset_to_top`: the resolved runtime byte offset of the virtual base.
+  std::optional<std::int64_t> resolved_vbase_offset;
+  bool is_virtual = false;
+  bool is_public = true;
+};
+
 struct RttiClass {
   std::string name;             ///< demangled class name, e.g. "ns::Box"
   std::string typeinfo_symbol;  ///< the mangled `_ZTI` name
   std::uint64_t typeinfo_address = 0;
   RttiKind kind = RttiKind::Class;
-  std::vector<std::uint64_t> bases;  ///< typeinfo addresses of the direct bases, in order
-  /// The virtual bases the hierarchy names (MSVC, from a base descriptor with a virtual base
-  /// table displacement). A virtual base is shared and has no fixed offset, so it is not in
-  /// `bases`; each appears once, in the order it first appears. Empty when there are none. The
-  /// Itanium reader does not read the base flags of `__vmi_class_type_info` yet.
+  std::vector<std::uint64_t>
+      bases;  ///< typeinfo addresses of the direct non-virtual bases, in order
+  /// The virtual bases the hierarchy names (MSVC from a base descriptor with a virtual base
+  /// table displacement; Itanium from `__vmi_class_type_info` entries with `__virtual_mask`).
+  /// A virtual base is shared and has no fixed offset, so it is not in `bases`; each appears once,
+  /// in the order it first appears. Empty when there are none.
   std::vector<std::uint64_t> virtual_bases;
+  /// Detailed base-class records (populated by the Itanium reader; empty for MSVC). For classes
+  /// with virtual bases, secondary-group vcall-offset prefixes before secondary headers are not
+  /// yet separated from the preceding group's slots.
+  std::vector<RttiBaseDetail> base_details;
   std::uint64_t vtable_address = 0;  ///< 0 when no `_ZTV` symbol exists
   std::vector<RttiVtableGroup> groups;
 };
