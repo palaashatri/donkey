@@ -11,6 +11,7 @@
 
 #include "components.h"
 #include "donkey/analysis/graph_layout.h"
+#include "graph_minimap.h"
 #include "imgui.h"
 #include "views.h"
 
@@ -179,6 +180,36 @@ void cfg_graph(const Document& document, UiState& state) {
     state.graph_pan = ImVec2(0.0f, 0.0f);
     state.graph_user_adjusted = false;
   }
+  const auto apply_zoom_centered = [&](float new_zoom) {
+    const float old_zoom = state.graph_zoom;
+    const float clamped = std::clamp(new_zoom, 0.02f, 4.0f);
+    const Vec2f anchor{std::max(state.graph_canvas_size.x, 1.0f) * 0.5f,
+                       std::max(state.graph_canvas_size.y, 1.0f) * 0.5f};
+    const Vec2f updated = zoom_pan_around_anchor(Vec2f{state.graph_pan.x, state.graph_pan.y},
+                                                 old_zoom, clamped, anchor);
+    state.graph_pan = ImVec2(updated.x, updated.y);
+    state.graph_zoom = clamped;
+    state.graph_user_adjusted = true;
+  };
+  ImGui::SameLine();
+  if (ImGui::SmallButton("-")) {
+    apply_zoom_centered(state.graph_zoom * 0.85f);
+  }
+  ImGui::SameLine();
+  ImGui::TextDisabled("%d%%", static_cast<int>(std::lround(state.graph_zoom * 100.0f)));
+  ImGui::SameLine();
+  if (ImGui::SmallButton("+")) {
+    apply_zoom_centered(state.graph_zoom * 1.18f);
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton("1:1")) {
+    apply_zoom_centered(1.0f);
+  }
+  ImGui::SameLine();
+  if (ImGui::SmallButton(state.graph_show_minimap ? "Overview: on" : "Overview: off")) {
+    state.graph_show_minimap = !state.graph_show_minimap;
+    state.graph_minimap_dragging = false;
+  }
   ImGui::SameLine();
   ImGui::SetNextItemWidth(200.0f);
   const bool search =
@@ -197,26 +228,20 @@ void cfg_graph(const Document& document, UiState& state) {
   draw->AddRectFilled(canvas_origin, canvas_end, IM_COL32(18, 20, 24, 255));
 
   // Content bounds so the initial view fits.
-  ImVec2 min(0.0f, 0.0f);
-  ImVec2 max(0.0f, 0.0f);
-  for (const GraphNode& node : nodes) {
-    min.x = std::min(min.x, node.x);
-    min.y = std::min(min.y, node.y);
-    max.x = std::max(max.x, node.x + node.width);
-    max.y = std::max(max.y, node.y + node.height);
-  }
-  const ImVec2 content_size(max.x - min.x, max.y - min.y);
+  const Rect2f world_bounds = compute_graph_bounds(nodes);
+  const ImVec2 min(world_bounds.x, world_bounds.y);
+  const ImVec2 content_size(world_bounds.w, world_bounds.h);
   const float fit_zoom =
       std::min(1.0f, std::min((canvas_size.x - 40.0f) / std::max(content_size.x, 1.0f),
                               (canvas_size.y - 40.0f) / std::max(content_size.y, 1.0f)));
   const bool canvas_changed = std::abs(canvas_size.x - state.graph_canvas_size.x) > 1.0f ||
                               std::abs(canvas_size.y - state.graph_canvas_size.y) > 1.0f;
+  state.graph_canvas_size = canvas_size;
   if (state.graph_zoom <= 0.0f || (!state.graph_user_adjusted && canvas_changed)) {
     state.graph_zoom = std::clamp(fit_zoom, 0.05f, 1.0f);
     state.graph_pan = ImVec2(
         (canvas_size.x - content_size.x * state.graph_zoom) * 0.5f - min.x * state.graph_zoom,
         (canvas_size.y - content_size.y * state.graph_zoom) * 0.5f - min.y * state.graph_zoom);
-    state.graph_canvas_size = canvas_size;
   }
   // Follow the shared selection (G17-T5): centre the block that contains it.
   if (state.follow_selection && state.selected_address != state.followed(SynchronisedView::Graph)) {
@@ -247,20 +272,73 @@ void cfg_graph(const Document& document, UiState& state) {
 
   ImGui::InvisibleButton("##cfgcanvas", canvas_size,
                          ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-  if (ImGui::IsItemHovered()) {
+  const bool canvas_hovered = ImGui::IsItemHovered();
+  const bool show_minimap =
+      state.graph_show_minimap && canvas_size.x >= 320.0f && canvas_size.y >= 220.0f;
+  constexpr float kMinimapWidth = 180.0f;
+  constexpr float kMinimapHeight = 120.0f;
+  constexpr float kMinimapInset = 12.0f;
+  constexpr float kMinimapPadding = 6.0f;
+  const Rect2f minimap_outer{canvas_end.x - kMinimapWidth - kMinimapInset,
+                             canvas_end.y - kMinimapHeight - kMinimapInset, kMinimapWidth,
+                             kMinimapHeight};
+  const MinimapTransform minimap_transform =
+      compute_minimap_transform(minimap_outer, kMinimapPadding, world_bounds);
+
+  bool minimap_consumed = false;
+  if (show_minimap) {
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const Vec2f mouse_pt{mouse.x, mouse.y};
+    if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        minimap_outer.contains(mouse_pt)) {
+      state.graph_minimap_dragging = true;
+    }
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      state.graph_minimap_dragging = false;
+    }
+    if (state.graph_minimap_dragging && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      const Vec2f new_pan = pan_for_minimap_point(
+          mouse_pt, minimap_transform, Vec2f{canvas_size.x, canvas_size.y}, state.graph_zoom);
+      state.graph_pan = ImVec2(new_pan.x, new_pan.y);
+      state.graph_user_adjusted = true;
+      minimap_consumed = true;
+    }
+  } else {
+    state.graph_minimap_dragging = false;
+  }
+
+  if (canvas_hovered && !ImGui::GetIO().WantTextInput) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Equal) || ImGui::IsKeyPressed(ImGuiKey_KeypadAdd)) {
+      apply_zoom_centered(state.graph_zoom * 1.18f);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Minus) ||
+               ImGui::IsKeyPressed(ImGuiKey_KeypadSubtract)) {
+      apply_zoom_centered(state.graph_zoom * 0.85f);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_0) || ImGui::IsKeyPressed(ImGuiKey_Keypad0)) {
+      state.graph_zoom = std::clamp(fit_zoom, 0.05f, 1.0f);
+      state.graph_pan = ImVec2(
+          (canvas_size.x - content_size.x * state.graph_zoom) * 0.5f - min.x * state.graph_zoom,
+          (canvas_size.y - content_size.y * state.graph_zoom) * 0.5f - min.y * state.graph_zoom);
+      state.graph_user_adjusted = false;
+    } else if (ImGui::IsKeyPressed(ImGuiKey_1) || ImGui::IsKeyPressed(ImGuiKey_Keypad1)) {
+      apply_zoom_centered(1.0f);
+    }
+  }
+
+  if (canvas_hovered && !minimap_consumed) {
     const float wheel = ImGui::GetIO().MouseWheel;
     if (wheel != 0.0f) {
       const float previous = state.graph_zoom;
       const float updated = std::clamp(previous * (wheel > 0.0f ? 1.15f : 0.87f), 0.02f, 4.0f);
-      const ImVec2 mouse(ImGui::GetIO().MousePos.x - canvas_origin.x,
-                         ImGui::GetIO().MousePos.y - canvas_origin.y);
-      state.graph_pan.x = mouse.x - (mouse.x - state.graph_pan.x) * (updated / previous);
-      state.graph_pan.y = mouse.y - (mouse.y - state.graph_pan.y) * (updated / previous);
+      const Vec2f mouse{ImGui::GetIO().MousePos.x - canvas_origin.x,
+                        ImGui::GetIO().MousePos.y - canvas_origin.y};
+      const Vec2f new_pan = zoom_pan_around_anchor(Vec2f{state.graph_pan.x, state.graph_pan.y},
+                                                   previous, updated, mouse);
+      state.graph_pan = ImVec2(new_pan.x, new_pan.y);
       state.graph_zoom = updated;
       state.graph_user_adjusted = true;
     }
   }
-  if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+  if (!minimap_consumed && ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
     const ImVec2 delta = ImGui::GetIO().MouseDelta;
     state.graph_pan.x += delta.x;
     state.graph_pan.y += delta.y;
@@ -373,8 +451,8 @@ void cfg_graph(const Document& document, UiState& state) {
 
     // Hit test in screen space. Record the hit and apply it after the loop so
     // the clip rect is always popped.
-    if (clicked_address == 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-        ImGui::IsItemHovered()) {
+    if (!minimap_consumed && clicked_address == 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        canvas_hovered) {
       const ImVec2 mouse = ImGui::GetIO().MousePos;
       if (mouse.x >= top_left.x && mouse.x <= bottom_right.x && mouse.y >= top_left.y &&
           mouse.y <= bottom_right.y) {
@@ -395,6 +473,33 @@ void cfg_graph(const Document& document, UiState& state) {
   if (clicked_address != 0) {
     state.navigate_to(clicked_address, &document);
     state.followed(SynchronisedView::Graph) = clicked_address;
+  }
+
+  if (show_minimap) {
+    const ImVec2 mm_min(minimap_outer.x, minimap_outer.y);
+    const ImVec2 mm_max(minimap_outer.right(), minimap_outer.bottom());
+    draw->AddRectFilled(mm_min, mm_max, IM_COL32(14, 16, 20, 225), 4.0f);
+    draw->AddRect(mm_min, mm_max, IM_COL32(82, 90, 108, 220), 4.0f, 0, 1.0f);
+    for (const GraphNode& node : nodes) {
+      const BasicBlock& block = cfg.blocks[node.block_index];
+      const bool selected =
+          state.selected_address >= block.address && state.selected_address < block.end_address;
+      const Rect2f mapped =
+          world_rect_to_minimap(Rect2f{node.x, node.y, node.width, node.height}, minimap_transform);
+      const ImVec2 rmin(mapped.x, mapped.y);
+      const ImVec2 rmax(mapped.x + std::max(mapped.w, 2.0f), mapped.y + std::max(mapped.h, 2.0f));
+      draw->AddRectFilled(rmin, rmax,
+                          selected ? IM_COL32(120, 170, 255, 255) : IM_COL32(105, 114, 134, 210));
+    }
+    const Rect2f vp = viewport_rect_on_minimap(Vec2f{canvas_size.x, canvas_size.y},
+                                               Vec2f{state.graph_pan.x, state.graph_pan.y},
+                                               state.graph_zoom, minimap_transform);
+    if (vp.w > 0.0f && vp.h > 0.0f) {
+      const ImVec2 vmin(vp.x, vp.y);
+      const ImVec2 vmax(vp.right(), vp.bottom());
+      draw->AddRectFilled(vmin, vmax, IM_COL32(120, 170, 255, 42));
+      draw->AddRect(vmin, vmax, IM_COL32(160, 200, 255, 220), 0.0f, 0, 1.25f);
+    }
   }
 
   draw->PopClipRect();
