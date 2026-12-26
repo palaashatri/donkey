@@ -432,6 +432,13 @@ class Renderer {
           default:
             break;
         }
+        if (statement.op == IrOp::Sar && statement.width >= 1 && statement.width <= 8) {
+          // The shift copies the sign bit, so its operand is signed; the result is written back at
+          // its own width, without the sign extension C would give a wider register.
+          const std::string bits = std::to_string(static_cast<unsigned>(statement.width) * 8U);
+          return destination(statement.dest) + " = (u" + bits + ")(" + signed_operand(statement.a) +
+                 " >> " + operand(statement.b) + ");";
+        }
         return destination(statement.dest) + " = " + operand(statement.a) + " " + symbol + " " +
                operand(statement.b) + ";";
       }
@@ -1142,7 +1149,7 @@ const char* ir_condition_operator(IrCondition condition) noexcept {
     case IrCondition::Negative:
       return "<";
     case IrCondition::Positive:
-      return ">";
+      return ">=";  // SF clear: zero counts too
     case IrCondition::Overflow:
     case IrCondition::NoOverflow:
     case IrCondition::Carry:
