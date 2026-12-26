@@ -457,6 +457,25 @@ TEST(DebugInfo, ReadsDwarf5DebugRnglistsViaRnglistx) {
   EXPECT_EQ(fn.ranges[0].end, 0x5028U);
   EXPECT_EQ(fn.ranges[1].start, 0x9000U);
   EXPECT_EQ(fn.ranges[1].end, 0x9014U);
+
+  donkey::DebugInfoOptions tight;
+  tight.max_ranges = 1;
+  auto bounded = donkey::read_debug_info(image, file, tight);
+  ASSERT_TRUE(bounded.has_value());
+  EXPECT_TRUE(bounded.value().partial);
+  ASSERT_EQ(bounded.value().functions.size(), 1U);
+  EXPECT_EQ(bounded.value().functions[0].address, 0x5010U);
+  EXPECT_TRUE(bounded.value().functions[0].ranges.empty());
+
+  // An index past the contribution's offset count is refused even with an explicit base.
+  rnglists[8] = std::byte{0};
+  std::vector<std::byte> none_file;
+  const auto none = make_dwarf_image(
+      none_file, {{".debug_info", info}, {".debug_abbrev", abbrev}, {".debug_rnglists", rnglists}});
+  auto refused = donkey::read_debug_info(none, none_file);
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_TRUE(refused.value().partial);
+  EXPECT_TRUE(refused.value().functions.empty());
 }
 
 TEST(DebugInfo, MissingOrTruncatedRangesReportPartialDiagnostic) {

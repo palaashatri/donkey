@@ -693,6 +693,9 @@ class MsvcParser {
       bytes.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(c)));
       ++pos_;
     }
+    if (bytes.size() > byte_length) {
+      return syntax("a string literal is longer than its declared length");
+    }
     const bool truncated = bytes.size() < byte_length;
     out.clear();
     if (wide) {
@@ -911,7 +914,19 @@ class MsvcParser {
       out += storage == '2' ? "public: " : storage == '1' ? "protected: " : "private: ";
       out += "static ";
     }
+    if (!type.array_dims.empty()) {
+      out += render_declarator(type, qualified(name), false);
+      return true;
+    }
     const std::string spelled = render(type);
+    // A pointer or reference to an array takes the name inside its parentheses: `int (*i)[20]`.
+    if (const std::size_t group = spelled.find(")["); group != std::string::npos) {
+      std::string declared = spelled;
+      const char before = declared[group - 1U];
+      declared.insert(group, (before == '*' || before == '&' ? "" : " ") + qualified(name));
+      out += declared;
+      return true;
+    }
     out += spelled;
     if (spelled.empty() || (spelled.back() != '*' && spelled.back() != '&')) {
       out += " ";
@@ -1049,7 +1064,11 @@ class MsvcParser {
     if (is_virtual) {
       out += "virtual ";
     }
-    if (has_return) {
+    // A pointer to an array is returned around the name: `int (*__cdecl f(void))[20]`.
+    const std::size_t group = has_return ? return_text.find(")[") : std::string::npos;
+    if (group != std::string::npos) {
+      out += return_text.substr(0, group);
+    } else if (has_return) {
       out += return_text + " ";
     }
     out += "__cdecl " + qualified(name) + "(";
@@ -1062,6 +1081,9 @@ class MsvcParser {
     out += ")";
     if (this_cv && *this_cv != 0) {
       out += " " + cv_text(*this_cv);
+    }
+    if (group != std::string::npos) {
+      out += return_text.substr(group);
     }
     return true;
   }

@@ -47,8 +47,9 @@ TEST(SymServer, RejectsTraversalBadSchemesAndInvalidBuildIds) {
   }
 
   PdbCodeViewId ok{"app.pdb", {}, 1};
-  for (const char* url : {"file:///etc/passwd", "ftp://host/sym", "https://host/a?b=c",
-                          "https://host/a\r\nEvil: 1", "https://"}) {
+  for (const char* url :
+       {"file:///etc/passwd", "ftp://host/sym", "https://host/a?b=c", "https://host/a\r\nEvil: 1",
+        "https://", "https://:443", "https://user@/sym", "https://[]/sym"}) {
     auto res = build_symsrv_url(url, ok);
     ASSERT_FALSE(res.has_value()) << url;
     EXPECT_EQ(res.diagnostic().code, "symserver.invalid_server_url");

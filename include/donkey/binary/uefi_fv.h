@@ -55,6 +55,8 @@ struct UefiFvLimits {
   std::size_t max_volumes = 256;
   std::size_t max_files = 16'384;
   std::size_t max_block_map_entries = 1024;
+  /// Header bytes `scan_uefi_fvs` checksums over all candidates, rejected ones included.
+  std::size_t max_checksum_bytes = 128U * 1024U * 1024U;
 };
 
 /// Parses a single UEFI PI Firmware Volume starting at byte 0 of `data` (#264 slice 2).

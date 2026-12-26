@@ -181,5 +181,24 @@ TEST(UefiFv, ScansEmbeddedVolumeAtNonZeroOffset) {
   EXPECT_EQ(scanned.value()[0].files.size(), 2u);
 }
 
+TEST(UefiFv, ScansEveryVolumeWithinTheChecksumBudget) {
+  const auto fv_bytes = build_synthetic_fv();
+  std::vector<std::byte> flash = fv_bytes;
+  flash.resize((flash.size() + 7U) & ~std::size_t{7U}, std::byte{0xFF});
+  const std::size_t second = flash.size();
+  flash.insert(flash.end(), fv_bytes.begin(), fv_bytes.end());
+  auto scanned = scan_uefi_fvs(flash);
+  ASSERT_TRUE(scanned.has_value());
+  ASSERT_EQ(scanned.value().size(), 2u);
+  EXPECT_EQ(scanned.value()[0].offset, 0u);
+  EXPECT_EQ(scanned.value()[1].offset, second);
+
+  UefiFvLimits tight;
+  tight.max_checksum_bytes = scanned.value()[0].header_length;
+  auto bounded = scan_uefi_fvs(flash, tight);
+  ASSERT_FALSE(bounded.has_value());
+  EXPECT_EQ(bounded.diagnostic().code, "uefi_fv.limit_exceeded");
+}
+
 }  // namespace
 }  // namespace donkey

@@ -147,6 +147,20 @@ TEST(PdbLines, RejectsMalformedAndOversizedInputs) {
   auto r_lim = parse_codeview_c13_lines(build_c13_fixture(false), {}, tiny);
   ASSERT_FALSE(r_lim.has_value());
   EXPECT_EQ(r_lim.diagnostic().code, "pdb_lines.too_many_entries");
+
+  // "src/main.cpp" is read once and copied for two lines: 36 bytes.
+  tiny = {};
+  tiny.max_string_bytes = 30;
+  auto r_copies = parse_codeview_c13_lines(build_c13_fixture(false), {}, tiny);
+  ASSERT_FALSE(r_copies.has_value());
+  EXPECT_EQ(r_copies.diagnostic().code, "pdb_lines.string_budget_exceeded");
+
+  auto unnamed = build_c13_fixture(false);
+  // The block's file_id is the u32 36 bytes before the end: id, count, size, two 8-byte lines.
+  unnamed[unnamed.size() - 28] = std::byte{4};
+  auto r_file = parse_codeview_c13_lines(unnamed);
+  ASSERT_FALSE(r_file.has_value());
+  EXPECT_EQ(r_file.diagnostic().code, "pdb_lines.unknown_file");
 }
 
 }  // namespace

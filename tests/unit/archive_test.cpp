@@ -288,6 +288,14 @@ TEST(Archive, RefusesInvalidAmbiguousNonObjectAndOutOfBoundsExtraction) {
             "archive.not_an_object");
   EXPECT_EQ(donkey::find_archive_member(index.value(), "dup.o").diagnostic().code,
             "archive.ambiguous_member");
+  donkey::ArchiveIndex cut = index.value();
+  cut.partial = true;
+  EXPECT_EQ(donkey::find_archive_member(cut, "dup.o").diagnostic().code,
+            "archive.ambiguous_member");
+  cut.members.pop_back();
+  EXPECT_EQ(donkey::find_archive_member(cut, "dup.o").diagnostic().code,
+            "archive.incomplete_index");
+  EXPECT_TRUE(donkey::find_archive_member(cut, "#1").has_value());
 
   auto m2 = donkey::find_archive_member(index.value(), "#2");
   ASSERT_TRUE(m2.has_value());

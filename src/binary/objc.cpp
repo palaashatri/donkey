@@ -231,6 +231,28 @@ class Walker {
     return true;
   }
 
+  // One protocol, ivar or property entry about to be read.
+  bool take_entry() {
+    if (metadata_entries_ >= limits_.max_total_metadata ||
+        metadata_bytes_ >= limits_.max_total_metadata_bytes) {
+      out_.truncated = true;
+      return false;
+    }
+    ++metadata_entries_;
+    return true;
+  }
+
+  // The strings that entry keeps.
+  bool keep(std::size_t bytes) {
+    if (bytes > limits_.max_total_metadata_bytes - metadata_bytes_) {
+      metadata_bytes_ = limits_.max_total_metadata_bytes;
+      out_.truncated = true;
+      return false;
+    }
+    metadata_bytes_ += bytes;
+    return true;
+  }
+
   void read_protocol_list(std::uint64_t list_va, std::vector<std::string>& protocols) {
     if (list_va == 0) {
       return;
@@ -251,7 +273,7 @@ class Walker {
       ++out_.malformed;
       return;
     }
-    for (std::uint64_t i = 0; i < count; ++i) {
+    for (std::uint64_t i = 0; i < count && take_entry(); ++i) {
       std::uint64_t slot_va = 0;
       std::uint64_t proto_va = 0;
       std::uint64_t name_field = 0;
@@ -263,6 +285,9 @@ class Walker {
           !name_at(name_ptr, name)) {
         ++out_.malformed;
         continue;
+      }
+      if (!keep(name.size())) {
+        break;
       }
       protocols.push_back(std::move(name));
     }
@@ -292,7 +317,7 @@ class Walker {
       ++out_.malformed;
       return;
     }
-    for (std::uint64_t i = 0; i < count; ++i) {
+    for (std::uint64_t i = 0; i < count && take_entry(); ++i) {
       std::uint64_t entry_va = 0;
       std::uint64_t name_field = 0;
       std::uint64_t type_field = 0;
@@ -329,6 +354,9 @@ class Walker {
           ivar.offset = static_cast<std::int32_t>(raw_offset);
         }
       }
+      if (!keep(ivar.name.size() + ivar.type.size())) {
+        break;
+      }
       ivars.push_back(std::move(ivar));
     }
   }
@@ -357,7 +385,7 @@ class Walker {
       ++out_.malformed;
       return;
     }
-    for (std::uint64_t i = 0; i < count; ++i) {
+    for (std::uint64_t i = 0; i < count && take_entry(); ++i) {
       std::uint64_t entry_va = 0;
       std::uint64_t attr_field = 0;
       std::uint64_t name_ptr = 0;
@@ -376,6 +404,9 @@ class Walker {
         } else {
           ++out_.malformed;
         }
+      }
+      if (!keep(prop.name.size() + prop.attributes.size())) {
+        break;
       }
       properties.push_back(std::move(prop));
     }
@@ -667,6 +698,8 @@ class Walker {
   ObjcReadLimits limits_;
   ObjcMetadata out_;
   std::size_t total_methods_ = 0;
+  std::size_t metadata_entries_ = 0;
+  std::size_t metadata_bytes_ = 0;
   std::set<std::uint64_t> visited_classes_;
   std::set<std::uint64_t> visited_meta_;
   /// class_t address to the index of the class in `out_.classes`, from the class-list walk;

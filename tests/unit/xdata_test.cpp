@@ -828,6 +828,13 @@ TEST(Analysis, PeTlsCallbacksAreSeededAsFunctions) {
   EXPECT_TRUE(fn0);
   EXPECT_TRUE(fn1);
 
+  // A directory declared shorter than its layout is still read, as the loader does, and said so.
+  auto short_pe = build_minimal_pe64(9, 0x2000, 24);
+  auto short_parsed = donkey::parse_binary(short_pe, "tls-short.exe");
+  ASSERT_TRUE(short_parsed.has_value()) << short_parsed.diagnostic().message;
+  EXPECT_TRUE(short_parsed.value().partial);
+  EXPECT_TRUE(image_has_diagnostic(short_parsed.value(), "pe.tls_short_directory"));
+
   // Corrupt TLS directory RVA degrades gracefully to partial with pe.tls_out_of_bounds.
   auto bad_pe = build_minimal_pe64(9, 0x9000, 40);
   auto bad_parsed = donkey::parse_binary(bad_pe, "tls-bad.exe");
@@ -883,6 +890,14 @@ TEST(Analysis, PeDelayLoadImportsAreParsedByNameAndOrdinal) {
   }
   EXPECT_TRUE(found_named);
   EXPECT_TRUE(found_ord);
+
+  // The declared size bounds the descriptors: one slot leaves no room for the terminator.
+  auto one_slot = build_minimal_pe64(13, 0x2000, 32);
+  std::copy(pe.begin() + 0x400, pe.end(), one_slot.begin() + 0x400);
+  auto unterminated = donkey::parse_binary(one_slot, "delay-short.exe");
+  ASSERT_TRUE(unterminated.has_value()) << unterminated.diagnostic().message;
+  EXPECT_TRUE(unterminated.value().partial);
+  EXPECT_TRUE(image_has_diagnostic(unterminated.value(), "pe.delay_import_unterminated"));
 
   // Corrupt delay-import directory RVA degrades gracefully to partial.
   auto bad_pe = build_minimal_pe64(13, 0x9000, 32);

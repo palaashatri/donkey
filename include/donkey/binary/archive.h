@@ -68,7 +68,8 @@ inline constexpr std::uint64_t kDefaultMaxArchiveMemberBytes = 256ULL << 20;
 /// Selects one `ArchiveMemberKind::Object` member by 0-based `#<index>` or exact name.
 /// Refuses empty/malformed selectors (`archive.invalid_selector`), missing entries
 /// (`archive.member_not_found`), non-object members (`archive.not_an_object`), and
-/// duplicate object names (`archive.ambiguous_member`).
+/// duplicate object names (`archive.ambiguous_member`). A partial index refuses names
+/// (`archive.incomplete_index`); `#<index>` still works.
 [[nodiscard]] Result<const ArchiveMember*> find_archive_member(const ArchiveIndex& index,
                                                                std::string_view selector);
 

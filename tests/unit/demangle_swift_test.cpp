@@ -166,8 +166,8 @@ TEST(SwiftDemangle, DemanglesDestructorsAndPropertyAccessors) {
   expect_demangled("_$s4Test3FooCfd", "Test.Foo.deinit");
   expect_demangled("$s4main3fooSivM", "main.foo.modify : Swift.Int");
   expect_demangled("$s4main3fooSivr", "main.foo.read : Swift.Int");
-  expect_demangled("$s4main3fooSivW", "main.foo.willset : Swift.Int");
-  expect_demangled("$s4main3fooSivD", "main.foo.didset : Swift.Int");
+  expect_demangled("$s4main3fooSivw", "main.foo.willset : Swift.Int");
+  expect_demangled("$s4main3fooSivW", "main.foo.didset : Swift.Int");
   expect_demangled("$s4Test3FooVyySiciM", "Test.Foo.subscript.modify : (Swift.Int) -> ()");
   expect_demangled("$s4Test3FooVyySicir", "Test.Foo.subscript.read : (Swift.Int) -> ()");
   expect_refused("$s4Test3FooVyySiciW", "demangle.unsupported");

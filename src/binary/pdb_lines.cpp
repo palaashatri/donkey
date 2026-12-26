@@ -191,11 +191,21 @@ Result<PdbLineTable> parse_codeview_c13_lines(std::span<const std::byte> c13_sub
                                 "CodeView C13 line count exceeds max_entries");
       }
 
-      std::string fname;
       const auto it = file_names.find(file_id);
-      if (it != file_names.end()) {
-        fname = it->second;
+      if (it == file_names.end()) {
+        return Diagnostic::make(Status::InvalidInput, "pdb_lines.unknown_file",
+                                "DEBUG_S_LINES names no file checksum record", pos_in_sub);
       }
+      const std::string& fname = it->second;
+      // Every line keeps its own copy of the name, so the copies are charged before they exist.
+      std::uint64_t name_bytes = 0;
+      if (checked::mul_overflow(static_cast<std::uint64_t>(fname.size()), std::uint64_t{n_lines},
+                                name_bytes) ||
+          name_bytes > limits.max_string_bytes - retained_string_bytes) {
+        return Diagnostic::make(Status::ResourceLimit, "pdb_lines.string_budget_exceeded",
+                                "retained file name strings exceed max_string_bytes");
+      }
+      retained_string_bytes += static_cast<std::size_t>(name_bytes);
 
       const std::size_t lines_base = pos_in_sub + 12;
       const std::size_t cols_base = lines_base + static_cast<std::size_t>(line_bytes);

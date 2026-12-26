@@ -234,15 +234,18 @@ TEST(ElfVersions, RefusesBrokenTables) {
 }
 
 TEST(ElfVersions, RejectsBigEndianAndClampsDynstrReads) {
-  donkey::BinaryImage be_image;
-  be_image.format = donkey::BinaryFormat::Elf;
-  be_image.bits = 64;
+  // A file with versioned imports: read as little-endian, refused as big-endian.
+  auto loaded = donkey::load_binary(fixture("stubs", "stubs_x86_64"));
+  ASSERT_TRUE(loaded.has_value());
+  const auto little = donkey::read_import_versions(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(little.has_value()) << little.diagnostic().message;
+  EXPECT_FALSE(little.value().empty());
+  donkey::BinaryImage be_image = loaded.value().image;
   be_image.endian = donkey::Endian::Big;
-  const std::vector<std::byte> bytes(64, std::byte{0});
-  const auto be_refs = donkey::read_import_references(be_image, bytes);
+  const auto be_refs = donkey::read_import_references(be_image, loaded.value().data);
   ASSERT_TRUE(be_refs.has_value());
   EXPECT_TRUE(be_refs.value().empty());
-  const auto be_vers = donkey::read_import_versions(be_image, bytes);
+  const auto be_vers = donkey::read_import_versions(be_image, loaded.value().data);
   ASSERT_TRUE(be_vers.has_value());
   EXPECT_TRUE(be_vers.value().empty());
 

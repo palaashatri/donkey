@@ -789,6 +789,46 @@ TEST(Objc, ReadsSuperclassProtocolsIvarsAndProperties) {
   EXPECT_EQ(read.value().categories[0].protocols, (std::vector<std::string>{"Printable"}));
 }
 
+TEST(Objc, ListEntriesAndTheirStringsShareOneBudget) {
+  SyntheticObjc64 syn;
+  const std::uint64_t name_class = syn.add_cstr("Box");
+  const std::uint64_t name_prop = syn.add_cstr("count");
+  const std::uint64_t attr_prop = syn.add_cstr("Ti");
+  // property_list_t: entsize 16, two entries.
+  const std::uint64_t props = syn.alloc(40);
+  put32(syn.file, props - kBase, 16);
+  put32(syn.file, props - kBase + 4, 2);
+  for (int i = 0; i < 2; ++i) {
+    put64(syn.file, props - kBase + 8 + 16 * i, name_prop);
+    put64(syn.file, props - kBase + 16 + 16 * i, attr_prop);
+  }
+  const std::uint64_t ro = syn.alloc(72);
+  put64(syn.file, ro - kBase + 24, name_class);
+  put64(syn.file, ro - kBase + 64, props);
+  const std::uint64_t cls = syn.alloc(40);
+  put64(syn.file, cls - kBase + 32, ro);
+  const std::uint64_t list = syn.alloc(8);
+  put64(syn.file, list - kBase, cls);
+  syn.add_section("__DATA_CONST,__objc_const", syn.data_base, syn.next_data - 0x1000);
+  syn.add_section("__DATA_CONST,__objc_classlist", list, 8);
+
+  donkey::ObjcReadLimits limits;
+  limits.max_total_metadata = 1;
+  auto one = donkey::read_objc_of_image(syn.image, syn.file, limits);
+  ASSERT_TRUE(one.has_value()) << one.diagnostic().message;
+  ASSERT_EQ(one.value().classes.size(), 1U);
+  EXPECT_EQ(one.value().classes[0].properties.size(), 1U);
+  EXPECT_TRUE(one.value().truncated);
+
+  limits = {};
+  limits.max_total_metadata_bytes = 6;  // less than one "count" + "Ti"
+  auto none = donkey::read_objc_of_image(syn.image, syn.file, limits);
+  ASSERT_TRUE(none.has_value()) << none.diagnostic().message;
+  ASSERT_EQ(none.value().classes.size(), 1U);
+  EXPECT_TRUE(none.value().classes[0].properties.empty());
+  EXPECT_TRUE(none.value().truncated);
+}
+
 TEST(Objc, MalformedProtocolIvarAndPropertyListsAreCountedAndSkipped) {
   SyntheticObjc64 syn;
   const std::uint64_t name_cls = syn.add_cstr("Broken");

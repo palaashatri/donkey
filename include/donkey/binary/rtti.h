@@ -113,6 +113,10 @@ struct RttiOptions {
 [[nodiscard]] Result<RttiInfo> read_rtti(const BinaryImage& image, std::span<const std::byte> data,
                                          const RttiOptions& options = {});
 
+/// Every direct base once, virtual ones included, in declaration order where the reader recorded
+/// it (Itanium's `base_details`), else `bases`.
+[[nodiscard]] std::vector<std::uint64_t> rtti_direct_bases(const RttiClass& cls);
+
 /// The class whose typeinfo object is at `typeinfo_address`, or nullptr.
 [[nodiscard]] const RttiClass* find_rtti_class(const RttiInfo& info,
                                                std::uint64_t typeinfo_address) noexcept;

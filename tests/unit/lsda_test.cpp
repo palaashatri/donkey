@@ -223,41 +223,41 @@ TEST(Lsda, RefusesOverflowingTenthByteLeb128) {
     ASSERT_FALSE(res.has_value());
     EXPECT_EQ(res.diagnostic().code, "lsda.truncated");
   }
-  // 10-byte SLEB128 with invalid sign-extension 10th byte (0x02 and 0x7e).
+  // 10-byte SLEB128 with invalid sign-extension 10th byte (0x02 and 0x7e), as LPStart.
   for (const unsigned last_byte : {0x02U, 0x7eU}) {
-    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x09, 0x0d, 0x10, 0x01, 0x01});
+    std::vector<std::byte> bytes = bytes_of({0x09});
     for (int i = 0; i < 9; ++i) {
       bytes.push_back(std::byte{0xff});
     }
     bytes.push_back(static_cast<std::byte>(last_byte));
+    for (const std::byte b : bytes_of({0xff, 0x01, 0x00})) {
+      bytes.push_back(b);
+    }
     auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
     ASSERT_FALSE(res.has_value()) << last_byte;
     EXPECT_EQ(res.diagnostic().code, "lsda.truncated") << last_byte;
   }
-  // Valid 10-byte SLEB128 encoding -1 (0xff * 9, 0x7f) and 0 (0x80 * 9, 0x00).
-  {
-    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x09, 0x0e, 0x10, 0x01, 0x01});
+  // Valid 10-byte SLEB128 LPStart values: -1 (0xff * 9, 0x7f) and 0 (0x80 * 9, 0x00).
+  for (const bool negative : {true, false}) {
+    std::vector<std::byte> bytes = bytes_of({0x09});
     for (int i = 0; i < 9; ++i) {
-      bytes.push_back(std::byte{0xff});
+      bytes.push_back(negative ? std::byte{0xff} : std::byte{0x80});
     }
-    bytes.push_back(std::byte{0x7f});
-    bytes.push_back(std::byte{0x00});
+    bytes.push_back(negative ? std::byte{0x7f} : std::byte{0x00});
+    for (const std::byte b : bytes_of({0xff, 0x01, 0x00})) {
+      bytes.push_back(b);
+    }
     auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
     ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
-    ASSERT_EQ(res.value().call_sites.size(), 1U);
-    EXPECT_EQ(res.value().call_sites.at(0).action, ~std::uint64_t{0});
+    EXPECT_EQ(res.value().header.lpstart, negative ? ~std::uint64_t{0} : std::uint64_t{0});
   }
+  // The action is ULEB128 even when the call sites are SLEB128: 0x7f is 127, not -1.
   {
-    std::vector<std::byte> bytes = bytes_of({0xff, 0xff, 0x09, 0x0e, 0x10, 0x01, 0x01});
-    for (int i = 0; i < 9; ++i) {
-      bytes.push_back(std::byte{0x80});
-    }
-    bytes.push_back(std::byte{0x00});
-    bytes.push_back(std::byte{0x00});
+    const auto bytes = bytes_of({0xff, 0xff, 0x09, 0x04, 0x10, 0x01, 0x02, 0x7f});
     auto res = donkey::read_lsda(bytes, kAddress, kFunctionStart, 8, donkey::Endian::Little);
     ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
     ASSERT_EQ(res.value().call_sites.size(), 1U);
-    EXPECT_EQ(res.value().call_sites.at(0).action, 0U);
+    EXPECT_EQ(res.value().call_sites.at(0).action, 127U);
   }
 }
 

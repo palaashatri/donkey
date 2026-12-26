@@ -232,6 +232,10 @@ Result<TarIndex> read_tar(std::span<const std::byte> data, const TarOptions& opt
     if (!parse_octal(header.subspan(100, 8), mode) || !parse_octal(header.subspan(108, 8), uid) ||
         !parse_octal(header.subspan(116, 8), gid) || !parse_octal(header.subspan(124, 12), size) ||
         !parse_octal(header.subspan(136, 12), mtime)) {
+      if (offset == 0) {
+        return Diagnostic::make(Status::InvalidInput, "tar.bad_header",
+                                "the first tar header has a malformed octal field", 0);
+      }
       index.partial = true;
       index.note = "malformed octal field in tar header";
       return index;
@@ -269,8 +273,14 @@ Result<TarIndex> read_tar(std::span<const std::byte> data, const TarOptions& opt
       continue;
     }
 
-    // Skip metadata extension headers (`K`, `x`, `g`) without exposing them as files.
+    // Metadata extension headers (`K`, `x`, `g`) are not files, and are not applied either:
+    // the entry they describe may show a truncated name or link target.
     if (typeflag == 'K' || typeflag == 'x' || typeflag == 'g') {
+      index.partial = true;
+      if (index.note.empty()) {
+        index.note =
+            "tar extension headers are not applied; names or link targets may be cut short";
+      }
       offset = next_offset;
       continue;
     }
@@ -300,6 +310,11 @@ Result<TarIndex> read_tar(std::span<const std::byte> data, const TarOptions& opt
       } else {
         entry.name = base;
       }
+    }
+    if (entry.name.size() > max_name) {
+      index.partial = true;
+      index.note = "tar entry name exceeds limit";
+      return index;
     }
     if (entry.name.empty() || !valid_text(entry.name)) {
       index.partial = true;

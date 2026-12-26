@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,7 @@ struct Node {
     Literal,          // text: the printed value
     Special,          // text: a prefix such as "vtable for "; children: the operand
     LambdaParam,      // a generic lambda's own `auto:N` parameter (param_index is 0-based)
+    LambdaPack,       // `Dp` over such a parameter; children: the pattern
   };
   Kind kind = Kind::Text;
   std::string text;
@@ -34,6 +36,7 @@ struct Node {
   unsigned cv = 0;          // Qualified: 1 const, 2 volatile, 4 restrict; Function: member cv
   unsigned ref = 0;         // Function: 1 for `&`, 2 for `&&`
   bool has_return = false;  // Function: children[1] is the return type
+  bool compound = false;    // a binary expression, which an operator around it must parenthesise
   std::size_t param_index = 0;
 };
 
@@ -180,6 +183,8 @@ class Printer {
         }
         return compose(type(node->children[1], ""), decl);
       }
+      case Node::Kind::LambdaPack:
+        return compose("(" + type(node->children[0], "") + ")...", inner);
       case Node::Kind::Template:
       case Node::Kind::Scope:
       case Node::Kind::Special:
@@ -517,8 +522,8 @@ class Parser {
       add_candidate(component);
     }
     std::vector<Node*> args = parse_template_args();
-    if (args.empty() && !error_.empty()) {
-      return nullptr;
+    if (!error_.empty()) {
+      return nullptr;  // a partial argument list is not the name's argument list
     }
     info.is_template = true;
     info.last_args = args;
@@ -1195,15 +1200,89 @@ class Parser {
       return fail_node("demangle.syntax", "a substitution refers to nothing");
     }
     Node* cand = candidates_[index];
-    if (cand->kind == Node::Kind::LambdaParam && !in_lambda_parameters_ &&
-        cand->param_index < template_args_.size()) {
-      Node* arg = template_args_[cand->param_index];
-      if (arg == override_pack_) {
-        return override_element_;
-      }
-      return arg;
+    if (in_lambda_parameters_) {
+      return cand;
     }
-    return cand;
+    std::unordered_map<const Node*, Node*> done;
+    return instantiate(cand, nullptr, done);
+  }
+
+  // Outside a generic lambda's parameter list, a substitution that reaches one of its `auto`
+  // parameters means the template argument, however deep the parameter sits. `element` stands for
+  // the pack a LambdaPack is being expanded over. Nodes are shared, so each is rewritten once.
+  Node* instantiate(Node* node, Node* element, std::unordered_map<const Node*, Node*>& done) {
+    if (node->kind == Node::Kind::LambdaParam) {
+      if (node->param_index >= template_args_.size()) {
+        return node;
+      }
+      Node* arg = template_args_[node->param_index];
+      if (arg->kind == Node::Kind::Pack && element != nullptr) {
+        return element;
+      }
+      return arg == override_pack_ ? override_element_ : arg;
+    }
+    if (const auto found = done.find(node); found != done.end()) {
+      return found->second;
+    }
+    Node* result = node;
+    Node* pack = node->kind == Node::Kind::LambdaPack ? pack_of(node->children[0], 0) : nullptr;
+    if (pack != nullptr && element == nullptr) {
+      std::vector<Node*> expansions;
+      for (Node* item : pack->children) {
+        std::unordered_map<const Node*, Node*> inner;
+        expansions.push_back(instantiate(node->children[0], item, inner));
+      }
+      result = make(Node::Kind::Pack, "", std::move(expansions));
+    } else {
+      std::vector<Node*> children = node->children;
+      bool changed = false;
+      for (Node*& child : children) {
+        Node* next = instantiate(child, element, done);
+        changed = changed || next != child;
+        child = next;
+      }
+      if (changed) {
+        result = make(node->kind, node->text, std::move(children));
+        result->cv = node->cv;
+        result->ref = node->ref;
+        result->has_return = node->has_return;
+        result->param_index = node->param_index;
+        result->compound = node->compound;
+      }
+    }
+    done.emplace(node, result);
+    return result;
+  }
+
+  // The argument pack an `auto...` pattern names, if it has one.
+  Node* pack_of(const Node* pattern, int depth) const {
+    if (pattern->kind == Node::Kind::LambdaParam) {
+      if (pattern->param_index >= template_args_.size() ||
+          template_args_[pattern->param_index]->kind != Node::Kind::Pack) {
+        return nullptr;
+      }
+      return template_args_[pattern->param_index];
+    }
+    for (const Node* child : pattern->children) {
+      if (depth < 64) {
+        if (Node* pack = pack_of(child, depth + 1); pack != nullptr) {
+          return pack;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  static bool names_lambda_parameter(const Node* node, int depth) {
+    if (node->kind == Node::Kind::LambdaParam) {
+      return true;
+    }
+    for (const Node* child : node->children) {
+      if (depth < 64 && names_lambda_parameter(child, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Node* parse_template_param() {
@@ -1433,6 +1512,9 @@ class Parser {
       if (operand == nullptr) {
         return nullptr;
       }
+      if (operand->compound) {
+        operand = text_node("(" + printer_.show(operand) + ")");
+      }
       return make(Node::Kind::Special, unary, {operand});
     }
     static const struct {
@@ -1453,7 +1535,10 @@ class Parser {
         if (rhs == nullptr) {
           return nullptr;
         }
-        return text_node("(" + printer_.show(lhs) + ")" + op.text + "(" + printer_.show(rhs) + ")");
+        Node* binary =
+            text_node("(" + printer_.show(lhs) + ")" + op.text + "(" + printer_.show(rhs) + ")");
+        binary->compound = true;
+        return binary;
       }
     }
     if (c >= '0' && c <= '9') {
@@ -1507,6 +1592,11 @@ class Parser {
       return nullptr;
     }
     if (pack == nullptr) {
+      if (in_lambda_parameters_ && names_lambda_parameter(first, 0)) {
+        Node* expansion = make(Node::Kind::LambdaPack, "", {first});
+        add_candidate(expansion);
+        return expansion;
+      }
       return first;  // no pack is named: the pattern is the expansion
     }
     const std::size_t end = pos_;

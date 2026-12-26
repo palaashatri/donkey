@@ -351,6 +351,8 @@ panel and `donkey-cli debug` say so; nothing is simulated.
 | Raw | with explicit `--arch --base --entry`; or placed by a user memory map (`--memory-map`/`--fwmap`: regions, file slices, optional `entry`, and an optional Cortex-M `vector-table` that is validated — initial SP aligned inside writable RAM, odd in-image reset handler becomes the entry, later odd in-image words become handler symbols) | — unless a user-supplied CMSIS-SVD file (`--svd`) labels registers (Object symbols at peripheral base + offset) and vector-table handlers by interrupt name, recorded in `format_detail` as from the user-supplied SVD and never affecting completeness | — |
 | Firmware limits | Thumb lifting is G13 and not done, so a mapped Cortex-M image is loadable, validated and entry-correct but its code does not thereby decompile. The SVD reader is a bounded subset (peripherals, `derivedFrom`, registers, fields, interrupts; caps 4,096 peripherals / 65,536 registers / 128-byte names, depth 32, five predefined entities only, CDATA refused): `enumeratedValues`, `dim`/`dimIndex` expansion, clusters and `alternateRegister` are not read. Tested on the hand-written synthetic fixture in `tests/fixtures/firmware/` only (`FirmwareMap.*`, `VectorTable.*`, `Svd.*`, `cli.firmware_memory_map_loads`, `cli.svd_marks_register_symbols`); no real firmware or vendor SVD has been tested, and none is bundled | | |
 
+`symserver.h` builds symbol-server (SymSrv) and debuginfod URLs and cache paths from a PDB or build identifier. It is library code only and performs no network I/O: nothing downloads a file.
+
 ## Several images (`donkey-cli link`, `project link`)
 
 | Feature | Done | Not done | Evidence |

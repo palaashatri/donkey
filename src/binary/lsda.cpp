@@ -360,9 +360,12 @@ Result<Lsda> read_lsda(std::span<const std::byte> bytes, std::uint64_t address,
         sites.encoded(call_site_encoding, pointer_size, /*apply_application=*/false);
     const auto landing =
         sites.encoded(call_site_encoding, pointer_size, /*apply_application=*/false);
-    const auto action =
-        sites.encoded(call_site_encoding, pointer_size, /*apply_application=*/false);
-    if (!length || !landing || !action) {
+    if (!length || !landing) {
+      return cursor_error(sites, call_site_encoding);
+    }
+    // The action is a ULEB128 whatever the call sites are encoded with.
+    const std::uint64_t action = sites.uleb();
+    if (!sites.ok()) {
       return cursor_error(sites, call_site_encoding);
     }
     const auto start = add_offset(base, *start_offset);
@@ -374,7 +377,7 @@ Result<Lsda> read_lsda(std::span<const std::byte> bytes, std::uint64_t address,
     LsdaCallSite site;
     site.start = *start;
     site.length = *length;
-    site.action = *action;
+    site.action = action;
     // The ABI's cleanup-only marker is 1: it names no code address of its own, so no pad.
     if (*landing > 1) {
       const auto pad = add_offset(base, *landing);

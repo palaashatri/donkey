@@ -136,6 +136,17 @@ TEST(Demangle, TemplateArgumentExpressionsAndGenericLambdas) {
   ok("_Z1fIiEv1AIX12my_trait_valIT_EEE", "void f<int>(A<my_trait_val<int> >)");
   ok("_ZZ7lambdasiENKUlT_E_clIiEEDaS_",
      "auto lambdas(int)::{lambda(auto:1)#1}::operator()<int>(int) const");
+  // A generic lambda's parameter inside a substituted type, and as a pack (GCC 11.5 names).
+  ok("_ZZ4refsvENKUlRT_E_clIiEEDaS0_",
+     "auto refs()::{lambda(auto:1&)#1}::operator()<int>(int&) const");
+  ok("_ZZ4ptrsvENKUlPT_E_clIiEEDaS0_",
+     "auto ptrs()::{lambda(auto:1*)#1}::operator()<int>(int*) const");
+  ok("_ZZ5packsvENKUlDpT_E_clIJicEEEDaS0_",
+     "auto packs()::{lambda((auto:1)...)#1}::operator()<int, char>(int, char) const");
+  ok("_ZZ5packsvENKUlDpRT_E_clIJicEEEDaS1_",
+     "auto packs()::{lambda((auto:1&)...)#1}::operator()<int, char>(int&, char&) const");
+  ok("_Z1fILi1EEv1AIXntplT_Li1EEE", "void f<1>(A<!((1)+(1))>)");
+  EXPECT_FALSE(donkey::demangle_itanium("_Z1fIiXLi1E").has_value());
 
   const auto unclosed = donkey::demangle_itanium("_Z1fILi1EEv1AIXT_");
   ASSERT_FALSE(unclosed.has_value());

@@ -637,7 +637,22 @@ class Reader {
       std::uint64_t base = 0;
       std::uint8_t offset_size = unit.offset_size;
       if (unit.has_rnglists_base) {
+        // `base` is just past the contribution's header, whose last fields are the version,
+        // the address and selector sizes and the offset count the index must be below.
         base = unit.rnglists_base;
+        if (base < 8 || base > s_.rnglists.size()) {
+          return false;
+        }
+        Cursor hdr(s_.rnglists, s_.big_endian);
+        hdr.seek(base - 8);
+        const std::uint16_t ver = hdr.u16();
+        const std::uint8_t addr_size = hdr.u8();
+        const std::uint8_t seg_size = hdr.u8();
+        const std::uint32_t offset_count = hdr.u32();
+        if (!hdr.ok() || ver != 5 || addr_size != unit.address_size || seg_size != 0 ||
+            v.u >= offset_count) {
+          return false;
+        }
       } else {
         Cursor hdr(s_.rnglists, s_.big_endian);
         std::uint64_t unit_len = hdr.u32();
@@ -1279,7 +1294,16 @@ class Reader {
             if (ok && !resolved_ranges.empty()) {
               f.address = resolved_ranges[0].start;
               f.size = resolved_ranges[0].end - resolved_ranges[0].start;
-              f.ranges = std::move(resolved_ranges);
+              // One list is bounded; many functions sharing it are not, so the total is too.
+              if (resolved_ranges.size() <= options_.max_ranges - retained_ranges_) {
+                retained_ranges_ += resolved_ranges.size();
+                f.ranges = std::move(resolved_ranges);
+              } else if (!range_limit_reported_) {
+                range_limit_reported_ = true;
+                diag(Status::ResourceLimit, "dwarf.range_limit",
+                     "too many address ranges; later functions keep their first range only",
+                     e.offset);
+              }
             } else {
               if (ranged_functions_ == 0) {
                 first_ranged_function_ = e.offset;
@@ -1556,6 +1580,8 @@ class Reader {
   std::map<std::uint64_t, AbbrevTable> abbrev_cache_;
   std::map<std::uint64_t, std::string> names_;
   std::uint64_t ranged_functions_ = 0;
+  std::size_t retained_ranges_ = 0;
+  bool range_limit_reported_ = false;
   std::uint64_t first_ranged_function_ = 0;
   std::map<std::uint64_t, std::string> linkage_;
   std::map<std::uint64_t, std::uint64_t> links_;

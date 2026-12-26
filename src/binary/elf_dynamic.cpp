@@ -50,6 +50,11 @@ std::vector<std::string> dynamic_symbol_names(const BinaryImage& image,
     }
   }
   std::vector<std::string> names;
+  if (unreadable_at != nullptr && symbols != nullptr && strings != nullptr &&
+      symbols->has_file_data &&
+      !checked::in_range(symbols->file_offset, symbols->file_size, data.size())) {
+    *unreadable_at = symbols->file_offset;
+  }
   if (symbols == nullptr || strings == nullptr || !symbols->has_file_data ||
       !strings->has_file_data ||
       !checked::in_range(symbols->file_offset, symbols->file_size, data.size()) ||

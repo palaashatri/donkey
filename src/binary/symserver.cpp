@@ -42,6 +42,18 @@ Result<std::string> normalize_server_base_url(std::string_view url) {
                               "symbol server URL contains forbidden characters");
     }
   }
+  // The authority is `[userinfo@]host[:port]`; an http URL needs a host.
+  std::string_view host = rest.substr(0, rest.find('/'));
+  if (const std::size_t at = host.rfind('@'); at != std::string_view::npos) {
+    host.remove_prefix(at + 1U);
+  }
+  const bool empty_host = host.starts_with('[')
+                              ? host.find(']') == std::string_view::npos || host.find(']') < 2U
+                              : host.substr(0, host.find(':')).empty();
+  if (empty_host) {
+    return Diagnostic::make(Status::InvalidInput, "symserver.invalid_server_url",
+                            "symbol server URL is missing host");
+  }
   std::string out(url);
   while (out.size() > 8 && out.back() == '/') {
     out.pop_back();

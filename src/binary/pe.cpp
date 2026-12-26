@@ -535,6 +535,11 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
       image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
                            "TLS directory lies outside the image file", directories[9].rva);
     } else {
+      if (directories[9].size < tls_dir_size) {
+        image.partial = true;
+        image.add_diagnostic(Status::Partial, "pe.tls_short_directory",
+                             "TLS directory declares less than its layout", directories[9].rva);
+      }
       const std::uint64_t cb_field_at = tls_offset.value() + (plus ? 24 : 12);
       std::uint64_t callbacks_va = 0;
       bool cb_field_ok = false;
@@ -654,7 +659,11 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         out = static_cast<std::uint32_t>(field - image_base);
         return true;
       };
-      for (std::uint64_t i = 0; i < kMaxDelayDescriptors; ++i) {
+      const std::uint64_t declared = directories[13].size / 32U;
+      const std::uint64_t descriptor_limit = std::min(declared, kMaxDelayDescriptors);
+      bool delay_ended = false;
+      for (std::uint64_t i = 0; i < descriptor_limit; ++i) {
+        delay_ended = true;  // every break below is a terminator or has its own diagnostic
         std::uint64_t desc_off = 0;
         if (checked::add_overflow(delay_offset.value(), i * 32, desc_off) ||
             !checked::in_range(desc_off, 32, reader.size())) {
@@ -711,6 +720,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
           break;
         }
         bool stopped = false;
+        bool thunks_ended = false;
         for (std::uint64_t j = 0; j < kMaxThunks; ++j) {
           std::uint64_t thunk_at = 0;
           if (checked::add_overflow(thunk_offset.value(), j * pointer_size, thunk_at) ||
@@ -744,6 +754,7 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
             value = v.value();
           }
           if (value == 0) {
+            thunks_ended = true;
             break;
           }
           std::uint64_t sym_addr = 0;
@@ -799,6 +810,21 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         if (stopped) {
           break;
         }
+        if (!thunks_ended) {
+          image.partial = true;
+          image.add_diagnostic(Status::ResourceLimit, "pe.too_many_delay_imports",
+                               "delay-load lookup table exceeds the limit without a terminator",
+                               desc_off);
+        }
+        delay_ended = false;
+      }
+      if (!delay_ended) {
+        image.partial = true;
+        const bool capped = declared > kMaxDelayDescriptors;
+        image.add_diagnostic(capped ? Status::ResourceLimit : Status::Partial,
+                             capped ? "pe.too_many_delay_imports" : "pe.delay_import_unterminated",
+                             "delay-load descriptors end without a terminator",
+                             directories[13].rva);
       }
     }
   }

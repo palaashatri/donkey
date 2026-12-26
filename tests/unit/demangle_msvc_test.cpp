@@ -159,6 +159,8 @@ TEST(DemangleMsvc, DemanglesStringLiteralsMemberPointersAndArrays) {
       {"?arr_const_ref@@YAXAEBY02H@Z", "void __cdecl arr_const_ref(int const (&)[3])"},
       {"?arr_ptr_ptr@@YAXPEAPEAY02H@Z", "void __cdecl arr_ptr_ptr(int (**)[3])"},
       {"?arr_of_ptr@@YAXPEAY02PEAH@Z", "void __cdecl arr_of_ptr(int *(*)[3])"},
+      {"?i@@3PAY0BE@HA", "int (*i)[20]"},
+      {"?f@@YAPEAY02HXZ", "int (*__cdecl f(void))[3]"},
   };
   for (const Case& entry : kCases) {
     const auto actual = donkey::demangle_msvc(entry.mangled);
@@ -166,9 +168,10 @@ TEST(DemangleMsvc, DemanglesStringLiteralsMemberPointersAndArrays) {
     EXPECT_EQ(actual.value(), entry.expected) << entry.mangled;
   }
 
-  for (const char* bad : {"??_C@_01", "??_C@_01ABCDEFGH@x", "??_C@_01ABCDEFGH@?$AZ@",
-                          "??_C@_11ABCDEFGH@x@", "??_C@_0@x@", "??_C@_01ABCDEFGH@?@$",
-                          "?bad@@YAXPEAY@H@Z", "?bad@@YAXPEAY@@H@Z", "?bad@@YAXPEAY02H"}) {
+  for (const char* bad :
+       {"??_C@_01", "??_C@_01ABCDEFGH@x", "??_C@_01ABCDEFGH@?$AZ@", "??_C@_11ABCDEFGH@x@",
+        "??_C@_0@x@", "??_C@_01ABCDEFGH@?@$", "?bad@@YAXPEAY@H@Z", "?bad@@YAXPEAY@@H@Z",
+        "?bad@@YAXPEAY02H", "??_C@_00CNPNBAHC@x?$AA@"}) {
     const auto result = donkey::demangle_msvc(bad);
     ASSERT_FALSE(result) << bad;
     EXPECT_EQ(result.diagnostic().code, "demangle.syntax") << bad;

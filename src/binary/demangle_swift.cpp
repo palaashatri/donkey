@@ -792,12 +792,12 @@ class SwiftParser {
       case 'r':
         text = subscript ? ".subscript.read" : ".read";
         break;
-      case 'W':
+      case 'w':
         if (!subscript) {
           text = ".willset";
         }
         break;
-      case 'D':
+      case 'W':
         if (!subscript) {
           text = ".didset";
         }

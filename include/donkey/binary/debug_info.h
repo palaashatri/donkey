@@ -142,6 +142,7 @@ struct DebugInfoOptions {
   CancellationToken cancellation_token;
   std::size_t max_entries = 4'000'000;  ///< debugging information entries read
   std::size_t max_functions = 1'000'000;
+  std::size_t max_ranges = 1'000'000;  ///< address ranges retained over all functions
   std::size_t max_types = 2'000'000;
 };
 

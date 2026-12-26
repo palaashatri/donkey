@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -261,6 +262,7 @@ class Reader {
            "a typeinfo object is shorter than its base count", typeinfo.address);
       return false;
     }
+    std::set<std::uint64_t> virtual_seen;  // keeps the duplicate check from being quadratic
     for (std::uint32_t i = 0; i < count.value(); ++i) {
       const std::uint64_t entry_addr =
           base_address + kTypeinfoMultipleHeader + i * kTypeinfoBaseEntrySize;
@@ -281,8 +283,7 @@ class Reader {
       const auto signed_flags = static_cast<std::int64_t>(raw_flags.value());
       const std::int64_t offset = signed_flags >> 8;
       if (is_virtual) {
-        if (std::find(cls.virtual_bases.begin(), cls.virtual_bases.end(), *base_addr) ==
-            cls.virtual_bases.end()) {
+        if (virtual_seen.insert(*base_addr).second) {
           cls.virtual_bases.push_back(*base_addr);
         }
       } else {
@@ -471,6 +472,20 @@ Result<RttiInfo> read_itanium_rtti(const BinaryImage& image, std::span<const std
   Reader reader(image, data, options, info);
   reader.run();
   return info;
+}
+
+std::vector<std::uint64_t> rtti_direct_bases(const RttiClass& cls) {
+  if (cls.base_details.empty()) {
+    return cls.bases;
+  }
+  std::vector<std::uint64_t> out;
+  std::set<std::uint64_t> seen;
+  for (const RttiBaseDetail& base : cls.base_details) {
+    if (seen.insert(base.typeinfo_address).second) {
+      out.push_back(base.typeinfo_address);
+    }
+  }
+  return out;
 }
 
 const RttiClass* find_rtti_class(const RttiInfo& info, std::uint64_t typeinfo_address) noexcept {

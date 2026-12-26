@@ -39,6 +39,10 @@ inline constexpr std::size_t kObjcMaxProtocolsPerOwner = std::size_t{1} << 12;
 inline constexpr std::size_t kObjcMaxIvarsPerClass = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxPropertiesPerClass = std::size_t{1} << 16;
 inline constexpr std::size_t kObjcMaxSelectorRefs = std::size_t{1} << 20;
+/// Protocol, ivar and property entries read over all classes and categories, and the string
+/// bytes kept from them. Many owners can share one list, so per-owner limits alone do not bound.
+inline constexpr std::size_t kObjcMaxTotalMetadata = std::size_t{1} << 20;
+inline constexpr std::size_t kObjcMaxTotalMetadataBytes = std::size_t{64} << 20;
 /// Class, category and selector strings are kept only when printable ASCII within this length.
 inline constexpr std::size_t kObjcMaxNameLength = 1024;
 
@@ -51,6 +55,8 @@ struct ObjcReadLimits {
   std::size_t max_ivars_per_class = kObjcMaxIvarsPerClass;
   std::size_t max_properties_per_class = kObjcMaxPropertiesPerClass;
   std::size_t max_selector_refs = kObjcMaxSelectorRefs;
+  std::size_t max_total_metadata = kObjcMaxTotalMetadata;
+  std::size_t max_total_metadata_bytes = kObjcMaxTotalMetadataBytes;
 };
 
 struct ObjcMethod {
@@ -135,7 +141,7 @@ struct ObjcMetadata {
   /// pointer, a category whose class is not listed, a bad entry size, a list running past its
   /// section, or a name outside the printable/length rule. Each is skipped, never repaired.
   std::size_t malformed = 0;
-  /// The walk stopped at the total-method limit with lists unread; the classes read stand.
+  /// The walk stopped at a total limit with lists unread; the classes read stand.
   bool truncated = false;
 };
 

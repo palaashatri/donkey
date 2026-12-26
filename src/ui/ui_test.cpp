@@ -930,7 +930,7 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     if (c.name == "assert_rtti_bases") {
       std::string got;
-      for (const std::uint64_t base : found->bases) {
+      for (const std::uint64_t base : rtti_direct_bases(*found)) {
         const RttiClass* resolved = find_rtti_class(*document->rtti, base);
         if (!got.empty()) {
           got += ",";

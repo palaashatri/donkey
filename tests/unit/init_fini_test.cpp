@@ -188,9 +188,10 @@ TEST(InitFini, OverflowingDynamicAndArrayRangesAreCountedUnreadable) {
   }
   {
     std::vector<std::byte> data(0x200);
-    // DT_INIT_ARRAY points 8 bytes below UINT64_MAX with size 16, so entry 1 wraps past 0.
+    // DT_INIT_ARRAY starts 4 bytes below the top with size 16, so entry 1 wraps to 4.
+    put64(data, 0x000, 0x1234);
     put64(data, 0x100, 25);
-    put64(data, 0x108, ~std::uint64_t{0} - 7U);
+    put64(data, 0x108, ~std::uint64_t{0} - 3U);
     put64(data, 0x110, 27);
     put64(data, 0x118, 16);
     put64(data, 0x120, 0);

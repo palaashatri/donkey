@@ -248,9 +248,16 @@ Result<std::vector<UefiFirmwareVolume>> scan_uefi_fvs(std::span<const std::byte>
   }
   std::vector<UefiFirmwareVolume> volumes;
   std::size_t total_files = 0;
+  std::size_t checksum_bytes = 0;
   std::size_t off = 0;
   while (off + kMinFvHeaderSize <= data.size()) {
     if (read_u32_le(data, off + kFvSignatureOffset) == kFvSignature) {
+      // Every candidate may sum its whole header before it is rejected, and candidates overlap.
+      checksum_bytes += read_u16_le(data, off + 0x30);
+      if (checksum_bytes > limits.max_checksum_bytes) {
+        return Diagnostic::make(Status::ResourceLimit, "uefi_fv.limit_exceeded",
+                                "UEFI FV scan exceeded its header checksum budget", off);
+      }
       const std::size_t remaining_files =
           total_files < limits.max_files ? (limits.max_files - total_files) : 0;
       auto parsed = parse_one_fv(data.subspan(off), off, remaining_files, limits);
@@ -263,7 +270,7 @@ Result<std::vector<UefiFirmwareVolume>> scan_uefi_fvs(std::span<const std::byte>
         total_files += parsed.value().files.size();
         volumes.push_back(std::move(parsed.value()));
         std::uint64_t next_off = 0;
-        if (advance == 0 || !checked::add_overflow(off, advance, next_off) ||
+        if (advance == 0 || checked::add_overflow(off, advance, next_off) ||
             !checked::align_up(next_off, 8, next_off) || next_off <= off) {
           break;
         }

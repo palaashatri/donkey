@@ -259,6 +259,12 @@ Result<const ArchiveMember*> find_archive_member(const ArchiveIndex& index,
     }
     match = &member;
   }
+  if (index.partial) {
+    // Unread members may hold the same name, so a name cannot prove which one is meant.
+    return make_error<const ArchiveMember*>(
+        Status::InvalidInput, "archive.incomplete_index",
+        "the archive index is incomplete; select a member by #<index>");
+  }
   if (match == nullptr) {
     return make_error<const ArchiveMember*>(
         Status::InvalidInput, "archive.member_not_found",
