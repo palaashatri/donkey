@@ -171,6 +171,8 @@ donkey_apply_warnings(donkey_analysis)
 
 add_library(donkey_ir STATIC
   src/ir/abi.cpp
+  src/ir/deobfuscate.cpp
+  src/ir/emu_stubs.cpp
   src/ir/eval.cpp
   src/ir/fingerprint.cpp
   src/ir/format_string.cpp
@@ -184,11 +186,15 @@ add_library(donkey_ir STATIC
   src/ir/debug_names.cpp
   src/ir/local_names.cpp
   src/ir/optimize.cpp
+  src/ir/overrides.cpp
   src/ir/prototype.cpp
   src/ir/structure.cpp
   src/ir/structure_check.cpp
   src/ir/structure_goto.cpp
   src/ir/stack_delta.cpp
+  src/ir/slice.cpp
+  src/ir/text_search.cpp
+  src/ir/stack_strings.cpp
   src/ir/vtable_calls.cpp
 )
 add_library(donkey::ir ALIAS donkey_ir)

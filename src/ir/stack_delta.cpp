@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -32,14 +33,24 @@ std::optional<std::int64_t> add(std::optional<std::int64_t> value, std::uint64_t
   if (!value.has_value()) {
     return std::nullopt;
   }
-  return *value + static_cast<std::int64_t>(amount);
+  const std::int64_t delta = static_cast<std::int64_t>(amount);
+  if ((delta > 0 && *value > std::numeric_limits<std::int64_t>::max() - delta) ||
+      (delta < 0 && *value < std::numeric_limits<std::int64_t>::min() - delta)) {
+    return std::nullopt;
+  }
+  return *value + delta;
 }
 
 std::optional<std::int64_t> subtract(std::optional<std::int64_t> value, std::uint64_t amount) {
   if (!value.has_value()) {
     return std::nullopt;
   }
-  return *value - static_cast<std::int64_t>(amount);
+  const std::int64_t delta = static_cast<std::int64_t>(amount);
+  if ((delta > 0 && *value < std::numeric_limits<std::int64_t>::min() + delta) ||
+      (delta < 0 && *value > std::numeric_limits<std::int64_t>::max() + delta)) {
+    return std::nullopt;
+  }
+  return *value - delta;
 }
 
 /// The state after `statement`. A register write the transfer does not model makes that
@@ -283,7 +294,7 @@ std::optional<std::int64_t> StackDeltas::callee_entry(std::uint64_t address) con
   for (const auto& block : blocks) {
     for (const StackDelta& delta : block) {
       if (delta.address == address && delta.call && delta.before.has_value()) {
-        return *delta.before - static_cast<std::int64_t>(return_address_size);
+        return subtract(delta.before, static_cast<std::uint64_t>(return_address_size));
       }
     }
   }

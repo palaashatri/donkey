@@ -418,3 +418,61 @@ TEST(LocalNames, AStaleKeyLeavesANoteAndTheRestApplies) {
   ASSERT_EQ(function.notes.size(), 1U);
   EXPECT_NE(function.notes[0].find("frame:rsp:16"), std::string::npos);
 }
+
+TEST(LocalNames, RenamesFrameSlotPassedOnlyInCallArguments) {
+  IrFunction function;
+  IrStatement call;
+  call.op = donkey::IrOp::Call;
+  call.a = IrOperand::constant_value(0x401000, 8);
+  IrOperand arg = IrOperand::memory_reference("rbp", "", 1, -8, 8);
+  arg.name = "dbg_buf";
+  call.call_arguments.push_back(arg);
+  IrOperand other = IrOperand::memory_reference("rbp", "", 1, -16, 8);
+  other.name = "kept_arg";
+  call.call_arguments.push_back(other);
+  IrBlock block;
+  block.statements.push_back(call);
+  function.blocks.push_back(block);
+
+  // Another call-argument frame operand keeping its name must trigger a collision.
+  const auto collide =
+      donkey::apply_user_local_names(function, {UserLocalName{"frame:rbp:-8", "kept_arg"}});
+  ASSERT_FALSE(collide.has_value());
+  EXPECT_EQ(collide.diagnostic().code, "ir.local_name_collision");
+  EXPECT_EQ(function.blocks[0].statements[0].call_arguments[0].name, "dbg_buf");
+
+  const auto applied =
+      donkey::apply_user_local_names(function, {UserLocalName{"frame:rbp:-8", "buf"}});
+  ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
+  EXPECT_EQ(applied.value().applied, 1U);
+  EXPECT_EQ(applied.value().stale, 0U);
+  ASSERT_EQ(function.local_variables.size(), 1U);
+  EXPECT_EQ(function.local_variables[0].name, "buf");
+  EXPECT_EQ(function.local_variables[0].width, 8);
+  EXPECT_EQ(function.local_variables[0].base_reg, "rbp");
+  EXPECT_EQ(function.local_variables[0].offset, -8);
+  EXPECT_EQ(function.blocks[0].statements[0].call_arguments[0].name, "buf");
+  EXPECT_EQ(function.blocks[0].statements[0].call_arguments[1].name, "kept_arg");
+}
+
+TEST(LocalTypes, TypesFrameSlotPassedOnlyInCallArguments) {
+  IrFunction function;
+  IrStatement call;
+  call.op = donkey::IrOp::Call;
+  call.a = IrOperand::constant_value(0x401000, 8);
+  call.call_arguments.push_back(IrOperand::memory_reference("rbp", "", 1, -8, 8));
+  IrBlock block;
+  block.statements.push_back(call);
+  function.blocks.push_back(block);
+
+  const auto applied = donkey::apply_user_local_types(
+      function, {donkey::UserLocalType{"frame:rbp:-8", "char *__donkey_local_type__"}});
+  ASSERT_TRUE(applied.has_value()) << applied.diagnostic().message;
+  EXPECT_EQ(applied.value().applied, 1U);
+  EXPECT_EQ(applied.value().stale, 0U);
+  ASSERT_EQ(function.local_variables.size(), 1U);
+  EXPECT_EQ(function.local_variables[0].name, "local_8");
+  EXPECT_EQ(function.local_variables[0].width, 8);
+  EXPECT_EQ(function.local_variables[0].user_declaration, "char *local_8");
+  EXPECT_EQ(function.blocks[0].statements[0].call_arguments[0].name, "local_8");
+}

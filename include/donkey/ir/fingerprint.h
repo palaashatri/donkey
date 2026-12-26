@@ -35,8 +35,8 @@ struct IrFunctionFingerprint {
   std::uint32_t store_count = 0;
   std::uint32_t return_count = 0;
   std::uint32_t parameter_count = 0;
-  /// Exact hash over canonical `(op, condition, width, lane_width)` sequences per block
-  /// (ignores operand identities and `parameter_count`).
+  /// Exact hash over canonical `parameter_count` and `(op, condition, width, lane_width)` sequences
+  /// per block (ignores operand identities).
   std::uint64_t exact_hash = 0;
 };
 
@@ -47,8 +47,8 @@ struct IrSimilarityMatch {
   double op_cosine = 0.0;
   /// Combined behavioral score weighting op cosine and structural similarity in `[0.0, 1.0]`.
   double score = 0.0;
-  /// True when `exact_hash`, `statement_count`, and `block_count` all match (does not compare
-  /// operand identities or `parameter_count`).
+  /// True when `exact_hash`, `statement_count`, `block_count`, `parameter_count`, and
+  /// `op_histogram` all match (does not compare operand identities).
   bool exact_hash_match = false;
 };
 
