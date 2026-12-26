@@ -18,6 +18,7 @@
 #include "donkey/binary/image.h"
 #include "donkey/debug/debug.h"
 #include "donkey/debug/emulate_start.h"
+#include "donkey/ir/abi.h"
 #include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
 #include "donkey/ir/lift.h"
@@ -1271,5 +1272,178 @@ TEST(Emulation, AddressSpaceRefusalAndRuntimeSpaceUnderDelta) {
     EXPECT_FALSE(ran.value().ran_in_runtime_space);
     ASSERT_TRUE(ran.value().outcome.return_value.has_value());
     EXPECT_EQ(*ran.value().outcome.return_value, 42U);
+  }
+}
+
+namespace {
+
+IrStatement rw_assign(const char* reg, std::uint64_t value, std::uint8_t width,
+                      std::uint64_t address) {
+  IrStatement stmt = make_statement(IrOp::Assign, address);
+  stmt.dest = IrOperand::register_ref(reg, width);
+  stmt.a = IrOperand::constant_value(value, width);
+  stmt.width = width;
+  return stmt;
+}
+
+IrStatement rw_ret(const char* reg, std::uint8_t width, std::uint64_t address) {
+  IrStatement stmt = make_statement(IrOp::Return, address);
+  stmt.a = IrOperand::register_ref(reg, width);
+  stmt.width = width;
+  return stmt;
+}
+
+IrStatement rw_cmp(std::uint64_t address) {
+  IrStatement stmt = make_statement(IrOp::Compare, address);
+  stmt.a = IrOperand::register_ref("rdi", 8);
+  stmt.b = IrOperand::constant_value(0, 8);
+  stmt.width = 8;
+  return stmt;
+}
+
+IrStatement rw_cbranch(std::uint32_t target, std::uint64_t address) {
+  IrStatement stmt = make_statement(IrOp::CondBranch, address);
+  stmt.condition = donkey::IrCondition::Equal;
+  stmt.b = IrOperand::block_ref(target);
+  return stmt;
+}
+
+IrStatement rw_branch(std::uint32_t target, std::uint64_t address) {
+  IrStatement stmt = make_statement(IrOp::Branch, address);
+  stmt.a = IrOperand::block_ref(target);
+  return stmt;
+}
+
+}  // namespace
+
+TEST(AbiReturnWidth, FollowsPathsNotBlockOrderForWideReturn) {
+  IrFunction f;
+  f.address = 0x1000;
+  f.blocks.resize(3);
+  f.blocks[0].address = 0x1000;
+  f.blocks[0].statements = {rw_assign("rax", 0x100000001ULL, 8, 0x1000), rw_cmp(0x1004),
+                            rw_cbranch(2, 0x1008)};
+  f.blocks[1].address = 0x1010;
+  f.blocks[1].statements = {rw_assign("eax", 7, 4, 0x1010), rw_ret("rax", 8, 0x1014)};
+  f.blocks[2].address = 0x1020;
+  f.blocks[2].statements = {rw_ret("rax", 8, 0x1020)};
+
+  donkey::infer_signature(f, Architecture::X86_64);
+  EXPECT_EQ(f.return_width, 8U);
+  EXPECT_FALSE(f.return_floating_point);
+}
+
+TEST(AbiReturnWidth, UnrelatedWideWriteInOtherBranchDoesNotWidenReturn) {
+  IrFunction f;
+  f.address = 0x2000;
+  f.blocks.resize(4);
+  f.blocks[0].address = 0x2000;
+  f.blocks[0].statements = {rw_assign("eax", 5, 4, 0x2000), rw_cmp(0x2004), rw_cbranch(2, 0x2008)};
+  f.blocks[1].address = 0x2010;
+  f.blocks[1].statements = {rw_assign("rax", 0x123456789ULL, 8, 0x2010), rw_branch(3, 0x2014)};
+  f.blocks[2].address = 0x2020;
+  f.blocks[2].statements = {rw_ret("rax", 8, 0x2020)};
+  f.blocks[3].address = 0x2030;
+  f.blocks[3].statements = {rw_assign("eax", 0, 4, 0x2030), rw_ret("rax", 8, 0x2034)};
+
+  donkey::infer_signature(f, Architecture::X86_64);
+  EXPECT_EQ(f.return_width, 4U);
+  EXPECT_FALSE(f.return_floating_point);
+}
+
+TEST(AbiReturnWidth, IntegerAndFloatingPointReturnWidthsDoNotClobberEachOther) {
+  {
+    IrFunction f;
+    f.address = 0x3000;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x3000;
+    f.blocks[0].statements = {rw_assign("xmm0", 0, 4, 0x3000), rw_assign("rax", 1, 8, 0x3004),
+                              rw_ret("xmm0", 8, 0x3008)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    EXPECT_EQ(f.return_width, 4U);
+    EXPECT_TRUE(f.return_floating_point);
+  }
+  {
+    IrFunction f;
+    f.address = 0x3100;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x3100;
+    f.blocks[0].statements = {rw_assign("eax", 1, 4, 0x3100), rw_assign("xmm0", 0, 8, 0x3104),
+                              rw_ret("rax", 8, 0x3108)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    EXPECT_EQ(f.return_width, 4U);
+    EXPECT_FALSE(f.return_floating_point);
+  }
+}
+
+TEST(AbiReturnWidth, UnreachableBlockDoesNotPolluteReturnWidth) {
+  IrFunction f;
+  f.address = 0x4000;
+  f.blocks.resize(2);
+  f.blocks[0].address = 0x4000;
+  f.blocks[0].statements = {rw_assign("eax", 3, 4, 0x4000), rw_ret("rax", 8, 0x4004)};
+  f.blocks[1].address = 0x4010;
+  f.blocks[1].statements = {rw_assign("rax", 0x999999999ULL, 8, 0x4010), rw_ret("rax", 8, 0x4014)};
+
+  donkey::infer_signature(f, Architecture::X86_64);
+  EXPECT_EQ(f.return_width, 4U);
+  EXPECT_FALSE(f.return_floating_point);
+}
+
+TEST(AbiReturnWidth, SwitchSelectorDoesNotWidenReturnWidth) {
+  IrFunction f;
+  f.address = 0x5000;
+  f.blocks.resize(4);
+  f.blocks[0].address = 0x5000;
+  f.blocks[0].statements = {rw_assign("eax", 1, 4, 0x5000), rw_branch(2, 0x5004)};
+  f.blocks[1].address = 0x5010;
+  f.blocks[1].statements = {rw_ret("rax", 8, 0x5010)};
+  f.blocks[2].address = 0x5020;
+  IrStatement sw = make_statement(IrOp::Switch, 0x5020);
+  sw.dest = IrOperand::register_ref("rax", 8);
+  sw.a = IrOperand::block_ref(3);
+  sw.switch_cases.push_back({1, 1});
+  f.blocks[2].statements = {sw};
+  f.blocks[3].address = 0x5030;
+  f.blocks[3].statements = {rw_assign("eax", 2, 4, 0x5030), rw_ret("rax", 8, 0x5034)};
+
+  donkey::infer_signature(f, Architecture::X86_64);
+  EXPECT_EQ(f.return_width, 4U);
+  EXPECT_FALSE(f.return_floating_point);
+}
+
+TEST(AbiReturnWidth, CondAssignPreservesWiderPriorReturnWidthAndUnwrittenFlag) {
+  {
+    IrFunction f;
+    f.address = 0x6000;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x6000;
+    IrStatement cond = make_statement(IrOp::CondAssign, 0x6004);
+    cond.condition = donkey::IrCondition::Equal;
+    cond.dest = IrOperand::register_ref("eax", 4);
+    cond.a = IrOperand::constant_value(7, 4);
+    cond.width = 4;
+    f.blocks[0].statements = {rw_assign("rax", 0x100000001ULL, 8, 0x6000), cond,
+                              rw_ret("rax", 8, 0x6008)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    EXPECT_EQ(f.return_width, 8U);
+    EXPECT_FALSE(f.return_floating_point);
+  }
+  {
+    IrFunction f;
+    f.address = 0x6100;
+    f.blocks.resize(1);
+    f.blocks[0].address = 0x6100;
+    IrStatement cond = make_statement(IrOp::CondAssign, 0x6100);
+    cond.condition = donkey::IrCondition::Equal;
+    cond.dest = IrOperand::register_ref("eax", 4);
+    cond.a = IrOperand::constant_value(7, 4);
+    cond.width = 4;
+    f.blocks[0].statements = {cond, rw_ret("rax", 8, 0x6104)};
+    donkey::infer_signature(f, Architecture::X86_64);
+    // Because eax may be unwritten when the condition is false, width falls back to the return
+    // operand width (8) rather than claiming 4.
+    EXPECT_EQ(f.return_width, 8U);
+    EXPECT_FALSE(f.return_floating_point);
   }
 }
