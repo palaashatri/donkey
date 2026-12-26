@@ -1530,6 +1530,19 @@ TEST(Ir, PrintsSignFlagAfterCompareFromTheDifference) {
   EXPECT_NE(jns.find("(i32)((u32)rdi - (u32)rsi) >= 0"), std::string::npos) << jns;
 }
 
+// Signed overflow has no C operator, so it prints as the sign test that defines it.
+TEST(Ir, PrintsOverflowAfterCompareFromTheOperandSigns) {
+  // cmp edi, esi; jo +6; mov eax, 3; ret; mov eax, 7; ret
+  const std::string jo =
+      printed_x86_64({0x39, 0xF7, 0x70, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  const std::string sign = "(i32)(((u32)rdi ^ (u32)rsi) & ((u32)rdi ^ ((u32)rdi - (u32)rsi)))";
+  EXPECT_NE(jo.find(sign + " < 0"), std::string::npos) << jo;
+  EXPECT_EQ(jo.find("flags ?"), std::string::npos) << jo;
+  const std::string jno =
+      printed_x86_64({0x39, 0xF7, 0x71, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  EXPECT_NE(jno.find(sign + " >= 0"), std::string::npos) << jno;
+}
+
 // The compared register is overwritten before the branch reads the flags, so it is saved (#400).
 TEST(Ir, ConditionsKeepTheirOperandsAcrossAnOverwrite) {
   // cmp esi, 1; mov esi, ecx; jg +6; mov eax, 7; ret; mov eax, 3; ret

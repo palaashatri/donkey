@@ -4865,9 +4865,6 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
           block.statements[i].text = *value ? "always" : "never";
           continue;
         }
-      } else if (condition == IrCondition::Overflow || condition == IrCondition::NoOverflow) {
-        unprintable = true;
-        continue;
       } else if (condition == IrCondition::Carry || condition == IrCondition::NoCarry) {
         // The carry of a subtraction is x86's borrow and AArch64's not-borrow.
         const bool below = (condition == IrCondition::Carry) != aarch64;

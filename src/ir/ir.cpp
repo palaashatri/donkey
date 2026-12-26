@@ -339,7 +339,20 @@ class Renderer {
                            condition_kind == IrCondition::Negative ||
                            condition_kind == IrCondition::Positive;
     if (previous != nullptr && previous->op == IrOp::Compare &&
-        (condition_kind == IrCondition::Negative || condition_kind == IrCondition::Positive)) {
+        (condition_kind == IrCondition::Overflow || condition_kind == IrCondition::NoOverflow)) {
+      // Signed overflow of a - b: the operands' signs differ and the wrapped difference does not
+      // have the sign of a.
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      const std::string a = operand(previous->a);
+      const std::string b = operand(previous->b);
+      text = "(i" + std::to_string(width * 8U) + ")((" + a + " ^ " + b + ") & (" + a + " ^ (" + a +
+             " - " + b + "))) " + (condition_kind == IrCondition::Overflow ? "<" : ">=") + " 0";
+    } else if (previous != nullptr && previous->op == IrOp::Compare &&
+               (condition_kind == IrCondition::Negative ||
+                condition_kind == IrCondition::Positive)) {
       // SF is the sign of the wrapped difference, not a signed comparison: the
       // two differ when the subtraction overflows.
       const unsigned width =
