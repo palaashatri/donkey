@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,11 +17,13 @@ namespace donkey {
 /// One module entry from a DynamoRIO `drcov` log.
 struct DrcovModule {
   std::uint32_t id = 0;
-  /// Module-table v3/v4 containing module ID when present.
+  /// Module-table v3-v5 containing module ID when present.
   std::optional<std::uint32_t> containing_id;
   std::uint64_t base = 0;
   std::uint64_t end = 0;
   std::uint64_t entry = 0;
+  /// Module-table v4/v5 segment offset relative to the containing image when present.
+  std::optional<std::uint64_t> segment_offset;
   std::uint32_t checksum = 0;
   std::uint32_t timestamp = 0;
   std::string path;
@@ -53,9 +56,10 @@ struct DrcovLimits {
   std::size_t max_blocks = std::size_t{1} << 21;
 };
 
-/// Parses a DynamoRIO `drcov` log (version 2, module table versions 2-4, binary or text BB table).
-/// Rejects malformed headers, truncated records, duplicate module IDs, invalid module references,
-/// and overflowing ranges with deterministic `drcov.*` diagnostics.
+/// Parses a DynamoRIO `drcov` log (version 2, module table versions 2-5, binary or text BB table).
+/// Version 5 requires an explicit `Columns:` header. Rejects malformed headers, truncated records,
+/// duplicate module IDs, invalid module references, and overflowing ranges with deterministic
+/// `drcov.*` diagnostics.
 [[nodiscard]] Result<DrcovTrace> parse_drcov(std::string_view bytes,
                                              const DrcovLimits& limits = {});
 
@@ -127,5 +131,10 @@ struct CoverageDiff {
 /// Computes the set difference of executed blocks, instructions, and per-function hit counts
 /// between two `ImageCoverage` runs.
 [[nodiscard]] CoverageDiff diff_coverage(const ImageCoverage& a, const ImageCoverage& b);
+
+/// Merges multiple coverage runs mapped against `analysis`, unioning hit blocks and instructions
+/// without double-counting and recomputing per-function hit counts and percentages.
+[[nodiscard]] ImageCoverage merge_coverage(std::span<const ImageCoverage> runs,
+                                           const AnalysisResult& analysis);
 
 }  // namespace donkey
