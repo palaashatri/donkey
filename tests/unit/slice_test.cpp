@@ -169,4 +169,27 @@ TEST(IrSlice, MatchesVectorViewsCallWritesAndAZeroCap) {
   EXPECT_TRUE(capped.value().truncated);
 }
 
+TEST(IrSlice, AnUnsupportedSeedIsPartialAndPartialWritesStayLinear) {
+  IrStatement unknown;
+  unknown.op = IrOp::Unsupported;
+  const IrFunction lone = one_block({unknown});
+  auto back = backward_slice(lone, {0, 0});
+  auto fwd = forward_slice(lone, {0, 0});
+  ASSERT_TRUE(back.has_value() && fwd.has_value());
+  EXPECT_TRUE(back.value().partial);
+  EXPECT_TRUE(fwd.value().partial);
+
+  std::vector<IrStatement> statements = {make_assign("rax", 0)};
+  for (int i = 0; i < 32; ++i) {
+    IrStatement byte = make_assign("al", 1);
+    byte.dest.width = 1;
+    statements.push_back(byte);
+  }
+  statements.push_back(make_return("rax"));
+  auto many = backward_slice(one_block(std::move(statements)), {0, 33});
+  ASSERT_TRUE(many.has_value());
+  EXPECT_FALSE(many.value().truncated);
+  EXPECT_EQ(many.value().statements.size(), 34U);
+}
+
 }  // namespace donkey

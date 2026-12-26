@@ -234,6 +234,7 @@ Result<IrSliceResult> backward_slice(const IrFunction& fn, IrStmtRef seed, std::
     return result;
   }
   included.insert(seed);
+  result.partial = seed_stmt.op == IrOp::Unsupported;
 
   auto enqueue_from_stmt = [&](std::uint32_t block, std::uint32_t stmt_idx,
                                const std::string& target_reg) {
@@ -291,10 +292,15 @@ Result<IrSliceResult> backward_slice(const IrFunction& fn, IrStmtRef seed, std::
       }
       if (defined_names(stmt).count(item.reg) > 0) {
         included.insert({item.block, si});
+        const bool last = kills(stmt, item.reg);
         for (const std::string& r : collect_stmt_reads(stmt, options.include_memory_deps)) {
-          enqueue_from_stmt(item.block, si, r);
+          // When the scan goes on, it follows this register itself: queueing it again would
+          // double the work at every partial write.
+          if (last || r != item.reg) {
+            enqueue_from_stmt(item.block, si, r);
+          }
         }
-        if (kills(stmt, item.reg)) {
+        if (last) {
           killed = true;
           break;
         }
@@ -339,6 +345,7 @@ Result<IrSliceResult> forward_slice(const IrFunction& fn, IrStmtRef seed, std::s
 
   std::set<IrStmtRef> included;
   included.insert(seed);
+  result.partial = seed_stmt.op == IrOp::Unsupported;
   if (options.max_results == 0) {
     result.truncated = true;
     return result;

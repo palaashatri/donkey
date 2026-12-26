@@ -3233,6 +3233,10 @@ std::optional<std::uint64_t> IrEvalMemory::allocate_heap(std::size_t size, std::
     return std::nullopt;
   }
   std::uint64_t address = heap_base_ + heap_used_;
+  // Address zero is the null pointer, so it is never handed out.
+  if (address == 0) {
+    address = alignment;
+  }
   if (alignment > 1) {
     const std::uint64_t rem = address % alignment;
     if (rem != 0) {

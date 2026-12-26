@@ -237,7 +237,7 @@ IrImportHook make_standard_import_stubs(IrCallingConvention convention,
       if (!terminated || buf.size() > options.max_alloc_size) {
         return std::nullopt;
       }
-      const auto addr = ctx.allocate(buf.size(), 1);
+      const auto addr = ctx.allocate(buf.size(), 16);  // aligned as malloc's
       if (!addr) {
         return IrImportHookResult{0, {}, buf.size()};
       }

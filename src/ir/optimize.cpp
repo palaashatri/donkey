@@ -446,9 +446,13 @@ void add_return_obligations(Live& live) {
 Live walk_block(const IrBlock& block, Live live, std::vector<bool>* dead) {
   // A memory source can fault, so the statement that reads it stays. Lea only takes the address.
   const auto reads_memory = [](const IrStatement& statement) {
+    // The canary register is unset unless the caller supplies it, so reading it can stop a run.
+    const auto can_fail = [](const IrOperand& operand) {
+      return operand.kind == IrOperandKind::Memory ||
+             (operand.kind == IrOperandKind::Register && operand.reg == "__stack_chk_guard");
+    };
     return statement.op != IrOp::Lea &&
-           (statement.a.kind == IrOperandKind::Memory ||
-            statement.b.kind == IrOperandKind::Memory || statement.c.kind == IrOperandKind::Memory);
+           (can_fail(statement.a) || can_fail(statement.b) || can_fail(statement.c));
   };
   for (std::size_t i = block.statements.size(); i-- > 0;) {
     const IrStatement& statement = block.statements[i];

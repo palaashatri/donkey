@@ -7,6 +7,8 @@
 #include <string>
 #include <string_view>
 
+#include "registers.h"
+
 namespace donkey {
 namespace {
 
@@ -81,11 +83,16 @@ bool is_simple_def(const IrStatement& s) {
 }
 
 void invalidate_dependents(std::map<std::string, LocalDef>& defs, std::string_view written_reg) {
+  // `edi` and `rdi` are one register: a write to either stales what was read from the other.
+  const std::string written = internal::register_family(std::string(written_reg));
+  const auto same = [&written](const std::string& name) {
+    return internal::register_family(name) == written;
+  };
   for (auto it = defs.begin(); it != defs.end();) {
     const LocalDef& d = it->second;
-    const bool uses_reg = (d.a.kind == IrOperandKind::Register && d.a.reg == written_reg) ||
-                          (d.b.kind == IrOperandKind::Register && d.b.reg == written_reg);
-    if (it->first == written_reg || uses_reg) {
+    const bool uses_reg = (d.a.kind == IrOperandKind::Register && same(d.a.reg)) ||
+                          (d.b.kind == IrOperandKind::Register && same(d.b.reg));
+    if (same(it->first) || uses_reg) {
       it = defs.erase(it);
     } else {
       ++it;

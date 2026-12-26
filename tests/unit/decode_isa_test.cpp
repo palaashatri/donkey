@@ -690,6 +690,23 @@ TEST(DecodeIsa, ArmKeepsRegisterShiftsAndSubtractedIndexes) {
   EXPECT_EQ(load[1].memory.scale, -1);
 }
 
+// The shift register is part of an instruction's identity when two images are compared.
+TEST(DecodeIsa, ArmShiftRegistersGiveDifferentOperands) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                         donkey::ArmMode::Arm);
+  ASSERT_TRUE(decoder.has_value());
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t b : {0x12, 0x03, 0x81, 0xE0,     // add r0, r1, r2, lsl r3
+                               0x12, 0x04, 0x81, 0xE0}) {  // add r0, r1, r2, lsl r4
+    bytes.push_back(static_cast<std::byte>(b));
+  }
+  auto stream = decoder.value().decode(bytes, 0x1000, 8);
+  ASSERT_TRUE(stream.has_value());
+  ASSERT_EQ(stream.value().instructions.size(), 2U);
+  EXPECT_NE(stream.value().instructions[0].structured_operands[2].shift_register,
+            stream.value().instructions[1].structured_operands[2].shift_register);
+}
+
 // A32 unconditional return forms (`bx lr`, `pop {..., pc}`, `mov pc, lr`) are classified as
 // Return, while conditional `bxeq lr` / `bxlt lr` stay non-return jumps.
 TEST(DecodeIsa, ArmA32ReturnsAndConditionalBxStayDistinct) {
