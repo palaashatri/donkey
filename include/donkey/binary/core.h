@@ -19,10 +19,11 @@ namespace donkey {
 struct CoreThread {
   std::uint32_t pid = 0;    ///< the thread id (LWP) from NT_PRSTATUS
   std::int32_t signal = 0;  ///< the signal that stopped the thread (si_signo)
-  /// Registers in the order of the kernel's user_regs_struct (x86-64): name and value.
+  /// Registers in the order of the kernel's user_regs_struct (x86-64) or user_pt_regs (AArch64):
+  /// name and value.
   std::vector<std::pair<std::string, std::uint64_t>> registers;
-  std::uint64_t pc = 0;  ///< rip for x86-64; empty registers leave it 0
-  std::uint64_t sp = 0;  ///< rsp for x86-64
+  std::uint64_t pc = 0;  ///< rip for x86-64, pc for AArch64; empty registers leave it 0
+  std::uint64_t sp = 0;  ///< rsp for x86-64, sp for AArch64
 };
 
 /// A file mapping recorded by NT_FILE: the address range, the offset into the file and the
@@ -50,9 +51,10 @@ struct CoreOptions {
 
 /// Reads the threads and mappings of an ELF core. The image must be a 64-bit, little-endian
 /// ELF of type ET_CORE; anything else returns `core.not_a_core` (InvalidInput). Register names
-/// and offsets are decoded for x86-64 only; a core of another machine keeps its threads and
-/// mappings but has no register names, and is reported partial. Malformed notes stop the scan
-/// with a diagnostic; threads and mappings read before that are kept.
+/// and offsets are decoded for x86-64 and AArch64 (x0..x30, sp, pc, pstate; synthetic fixture
+/// only for AArch64); a core of another machine keeps its threads and mappings but has no
+/// register names, and is reported partial. Malformed notes stop the scan with a diagnostic;
+/// threads and mappings read before that are kept.
 [[nodiscard]] Result<CoreInfo> read_elf_core(const BinaryImage& image,
                                              std::span<const std::byte> data,
                                              const CoreOptions& options = {});
