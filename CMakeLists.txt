@@ -82,6 +82,7 @@ donkey_apply_warnings(donkey_foundation)
 add_library(donkey_binary STATIC
   src/binary/archive.cpp
   src/binary/tar.cpp
+  src/binary/cpio.cpp
   src/binary/dyld_cache.cpp
   src/binary/firmware.cpp
   src/binary/svd.cpp
@@ -546,6 +547,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_tar PRIVATE cxx_std_20)
   target_compile_options(fuzz_tar PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_tar PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_cpio fuzz/fuzz_cpio.cpp)
+  target_link_libraries(fuzz_cpio PRIVATE donkey::binary)
+  target_compile_features(fuzz_cpio PRIVATE cxx_std_20)
+  target_compile_options(fuzz_cpio PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_cpio PRIVATE ${DONKEY_FUZZ_SANITIZE})
 
   add_executable(fuzz_dyld_cache fuzz/fuzz_dyld_cache.cpp)
   target_link_libraries(fuzz_dyld_cache PRIVATE donkey::binary)
