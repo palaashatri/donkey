@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -11,6 +12,7 @@
 
 #include "donkey/binary/byte_reader.h"
 #include "donkey/binary/link.h"
+#include "donkey/core/checked.h"
 #include "elf_dynamic.h"
 
 namespace donkey {
@@ -36,6 +38,9 @@ Result<std::string> name_at(const ByteReader& strings, std::uint32_t offset, std
 class RecordRanges {
  public:
   [[nodiscard]] bool add(std::uint64_t start) {
+    if (start > std::numeric_limits<std::uint64_t>::max() - kEntrySize) {
+      return false;
+    }
     const std::uint64_t end = start + kEntrySize;
     const auto after = ranges_.lower_bound(start);
     if (after != ranges_.end() && after->first < end) {
@@ -77,6 +82,10 @@ Result<ElfVersionNeeds> read_version_needs(std::span<const std::byte> section,
       return make_error<ElfVersionNeeds>(Status::ResourceLimit, "elf.version_needs.limit",
                                          "the version needs exceed the entry limit", at);
     }
+    if (!checked::in_range(at, kEntrySize, section.size())) {
+      return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
+                                         "a version need runs past its section", at);
+    }
     if (!seen.add(at)) {
       return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.loop",
                                          "a version need overlaps or loops back to a record", at);
@@ -94,20 +103,28 @@ Result<ElfVersionNeeds> read_version_needs(std::span<const std::byte> section,
       return Result<ElfVersionNeeds>(file.diagnostic());
     }
     ++needs.files;
-    std::uint64_t entry = at + aux.value();
+    std::uint64_t entry = 0;
+    if (checked::add_overflow(at, aux.value(), entry)) {
+      return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
+                                         "a version need entry runs past its section", at);
+    }
     for (std::uint32_t i = 0; i < count.value(); ++i) {
       if (needs.files + needs.entries >= max_entries) {
         return make_error<ElfVersionNeeds>(Status::ResourceLimit, "elf.version_needs.limit",
                                            "the version needs exceed the entry limit", entry);
       }
-      if (entry < at || !seen.add(entry)) {
+      if (!checked::in_range(entry, kEntrySize, section.size())) {
+        return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
+                                           "a version need entry runs past its section", entry);
+      }
+      if (!seen.add(entry)) {
         return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.loop",
                                            "a version need's entries overlap or loop", entry);
       }
       const auto other = reader.u16(entry + 6, Endian::Little);
       const auto name = reader.u32(entry + 8, Endian::Little);
       const auto entry_next = reader.u32(entry + 12, Endian::Little);
-      if (!other || !name || !entry_next || entry + kEntrySize > section.size()) {
+      if (!other || !name || !entry_next) {
         return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
                                            "a version need entry runs past its section", entry);
       }
@@ -142,10 +159,16 @@ Result<ElfVersionNeeds> read_version_needs(std::span<const std::byte> section,
         return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.count",
                                            "a version need's last entry links to another", entry);
       }
-      entry += entry_next.value();
+      if (checked::add_overflow(entry, entry_next.value(), entry)) {
+        return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
+                                           "a version need entry runs past its section", at);
+      }
     }
     more = next.value() != 0;
-    at += next.value();
+    if (more && checked::add_overflow(at, next.value(), at)) {
+      return make_error<ElfVersionNeeds>(Status::InvalidInput, "elf.version_needs.truncated",
+                                         "a version need runs past its section", at);
+    }
   }
   return needs;
 }
@@ -153,7 +176,7 @@ Result<ElfVersionNeeds> read_version_needs(std::span<const std::byte> section,
 Result<std::vector<ElfImportReference>> read_import_references(const BinaryImage& image,
                                                                std::span<const std::byte> data) {
   std::vector<ElfImportReference> references;
-  if (image.format != BinaryFormat::Elf || image.bits != 64) {
+  if (image.format != BinaryFormat::Elf || image.bits != 64 || image.endian != Endian::Little) {
     return references;
   }
   // Each dynamic symbol's own definedness decides whether it is an import: a name can be both
@@ -194,7 +217,7 @@ Result<std::vector<ElfImportReference>> read_import_references(const BinaryImage
     if (symbols_lost) {
       reference.unresolved = true;
     } else if (versioned) {
-      if (index * 2 + 2 > versym->file_size) {
+      if (index >= versym->file_size / 2) {
         return make_error<std::vector<ElfImportReference>>(
             Status::InvalidInput, "elf.version_symbols.truncated",
             "the symbol version table ends before an imported symbol's entry", versym->file_offset);
@@ -225,7 +248,7 @@ Result<std::vector<ElfImportReference>> read_import_references(const BinaryImage
 Result<std::map<std::string, ElfVersionNeed>> read_import_versions(
     const BinaryImage& image, std::span<const std::byte> data) {
   std::map<std::string, ElfVersionNeed> imports;
-  if (image.format != BinaryFormat::Elf || image.bits != 64 ||
+  if (image.format != BinaryFormat::Elf || image.bits != 64 || image.endian != Endian::Little ||
       section_named(image, ".gnu.version") == nullptr ||
       section_named(image, ".gnu.version_r") == nullptr ||
       section_named(image, ".dynstr") == nullptr) {
