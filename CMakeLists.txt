@@ -312,6 +312,7 @@ add_library(donkey_session STATIC
   src/ui/graph_minimap.cpp
   src/ui/keymap.cpp
   src/ui/hex_inspector.cpp
+  src/ui/diff_logic.cpp
   src/ui/names.cpp
   src/ui/nav_band.cpp
   src/ui/rpc_live_session.cpp
@@ -359,6 +360,7 @@ if(DONKEY_BUILD_UI)
     src/ui/components.cpp
     src/ui/debugger_view.cpp
     src/ui/decompiler_view.cpp
+    src/ui/diff_view.cpp
     src/ui/disasm_view.cpp
     src/ui/gallery_view.cpp
     src/ui/graph_view.cpp
