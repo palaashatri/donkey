@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -512,6 +513,9 @@ struct IrFunction {
   /// an import's own name (`abort`), or a function's symbol or thunk name. A target with no entry
   /// prints as `sub_<hex>`. Display only: the IR and the evaluator use the address.
   std::map<std::uint64_t, std::string> call_names;
+  /// The `call_names` keys that name an import (an import stub or a bound slot), not a function
+  /// of this image. Only these may select an import hook's library behaviour.
+  std::set<std::uint64_t> import_call_targets;
   /// Each call that stayed without arguments and a result, in address order (G21 call census).
   std::vector<IrUnresolvedCall> unresolved_calls;
 };

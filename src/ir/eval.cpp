@@ -1764,6 +1764,8 @@ class Machine {
     IrImportHookContext context(memory_);
     context.target = target;
     context.name = std::move(name);
+    context.imported =
+        f_.import_call_targets.contains(target) || f_.import_call_targets.contains(s.a.constant);
     context.arguments = std::move(arguments);
     context.registers = register_snapshot();
     context.steps = steps;

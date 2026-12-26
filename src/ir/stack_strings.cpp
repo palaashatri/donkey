@@ -39,6 +39,9 @@ std::vector<RecoveredStackString> recover_stack_strings(std::uint64_t base_addre
         i = j;
         continue;
       }
+      // Every suffix of a rejected run is shorter still: rescanning them would be quadratic.
+      i = j;
+      continue;
     }
 
     if (is_printable_ascii(bytes[i])) {

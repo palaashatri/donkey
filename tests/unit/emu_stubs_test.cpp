@@ -13,6 +13,8 @@ IrImportHookContext make_ctx(IrEvalMemory& mem, std::string name, std::vector<Ir
                              std::vector<std::uint64_t> args = {}) {
   IrImportHookContext ctx(mem);
   ctx.name = std::move(name);
+  ctx.imported = true;
+  ctx.max_steps = 1'000'000;
   ctx.registers = std::move(regs);
   ctx.arguments = std::move(args);
   ctx.allocate = [&mem](std::size_t sz, std::size_t align) { return mem.allocate_heap(sz, align); };
@@ -85,6 +87,40 @@ TEST(EmuStubs, Win64ArgsSyntheticOsAndHonestRefusals) {
   // Unmapped memory and unknown imports honestly decline.
   EXPECT_FALSE(hook(make_ctx(mem, "strcmp", {{"rcx", 0x5000, 8}, {"rdx", 0x6000, 8}})).has_value());
   EXPECT_FALSE(hook(make_ctx(mem, "unknown_api", {})).has_value());
+}
+
+TEST(EmuStubs, DeclinesLocalFunctionsAndChangesNothingWhenItCannotFinish) {
+  IrEvalMemory mem;
+  constexpr std::uint64_t kSource = 0x10000;
+  constexpr std::uint64_t kSmall = 0x20000;
+  ASSERT_TRUE(mem.add_region(kSource, {'a', 'b', 'c', 0}, false));
+  ASSERT_TRUE(mem.add_region(kSmall, {9, 9}, true));
+  std::uint64_t heap_base = 0;
+  ASSERT_TRUE(mem.add_heap_region(64, heap_base));
+  const auto hook = make_standard_import_stubs(IrCallingConvention::SysV64);
+
+  // A function of the image that only shares an import's name is not the import.
+  auto local = make_ctx(mem, "malloc", {{"rdi", 8, 8}});
+  local.imported = false;
+  EXPECT_FALSE(hook(local).has_value());
+
+  // Four bytes do not fit two: neither byte changes.
+  EXPECT_FALSE(
+      hook(make_ctx(mem, "strcpy", {{"rdi", kSmall, 8}, {"rsi", kSource, 8}})).has_value());
+  EXPECT_FALSE(
+      hook(make_ctx(mem, "strncpy", {{"rdi", kSmall, 8}, {"rsi", kSource, 8}, {"rdx", 4, 8}}))
+          .has_value());
+  std::uint64_t value = 0;
+  ASSERT_TRUE(mem.read(kSmall, 2, value));
+  EXPECT_EQ(value, 0x0909u);
+
+  // Past the step budget: charged, and nothing allocated.
+  auto tight = make_ctx(mem, "calloc", {{"rdi", 16, 8}, {"rsi", 1, 8}});
+  tight.max_steps = 16;
+  const auto refused = hook(tight);
+  ASSERT_TRUE(refused.has_value());
+  EXPECT_GT(refused->steps_used, tight.max_steps);
+  EXPECT_EQ(mem.heap_used(), 0u);
 }
 
 }  // namespace

@@ -6202,6 +6202,7 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
         if (const auto slot = analysis.import_slots.find(target.constant);
             slot != analysis.import_slots.end() && is_c_identifier(slot->second)) {
           function.call_names.emplace(target.constant, slot->second);
+          function.import_call_targets.insert(target.constant);
         }
       }
     }
@@ -6214,6 +6215,9 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
     if (direct_targets.contains(callee.address)) {
       if (std::string name = function_call_name(callee); !name.empty()) {
         function.call_names.emplace(callee.address, std::move(name));
+        if (!callee.import_name.empty()) {
+          function.import_call_targets.insert(callee.address);
+        }
       }
     }
   }

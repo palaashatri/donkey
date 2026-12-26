@@ -27,6 +27,9 @@ struct EmuStubOptions {
 /// Builds a deterministic, pure-memory `IrImportHook` covering common CRT/OS helpers:
 /// `malloc`, `calloc`, `free`, `strcpy`, `strncpy`, `strdup`, `strcmp`, `strncmp`, `memcmp`,
 /// `getpid`, `GetCurrentProcessId`, and `getenv`.
+/// A call is answered only when its target is an import (`IrImportHookContext::imported`). A copy
+/// or allocation that does not fit the step budget, or a copy that would leave writable memory,
+/// changes nothing.
 /// Zero host syscalls, I/O, or environment reads occur; unmapped memory accesses, limit breaches,
 /// and unrecognized imports return `std::nullopt` so the interpreter stops honestly.
 [[nodiscard]] IrImportHook make_standard_import_stubs(IrCallingConvention convention,
