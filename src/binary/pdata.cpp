@@ -171,6 +171,14 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
       ++result.malformed;
       continue;
     }
+    std::uint64_t start_va = 0;
+    std::uint64_t end_va = 0;
+    if (checked::add_overflow(image.image_base, std::uint64_t{begin.value()}, start_va) ||
+        checked::add_overflow(image.image_base, std::uint64_t{end.value()}, end_va)) {
+      ++result.malformed;
+      continue;
+    }
+    const std::uint64_t fn_size = end_va - start_va;
     // The first byte of UNWIND_INFO holds the version (low 3 bits) and the flags (high 5 bits).
     auto unwind_offset = binary::detail::rva_to_file_offset(image, unwind.value());
     auto flags = unwind_offset ? reader.u8(unwind_offset.value())
@@ -180,15 +188,12 @@ Result<PdataReadResult> read_pdata_of_image(const BinaryImage& image,
       continue;
     }
     const bool chained = ((flags.value() >> 3U) & kUnwindChainInfo) != 0;
-    result.directory.push_back(PdataEntry{image.image_base + begin.value(),
-                                          static_cast<std::uint64_t>(end.value() - begin.value()),
-                                          unwind.value(), chained});
+    result.directory.push_back(PdataEntry{start_va, fn_size, unwind.value(), chained});
     if (chained) {
       ++result.chained;
       continue;
     }
-    result.functions.push_back(PdataFunction{
-        image.image_base + begin.value(), static_cast<std::uint64_t>(end.value() - begin.value())});
+    result.functions.push_back(PdataFunction{start_va, fn_size});
   }
   return result;
 }

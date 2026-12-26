@@ -699,3 +699,195 @@ TEST(Xdata, Fh4RefusesMalformedTruncatedAndReservedInputs) {
     EXPECT_TRUE(r.functions[0].exception.ip_states.empty());
   }
 }
+
+namespace {
+
+std::vector<std::byte> build_minimal_pe64(std::uint32_t dir_index, std::uint32_t dir_rva,
+                                          std::uint32_t dir_size) {
+  std::vector<std::byte> pe(0x1000, std::byte{0});
+  auto put16 = [&pe](std::size_t at, std::uint16_t v) {
+    pe.at(at) = static_cast<std::byte>(v & 0xFFU);
+    pe.at(at + 1) = static_cast<std::byte>((v >> 8U) & 0xFFU);
+  };
+  auto put32 = [&pe](std::size_t at, std::uint32_t v) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      pe.at(at + i) = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put64 = [&pe](std::size_t at, std::uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      pe.at(at + i) = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put_name = [&pe](std::size_t at, const char* s) {
+    for (std::size_t i = 0; s[i] != '\0'; ++i) {
+      pe.at(at + i) = static_cast<std::byte>(s[i]);
+    }
+  };
+
+  pe.at(0) = std::byte{'M'};
+  pe.at(1) = std::byte{'Z'};
+  put32(0x3C, 0x80);
+  pe.at(0x80) = std::byte{'P'};
+  pe.at(0x81) = std::byte{'E'};
+  put16(0x84, 0x8664);  // IMAGE_FILE_MACHINE_AMD64
+  put16(0x86, 2);       // 2 sections
+  put16(0x94, 240);     // SizeOfOptionalHeader
+  put16(0x96, 0x0022);  // Characteristics
+
+  constexpr std::size_t kOpt = 0x98;
+  put16(kOpt + 0, 0x020B);           // PE32+
+  put32(kOpt + 16, 0x1000);          // AddressOfEntryPoint
+  put64(kOpt + 24, 0x140000000ULL);  // ImageBase
+  put32(kOpt + 32, 0x1000);          // SectionAlignment
+  put32(kOpt + 36, 0x200);           // FileAlignment
+  put32(kOpt + 56, 0x3000);          // SizeOfImage
+  put32(kOpt + 60, 0x200);           // SizeOfHeaders
+  put32(kOpt + 108, 16);             // NumberOfRvaAndSizes
+  put32(kOpt + 112 + dir_index * 8U, dir_rva);
+  put32(kOpt + 112 + dir_index * 8U + 4U, dir_size);
+
+  // .text: RVA 0x1000, file 0x200, RX
+  constexpr std::size_t kSec0 = kOpt + 240;
+  put_name(kSec0, ".text");
+  put32(kSec0 + 8, 0x200);
+  put32(kSec0 + 12, 0x1000);
+  put32(kSec0 + 16, 0x200);
+  put32(kSec0 + 20, 0x200);
+  put32(kSec0 + 36, 0x60000020U);
+
+  // .rdata: RVA 0x2000, file 0x400, R
+  constexpr std::size_t kSec1 = kSec0 + 40;
+  put_name(kSec1, ".rdata");
+  put32(kSec1 + 8, 0x400);
+  put32(kSec1 + 12, 0x2000);
+  put32(kSec1 + 16, 0x400);
+  put32(kSec1 + 20, 0x400);
+  put32(kSec1 + 36, 0x40000040U);
+
+  pe.at(0x200) = std::byte{0xC3};
+  pe.at(0x210) = std::byte{0xC3};
+  pe.at(0x220) = std::byte{0xC3};
+  return pe;
+}
+
+bool image_has_diagnostic(const donkey::BinaryImage& img, const std::string& code) {
+  for (const auto& d : img.diagnostics) {
+    if (d.code == code) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+TEST(Analysis, PeTlsCallbacksAreSeededAsFunctions) {
+  auto pe = build_minimal_pe64(9, 0x2000, 40);
+  auto put64 = [&pe](std::size_t at, std::uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      pe.at(at + i) = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  // IMAGE_TLS_DIRECTORY64.AddressOfCallBacks at +24 -> 0x140002040.
+  put64(0x400 + 24, 0x140002040ULL);
+  put64(0x440, 0x140001010ULL);
+  put64(0x448, 0x140001020ULL);
+  put64(0x450, 0ULL);
+
+  auto parsed = donkey::parse_binary(pe, "tls-test.exe");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_FALSE(parsed.value().partial);
+  bool found_cb0 = false;
+  bool found_cb1 = false;
+  for (const auto& sym : parsed.value().symbols) {
+    if (sym.name == "tls_callback_0" && sym.address == 0x140001010ULL &&
+        sym.kind == donkey::SymbolKind::Function) {
+      found_cb0 = true;
+    }
+    if (sym.name == "tls_callback_1" && sym.address == 0x140001020ULL &&
+        sym.kind == donkey::SymbolKind::Function) {
+      found_cb1 = true;
+    }
+  }
+  EXPECT_TRUE(found_cb0);
+  EXPECT_TRUE(found_cb1);
+
+  auto analysis = donkey::analyze(parsed.value(), pe);
+  ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+  bool fn0 = false;
+  bool fn1 = false;
+  for (const auto& fn : analysis.value().functions) {
+    if (fn.address == 0x140001010ULL) {
+      fn0 = true;
+    }
+    if (fn.address == 0x140001020ULL) {
+      fn1 = true;
+    }
+  }
+  EXPECT_TRUE(fn0);
+  EXPECT_TRUE(fn1);
+
+  // Corrupt TLS directory RVA degrades gracefully to partial with pe.tls_out_of_bounds.
+  auto bad_pe = build_minimal_pe64(9, 0x9000, 40);
+  auto bad_parsed = donkey::parse_binary(bad_pe, "tls-bad.exe");
+  ASSERT_TRUE(bad_parsed.has_value()) << bad_parsed.diagnostic().message;
+  EXPECT_TRUE(bad_parsed.value().partial);
+  EXPECT_TRUE(image_has_diagnostic(bad_parsed.value(), "pe.tls_out_of_bounds"));
+}
+
+TEST(Analysis, PeDelayLoadImportsAreParsedByNameAndOrdinal) {
+  auto pe = build_minimal_pe64(13, 0x2000, 64);
+  auto put32 = [&pe](std::size_t at, std::uint32_t v) {
+    for (std::size_t i = 0; i < 4; ++i) {
+      pe.at(at + i) = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put64 = [&pe](std::size_t at, std::uint64_t v) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      pe.at(at + i) = static_cast<std::byte>((v >> (8U * i)) & 0xFFU);
+    }
+  };
+  auto put_str = [&pe](std::size_t at, const char* s) {
+    for (std::size_t i = 0; s[i] != '\0'; ++i) {
+      pe.at(at + i) = static_cast<std::byte>(s[i]);
+    }
+  };
+
+  // ImgDelayDescr at .rdata+0 (RVA 0x2000), dlattrRva = 1.
+  put32(0x400 + 0, 1U);        // grAttrs
+  put32(0x400 + 4, 0x2060U);   // rvaDLLName
+  put32(0x400 + 8, 0x2080U);   // rvaHmod
+  put32(0x400 + 12, 0x2090U);  // rvaIAT
+  put32(0x400 + 16, 0x20B0U);  // rvaINT
+  put_str(0x460, "DELAY.DLL");
+  put64(0x4B0, 0x20D0ULL);             // named import Hint/Name RVA
+  put64(0x4B8, (1ULL << 63U) | 7ULL);  // ordinal 7
+  put64(0x4C0, 0ULL);
+  put_str(0x4D2, "DelayFunc");
+
+  auto parsed = donkey::parse_binary(pe, "delay-test.exe");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  EXPECT_FALSE(parsed.value().partial);
+  bool found_named = false;
+  bool found_ord = false;
+  for (const auto& sym : parsed.value().symbols) {
+    if (sym.name == "DelayFunc" && sym.module == "DELAY.DLL" && sym.address == 0x140002090ULL &&
+        sym.imported && !sym.by_ordinal && sym.kind == donkey::SymbolKind::Import) {
+      found_named = true;
+    }
+    if (sym.name == "ordinal_7" && sym.module == "DELAY.DLL" && sym.address == 0x140002098ULL &&
+        sym.imported && sym.by_ordinal && sym.kind == donkey::SymbolKind::Import) {
+      found_ord = true;
+    }
+  }
+  EXPECT_TRUE(found_named);
+  EXPECT_TRUE(found_ord);
+
+  // Corrupt delay-import directory RVA degrades gracefully to partial.
+  auto bad_pe = build_minimal_pe64(13, 0x9000, 32);
+  auto bad_parsed = donkey::parse_binary(bad_pe, "delay-bad.exe");
+  ASSERT_TRUE(bad_parsed.has_value()) << bad_parsed.diagnostic().message;
+  EXPECT_TRUE(bad_parsed.value().partial);
+  EXPECT_TRUE(image_has_diagnostic(bad_parsed.value(), "pe.delay_import_out_of_bounds"));
+}

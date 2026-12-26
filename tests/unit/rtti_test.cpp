@@ -104,6 +104,17 @@ void expect_hierarchy(const donkey::RttiInfo& info) {
   ASSERT_EQ(tagged->bases.size(), 2U);
   EXPECT_EQ(tagged->bases[0], shape->typeinfo_address);
   EXPECT_EQ(tagged->bases[1], named->typeinfo_address);
+  EXPECT_TRUE(tagged->virtual_bases.empty());
+  ASSERT_EQ(tagged->base_details.size(), 2U);
+  EXPECT_EQ(tagged->base_details[0].typeinfo_address, shape->typeinfo_address);
+  EXPECT_EQ(tagged->base_details[0].offset, 0);
+  EXPECT_FALSE(tagged->base_details[0].is_virtual);
+  EXPECT_TRUE(tagged->base_details[0].is_public);
+  EXPECT_FALSE(tagged->base_details[0].resolved_vbase_offset.has_value());
+  EXPECT_EQ(tagged->base_details[1].typeinfo_address, named->typeinfo_address);
+  EXPECT_EQ(tagged->base_details[1].offset, 16);
+  EXPECT_FALSE(tagged->base_details[1].is_virtual);
+  EXPECT_TRUE(tagged->base_details[1].is_public);
   ASSERT_EQ(tagged->groups.size(), 2U);
   EXPECT_EQ(tagged->groups[0].offset_to_top, 0);
   EXPECT_EQ(
@@ -236,4 +247,207 @@ TEST(Rtti, OtherFormatsAreUnsupportedNotGuessed) {
   ASSERT_FALSE(info.has_value());
   EXPECT_EQ(info.diagnostic().status, donkey::Status::Unsupported);
   EXPECT_EQ(info.diagnostic().code, "rtti.unsupported_image");
+}
+
+namespace {
+
+void append_u64_le(std::vector<std::byte>& out, std::uint64_t value) {
+  for (int i = 0; i < 8; ++i) {
+    out.push_back(static_cast<std::byte>((value >> (i * 8)) & 0xFFU));
+  }
+}
+
+void append_u32_le(std::vector<std::byte>& out, std::uint32_t value) {
+  for (int i = 0; i < 4; ++i) {
+    out.push_back(static_cast<std::byte>((value >> (i * 8)) & 0xFFU));
+  }
+}
+
+}  // namespace
+
+TEST(Rtti, ReadsItaniumVirtualBasesAndResolvesVbaseOffsetPrefix) {
+  constexpr std::uint64_t kDataBase = 0x4000;
+  constexpr std::uint64_t kTextBase = 0x2000;
+  constexpr std::uint64_t kBaseTi = kDataBase + 0x00;         // 16 bytes
+  constexpr std::uint64_t kNonVirtTi = kDataBase + 0x10;      // 16 bytes
+  constexpr std::uint64_t kDerivedTi = kDataBase + 0x20;      // 40 bytes (1 virtual base)
+  constexpr std::uint64_t kMixedTi = kDataBase + 0x50;        // 72 bytes (3 base entries)
+  constexpr std::uint64_t kDerivedVtable = kDataBase + 0xA0;  // 32 bytes
+  constexpr std::uint64_t kFnAddr = kTextBase;
+
+  std::vector<std::byte> data(0x100, std::byte{0});
+  auto put_u64 = [&](std::uint64_t addr, std::uint64_t val) {
+    std::vector<std::byte> tmp;
+    append_u64_le(tmp, val);
+    const std::size_t off = static_cast<std::size_t>(addr - kDataBase);
+    for (std::size_t i = 0; i < 8; ++i) data[off + i] = tmp[i];
+  };
+  auto put_u32 = [&](std::uint64_t addr, std::uint32_t val) {
+    std::vector<std::byte> tmp;
+    append_u32_le(tmp, val);
+    const std::size_t off = static_cast<std::size_t>(addr - kDataBase);
+    for (std::size_t i = 0; i < 4; ++i) data[off + i] = tmp[i];
+  };
+
+  // Single virtual base: D : public virtual Base, vbase offset stored at -24 from primary vptr.
+  put_u32(kDerivedTi + 16, 0);
+  put_u32(kDerivedTi + 20, 1);
+  put_u64(kDerivedTi + 24, kBaseTi);
+  put_u64(kDerivedTi + 32, static_cast<std::uint64_t>((std::int64_t{-24} << 8) | 0x3));
+
+  // _ZTV1D: [0] vbase offset = 0x10, [1] offset_to_top = 0, [2] &kDerivedTi, [3] &D::f.
+  put_u64(kDerivedVtable + 0, 0x10);
+  put_u64(kDerivedVtable + 8, 0);
+  put_u64(kDerivedVtable + 16, kDerivedTi);
+  put_u64(kDerivedVtable + 24, kFnAddr);
+
+  // Mixed hierarchy (no _ZTV): non-virtual private at +8, virtual public out-of-range,
+  // duplicate virtual base entry (must deduplicate virtual_bases while preserving base_details).
+  put_u32(kMixedTi + 16, 2);
+  put_u32(kMixedTi + 20, 3);
+  put_u64(kMixedTi + 24, kNonVirtTi);
+  put_u64(kMixedTi + 32, static_cast<std::uint64_t>((std::int64_t{8} << 8) | 0x0));
+  put_u64(kMixedTi + 40, kBaseTi);
+  put_u64(kMixedTi + 48, static_cast<std::uint64_t>((std::int64_t{-40} << 8) | 0x3));
+  put_u64(kMixedTi + 56, kBaseTi);
+  put_u64(kMixedTi + 64, static_cast<std::uint64_t>((std::int64_t{-48} << 8) | 0x1));
+
+  donkey::BinaryImage image;
+  image.path = "<synthetic itanium vbase>";
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.file_size = data.size();
+
+  donkey::Section sec;
+  sec.id = donkey::SectionId{1};
+  sec.name = ".data.rel.ro";
+  sec.file_offset = 0;
+  sec.file_size = data.size();
+  sec.address = kDataBase;
+  sec.virtual_size = data.size();
+  sec.readable = true;
+  sec.has_file_data = true;
+  image.sections.push_back(sec);
+
+  auto add_sym = [&](const char* name, std::uint64_t addr, std::uint64_t size,
+                     donkey::SymbolKind kind = donkey::SymbolKind::Object) {
+    donkey::Symbol sym;
+    sym.name = name;
+    sym.address = addr;
+    sym.size = size;
+    sym.kind = kind;
+    image.symbols.push_back(std::move(sym));
+  };
+  add_sym("_ZTI4Base", kBaseTi, 16);
+  add_sym("_ZTI7NonVirt", kNonVirtTi, 16);
+  add_sym("_ZTI1D", kDerivedTi, 40);
+  add_sym("_ZTV1D", kDerivedVtable, 32);
+  add_sym("_ZTI5Mixed", kMixedTi, 72);
+  add_sym("_ZN1D1fEv", kFnAddr, 8, donkey::SymbolKind::Function);
+
+  auto res = donkey::read_itanium_rtti(image, data);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  EXPECT_FALSE(res.value().partial);
+
+  const auto* derived = donkey::find_rtti_class(res.value(), kDerivedTi);
+  ASSERT_NE(derived, nullptr);
+  EXPECT_EQ(derived->kind, donkey::RttiKind::Multiple);
+  EXPECT_TRUE(derived->bases.empty());
+  ASSERT_EQ(derived->virtual_bases.size(), 1U);
+  EXPECT_EQ(derived->virtual_bases[0], kBaseTi);
+  ASSERT_EQ(derived->base_details.size(), 1U);
+  EXPECT_TRUE(derived->base_details[0].is_virtual);
+  EXPECT_TRUE(derived->base_details[0].is_public);
+  EXPECT_EQ(derived->base_details[0].offset, -24);
+  ASSERT_TRUE(derived->base_details[0].resolved_vbase_offset.has_value());
+  EXPECT_EQ(*derived->base_details[0].resolved_vbase_offset, 16);
+  ASSERT_EQ(derived->groups.size(), 1U);
+  EXPECT_EQ(derived->groups[0].address, kDerivedVtable + 24);
+  EXPECT_EQ(derived->groups[0].offset_to_top, 0);
+  ASSERT_EQ(derived->groups[0].slots.size(), 1U);
+  EXPECT_EQ(derived->groups[0].slots[0].name, "D::f()");
+
+  const auto* mixed = donkey::find_rtti_class(res.value(), kMixedTi);
+  ASSERT_NE(mixed, nullptr);
+  ASSERT_EQ(mixed->bases.size(), 1U);
+  EXPECT_EQ(mixed->bases[0], kNonVirtTi);
+  ASSERT_EQ(mixed->virtual_bases.size(), 1U);
+  EXPECT_EQ(mixed->virtual_bases[0], kBaseTi);
+  ASSERT_EQ(mixed->base_details.size(), 3U);
+  EXPECT_FALSE(mixed->base_details[0].is_virtual);
+  EXPECT_FALSE(mixed->base_details[0].is_public);
+  EXPECT_EQ(mixed->base_details[0].offset, 8);
+  EXPECT_TRUE(mixed->base_details[1].is_virtual);
+  EXPECT_TRUE(mixed->base_details[1].is_public);
+  EXPECT_FALSE(mixed->base_details[1].resolved_vbase_offset.has_value());
+  EXPECT_TRUE(mixed->base_details[2].is_virtual);
+  EXPECT_FALSE(mixed->base_details[2].is_public);
+  EXPECT_FALSE(mixed->base_details[2].resolved_vbase_offset.has_value());
+}
+
+TEST(Rtti, OutOfRangeVbaseOffsetStaysUnresolvedWithoutGuessing) {
+  constexpr std::uint64_t kDataBase = 0x5000;
+  constexpr std::uint64_t kBaseTi = kDataBase + 0x00;
+  constexpr std::uint64_t kDerivedTi = kDataBase + 0x10;
+  constexpr std::uint64_t kDerivedVtable = kDataBase + 0x40;
+
+  std::vector<std::byte> data(0x80, std::byte{0});
+  auto put_u64 = [&](std::uint64_t addr, std::uint64_t val) {
+    std::vector<std::byte> tmp;
+    append_u64_le(tmp, val);
+    const std::size_t off = static_cast<std::size_t>(addr - kDataBase);
+    for (std::size_t i = 0; i < 8; ++i) data[off + i] = tmp[i];
+  };
+  auto put_u32 = [&](std::uint64_t addr, std::uint32_t val) {
+    std::vector<std::byte> tmp;
+    append_u32_le(tmp, val);
+    const std::size_t off = static_cast<std::size_t>(addr - kDataBase);
+    for (std::size_t i = 0; i < 4; ++i) data[off + i] = tmp[i];
+  };
+
+  put_u32(kDerivedTi + 16, 0);
+  put_u32(kDerivedTi + 20, 1);
+  put_u64(kDerivedTi + 24, kBaseTi);
+  // Offset -80 lands before words[0] of _ZTV; must remain nullopt.
+  put_u64(kDerivedTi + 32, static_cast<std::uint64_t>((std::int64_t{-80} << 8) | 0x3));
+
+  put_u64(kDerivedVtable + 0, 0x10);
+  put_u64(kDerivedVtable + 8, 0);
+  put_u64(kDerivedVtable + 16, kDerivedTi);
+
+  donkey::BinaryImage image;
+  image.path = "<synthetic out-of-range vbase>";
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.file_size = data.size();
+  donkey::Section sec;
+  sec.id = donkey::SectionId{1};
+  sec.name = ".data.rel.ro";
+  sec.file_offset = 0;
+  sec.file_size = data.size();
+  sec.address = kDataBase;
+  sec.virtual_size = data.size();
+  sec.readable = true;
+  sec.has_file_data = true;
+  image.sections.push_back(sec);
+  auto add_sym = [&](const char* name, std::uint64_t addr, std::uint64_t size) {
+    donkey::Symbol sym;
+    sym.name = name;
+    sym.address = addr;
+    sym.size = size;
+    sym.kind = donkey::SymbolKind::Object;
+    image.symbols.push_back(std::move(sym));
+  };
+  add_sym("_ZTI4Base", kBaseTi, 16);
+  add_sym("_ZTI1D", kDerivedTi, 40);
+  add_sym("_ZTV1D", kDerivedVtable, 24);
+
+  auto res = donkey::read_itanium_rtti(image, data);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  const auto* derived = donkey::find_rtti_class(res.value(), kDerivedTi);
+  ASSERT_NE(derived, nullptr);
+  ASSERT_EQ(derived->base_details.size(), 1U);
+  EXPECT_FALSE(derived->base_details[0].resolved_vbase_offset.has_value());
 }

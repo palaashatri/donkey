@@ -233,6 +233,49 @@ TEST(ElfVersions, RefusesBrokenTables) {
   EXPECT_EQ(donkey::read_version_needs(overlap, names).diagnostic().code, "elf.version_needs.loop");
 }
 
+TEST(ElfVersions, RejectsBigEndianAndClampsDynstrReads) {
+  donkey::BinaryImage be_image;
+  be_image.format = donkey::BinaryFormat::Elf;
+  be_image.bits = 64;
+  be_image.endian = donkey::Endian::Big;
+  const std::vector<std::byte> bytes(64, std::byte{0});
+  const auto be_refs = donkey::read_import_references(be_image, bytes);
+  ASSERT_TRUE(be_refs.has_value());
+  EXPECT_TRUE(be_refs.value().empty());
+  const auto be_vers = donkey::read_import_versions(be_image, bytes);
+  ASSERT_TRUE(be_vers.has_value());
+  EXPECT_TRUE(be_vers.value().empty());
+
+  // A dynamic symbol whose st_name points past .dynstr into trailing bytes must not leak them.
+  std::vector<std::byte> data(96, std::byte{0});
+  // Entry 0 (null): 24 bytes zero. Entry 1 at offset 24: st_name = 16 (past 8-byte .dynstr).
+  data.at(24) = std::byte{16};
+  // Trailing bytes at offset 48 + 16 = 64 contain a NUL-terminated fake import name "leak".
+  data.at(64) = std::byte{'l'};
+  data.at(65) = std::byte{'e'};
+  data.at(66) = std::byte{'a'};
+  data.at(67) = std::byte{'k'};
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.bits = 64;
+  image.endian = donkey::Endian::Little;
+  donkey::Section dynsym;
+  dynsym.name = ".dynsym";
+  dynsym.file_offset = 0;
+  dynsym.file_size = 48;
+  dynsym.has_file_data = true;
+  donkey::Section dynstr;
+  dynstr.name = ".dynstr";
+  dynstr.file_offset = 48;
+  dynstr.file_size = 8;
+  dynstr.has_file_data = true;
+  image.sections.push_back(dynsym);
+  image.sections.push_back(dynstr);
+  const auto refs = donkey::read_import_references(image, data);
+  ASSERT_TRUE(refs.has_value());
+  EXPECT_TRUE(refs.value().empty());
+}
+
 // readelf -V on stubs_x86_64: abort's version index names GLIBC_2.2.5 of libc.so.6.
 TEST(ElfVersions, NamesTheProviderOfEachVersionedImport) {
   auto loaded = donkey::load_binary(fixture("stubs", "stubs_x86_64"));

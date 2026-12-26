@@ -58,7 +58,12 @@ bool signed_add(std::uint64_t base, std::int32_t offset, std::uint64_t& out) noe
 
 struct RoInfo {
   std::string name;
+  std::uint32_t instance_start = 0;
+  std::uint32_t instance_size = 0;
   std::uint64_t base_methods = 0;
+  std::uint64_t base_protocols = 0;
+  std::uint64_t ivars = 0;
+  std::uint64_t base_properties = 0;
 };
 
 class Walker {
@@ -83,8 +88,13 @@ class Walker {
  private:
   std::uint64_t ptrsize() const { return image_.is_64_bit() ? 8 : 4; }
   std::uint64_t data_offset() const { return 4 * ptrsize(); }  // isa, superclass, cache, vtable
+  std::uint64_t instance_start_offset() const { return 4; }
+  std::uint64_t instance_size_offset() const { return 8; }
   std::uint64_t name_offset() const { return image_.is_64_bit() ? 24 : 16; }
   std::uint64_t methods_offset() const { return image_.is_64_bit() ? 32 : 20; }
+  std::uint64_t protocols_offset() const { return image_.is_64_bit() ? 40 : 24; }
+  std::uint64_t ivars_offset() const { return image_.is_64_bit() ? 48 : 28; }
+  std::uint64_t properties_offset() const { return image_.is_64_bit() ? 64 : 36; }
 
   bool field_va(std::uint64_t base, std::uint64_t offset, std::uint64_t& out) const {
     return !checked::add_overflow(base, offset, out);
@@ -174,12 +184,201 @@ class Walker {
         !name_at(name_ptr, ro.name)) {
       return false;
     }
+    std::uint64_t start_va = 0;
+    std::uint64_t size_va = 0;
+    if (!field_va(ro_va, instance_start_offset(), start_va) ||
+        !read_u32_at(start_va, ro.instance_start) ||
+        !field_va(ro_va, instance_size_offset(), size_va) ||
+        !read_u32_at(size_va, ro.instance_size)) {
+      return false;
+    }
     std::uint64_t methods_va = 0;
+    std::uint64_t protocols_va = 0;
+    std::uint64_t ivars_va = 0;
+    std::uint64_t properties_va = 0;
     if (!field_va(ro_va, methods_offset(), methods_va) ||
-        !read_pointer_at(methods_va, ro.base_methods)) {
+        !read_pointer_at(methods_va, ro.base_methods) ||
+        !field_va(ro_va, protocols_offset(), protocols_va) ||
+        !read_pointer_at(protocols_va, ro.base_protocols) ||
+        !field_va(ro_va, ivars_offset(), ivars_va) || !read_pointer_at(ivars_va, ro.ivars) ||
+        !field_va(ro_va, properties_offset(), properties_va) ||
+        !read_pointer_at(properties_va, ro.base_properties)) {
       return false;
     }
     return true;
+  }
+
+  bool printable_ascii(std::string_view text) const {
+    return text.size() <= kObjcMaxNameLength && std::all_of(text.begin(), text.end(), [](char ch) {
+             const auto byte = static_cast<unsigned char>(ch);
+             return byte >= 0x20U && byte <= 0x7EU;
+           });
+  }
+
+  [[nodiscard]] bool section_remaining(std::uint64_t list_va, std::uint64_t& remaining) const {
+    if (list_va % ptrsize() != 0) {
+      return false;
+    }
+    const Section* section = image_.section_for_va(list_va);
+    if (section == nullptr || !section->has_file_data || list_va < section->address) {
+      return false;
+    }
+    const std::uint64_t in_section = list_va - section->address;
+    if (in_section >= section->file_size) {
+      return false;
+    }
+    remaining = section->file_size - in_section;
+    return true;
+  }
+
+  void read_protocol_list(std::uint64_t list_va, std::vector<std::string>& protocols) {
+    if (list_va == 0) {
+      return;
+    }
+    std::uint64_t remaining = 0;
+    std::uint64_t count = 0;
+    if (!section_remaining(list_va, remaining) || remaining < ptrsize() ||
+        !read_pointer_at(list_va, count)) {
+      ++out_.malformed;
+      return;
+    }
+    if (count > limits_.max_protocols_per_owner) {
+      ++out_.malformed;
+      return;
+    }
+    std::uint64_t list_bytes = 0;
+    if (checked::mul_overflow(count, ptrsize(), list_bytes) || list_bytes > remaining - ptrsize()) {
+      ++out_.malformed;
+      return;
+    }
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint64_t slot_va = 0;
+      std::uint64_t proto_va = 0;
+      std::uint64_t name_field = 0;
+      std::uint64_t name_ptr = 0;
+      std::string name;
+      if (!field_va(list_va, ptrsize() + i * ptrsize(), slot_va) ||
+          !read_pointer_at(slot_va, proto_va) || proto_va == 0 || proto_va % ptrsize() != 0 ||
+          !field_va(proto_va, ptrsize(), name_field) || !read_pointer_at(name_field, name_ptr) ||
+          !name_at(name_ptr, name)) {
+        ++out_.malformed;
+        continue;
+      }
+      protocols.push_back(std::move(name));
+    }
+  }
+
+  void read_ivar_list(std::uint64_t list_va, std::vector<ObjcIvar>& ivars) {
+    if (list_va == 0) {
+      return;
+    }
+    std::uint64_t remaining = 0;
+    std::uint32_t entsize = 0;
+    std::uint32_t count = 0;
+    std::uint64_t count_va = 0;
+    if (!section_remaining(list_va, remaining) || remaining < 8 ||
+        !field_va(list_va, 4, count_va) || !read_u32_at(list_va, entsize) ||
+        !read_u32_at(count_va, count)) {
+      ++out_.malformed;
+      return;
+    }
+    const std::uint64_t entry_size = image_.is_64_bit() ? 32 : 20;
+    if (entsize != entry_size || count > limits_.max_ivars_per_class) {
+      ++out_.malformed;
+      return;
+    }
+    std::uint64_t list_bytes = 0;
+    if (checked::mul_overflow(count, entry_size, list_bytes) || list_bytes > remaining - 8) {
+      ++out_.malformed;
+      return;
+    }
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint64_t entry_va = 0;
+      std::uint64_t name_field = 0;
+      std::uint64_t type_field = 0;
+      std::uint64_t align_field = 0;
+      std::uint64_t size_field = 0;
+      std::uint64_t offset_ptr = 0;
+      std::uint64_t name_ptr = 0;
+      std::uint64_t type_ptr = 0;
+      ObjcIvar ivar;
+      if (!field_va(list_va, 8 + i * entry_size, entry_va) ||
+          !field_va(entry_va, ptrsize(), name_field) ||
+          !field_va(entry_va, 2 * ptrsize(), type_field) ||
+          !field_va(entry_va, 3 * ptrsize(), align_field) ||
+          !field_va(entry_va, 3 * ptrsize() + 4, size_field) ||
+          !read_pointer_at(entry_va, offset_ptr) || !read_pointer_at(name_field, name_ptr) ||
+          !read_pointer_at(type_field, type_ptr) ||
+          !read_u32_at(align_field, ivar.alignment_log2) || !read_u32_at(size_field, ivar.size) ||
+          !name_at(name_ptr, ivar.name)) {
+        ++out_.malformed;
+        continue;
+      }
+      if (type_ptr != 0) {
+        std::string type;
+        if (string_at(type_ptr, type) && printable_ascii(type)) {
+          ivar.type = std::move(type);
+        } else {
+          ++out_.malformed;  // kept without type, matching method.types
+        }
+      }
+      if (offset_ptr != 0) {
+        ivar.offset_var_address = offset_ptr;
+        std::uint32_t raw_offset = 0;
+        if (read_u32_at(offset_ptr, raw_offset)) {
+          ivar.offset = static_cast<std::int32_t>(raw_offset);
+        }
+      }
+      ivars.push_back(std::move(ivar));
+    }
+  }
+
+  void read_property_list(std::uint64_t list_va, std::vector<ObjcProperty>& properties) {
+    if (list_va == 0) {
+      return;
+    }
+    std::uint64_t remaining = 0;
+    std::uint32_t entsize = 0;
+    std::uint32_t count = 0;
+    std::uint64_t count_va = 0;
+    if (!section_remaining(list_va, remaining) || remaining < 8 ||
+        !field_va(list_va, 4, count_va) || !read_u32_at(list_va, entsize) ||
+        !read_u32_at(count_va, count)) {
+      ++out_.malformed;
+      return;
+    }
+    const std::uint64_t entry_size = 2 * ptrsize();
+    if (entsize != entry_size || count > limits_.max_properties_per_class) {
+      ++out_.malformed;
+      return;
+    }
+    std::uint64_t list_bytes = 0;
+    if (checked::mul_overflow(count, entry_size, list_bytes) || list_bytes > remaining - 8) {
+      ++out_.malformed;
+      return;
+    }
+    for (std::uint64_t i = 0; i < count; ++i) {
+      std::uint64_t entry_va = 0;
+      std::uint64_t attr_field = 0;
+      std::uint64_t name_ptr = 0;
+      std::uint64_t attr_ptr = 0;
+      ObjcProperty prop;
+      if (!field_va(list_va, 8 + i * entry_size, entry_va) ||
+          !field_va(entry_va, ptrsize(), attr_field) || !read_pointer_at(entry_va, name_ptr) ||
+          !read_pointer_at(attr_field, attr_ptr) || !name_at(name_ptr, prop.name)) {
+        ++out_.malformed;
+        continue;
+      }
+      if (attr_ptr != 0) {
+        std::string attrs;
+        if (string_at(attr_ptr, attrs) && printable_ascii(attrs)) {
+          prop.attributes = std::move(attrs);
+        } else {
+          ++out_.malformed;
+        }
+      }
+      properties.push_back(std::move(prop));
+    }
   }
 
   void read_method_list(std::uint64_t list_va, bool is_class_method,
@@ -337,8 +536,17 @@ class Walker {
       ObjcClass cls;
       cls.name = ro.name;
       cls.address = class_va;
+      cls.instance_start = ro.instance_start;
+      cls.instance_size = ro.instance_size;
+      std::uint64_t superclass_field = 0;
+      if (field_va(class_va, ptrsize(), superclass_field)) {
+        (void)read_pointer_at(superclass_field, cls.superclass_address);
+      }
       class_index_.emplace(class_va, out_.classes.size());
       read_method_list(ro.base_methods, false, cls.methods);
+      read_protocol_list(ro.base_protocols, cls.protocols);
+      read_ivar_list(ro.ivars, cls.ivars);
+      read_property_list(ro.base_properties, cls.properties);
       // Class methods live on the metaclass, reached through isa (walked once: a crafted
       // isa cycle or a shared metaclass is bounded by the visited set, never chased).
       std::uint64_t isa = 0;
@@ -353,6 +561,17 @@ class Walker {
         }
       }
       out_.classes.push_back(std::move(cls));
+    }
+    // Resolve superclass names only against classes listed in this image (external roots like
+    // NSObject stay empty rather than guessed or counted malformed).
+    for (ObjcClass& cls : out_.classes) {
+      if (cls.superclass_address == 0) {
+        continue;
+      }
+      const auto found = class_index_.find(cls.superclass_address);
+      if (found != class_index_.end()) {
+        cls.superclass_name = out_.classes[found->second].name;
+      }
     }
   }
 
@@ -399,10 +618,14 @@ class Walker {
       std::uint64_t instance_list = 0;
       std::uint64_t class_field = 0;
       std::uint64_t class_list = 0;
+      std::uint64_t protocols_field = 0;
+      std::uint64_t protocols_list = 0;
       if (!field_va(category_va, 2 * ptrsize(), instance_field) ||
           !read_pointer_at(instance_field, instance_list) ||
           !field_va(category_va, 3 * ptrsize(), class_field) ||
-          !read_pointer_at(class_field, class_list)) {
+          !read_pointer_at(class_field, class_list) ||
+          !field_va(category_va, 4 * ptrsize(), protocols_field) ||
+          !read_pointer_at(protocols_field, protocols_list)) {
         ++out_.malformed;
         continue;
       }
@@ -412,6 +635,7 @@ class Walker {
       category.class_address = cls_ptr;
       read_method_list(instance_list, false, category.methods);
       read_method_list(class_list, true, category.methods);
+      read_protocol_list(protocols_list, category.protocols);
       out_.categories.push_back(std::move(category));
     }
   }

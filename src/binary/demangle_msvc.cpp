@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -51,38 +52,128 @@ std::optional<unsigned> qualifier_letter(char c) {
   }
 }
 
-/// A type. A pointer or reference has `pointee`; `ptr` is '*', '&' or 'r' (for `&&`). `cv`
-/// qualifies this object: the base type for a base, the pointer itself for a pointer.
+/// A type. A pointer, member pointer or reference has `pointee`; `ptr` is '*', '&' or 'r' (for
+/// `&&`), and `member_scope` is non-empty for a pointer to data member. An array node has
+/// non-empty `array_dims` and `pointee` as its element type. `cv` qualifies this object: the base
+/// type for a base, the pointer itself for a pointer.
 struct Ty {
   std::string base;
   unsigned cv = 0;
   char ptr = 0;
+  std::string member_scope;
+  std::vector<std::uint64_t> array_dims;
   std::shared_ptr<Ty> pointee;
 };
 
-std::string render(const Ty& type) {
+void apply_cv(Ty& type, unsigned cv) {
+  Ty* current = &type;
+  while (!current->array_dims.empty() && current->pointee) {
+    current = current->pointee.get();
+  }
+  current->cv |= cv;
+}
+
+std::string render_declarator(const Ty& type, const std::string& inner, bool inner_is_ptr_like) {
   if (!type.pointee) {
-    std::string text = type.base;
+    std::string head = type.base;
     if (type.cv != 0) {
-      text += " " + cv_text(type.cv);
+      head += " " + cv_text(type.cv);
     }
-    return text;
+    return inner.empty() ? head : head + " " + inner;
   }
-  const std::string inner = render(*type.pointee);
-  std::string text = inner;
-  // `int **` has no space between the stars; `int *const *` and `int *&` do: after a
-  // qualified or base type the marker is set off by a space.
-  if (inner.empty() || inner.back() != '*') {
-    text += " ";
+  if (!type.array_dims.empty()) {
+    std::string suffix;
+    for (const std::uint64_t dim : type.array_dims) {
+      suffix += "[";
+      suffix += std::to_string(dim);
+      suffix += "]";
+    }
+    const std::string wrapped =
+        (!inner.empty() && inner_is_ptr_like) ? "(" + inner + ")" + suffix : inner + suffix;
+    return render_declarator(*type.pointee, wrapped, false);
   }
-  text += type.ptr == '*' ? "*" : "&";
-  if (type.ptr == 'r') {
-    text += "&";
+  std::string token;
+  if (!type.member_scope.empty()) {
+    token = type.member_scope + "::*";
+  } else if (type.ptr == '*') {
+    token = "*";
+  } else if (type.ptr == 'r') {
+    token = "&&";
+  } else {
+    token = "&";
   }
   if (type.cv != 0) {
-    text += cv_text(type.cv);
+    token += cv_text(type.cv);
   }
-  return text;
+  std::string combined;
+  if (inner.empty()) {
+    combined = std::move(token);
+  } else if (type.cv == 0 && type.member_scope.empty() && type.ptr == '*' &&
+             (inner.front() == '*' || inner.front() == '&' || inner.front() == '(')) {
+    combined = token + inner;
+  } else {
+    combined = token + " " + inner;
+  }
+  return render_declarator(*type.pointee, combined, true);
+}
+
+std::string render(const Ty& type) {
+  return render_declarator(type, std::string(), false);
+}
+
+void append_hex(std::string& out, std::uint32_t value, std::size_t digits) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
+  out += "\\x";
+  for (std::size_t i = digits; i > 0; --i) {
+    out += kHex[(value >> ((i - 1U) * 4U)) & 0xFU];
+  }
+}
+
+void append_escaped_unit(std::string& out, std::uint32_t unit, bool wide) {
+  switch (unit) {
+    case '\0':
+      out += "\\0";
+      return;
+    case '\a':
+      out += "\\a";
+      return;
+    case '\b':
+      out += "\\b";
+      return;
+    case '\f':
+      out += "\\f";
+      return;
+    case '\n':
+      out += "\\n";
+      return;
+    case '\r':
+      out += "\\r";
+      return;
+    case '\t':
+      out += "\\t";
+      return;
+    case '\v':
+      out += "\\v";
+      return;
+    case '\\':
+      out += "\\\\";
+      return;
+    case '"':
+      out += "\\\"";
+      return;
+    case '\'':
+      out += "\\'";
+      return;
+    default:
+      break;
+  }
+  if (unit >= 0x20U && unit <= 0x7EU) {
+    out += static_cast<char>(unit);
+  } else if (!wide || unit <= 0xFFU) {
+    append_hex(out, unit, 2U);
+  } else {
+    append_hex(out, unit, 4U);
+  }
 }
 
 /// A name: `text` is the entity (`get`, `~Box`, `operator=`) and `scope` holds the enclosing
@@ -218,17 +309,23 @@ class MsvcParser {
     }
     pos_ = 1;
     std::string text;
-    Name name;
-    bool ok = parse_name(name, /*allow_special=*/true);
-    if (ok && at_end()) {
-      ok = syntax("the name ends before its encoding");
-    }
-    if (ok) {
-      if (name.is_vtable) {
-        ok = parse_vtable(name, text);
-      } else {
-        ok = (peek() >= '0' && peek() <= '3') ? parse_variable(name, text)
-                                              : parse_function(name, text);
+    bool ok = true;
+    if (in_.substr(pos_, 4) == "?_C@") {
+      pos_ += 4;
+      ok = parse_string_literal(text);
+    } else {
+      Name name;
+      ok = parse_name(name, /*allow_special=*/true);
+      if (ok && at_end()) {
+        ok = syntax("the name ends before its encoding");
+      }
+      if (ok) {
+        if (name.is_vtable) {
+          ok = parse_vtable(name, text);
+        } else {
+          ok = (peek() >= '0' && peek() <= '3') ? parse_variable(name, text)
+                                                : parse_function(name, text);
+        }
       }
     }
     if (ok && pos_ != in_.size()) {
@@ -428,6 +525,209 @@ class MsvcParser {
     return true;
   }
 
+  /// An MSVC encoded unsigned integer: digits `0`-`9` encode 1-10 directly; otherwise base-16
+  /// nibbles `A`-`P` terminated by `@` (empty before `@` is 0).
+  bool parse_number(std::uint64_t& out, bool* consumed_terminator = nullptr) {
+    if (consumed_terminator != nullptr) {
+      *consumed_terminator = false;
+    }
+    if (at_end()) {
+      return syntax("an encoded number is missing");
+    }
+    const char first = peek();
+    if (first >= '0' && first <= '9') {
+      out = static_cast<std::uint64_t>(first - '0') + 1U;
+      ++pos_;
+      return true;
+    }
+    if (first == '@') {
+      out = 0;
+      ++pos_;
+      if (consumed_terminator != nullptr) {
+        *consumed_terminator = true;
+      }
+      return true;
+    }
+    if (first < 'A' || first > 'P') {
+      return syntax("expected an encoded number");
+    }
+    std::uint64_t value = 0;
+    while (true) {
+      if (at_end()) {
+        return syntax("an encoded number is not terminated");
+      }
+      const char c = peek();
+      if (c == '@') {
+        ++pos_;
+        out = value;
+        if (consumed_terminator != nullptr) {
+          *consumed_terminator = true;
+        }
+        return true;
+      }
+      if (c < 'A' || c > 'P') {
+        return syntax("an encoded number has an invalid digit");
+      }
+      if (value > (std::numeric_limits<std::uint64_t>::max() >> 4U)) {
+        return syntax("an encoded number overflows");
+      }
+      value = (value << 4U) | static_cast<std::uint64_t>(c - 'A');
+      ++pos_;
+    }
+  }
+
+  /// An MSVC decorated string literal: `??_C@_<width><byte_length><checksum>@<chars>@`.
+  bool parse_string_literal(std::string& out) {
+    if (!at('_')) {
+      return syntax("a string literal is missing its leading underscore");
+    }
+    ++pos_;
+    if (at_end()) {
+      return syntax("a string literal is missing its character width");
+    }
+    const char width = peek();
+    if (width != '0' && width != '1') {
+      return unsupported("this string literal character width is not supported");
+    }
+    const bool wide = width == '1';
+    ++pos_;
+    std::uint64_t byte_length = 0;
+    if (!parse_number(byte_length)) {
+      return false;
+    }
+    if (wide ? (byte_length < 2U || (byte_length % 2U) != 0U) : (byte_length < 1U)) {
+      return syntax("a string literal has an invalid byte length");
+    }
+    const std::size_t checksum_start = pos_;
+    while (!at_end() && !at('@')) {
+      const char ch = peek();
+      const bool ok_char =
+          (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+      if (!ok_char) {
+        return syntax("a string literal checksum has an invalid character");
+      }
+      ++pos_;
+    }
+    if (pos_ == checksum_start || !at('@')) {
+      return syntax("a string literal checksum is missing or not terminated");
+    }
+    ++pos_;
+    const std::size_t max_bytes = std::min<std::size_t>(options_.max_input_bytes, 4096U);
+    std::vector<std::uint8_t> bytes;
+    while (true) {
+      if (at_end()) {
+        return syntax("a string literal is not terminated");
+      }
+      const char c = peek();
+      if (c == '@') {
+        ++pos_;
+        break;
+      }
+      if (bytes.size() >= max_bytes) {
+        return fail("demangle.too_large", "the string literal is longer than the limit");
+      }
+      if (c == '?') {
+        ++pos_;
+        if (at_end()) {
+          return syntax("a string literal escape is truncated");
+        }
+        const char esc = peek();
+        if (esc == '$') {
+          ++pos_;
+          if (pos_ + 1 >= in_.size()) {
+            return syntax("a string literal hex escape is truncated");
+          }
+          const char hi = peek(0);
+          const char lo = peek(1);
+          if (hi < 'A' || hi > 'P' || lo < 'A' || lo > 'P') {
+            return syntax("a string literal hex escape has an invalid digit");
+          }
+          bytes.push_back(static_cast<std::uint8_t>(((hi - 'A') << 4U) | (lo - 'A')));
+          pos_ += 2;
+          continue;
+        }
+        std::uint8_t decoded = 0;
+        switch (esc) {
+          case '0':
+            decoded = ',';
+            break;
+          case '1':
+            decoded = '/';
+            break;
+          case '2':
+            decoded = '\\';
+            break;
+          case '3':
+            decoded = ':';
+            break;
+          case '4':
+            decoded = '.';
+            break;
+          case '5':
+            decoded = ' ';
+            break;
+          case '6':
+            decoded = '\n';
+            break;
+          case '7':
+            decoded = '\t';
+            break;
+          case '8':
+            decoded = '\'';
+            break;
+          case '9':
+            decoded = '-';
+            break;
+          default:
+            if ((esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z')) {
+              decoded = static_cast<std::uint8_t>(static_cast<unsigned char>(esc) | 0x80U);
+            } else {
+              return syntax("a string literal has an unknown escape");
+            }
+            break;
+        }
+        bytes.push_back(decoded);
+        ++pos_;
+        continue;
+      }
+      bytes.push_back(static_cast<std::uint8_t>(static_cast<unsigned char>(c)));
+      ++pos_;
+    }
+    const bool truncated = bytes.size() < byte_length;
+    out.clear();
+    if (wide) {
+      if ((bytes.size() % 2U) != 0U) {
+        return syntax("a wide string literal has an odd number of bytes");
+      }
+      std::vector<std::uint16_t> units;
+      units.reserve(bytes.size() / 2U);
+      for (std::size_t i = 0; i < bytes.size(); i += 2U) {
+        units.push_back(static_cast<std::uint16_t>((static_cast<unsigned>(bytes[i]) << 8U) |
+                                                   static_cast<unsigned>(bytes[i + 1U])));
+      }
+      if (!truncated && !units.empty() && units.back() == 0U) {
+        units.pop_back();
+      }
+      out = "L\"";
+      for (const std::uint16_t unit : units) {
+        append_escaped_unit(out, unit, /*wide=*/true);
+      }
+    } else {
+      if (!truncated && !bytes.empty() && bytes.back() == 0U) {
+        bytes.pop_back();
+      }
+      out = "\"";
+      for (const std::uint8_t byte : bytes) {
+        append_escaped_unit(out, byte, /*wide=*/false);
+      }
+    }
+    out += '"';
+    if (truncated) {
+      out += "...";
+    }
+    return true;
+  }
+
   /// A type, nested up to `options_.max_depth` levels.
   bool parse_type(Ty& out, int depth) {
     if (depth > options_.max_depth) {
@@ -437,23 +737,79 @@ class MsvcParser {
       return syntax("a type is missing");
     }
     const char c = peek();
+    if (c == '$' && peek(1) == '$' && peek(2) == 'C') {
+      pos_ += 3;
+      const std::optional<unsigned> letter = qualifier_letter(peek());
+      if (!letter) {
+        return syntax("a qualified type has no qualifier letter");
+      }
+      ++pos_;
+      if (!parse_type(out, depth + 1)) {
+        return false;
+      }
+      apply_cv(out, *letter);
+      return true;
+    }
+    if (c == 'Y') {
+      ++pos_;
+      std::uint64_t dim_count = 0;
+      if (!parse_number(dim_count)) {
+        return false;
+      }
+      if (dim_count == 0U) {
+        return syntax("an array type must have at least one dimension");
+      }
+      if (dim_count > 32U) {
+        return fail("demangle.too_deep", "the array has too many dimensions");
+      }
+      out.array_dims.reserve(static_cast<std::size_t>(dim_count));
+      for (std::uint64_t i = 0; i < dim_count; ++i) {
+        std::uint64_t dim = 0;
+        if (!parse_number(dim)) {
+          return false;
+        }
+        out.array_dims.push_back(dim);
+      }
+      out.pointee = std::make_shared<Ty>();
+      return parse_type(*out.pointee, depth + 1);
+    }
     if (c == 'P' || c == 'Q' || c == 'R' || c == 'S') {
       ++pos_;
       if (at('E')) {
         ++pos_;  // the 64-bit pointer marker
       }
+      const unsigned ptr_cv = c == 'Q'   ? kConst
+                              : c == 'R' ? kVolatile
+                              : c == 'S' ? (kConst | kVolatile)
+                                         : 0U;
       const std::optional<unsigned> letter = qualifier_letter(peek());
-      if (!letter) {
-        // `6` is a function type and `Q` or `R` a pointer to a member: neither is in the grammar.
-        if (peek() == '6' || peek() == 'Q' || peek() == 'R') {
-          return unsupported("pointers to functions and members are not supported");
-        }
-        return syntax("a pointer has no qualifier letter");
+      if (letter) {
+        ++pos_;
+        out.ptr = '*';
+        out.cv = ptr_cv;
+        return parse_pointee(out, depth, *letter);
       }
-      ++pos_;
-      out.ptr = '*';
-      out.cv = c == 'Q' ? kConst : c == 'R' ? kVolatile : c == 'S' ? (kConst | kVolatile) : 0U;
-      return parse_pointee(out, depth, *letter);
+      const char next = peek();
+      if (next == 'Q' || next == 'R' || next == 'S' || next == 'T') {
+        const unsigned pointee_cv = next == 'R'   ? kConst
+                                    : next == 'S' ? kVolatile
+                                    : next == 'T' ? (kConst | kVolatile)
+                                                  : 0U;
+        ++pos_;
+        Name scope;
+        if (!parse_name(scope, /*allow_special=*/false)) {
+          return false;
+        }
+        out.ptr = '*';
+        out.cv = ptr_cv;
+        out.member_scope = qualified(scope);
+        return parse_pointee(out, depth, pointee_cv);
+      }
+      // `6` is a function type and `8` a pointer to a member function: neither is in the grammar.
+      if (next == '6' || next == '8') {
+        return unsupported("pointers to functions and member functions are not supported");
+      }
+      return syntax("a pointer has no qualifier letter");
     }
     if (c == 'A' || (c == '$' && peek(1) == '$' && peek(2) == 'Q')) {
       const bool rvalue = c == '$';
@@ -527,7 +883,7 @@ class MsvcParser {
     if (!parse_type(*out.pointee, depth + 1)) {
       return false;
     }
-    out.pointee->cv |= pointee_cv;
+    apply_cv(*out.pointee, pointee_cv);
     return true;
   }
 

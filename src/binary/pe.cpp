@@ -15,6 +15,8 @@ namespace {
 
 constexpr std::uint64_t kMaxSections = 4096;
 constexpr std::uint64_t kMaxImportDescriptors = 4096;
+constexpr std::uint64_t kMaxDelayDescriptors = 4096;
+constexpr std::uint64_t kMaxTlsCallbacks = 64;
 constexpr std::uint64_t kMaxThunks = 65536;
 constexpr std::uint64_t kMaxExports = 65536;
 constexpr std::uint64_t kMaxSymbols = 200000;
@@ -524,6 +526,283 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
       }
     }
   }
+  // TLS callbacks (data directory index 9).
+  if (directories.size() > 9 && directories[9].rva != 0) {
+    auto tls_offset = rva_to_file_offset(image, directories[9].rva);
+    const std::size_t tls_dir_size = plus ? 40 : 24;
+    if (!tls_offset || !checked::in_range(tls_offset.value(), tls_dir_size, reader.size())) {
+      image.partial = true;
+      image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                           "TLS directory lies outside the image file", directories[9].rva);
+    } else {
+      const std::uint64_t cb_field_at = tls_offset.value() + (plus ? 24 : 12);
+      std::uint64_t callbacks_va = 0;
+      bool cb_field_ok = false;
+      if (plus) {
+        auto v = reader.u64(cb_field_at, Endian::Little);
+        cb_field_ok = v.has_value();
+        callbacks_va = v ? v.value() : 0;
+      } else {
+        auto v = reader.u32(cb_field_at, Endian::Little);
+        cb_field_ok = v.has_value();
+        callbacks_va = v ? v.value() : 0;
+      }
+      if (!cb_field_ok) {
+        image.partial = true;
+        image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                             "TLS callback pointer could not be read", cb_field_at);
+      } else if (callbacks_va != 0) {
+        auto cb_offset = image.va_to_file_offset(callbacks_va);
+        if (!cb_offset) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                               "TLS callback array lies outside the image", callbacks_va);
+        } else {
+          const std::uint64_t pointer_size = plus ? 8 : 4;
+          bool terminated = false;
+          std::set<std::pair<std::uint64_t, std::string>> existing_names;
+          for (const Symbol& s : image.symbols) {
+            if (!s.imported) {
+              existing_names.emplace(s.address, s.name);
+            }
+          }
+          for (std::uint64_t k = 0; k < kMaxTlsCallbacks; ++k) {
+            std::uint64_t entry_off = 0;
+            if (checked::add_overflow(cb_offset.value(), k * pointer_size, entry_off) ||
+                !checked::in_range(entry_off, pointer_size, reader.size())) {
+              image.partial = true;
+              image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                                   "TLS callback array extends past end of file", entry_off);
+              terminated = true;
+              break;
+            }
+            std::uint64_t cb_va = 0;
+            if (plus) {
+              auto v = reader.u64(entry_off, Endian::Little);
+              if (!v) {
+                image.partial = true;
+                image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                                     "TLS callback entry could not be read", entry_off);
+                terminated = true;
+                break;
+              }
+              cb_va = v.value();
+            } else {
+              auto v = reader.u32(entry_off, Endian::Little);
+              if (!v) {
+                image.partial = true;
+                image.add_diagnostic(Status::Partial, "pe.tls_out_of_bounds",
+                                     "TLS callback entry could not be read", entry_off);
+                terminated = true;
+                break;
+              }
+              cb_va = v.value();
+            }
+            if (cb_va == 0) {
+              terminated = true;
+              break;
+            }
+            const Section* sec = image.section_for_va(cb_va);
+            if (sec == nullptr || !sec->executable) {
+              continue;
+            }
+            Symbol symbol;
+            symbol.name = "tls_callback_" + std::to_string(k);
+            symbol.address = cb_va;
+            symbol.kind = SymbolKind::Function;
+            symbol.binding = SymbolBinding::Local;
+            if (!existing_names.emplace(symbol.address, symbol.name).second) {
+              continue;
+            }
+            if (!add_symbol(std::move(symbol))) {
+              image.partial = true;
+              image.add_diagnostic(Status::ResourceLimit, "pe.too_many_symbols",
+                                   "TLS callback symbol count exceeds the limit", entry_off);
+              terminated = true;
+              break;
+            }
+          }
+          if (!terminated) {
+            image.partial = true;
+            image.add_diagnostic(Status::Partial, "pe.too_many_tls_callbacks",
+                                 "TLS callback array exceeds the limit without a terminator",
+                                 cb_offset.value());
+          }
+        }
+      }
+    }
+  }
+
+  // Delay-load imports (data directory index 13).
+  if (directories.size() > 13 && directories[13].rva != 0) {
+    auto delay_offset = rva_to_file_offset(image, directories[13].rva);
+    if (!delay_offset) {
+      image.partial = true;
+      image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                           "delay-load import directory lies outside the image",
+                           directories[13].rva);
+    } else {
+      const std::uint64_t pointer_size = plus ? 8 : 4;
+      const auto to_rva = [&](std::uint32_t field, bool is_rva, std::uint32_t& out) -> bool {
+        if (is_rva) {
+          out = field;
+          return true;
+        }
+        if (plus || field < image_base) {
+          return false;
+        }
+        out = static_cast<std::uint32_t>(field - image_base);
+        return true;
+      };
+      for (std::uint64_t i = 0; i < kMaxDelayDescriptors; ++i) {
+        std::uint64_t desc_off = 0;
+        if (checked::add_overflow(delay_offset.value(), i * 32, desc_off) ||
+            !checked::in_range(desc_off, 32, reader.size())) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                               "delay-load import descriptor extends past end of file", desc_off);
+          break;
+        }
+        auto desc = reader.slice(desc_off, 32);
+        if (!desc) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                               "delay-load import descriptor could not be read", desc_off);
+          break;
+        }
+        const ByteReader entry(desc.value());
+        auto attrs = entry.u32(0, Endian::Little);
+        auto dll_field = entry.u32(4, Endian::Little);
+        auto iat_field = entry.u32(12, Endian::Little);
+        auto int_field = entry.u32(16, Endian::Little);
+        if (!attrs || !dll_field || !iat_field || !int_field) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                               "delay-load import descriptor fields could not be read", desc_off);
+          break;
+        }
+        if (dll_field.value() == 0 && iat_field.value() == 0 && int_field.value() == 0) {
+          break;
+        }
+        if (dll_field.value() == 0) {
+          break;
+        }
+        const bool is_rva = (attrs.value() & 1U) != 0;
+        std::uint32_t dll_rva = 0;
+        std::uint32_t iat_rva = 0;
+        std::uint32_t int_rva = 0;
+        if (!to_rva(dll_field.value(), is_rva, dll_rva) ||
+            !to_rva(iat_field.value(), is_rva, iat_rva) ||
+            !to_rva(int_field.value(), is_rva, int_rva)) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                               "delay-load import uses an unsupported or out-of-range VA",
+                               desc_off);
+          break;
+        }
+        std::string module;
+        auto mod_res = read_c_string(dll_rva, module);
+        auto thunk_offset = rva_to_file_offset(image, int_rva);
+        if (!mod_res || !thunk_offset) {
+          image.partial = true;
+          image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                               "delay-load import name or lookup table lies outside the image",
+                               desc_off);
+          break;
+        }
+        bool stopped = false;
+        for (std::uint64_t j = 0; j < kMaxThunks; ++j) {
+          std::uint64_t thunk_at = 0;
+          if (checked::add_overflow(thunk_offset.value(), j * pointer_size, thunk_at) ||
+              !checked::in_range(thunk_at, pointer_size, reader.size())) {
+            image.partial = true;
+            image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                 "delay-load import thunk extends past end of file", thunk_at);
+            stopped = true;
+            break;
+          }
+          std::uint64_t value = 0;
+          if (plus) {
+            auto v = reader.u64(thunk_at, Endian::Little);
+            if (!v) {
+              image.partial = true;
+              image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                   "delay-load import thunk could not be read", thunk_at);
+              stopped = true;
+              break;
+            }
+            value = v.value();
+          } else {
+            auto v = reader.u32(thunk_at, Endian::Little);
+            if (!v) {
+              image.partial = true;
+              image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                   "delay-load import thunk could not be read", thunk_at);
+              stopped = true;
+              break;
+            }
+            value = v.value();
+          }
+          if (value == 0) {
+            break;
+          }
+          std::uint64_t sym_addr = 0;
+          if (checked::add_overflow(image_base, static_cast<std::uint64_t>(iat_rva), sym_addr) ||
+              checked::add_overflow(sym_addr, j * pointer_size, sym_addr)) {
+            image.partial = true;
+            image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                 "delay-load import IAT address overflows", desc_off);
+            stopped = true;
+            break;
+          }
+          Symbol symbol;
+          symbol.module = module;
+          symbol.kind = SymbolKind::Import;
+          symbol.binding = SymbolBinding::Global;
+          symbol.imported = true;
+          symbol.address = sym_addr;
+          const std::uint64_t ordinal_mask = plus ? (1ULL << 63U) : (1ULL << 31U);
+          if ((value & ordinal_mask) != 0) {
+            symbol.name = "ordinal_" + std::to_string(value & 0xFFFFU);
+            symbol.by_ordinal = true;
+          } else {
+            std::uint64_t name_field = value & 0x7FFFFFFFU;
+            std::uint64_t name_rva = 0;
+            if (is_rva) {
+              name_rva = name_field;
+            } else if (!plus && name_field >= image_base) {
+              name_rva = name_field - image_base;
+            } else {
+              image.partial = true;
+              image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                   "delay-load import name VA is invalid", thunk_at);
+              stopped = true;
+              break;
+            }
+            if (checked::add_overflow(name_rva, std::uint64_t{2}, name_rva) ||
+                !read_c_string(name_rva, symbol.name)) {
+              image.partial = true;
+              image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
+                                   "delay-load import name lies outside the image", thunk_at);
+              stopped = true;
+              break;
+            }
+          }
+          if (!add_symbol(std::move(symbol))) {
+            image.partial = true;
+            image.add_diagnostic(Status::ResourceLimit, "pe.too_many_symbols",
+                                 "delay-load import count exceeds the limit", desc_off);
+            stopped = true;
+            break;
+          }
+        }
+        if (stopped) {
+          break;
+        }
+      }
+    }
+  }
+
   image.format_detail += " (" + std::to_string(records.size()) + " sections)";
   return {};
 }

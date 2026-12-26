@@ -186,9 +186,12 @@ endif()
 add_executable(donkey_unit_tests
   unit/acceptance_test.cpp
   unit/archive_test.cpp
+  unit/tar_test.cpp
+  unit/cpio_test.cpp
   unit/dyld_cache_test.cpp
   unit/fingerprint_test.cpp
   unit/firmware_test.cpp
+  unit/uefi_fv_test.cpp
   unit/relocate_test.cpp
   unit/relocate_aarch64_test.cpp
   unit/demangle_test.cpp
@@ -198,6 +201,7 @@ add_executable(donkey_unit_tests
   unit/rtti_test.cpp
   unit/signatures_test.cpp
   unit/call_paths_test.cpp
+  unit/container_scan_test.cpp
   unit/coverage_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
@@ -221,6 +225,7 @@ add_executable(donkey_unit_tests
   unit/debug_compressed_test.cpp
   unit/debug_separate_test.cpp
   unit/pdb_test.cpp
+  unit/pdb_lines_test.cpp
   unit/minidump_test.cpp
   unit/relocate_got_test.cpp
   unit/relocate_common_test.cpp
@@ -259,6 +264,7 @@ add_executable(donkey_unit_tests
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
   unit/interchange_test.cpp
+  unit/symserver_test.cpp
   unit/ir_test.cpp
   unit/simd_shuffle_test.cpp
   unit/emulation_test.cpp

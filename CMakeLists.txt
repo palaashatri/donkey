@@ -81,9 +81,13 @@ donkey_apply_warnings(donkey_foundation)
 
 add_library(donkey_binary STATIC
   src/binary/archive.cpp
+  src/binary/tar.cpp
+  src/binary/cpio.cpp
   src/binary/dyld_cache.cpp
   src/binary/firmware.cpp
   src/binary/svd.cpp
+  src/binary/symserver.cpp
+  src/binary/uefi_fv.cpp
   src/binary/byte_buffer.cpp
   src/binary/byte_reader.cpp
   src/binary/dwarf.cpp
@@ -96,6 +100,7 @@ add_library(donkey_binary STATIC
   src/binary/lsda.cpp
   src/binary/init_fini.cpp
   src/binary/code_pointers.cpp
+  src/binary/container_scan.cpp
   src/binary/objc.cpp
   src/binary/elf.cpp
   src/binary/image.cpp
@@ -121,6 +126,7 @@ add_library(donkey_binary STATIC
   src/binary/zstd.cpp
   src/binary/separate_debug.cpp
   src/binary/pdb.cpp
+  src/binary/pdb_lines.cpp
   src/binary/records.cpp
   src/binary/relocate.cpp
 )
@@ -427,6 +433,17 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_dwarf_line PRIVATE cxx_std_20)
   target_compile_options(fuzz_dwarf_line PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_dwarf_line PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_pdb_lines fuzz/fuzz_pdb_lines.cpp)
+  target_link_libraries(fuzz_pdb_lines PRIVATE donkey::binary)
+  target_compile_features(fuzz_pdb_lines PRIVATE cxx_std_20)
+  target_compile_options(fuzz_pdb_lines PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_pdb_lines PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_uefi_fv fuzz/fuzz_uefi_fv.cpp)
+  target_link_libraries(fuzz_uefi_fv PRIVATE donkey::binary)
+  target_compile_features(fuzz_uefi_fv PRIVATE cxx_std_20)
+  target_compile_options(fuzz_uefi_fv PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_uefi_fv PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_rpc fuzz/fuzz_rpc.cpp apps/donkey-cli/serve.cpp apps/donkey-cli/commands.cpp)
   target_include_directories(fuzz_rpc PRIVATE ${PROJECT_SOURCE_DIR}/apps/donkey-cli)
   target_link_libraries(fuzz_rpc PRIVATE donkey::rpc donkey::project donkey::ir donkey::debug donkey::patch donkey::plugin)
@@ -539,6 +556,17 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_archive PRIVATE cxx_std_20)
   target_compile_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_archive PRIVATE ${DONKEY_FUZZ_SANITIZE})
+
+  add_executable(fuzz_tar fuzz/fuzz_tar.cpp)
+  target_link_libraries(fuzz_tar PRIVATE donkey::binary)
+  target_compile_features(fuzz_tar PRIVATE cxx_std_20)
+  target_compile_options(fuzz_tar PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_tar PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_cpio fuzz/fuzz_cpio.cpp)
+  target_link_libraries(fuzz_cpio PRIVATE donkey::binary)
+  target_compile_features(fuzz_cpio PRIVATE cxx_std_20)
+  target_compile_options(fuzz_cpio PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_cpio PRIVATE ${DONKEY_FUZZ_SANITIZE})
 
   add_executable(fuzz_dyld_cache fuzz/fuzz_dyld_cache.cpp)
   target_link_libraries(fuzz_dyld_cache PRIVATE donkey::binary)

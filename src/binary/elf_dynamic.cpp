@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "donkey/binary/byte_reader.h"
+#include "donkey/core/checked.h"
 
 namespace donkey::binary::detail {
 
@@ -50,7 +51,9 @@ std::vector<std::string> dynamic_symbol_names(const BinaryImage& image,
   }
   std::vector<std::string> names;
   if (symbols == nullptr || strings == nullptr || !symbols->has_file_data ||
-      !strings->has_file_data) {
+      !strings->has_file_data ||
+      !checked::in_range(symbols->file_offset, symbols->file_size, data.size()) ||
+      !checked::in_range(strings->file_offset, strings->file_size, data.size())) {
     return names;
   }
   const ByteReader reader(data);
@@ -65,7 +68,13 @@ std::vector<std::string> dynamic_symbol_names(const BinaryImage& image,
       }
       break;
     }
-    const auto name = reader.c_string(strings->file_offset + name_offset.value(), 4096);
+    if (name_offset.value() >= strings->file_size) {
+      names.emplace_back();
+      continue;
+    }
+    const std::uint64_t room =
+        std::min<std::uint64_t>(4096, strings->file_size - name_offset.value());
+    const auto name = reader.c_string(strings->file_offset + name_offset.value(), room);
     names.emplace_back(name ? std::string(name.value()) : std::string());
   }
   return names;
@@ -80,7 +89,8 @@ std::vector<bool> dynamic_symbol_undefined(const BinaryImage& image,
     }
   }
   std::vector<bool> undefined;
-  if (symbols == nullptr || !symbols->has_file_data) {
+  if (symbols == nullptr || !symbols->has_file_data ||
+      !checked::in_range(symbols->file_offset, symbols->file_size, data.size())) {
     return undefined;
   }
   const ByteReader reader(data);
