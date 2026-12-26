@@ -111,6 +111,47 @@ TEST(GraphLayout, OtherFunctionsAndEmptyFunctionsAreHandled) {
   EXPECT_TRUE(donkey::layout_function_graph(ControlFlowGraph{}, FunctionId{1}).nodes.empty());
 }
 
+TEST(GraphLayout, BarycenterOrderingAvoidsUnnecessaryCrossings) {
+  // Rank 0: entry (0x1000) -> top (0x1010), bottom (0x1020)
+  // Rank 1: top (0x1010) -> child_of_top (0x1040); bottom (0x1020) -> child_of_bottom (0x1030).
+  // Pure address ordering places 0x1030 above 0x1040 and crosses the edges; barycenter ordering
+  // keeps 0x1040 above 0x1030 to match their predecessors.
+  ControlFlowGraph cfg;
+  const FunctionId fn{1};
+  auto add_block = [&](std::uint64_t addr, std::size_t idx) {
+    BasicBlock b;
+    b.id = BasicBlockId{idx + 1};
+    b.function = fn;
+    b.address = addr;
+    b.end_address = addr + 16;
+    b.first_instruction = static_cast<std::uint32_t>(idx * 4);
+    b.instruction_count = 4;
+    cfg.blocks.push_back(b);
+  };
+  add_block(0x1000, 0);  // entry
+  add_block(0x1010, 1);  // top
+  add_block(0x1020, 2);  // bottom
+  add_block(0x1030, 3);  // child of bottom (lower address)
+  add_block(0x1040, 4);  // child of top (higher address)
+  cfg.edges.push_back(CfgEdge{0x100c, 0x1010, CfgEdgeKind::ConditionalFalse});
+  cfg.edges.push_back(CfgEdge{0x100c, 0x1020, CfgEdgeKind::ConditionalTrue});
+  cfg.edges.push_back(CfgEdge{0x101c, 0x1040, CfgEdgeKind::Jump});
+  cfg.edges.push_back(CfgEdge{0x102c, 0x1030, CfgEdgeKind::Jump});
+
+  const auto layout = donkey::layout_function_graph(cfg, fn);
+  ASSERT_EQ(layout.nodes.size(), 5U);
+  std::map<std::size_t, const donkey::GraphNode*> by_block;
+  for (const auto& node : layout.nodes) {
+    by_block[node.block_index] = &node;
+  }
+  EXPECT_EQ(by_block.at(1)->rank, 1U);
+  EXPECT_EQ(by_block.at(2)->rank, 1U);
+  EXPECT_EQ(by_block.at(3)->rank, 2U);
+  EXPECT_EQ(by_block.at(4)->rank, 2U);
+  EXPECT_LT(by_block.at(1)->y, by_block.at(2)->y);
+  EXPECT_LT(by_block.at(4)->y, by_block.at(3)->y);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
