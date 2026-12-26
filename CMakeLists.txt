@@ -214,6 +214,7 @@ add_library(donkey_project STATIC
   src/project/typelib_gen.cpp
   src/project/typelib_apply.cpp
   src/project/bitfields.cpp
+  src/project/struct_synth.cpp
   src/project/types.cpp
 )
 add_library(donkey::project ALIAS donkey_project)
