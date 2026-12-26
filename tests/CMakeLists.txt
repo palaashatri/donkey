@@ -260,6 +260,7 @@ add_executable(donkey_unit_tests
   unit/graph_layout_test.cpp
   unit/graph_minimap_test.cpp
   unit/keymap_test.cpp
+  unit/hex_inspector_test.cpp
   unit/interchange_test.cpp
   unit/ir_test.cpp
   unit/simd_shuffle_test.cpp

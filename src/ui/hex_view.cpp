@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "components.h"
+#include "hex_inspector.h"
 #include "views.h"
 
 namespace donkey::ui::views {
@@ -402,6 +403,48 @@ void hex(const Document& document, UiState& state) {
       }
     }
     ImGui::EndTable();
+  }
+  ImGui::Separator();
+  if (ImGui::CollapsingHeader("Data Inspector")) {
+    static const char* const kEndians = "Image\0Little\0Big\0";
+    ImGui::SetNextItemWidth(110.0f);
+    ImGui::Combo("Endian##hexinsp", &state.hex_inspector_endian, kEndians);
+    const Endian effective = state.hex_inspector_endian == 0
+                                 ? Endian::Little
+                                 : (state.hex_inspector_endian == 1 ? Endian::Big : image.endian);
+    std::uint64_t inspect_offset = offset;
+    if (state.hex_cursor < state.patched_bytes.size()) {
+      inspect_offset = state.hex_cursor;
+    } else if (auto sel_off = image.va_to_file_offset(state.selected_address);
+               sel_off && sel_off.value() < state.patched_bytes.size()) {
+      inspect_offset = sel_off.value();
+    }
+    const std::span<const std::uint8_t> view_bytes(
+        state.patched_bytes.data() + inspect_offset,
+        static_cast<std::size_t>(state.patched_bytes.size() - inspect_offset));
+    const HexInspectorSnapshot snap = inspect_hex_bytes(view_bytes, effective);
+    ImGui::SameLine();
+    ImGui::TextDisabled("offset 0x%llx (%zu bytes available)",
+                        static_cast<unsigned long long>(inspect_offset), snap.bytes_available);
+    if (ImGui::BeginTable("##hexinspector", 2,
+                          ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_BordersInnerV)) {
+      ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+      ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 2.5f);
+      ImGui::TableHeadersRow();
+      for (const HexInspectorRow& row : snap.rows) {
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextUnformatted(row.type_name.c_str());
+        ImGui::TableSetColumnIndex(1);
+        if (row.available) {
+          ImGui::TextUnformatted(row.value.c_str());
+        } else {
+          ImGui::TextDisabled("%s", row.value.c_str());
+        }
+      }
+      ImGui::EndTable();
+    }
   }
   ImGui::Separator();
   draw_patch_editor(document, state);
