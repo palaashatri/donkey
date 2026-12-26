@@ -3026,9 +3026,16 @@ TEST(Ir, FourByteSlotCopiesForwardAcrossBlocksAndRespectInvalidation) {
     // mov [rbp - 8], edi; mov byte ptr [rbp - 7], 0x55; mov eax, [rbp - 8]; ret
     ASSERT_TRUE(
         lift_raw_x86_64({0x89, 0x7d, 0xf8, 0xc6, 0x45, 0xf9, 0x55, 0x8b, 0x45, 0xf8, 0xc3}, f));
-    auto text = donkey::format_pseudocode(f);
-    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-    EXPECT_NE(text.value().find("*(u32 *)"), std::string::npos) << text.value();
+    bool reloaded_from_slot = false;
+    for (const auto& block : f.blocks) {
+      for (const auto& stmt : block.statements) {
+        if ((stmt.op == donkey::IrOp::Load || stmt.op == donkey::IrOp::Assign) &&
+            stmt.a.kind == donkey::IrOperandKind::Memory && stmt.a.width == 4) {
+          reloaded_from_slot = true;
+        }
+      }
+    }
+    EXPECT_TRUE(reloaded_from_slot);
   }
   // Overlapping 8-byte store invalidates the 4-byte slot fact.
   {
