@@ -29,7 +29,9 @@
 #include "donkey/binary/debug_info.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
+#include "donkey/ir/abi.h"
 #include "donkey/ir/debug_names.h"
+#include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
 #include "donkey/ir/ir_json.h"
 #include "donkey/ir/lift.h"
@@ -804,6 +806,149 @@ Reply ir_method(const JsonValue& params, Backend& backend, const CancellationTok
                    json.diagnostic().code + ": " + json.diagnostic().message);
   }
   return success(std::move(json.value()));
+}
+
+// Bounded read-only IR emulation over a copy of the loaded image bytes (#259/#119).
+// Never executes native code and never modifies the file or project database.
+Reply emulate_method(const JsonValue& params, Backend& backend, const CancellationToken& token) {
+  constexpr std::size_t kMaxArgs = 16;
+  constexpr std::size_t kMaxRegs = 32;
+  constexpr std::uint64_t kMaxSteps = 1'000'000;
+  constexpr std::uint64_t kDefaultSteps = 100'000;
+  constexpr std::uint64_t kMaxHeapBytes = 16ULL * 1024ULL * 1024ULL;
+
+  std::vector<std::uint64_t> args;
+  if (const JsonValue* args_val = params.find("args")) {
+    if (!args_val->is_array() || args_val->items.size() > kMaxArgs) {
+      return failure(kInvalidParams, "rpc.invalid_params",
+                     "args must be an array of at most 16 unsigned integers or hex strings");
+    }
+    args.reserve(args_val->items.size());
+    for (const JsonValue& item : args_val->items) {
+      std::uint64_t v = 0;
+      if (!read_address(item, v)) {
+        return failure(kInvalidParams, "rpc.invalid_params",
+                       "each element of args must be an unsigned integer or hex string");
+      }
+      args.push_back(v);
+    }
+  }
+
+  std::vector<IrRegisterValue> reg_presets;
+  if (const JsonValue* regs_val = params.find("registers")) {
+    if (!regs_val->is_object() || regs_val->keys.size() > kMaxRegs) {
+      return failure(kInvalidParams, "rpc.invalid_params",
+                     "registers must be an object with at most 32 register entries");
+    }
+    reg_presets.reserve(regs_val->keys.size());
+    for (std::size_t i = 0; i < regs_val->keys.size(); ++i) {
+      std::uint64_t v = 0;
+      if (!read_address(regs_val->items[i], v)) {
+        return failure(kInvalidParams, "rpc.invalid_params",
+                       "register preset value for '" + regs_val->keys[i] +
+                           "' must be an unsigned integer or hex string");
+      }
+      reg_presets.push_back(IrRegisterValue{regs_val->keys[i], v, 8});
+    }
+  }
+
+  std::uint64_t max_steps = kDefaultSteps;
+  if (auto error = bounded_param(params, "max_steps", kDefaultSteps, kMaxSteps, max_steps)) {
+    return failure(*error);
+  }
+
+  bool writable_image = false;
+  if (const JsonValue* wi = params.find("writable_image")) {
+    if (!wi->is_bool()) {
+      return failure(kInvalidParams, "rpc.invalid_params", "writable_image must be a boolean");
+    }
+    writable_image = wi->boolean;
+  }
+
+  std::uint64_t heap_size = 0;
+  if (const JsonValue* hs = params.find("heap_size")) {
+    if (!read_address(*hs, heap_size) || heap_size > kMaxHeapBytes) {
+      return failure(kInvalidParams, "rpc.invalid_params",
+                     "heap_size must be an integer from 0 to 16777216");
+    }
+  }
+
+  NamedLift lift;
+  if (auto reply = lift_for_method(params, backend, token, lift)) {
+    return *reply;
+  }
+  if (auto error = check_current(backend, lift.snapshot, token)) {
+    return failure(*error);
+  }
+  auto verified = verify_ir(lift.function);
+  if (!verified) {
+    return failure(kAnalysisFailed, "rpc.analysis_failed",
+                   verified.diagnostic().code + ": " + verified.diagnostic().message);
+  }
+
+  const BinaryImage& image = lift.snapshot.loaded->image;
+  IrEmulationOptions emu_opts;
+  emu_opts.eval.architecture = image.architecture;
+  if (image.architecture == Architecture::AArch64) {
+    emu_opts.eval.convention = IrCallingConvention::Aapcs64;
+  } else if (image.architecture == Architecture::X86) {
+    emu_opts.eval.convention = IrCallingConvention::Cdecl32;
+  } else if (image.format == BinaryFormat::Pe) {
+    emu_opts.eval.convention = IrCallingConvention::Win64;
+  } else {
+    emu_opts.eval.convention = IrCallingConvention::SysV64;
+  }
+  emu_opts.eval.max_steps = static_cast<std::size_t>(max_steps);
+  emu_opts.eval.heap_size = static_cast<std::size_t>(heap_size);
+  emu_opts.initial_registers = std::move(reg_presets);
+
+  if (auto bounds =
+          emulation_memory_bounds(image, emu_opts.eval.stack_size, 0, emu_opts.eval.heap_size);
+      !bounds) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   bounds.diagnostic().code + ": " + bounds.diagnostic().message);
+  }
+  IrEvalMemory memory(image, lift.snapshot.loaded->data, writable_image);
+
+  auto emulated = emulate_ir(lift.function, args, memory, emu_opts);
+  if (!emulated) {
+    return failure(kInvalidParams, "rpc.invalid_params",
+                   emulated.diagnostic().code + ": " + emulated.diagnostic().message);
+  }
+  if (auto error = check_current(backend, lift.snapshot, token)) {
+    return failure(*error);
+  }
+
+  const IrEmulationOutcome& outcome = emulated.value();
+  std::vector<std::string> regs_json;
+  regs_json.reserve(outcome.registers.size());
+  for (const IrRegisterValue& r : outcome.registers) {
+    regs_json.push_back("{\"name\": " + json_quote_utf8(r.name) + ", \"value\": " +
+                        quote(hex(r.value)) + ", \"width\": " + std::to_string(r.width) + "}");
+  }
+  std::vector<std::string> writes_json;
+  writes_json.reserve(outcome.memory_writes.size());
+  for (const IrMemoryWrite& mw : outcome.memory_writes) {
+    writes_json.push_back("{\"address\": " + quote(hex(mw.address)) +
+                          ", \"bytes_hex\": " + quote(raw_bytes_hex(mw.bytes)) + "}");
+  }
+  std::vector<std::string> notes;
+  for (const std::string& note : lift.function.notes) {
+    notes.push_back(json_quote_utf8(note));
+  }
+  const std::string ret_json =
+      outcome.return_value.has_value() ? quote(hex(*outcome.return_value)) : "null";
+  return success(
+      "{\"address\": " + quote(hex(lift.address)) +
+      ", \"name\": " + json_quote_utf8(lift.display_name) + ", \"stop\": " +
+      quote(ir_emulation_stop_name(outcome.stop)) + ", \"code\": " + json_quote_utf8(outcome.code) +
+      ", \"message\": " + json_quote_utf8(outcome.message) +
+      ", \"steps\": " + std::to_string(outcome.steps) + ", \"return_value\": " + ret_json +
+      ", \"registers\": " + join(regs_json, "[", "]") +
+      ", \"memory_writes\": " + join(writes_json, "[", "]") +
+      ", \"memory_writes_truncated\": " + (outcome.memory_writes_truncated ? "true" : "false") +
+      ", \"partial\": " + (lift.function.partial ? "true" : "false") +
+      ", \"notes\": " + join(notes, "[", "]") + "}");
 }
 
 // The annotations the backend holds for the open binary.
@@ -1713,6 +1858,9 @@ Reply dispatch(std::string_view method, const JsonValue& params, Backend& backen
   if (method == "ir") {
     return ir_method(params, backend, token);
   }
+  if (method == "emulate") {
+    return emulate_method(params, backend, token);
+  }
   if (method == "annotations.list") {
     return annotations_list_method(backend);
   }
@@ -1875,6 +2023,7 @@ const std::vector<std::string>& cli_method_names() {
       "callgraph",
       "decompile",
       "ir",
+      "emulate",
       "annotations.list",
       "local_types.list",
       "rename",
