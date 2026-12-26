@@ -52,6 +52,12 @@ class GdbRemoteAdapter : public DebugAdapter {
   [[nodiscard]] Result<bool> step_over() override;
   [[nodiscard]] Result<bool> step_out() override;
   [[nodiscard]] Result<Breakpoint> set_breakpoint(std::uint64_t address) override;
+  /// Software breakpoint with a condition evaluated on the host when the stop arrives
+  /// (RSP `Z0`/`z0`). Only allowed while stopped; rejects invalid conditions, unknown
+  /// registers (or registers wider than 64 bits) and addresses that already hold a
+  /// breakpoint.
+  [[nodiscard]] Result<Breakpoint> set_conditional_breakpoint(
+      std::uint64_t address, const std::string& condition) override;
   [[nodiscard]] Result<bool> remove_breakpoint(std::uint64_t id_or_address) override;
   /// Hardware watchpoints over RSP `Z2`/`z2` (write), `Z3`/`z3` (read) and
   /// `Z4`/`z4` (read/write access). Only allowed while stopped; an empty reply
@@ -89,6 +95,7 @@ class GdbRemoteAdapter : public DebugAdapter {
   [[nodiscard]] const AddressTranslator& address_translator() const noexcept override;
 
  private:
+  [[nodiscard]] Result<StopInfo> filter_conditional_stop(const StopInfo& info);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
