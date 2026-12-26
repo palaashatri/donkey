@@ -81,8 +81,15 @@ Diagnostic error_at(Status status, const char* code, std::string message) {
   return Diagnostic::make(status, code, std::move(message));
 }
 
-std::uint64_t round_up(std::uint64_t value, std::uint64_t alignment) {
-  return (value + alignment - 1) / alignment * alignment;
+std::optional<std::uint64_t> checked_round_up(std::uint64_t value, std::uint64_t alignment) {
+  if (alignment == 0) {
+    return std::nullopt;
+  }
+  const std::uint64_t pad = alignment - 1;
+  if (value > std::numeric_limits<std::uint64_t>::max() - pad) {
+    return std::nullopt;
+  }
+  return (value + pad) / alignment * alignment;
 }
 
 void store(std::vector<std::byte>& bytes, std::uint64_t at, unsigned width, std::uint64_t value,
@@ -296,10 +303,11 @@ Result<std::vector<std::byte>> link_relocatable_object(std::span<const std::byte
         continue;
       }
       const std::uint64_t alignment = std::max<std::uint64_t>(header.alignment, 1);
-      next = round_up(next, alignment);
-      if (header.size > std::numeric_limits<std::uint64_t>::max() - next) {
+      const auto aligned = checked_round_up(next, alignment);
+      if (!aligned || header.size > std::numeric_limits<std::uint64_t>::max() - *aligned) {
         return fail("elf.layout_overflow", "the allocated sections do not fit in 64 bits");
       }
+      next = *aligned;
       placed[i] = next;
       image.sections[i].address = next;
       if (thread_local_section) {
@@ -314,7 +322,14 @@ Result<std::vector<std::byte>> link_relocatable_object(std::span<const std::byte
   }
   image.image_base = kObjectBase;
   // The block is rounded to its alignment, as the static TLS block is.
-  const std::uint64_t tls_size = tls_base ? round_up(tls_end - *tls_base, tls_align) : 0;
+  std::uint64_t tls_size = 0;
+  if (tls_base) {
+    const auto rounded_tls = checked_round_up(tls_end - *tls_base, tls_align);
+    if (!rounded_tls) {
+      return fail("elf.layout_overflow", "the TLS block does not fit in 64 bits");
+    }
+    tls_size = *rounded_tls;
+  }
   // The thread-pointer offset of a thread-local address, or nothing outside the block.
   const auto tp_offset = [&](std::uint64_t address) -> std::optional<std::int64_t> {
     if (!tls_base || address < *tls_base || address > tls_end) {
@@ -401,17 +416,26 @@ Result<std::vector<std::byte>> link_relocatable_object(std::span<const std::byte
         if ((alignment & (alignment - 1)) != 0) {
           note(Status::Unsupported, "elf.common_alignment",
                "a common symbol's alignment is not a power of two");
-        } else if (size >
-                   std::numeric_limits<std::uint64_t>::max() - round_up(common_next, alignment)) {
-          note(Status::Unsupported, "elf.common_size", "the common symbols do not fit in 64 bits");
         } else {
-          common_next = round_up(common_next, alignment);
-          address = common_next;
-          common_next += size;
+          const auto aligned_common = checked_round_up(common_next, alignment);
+          if (!aligned_common ||
+              size > std::numeric_limits<std::uint64_t>::max() - *aligned_common) {
+            note(Status::Unsupported, "elf.common_size",
+                 "the common symbols do not fit in 64 bits");
+          } else {
+            common_next = *aligned_common;
+            address = common_next;
+            common_next += size;
+          }
         }
       } else if (section_index != kShnUndef && section_index < placed.size() &&
                  placed[section_index]) {
-        address = *placed[section_index] + value;
+        if (value > std::numeric_limits<std::uint64_t>::max() - *placed[section_index]) {
+          note(Status::Unsupported, "elf.symbol_overflow",
+               "a symbol address does not fit in 64 bits");
+        } else {
+          address = *placed[section_index] + value;
+        }
       }
       if (address && !name.empty()) {
         defined.emplace(name, *address);
@@ -489,7 +513,13 @@ Result<std::vector<std::byte>> link_relocatable_object(std::span<const std::byte
       while (out.size() % 8 != 0) {
         out.push_back(std::byte{0});
       }
-      const std::uint64_t got_address = round_up(next, 8);
+      const auto got_address_opt = checked_round_up(next, 8);
+      if (got_symbols.size() > std::numeric_limits<std::uint64_t>::max() / 8U || !got_address_opt ||
+          static_cast<std::uint64_t>(got_symbols.size()) * 8U >
+              std::numeric_limits<std::uint64_t>::max() - *got_address_opt) {
+        return fail("elf.layout_overflow", "the GOT does not fit in 64 bits");
+      }
+      const std::uint64_t got_address = *got_address_opt;
       const std::uint64_t got_file = out.size();
       out.resize(out.size() + got_symbols.size() * 8, std::byte{0});
       for (std::size_t i = 0; i < got_symbols.size(); ++i) {
