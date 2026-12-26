@@ -310,6 +310,7 @@ donkey_apply_warnings(donkey_rpc)
 # (G31-T2), which are likewise ImGui-free.
 add_library(donkey_session STATIC
   src/ui/graph_minimap.cpp
+  src/ui/keymap.cpp
   src/ui/names.cpp
   src/ui/nav_band.cpp
   src/ui/rpc_live_session.cpp
