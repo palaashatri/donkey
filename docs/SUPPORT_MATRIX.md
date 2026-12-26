@@ -282,18 +282,22 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `Ir.Variadic*`.
 - C library calls (G21-T7): on x86-64 and AArch64, a call of an import shown to bind to the C library (the
   G24-T3 load scope on ELF, with `--program` for a shared library; a C runtime DLL on PE) to
-  `strlen`, `strnlen`, `memchr`, `strchr`, `strrchr`, `strspn`, `strcspn`, `strpbrk`, `strstr`,
-  `strcpy`, `strncpy`, `strcat`, `strncat`, `memcpy`, `memmove` or `memset` carries the function's
-  prototype, and the interpreter runs an executable model of it (overlapping copies/concats stop
-  with `ir.eval_model`). Every model is compared with the host C library on random inputs
+  `strlen`, `strnlen`, `memchr`, `memrchr`, `rawmemchr`, `strchr`, `strchrnul`, `strrchr`, `strspn`,
+  `strcspn`, `strpbrk`, `strstr`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`, `strlcpy`, `strcat`,
+  `strncat`, `strlcat`, `memcpy`, `mempcpy`, `memmove` or `memset` carries the function's prototype,
+  and the interpreter runs an executable model of it (overlapping copies/concats and non-ASCII char
+  searches stop with `ir.eval_model`). Every model is compared with the host C library (or exact
+  POSIX/GNU/BSD specification where the host lacks the function) on random inputs
   (`LibcModels.AgreeWithTheHostCLibrary`). Under GCC 13.3 on Linux x86-64, all 44 `c_lib_*`
   corpus results are Complete and verified (48 vectors each), `c_lib_memcpy_sum`'s zeroing `xor`
   after the call included. On AArch64 the arguments are in `x0`-`x2` (an `int` in `w0`-`w2`) and the
   result in `x0`, and the call clobbers every caller-saved register and `x30`; under GCC 13.3 on Linux
   AArch64 (`qemu-aarch64`), all 33 `c_lib_*` results (-O0, -O2, -O3) are Complete and verified.
-  The six added string models (`strpbrk`, `strstr`, `strcpy`, `strncpy`, `strcat`, `strncat`) have
-  no corpus function or R1 re-measurement yet; calls of imports beyond these sixteen exact models
-  and the three sign-only comparison models (`strcmp`, `strncmp`, `memcmp`) stay Partial.
+  The six added ISO C string models (`strpbrk`, `strstr`, `strcpy`, `strncpy`, `strcat`, `strncat`)
+  and the eight added POSIX/GNU/BSD models (`mempcpy`, `memrchr`, `rawmemchr`, `stpcpy`, `stpncpy`,
+  `strchrnul`, `strlcpy`, `strlcat`) have no corpus function or R1 re-measurement yet; calls of
+  imports beyond these twenty-four exact models and the three sign-only comparison models (`strcmp`,
+  `strncmp`, `memcmp`) stay Partial.
   Not tested on Windows, macOS (Mach-O imports are not bound) or FreeBSD hosts.
 - Calls that do not return (G21-T5): on x86-64 and AArch64, a call or tail call of an import bound to its
   runtime library as no-return (G24-T3) whose C prototype is fixed (`abort`, `__stack_chk_fail`,
@@ -316,7 +320,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   on `main` before W1b copied small blocks in place of gotos and printed two tests as one `&&` or `||`
   condition; the largest function has 385). Every printed
   structure is checked edge by edge against the IR before it is shown (no candidate was refused on the
-  sample). Under the default goto-reduction rules, interior switch-case branches targeting the switch's join block also fold into `break;` (`GotoSwitchBreak.*`, synthetic fixtures; the 1,986-function sample was not re-measured for it, and remaining non-join/cross-region gotos stay open). The gotos are the open part: most go to a block that is already printed (shared joins and
+  sample). Under the default goto-reduction rules, interior switch-case branches targeting the switch's join block also fold into `break;` (`GotoSwitchBreak.*`, synthetic fixtures; the 1,986-function sample was not re-measured for it, and remaining non-join/cross-region gotos stay open). The default rules also copy a chain of up to four small blocks ending at a return, at most eight copied statements, and recover the join of an `if` or `switch` with a returning arm (synthetic evidence only; the sample was not re-measured). The gotos are the open part: most go to a block that is already printed (shared joins and
   short-circuit conditions; `docs/AUDIT.md`, W1 and W1b).
 - Not done: calls of imports beyond the sixteen exact C library models and the three sign-only comparison models (Partial); calls to other images;
   Win64 calls with floating-point arguments or results (integer arguments are carried, `Ir.Win64CallCarriesFourRegisterArguments`; a callee with floating-point arguments or a floating-point result stays unresolved, `Ir.Win64CalleeWithFloatingPointArgumentsStaysUnresolved`, `Ir.Win64CalleeReturningInXmm0StaysUnresolved`); .xdata and ARM64
@@ -1182,7 +1186,20 @@ script-proven there) and, under a non-zero delta, functions with absolute
 in-image operands are refused rather than rebased (a lifter change, not an
 emulation guess). G27-T2 is partial in that
 the CLI hook answers a fixed return value only (general host callbacks are
-library-level `IrImportHook`s), and the heap has no free.
+library-level `IrImportHook`s), and the heap has no free. The library also has
+`make_standard_import_stubs` (`malloc`, `calloc`, `free`, `strcpy`, `strncpy`,
+`strdup`, `strcmp`, `strncmp`, `memcmp`, `getpid`, `GetCurrentProcessId`,
+`getenv`; `EmuStubs.*`): it answers imports only, reads arguments from the call or
+from System V, Win64 or AAPCS64 registers (32-bit cdecl stack arguments are not
+read), is bounded by a string and an allocation limit and the step budget, and the
+CLI and the desktop app do not install it.
+
+Library-only analyst aids, none with a CLI or desktop caller: `DecompilerOverrideStore`
+keeps call-signature, no-return and indirect-target overrides in memory and does not
+apply them to decompilation or save them; `recover_stack_strings` finds printable
+ASCII runs and UTF-16LE runs of ASCII-range characters only, in a buffer the caller
+supplies; `search_decompiled_text` searches the documents the caller supplies for a
+literal.
 
 ## Debugger
 
@@ -1254,4 +1271,4 @@ the listing draws no data rows, and the decompiler does not print string literal
 | Format and reader (T1) | Done | `TypeLib.*`, `fuzz_typelib` | |
 | Generator (T2) | Done for musl | `TypeLibMake.*`, `cli.typelib_show_musl`; `tools/typelib/make-musl.sh` regenerates `typelibs/musl-1.2.4-x86_64-linux.dtl` byte for byte with `CREATED=2026-11-18`, `musl-dev` 1.2.4-2 and GCC 13.3.0 (checked on Ubuntu 24.04 x86-64 on 2026-11-20 by regenerating and comparing with the committed file using `cmp`) | FreeBSD and MinGW-w64 libraries; `.winmd`; function pointers (40 of the 223 musl declarations listed as skipped are refused for a parenthesised declarator, `pthread_create` among them; the others include variables, function definitions, names declared again, `__builtin_va_list` users, `_Complex` types, arrays without a size and what depends on them; the library lists every skipped declaration with its reason) |
 | Applying a library to code (T3) | Done for import stubs of ELF x86-64 programs whose imports bind to a file the library provides (musl programs), and of PE x64 images (tested with a Win64 test library) | `TypeLib.AppliesALibraryPrototypeToAnImportedName` (a musl-linked fixture), `TypeLib.AppliesAWin64LibraryToPeImportThunks` (the MinGW fixture's msvcrt thunks), `TypeLib.ALibraryDoesNotApplyToAnotherCLibrary`, `TypeLib.AnUnshownProviderAppliesNothing`, `TypeLib.AUserPrototypeWinsOverTheLibraryInBothOrders`, `TypeLib.ALoadStoresItsTypesAndRecordTogether`, `TypeLibApply.*`, `cli.project_type_library_*`, `cli.decompile_notes_a_library_prototype`; on six Alpine 3.18 programs (musl 1.2.4) 727 of 2,428 stubs get a musl prototype, and on the seven glibc audit binaries none does (their imports bind to `libc.so.6`) | calls take a prototype's arguments only in the T4 subset below (x86-64 System V, through a stub, integer and pointer arguments); GOT/IAT calls without a stub; ordinal imports not seen on a fixture; Mach-O refused (its stubs are not bound); a library for glibc; no desktop UI |
-| Typed arguments at calls (T4) | Partial: x86-64 System V calls through an import stub that a library prototype applies to, up to six integer, enum and pointer arguments and the result; a printf- or scanf-family variadic call also shows the integer arguments of a constant format string (G21-T4) | `TypeLibApply.RegisterPrototypeFollowsTypedefs`, `Ir.APrototypeWithoutASourceIsNotUsed`, `Ir.LibraryPrototypeSuppliesTheArgumentsOfAnImportCall`, `Ir.VariadicPrototypeLeavesTheCallPartial`, `Ir.VariadicCallCountsItsArgumentsFromAConstantFormatString`, `FormatString.*`, `Ir.UnreadArgumentRegisterWriteIsReportedAsAPossibleMismatch`, `Ir.ArgumentRegisterWithinThePrototypeIsNotAMismatch`, `Ir.CallerReadOfAnArgumentRegisterIsNotAnExtraArgument`, `Ir.APeCallTakesNoLibraryPrototype`, `Ir.APrototypeWithANonIntegerParameterIsNotUsed`, `Ir.VerifierAcceptsLibraryArgumentsAndRefusesUnsourcedOnes`, `cli.decompile_prints_library_call_arguments` (the musl program); 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs, with 80 possible-mismatch notes | the caller stays Partial (an import is not executed); a call with an executable C library model (G21-T7) is run instead; GOT calls without a stub, AArch64, Windows x64, floating-point, struct and stack arguments (a seventh integer parameter); a variadic call's floating-point and stack arguments, and a format that is not a constant of the block |
+| Typed arguments at calls (T4) | Partial: x86-64 System V calls through an import stub that a library prototype applies to, up to six integer, enum and pointer arguments and the result; on AArch64, direct calls and tail calls given a prototype, up to the eight argument registers, with a variadic call showing its fixed arguments only (`Ir.AArch64LibraryPrototype*`); a printf- or scanf-family variadic call also shows the integer arguments of a constant format string (G21-T4) | `TypeLibApply.RegisterPrototypeFollowsTypedefs`, `Ir.APrototypeWithoutASourceIsNotUsed`, `Ir.LibraryPrototypeSuppliesTheArgumentsOfAnImportCall`, `Ir.VariadicPrototypeLeavesTheCallPartial`, `Ir.VariadicCallCountsItsArgumentsFromAConstantFormatString`, `FormatString.*`, `Ir.UnreadArgumentRegisterWriteIsReportedAsAPossibleMismatch`, `Ir.ArgumentRegisterWithinThePrototypeIsNotAMismatch`, `Ir.CallerReadOfAnArgumentRegisterIsNotAnExtraArgument`, `Ir.APeCallTakesNoLibraryPrototype`, `Ir.APrototypeWithANonIntegerParameterIsNotUsed`, `Ir.VerifierAcceptsLibraryArgumentsAndRefusesUnsourcedOnes`, `cli.decompile_prints_library_call_arguments` (the musl program); 14,656 calls in 3,795 of 13,407 functions of six Alpine 3.18 (musl 1.2.4) programs, with 80 possible-mismatch notes | the caller stays Partial (an import is not executed); a call with an executable C library model (G21-T7) is run instead; GOT calls without a stub, AArch64 arguments past x7, Windows x64, floating-point, struct and stack arguments (a seventh integer parameter); a variadic call's floating-point and stack arguments, and a format that is not a constant of the block |
