@@ -601,3 +601,240 @@ TEST(Objc, NonMachOYieldsNothing) {
     EXPECT_FALSE(read.value().truncated) << path;
   }
 }
+
+namespace {
+
+struct SyntheticObjc64 {
+  donkey::BinaryImage image;
+  std::vector<std::byte> file;
+  std::uint64_t data_base = kBase + 0x1000;
+  std::uint64_t str_base = kBase + 0x2000;
+  std::uint64_t next_data = 0x1000;
+  std::uint64_t next_str = 0x2000;
+
+  SyntheticObjc64() : file(0x2800, std::byte{0}) {
+    image.format = donkey::BinaryFormat::MachO;
+    image.architecture = donkey::Architecture::X86_64;
+    image.endian = donkey::Endian::Little;
+    image.bits = 64;
+    image.file_size = file.size();
+
+    donkey::Segment seg;
+    seg.name = "__DATA_CONST";
+    seg.virtual_address = data_base;
+    seg.virtual_size = 0x1000;
+    seg.file_offset = 0x1000;
+    seg.file_size = 0x1000;
+    seg.readable = true;
+    image.segments.push_back(seg);
+
+    donkey::Segment str_seg;
+    str_seg.name = "__TEXT";
+    str_seg.virtual_address = str_base;
+    str_seg.virtual_size = 0x800;
+    str_seg.file_offset = 0x2000;
+    str_seg.file_size = 0x800;
+    str_seg.readable = true;
+    image.segments.push_back(str_seg);
+
+    add_section("__TEXT,__objc_classname", str_base, 0x800);
+  }
+
+  std::uint64_t add_cstr(const std::string& text) {
+    const std::uint64_t va = kBase + next_str;
+    for (const char ch : text) {
+      file[static_cast<std::size_t>(next_str++)] = static_cast<std::byte>(ch);
+    }
+    file[static_cast<std::size_t>(next_str++)] = std::byte{0};
+    return va;
+  }
+
+  std::uint64_t alloc(std::size_t size) {
+    const std::uint64_t off = next_data;
+    next_data = (next_data + size + 7U) & ~std::uint64_t{7U};
+    return kBase + off;
+  }
+
+  void add_section(const char* name, std::uint64_t va, std::uint64_t size) {
+    donkey::Section sec;
+    sec.name = name;
+    sec.address = va;
+    sec.virtual_size = size;
+    sec.file_offset = va - kBase;
+    sec.file_size = size;
+    sec.has_file_data = true;
+    sec.readable = true;
+    image.sections.push_back(sec);
+  }
+};
+
+}  // namespace
+
+TEST(Objc, ReadsSuperclassProtocolsIvarsAndProperties) {
+  SyntheticObjc64 syn;
+  const std::uint64_t name_base = syn.add_cstr("Base");
+  const std::uint64_t name_sub = syn.add_cstr("Sub");
+  const std::uint64_t name_proto_a = syn.add_cstr("NSCopying");
+  const std::uint64_t name_proto_cat = syn.add_cstr("Printable");
+  const std::uint64_t name_cat = syn.add_cstr("Debug");
+  const std::uint64_t name_ivar = syn.add_cstr("_count");
+  const std::uint64_t type_ivar = syn.add_cstr("i");
+  const std::uint64_t name_prop = syn.add_cstr("count");
+  const std::uint64_t attr_prop = syn.add_cstr("Ti,N,V_count");
+
+  // protocol_t { isa, mangledName }
+  const std::uint64_t proto_a = syn.alloc(16);
+  put64(syn.file, proto_a - kBase + 8, name_proto_a);
+  const std::uint64_t proto_cat = syn.alloc(16);
+  put64(syn.file, proto_cat - kBase + 8, name_proto_cat);
+
+  // protocol_list_t for Base and Debug category
+  const std::uint64_t proto_list_base = syn.alloc(16);
+  put64(syn.file, proto_list_base - kBase, 1);
+  put64(syn.file, proto_list_base - kBase + 8, proto_a);
+  const std::uint64_t proto_list_cat = syn.alloc(16);
+  put64(syn.file, proto_list_cat - kBase, 1);
+  put64(syn.file, proto_list_cat - kBase + 8, proto_cat);
+
+  // ivar offset variable (int32_t = 12) and ivar_list_t (entsize = 32, count = 1)
+  const std::uint64_t ivar_off_va = syn.alloc(8);
+  put32(syn.file, ivar_off_va - kBase, 12);
+  const std::uint64_t ivar_list = syn.alloc(8 + 32);
+  put32(syn.file, ivar_list - kBase, 32);
+  put32(syn.file, ivar_list - kBase + 4, 1);
+  put64(syn.file, ivar_list - kBase + 8, ivar_off_va);
+  put64(syn.file, ivar_list - kBase + 16, name_ivar);
+  put64(syn.file, ivar_list - kBase + 24, type_ivar);
+  put32(syn.file, ivar_list - kBase + 32, 2);  // log2(4)
+  put32(syn.file, ivar_list - kBase + 36, 4);  // sizeof(int)
+
+  // property_list_t (entsize = 16, count = 1)
+  const std::uint64_t prop_list = syn.alloc(8 + 16);
+  put32(syn.file, prop_list - kBase, 16);
+  put32(syn.file, prop_list - kBase + 4, 1);
+  put64(syn.file, prop_list - kBase + 8, name_prop);
+  put64(syn.file, prop_list - kBase + 16, attr_prop);
+
+  // class_ro_t for Base (72 bytes) and Sub (72 bytes)
+  const std::uint64_t ro_base = syn.alloc(72);
+  put32(syn.file, ro_base - kBase + 4, 8);   // instanceStart
+  put32(syn.file, ro_base - kBase + 8, 16);  // instanceSize
+  put64(syn.file, ro_base - kBase + 24, name_base);
+  put64(syn.file, ro_base - kBase + 40, proto_list_base);
+  put64(syn.file, ro_base - kBase + 48, ivar_list);
+  put64(syn.file, ro_base - kBase + 64, prop_list);
+
+  const std::uint64_t ro_sub = syn.alloc(72);
+  put32(syn.file, ro_sub - kBase + 4, 16);
+  put32(syn.file, ro_sub - kBase + 8, 24);
+  put64(syn.file, ro_sub - kBase + 24, name_sub);
+
+  // class_t for Sub (listed first to verify second-pass superclass resolution) and Base
+  const std::uint64_t cls_base = syn.alloc(40);
+  const std::uint64_t cls_sub = syn.alloc(40);
+  put64(syn.file, cls_base - kBase + 32, ro_base);
+  put64(syn.file, cls_sub - kBase + 8, cls_base);  // Sub : Base
+  put64(syn.file, cls_sub - kBase + 32, ro_sub);
+  // External superclass on Base must stay empty and not count malformed.
+  put64(syn.file, cls_base - kBase + 8, kBase + 0x90000);
+
+  // category_t for Base(Debug)
+  const std::uint64_t cat_debug = syn.alloc(40);
+  put64(syn.file, cat_debug - kBase, name_cat);
+  put64(syn.file, cat_debug - kBase + 8, cls_base);
+  put64(syn.file, cat_debug - kBase + 32, proto_list_cat);
+
+  const std::uint64_t classlist = syn.alloc(16);
+  put64(syn.file, classlist - kBase, cls_sub);
+  put64(syn.file, classlist - kBase + 8, cls_base);
+  const std::uint64_t catlist = syn.alloc(8);
+  put64(syn.file, catlist - kBase, cat_debug);
+
+  syn.add_section("__DATA_CONST,__objc_const", syn.data_base, syn.next_data - 0x1000);
+  syn.add_section("__DATA_CONST,__objc_classlist", classlist, 16);
+  syn.add_section("__DATA_CONST,__objc_catlist", catlist, 8);
+
+  auto read = donkey::read_objc_of_image(syn.image, syn.file);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  EXPECT_EQ(read.value().malformed, 0U);
+  ASSERT_EQ(read.value().classes.size(), 2U);
+
+  const donkey::ObjcClass& sub = read.value().classes[0];
+  EXPECT_EQ(sub.name, "Sub");
+  EXPECT_EQ(sub.superclass_address, cls_base);
+  EXPECT_EQ(sub.superclass_name, "Base");
+  EXPECT_EQ(sub.instance_start, 16U);
+  EXPECT_EQ(sub.instance_size, 24U);
+
+  const donkey::ObjcClass& base = read.value().classes[1];
+  EXPECT_EQ(base.name, "Base");
+  EXPECT_EQ(base.superclass_address, kBase + 0x90000);
+  EXPECT_TRUE(base.superclass_name.empty());
+  EXPECT_EQ(base.instance_start, 8U);
+  EXPECT_EQ(base.instance_size, 16U);
+  EXPECT_EQ(base.protocols, (std::vector<std::string>{"NSCopying"}));
+  ASSERT_EQ(base.ivars.size(), 1U);
+  EXPECT_EQ(base.ivars[0].name, "_count");
+  EXPECT_EQ(base.ivars[0].type, "i");
+  EXPECT_EQ(base.ivars[0].alignment_log2, 2U);
+  EXPECT_EQ(base.ivars[0].size, 4U);
+  EXPECT_EQ(base.ivars[0].offset_var_address, ivar_off_va);
+  ASSERT_TRUE(base.ivars[0].offset.has_value());
+  EXPECT_EQ(*base.ivars[0].offset, 12);
+  ASSERT_EQ(base.properties.size(), 1U);
+  EXPECT_EQ(base.properties[0].name, "count");
+  EXPECT_EQ(base.properties[0].attributes, "Ti,N,V_count");
+
+  ASSERT_EQ(read.value().categories.size(), 1U);
+  EXPECT_EQ(read.value().categories[0].protocols, (std::vector<std::string>{"Printable"}));
+}
+
+TEST(Objc, MalformedProtocolIvarAndPropertyListsAreCountedAndSkipped) {
+  SyntheticObjc64 syn;
+  const std::uint64_t name_cls = syn.add_cstr("Broken");
+  const std::uint64_t name_ok_proto = syn.add_cstr("OkProto");
+
+  const std::uint64_t proto_ok = syn.alloc(16);
+  put64(syn.file, proto_ok - kBase + 8, name_ok_proto);
+  const std::uint64_t proto_list = syn.alloc(24);
+  put64(syn.file, proto_list - kBase, 2);
+  put64(syn.file, proto_list - kBase + 8, kBase + 0x99000);  // unmapped protocol_t
+  put64(syn.file, proto_list - kBase + 16, proto_ok);
+
+  const std::uint64_t bad_ivars = syn.alloc(8);
+  put32(syn.file, bad_ivars - kBase, 16);  // wrong entsize (expects 32 on 64-bit)
+  put32(syn.file, bad_ivars - kBase + 4, 1);
+
+  const std::uint64_t bad_props = syn.alloc(8);
+  put32(syn.file, bad_props - kBase, 16);
+  put32(syn.file, bad_props - kBase + 4, 999);  // runs past section
+
+  const std::uint64_t ro = syn.alloc(72);
+  put64(syn.file, ro - kBase + 24, name_cls);
+  put64(syn.file, ro - kBase + 40, proto_list);
+  put64(syn.file, ro - kBase + 48, bad_ivars);
+  put64(syn.file, ro - kBase + 64, bad_props);
+
+  const std::uint64_t cls = syn.alloc(40);
+  put64(syn.file, cls - kBase + 32, ro);
+  const std::uint64_t classlist = syn.alloc(8);
+  put64(syn.file, classlist - kBase, cls);
+
+  syn.add_section("__DATA_CONST,__objc_const", syn.data_base, syn.next_data - 0x1000);
+  syn.add_section("__DATA_CONST,__objc_classlist", classlist, 8);
+
+  auto read = donkey::read_objc_of_image(syn.image, syn.file);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  ASSERT_EQ(read.value().classes.size(), 1U);
+  EXPECT_EQ(read.value().classes[0].protocols, (std::vector<std::string>{"OkProto"}));
+  EXPECT_TRUE(read.value().classes[0].ivars.empty());
+  EXPECT_TRUE(read.value().classes[0].properties.empty());
+  EXPECT_EQ(read.value().malformed, 3U);
+
+  donkey::ObjcReadLimits limits;
+  limits.max_protocols_per_owner = 1;
+  auto capped = donkey::read_objc_of_image(syn.image, syn.file, limits);
+  ASSERT_TRUE(capped.has_value()) << capped.diagnostic().message;
+  EXPECT_TRUE(capped.value().classes[0].protocols.empty());
+  EXPECT_EQ(capped.value().malformed, 3U);
+}
