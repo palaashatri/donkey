@@ -1530,6 +1530,27 @@ TEST(Ir, PrintsSignFlagAfterCompareFromTheDifference) {
   EXPECT_NE(jns.find("(i32)((u32)rdi - (u32)rsi) >= 0"), std::string::npos) << jns;
 }
 
+// The compared register is overwritten before the branch reads the flags, so it is saved (#400).
+TEST(Ir, ConditionsKeepTheirOperandsAcrossAnOverwrite) {
+  // cmp esi, 1; mov esi, ecx; jg +6; mov eax, 7; ret; mov eax, 3; ret
+  const std::string code = printed_x86_64(
+      {0x83, 0xFE, 0x01, 0x89, 0xCE, 0x7F, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(code.find("var_0 = (u32)rsi;"), std::string::npos) << code;
+  EXPECT_NE(code.find("(i32)var_0 > 0x1"), std::string::npos) << code;
+  EXPECT_EQ(code.find("flags >"), std::string::npos) << code;
+}
+
+// A flag-neutral instruction between the compare and the branch leaves the condition as it is
+// (#400).
+TEST(Ir, ConditionsKeepTheirOperandsAcrossAFlagNeutralInstruction) {
+  // cmp esi, 1; mov edx, ecx; jg +6; mov eax, 7; ret; mov eax, 3; ret
+  const std::string code = printed_x86_64(
+      {0x83, 0xFE, 0x01, 0x89, 0xCA, 0x7F, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(code.find("(i32)rsi > 0x1"), std::string::npos) << code;
+  EXPECT_EQ(code.find("var_0"), std::string::npos) << code;
+  EXPECT_EQ(code.find("flags >"), std::string::npos) << code;
+}
+
 TEST(Ir, LiftsElfEntryPointIntoVerifiedIr) {
   auto loaded = donkey::load_binary(fixture_path("tiny-elf-x86_64"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;

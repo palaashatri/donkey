@@ -4669,6 +4669,250 @@ void mark_mixed_parameters(IrFunction& function) {
   }
 }
 
+namespace {
+
+constexpr std::size_t kNoStatement = static_cast<std::size_t>(-1);
+
+bool consumes_flags(const IrStatement& statement) {
+  return (statement.op == IrOp::CondBranch || statement.op == IrOp::CondAssign) &&
+         statement.condition != IrCondition::None;
+}
+
+/// Sets the flags, or changes them in a way that hides an earlier compare.
+bool replaces_flags(const IrStatement& statement) {
+  switch (statement.op) {
+    case IrOp::Compare:
+    case IrOp::Test:
+    case IrOp::CondCompare:
+    case IrOp::CondCompareAdd:
+    case IrOp::AddCarryFlags:
+    case IrOp::FCompare:
+    case IrOp::Call:
+    case IrOp::Unsupported:
+      return true;
+    case IrOp::AddCarry:
+    case IrOp::SubBorrow:
+      return statement.writes_flags;
+    default:
+      return false;
+  }
+}
+
+std::size_t last_flags_writer(const IrBlock& block, std::size_t end) {
+  for (std::size_t i = end; i-- > 0;) {
+    if (replaces_flags(block.statements[i])) {
+      return i;
+    }
+  }
+  return kNoStatement;
+}
+
+bool is_integer_compare(const IrStatement& statement) {
+  return statement.op == IrOp::Compare || statement.op == IrOp::Test;
+}
+
+/// Whether `later` may change the value `operand` had.
+bool may_change(const IrStatement& later, const IrOperand& operand) {
+  if (operand.kind != IrOperandKind::Register && operand.kind != IrOperandKind::Memory) {
+    return false;
+  }
+  if (operand.kind == IrOperandKind::Memory && later.op == IrOp::Store) {
+    return true;
+  }
+  std::vector<std::string> written = later.call_writes;
+  if (later.op != IrOp::Switch && later.dest.kind == IrOperandKind::Register) {
+    written.push_back(later.dest.reg);
+  }
+  for (const std::string& name : written) {
+    const std::string family = register_family(name);
+    if ((!operand.reg.empty() && register_family(operand.reg) == family) ||
+        (!operand.index.empty() && register_family(operand.index) == family)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool changed_between(const IrBlock& block, std::size_t first, std::size_t end,
+                     const IrOperand& operand) {
+  for (std::size_t i = first; i < end; ++i) {
+    if (may_change(block.statements[i], operand)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// A branch or conditional write prints the operands of the compare before it (#400). This
+/// makes that hold: a compare is repeated in a block whose only predecessor set the flags, an
+/// operand that changes before it is read is first saved in a temporary, and a condition that
+/// still has no C form makes the function Partial.
+void keep_condition_operands(IrFunction& function, Architecture architecture) {
+  const std::size_t count = function.blocks.size();
+  std::vector<std::vector<std::size_t>> predecessors(count);
+  for (std::size_t b = 0; b < count; ++b) {
+    const IrBlock& block = function.blocks[b];
+    bool falls_through = true;
+    for (const IrStatement& statement : block.statements) {
+      const auto edge = [&](std::size_t to) {
+        if (to < count) {
+          predecessors[to].push_back(b);
+        }
+      };
+      if (statement.op == IrOp::CondBranch && statement.b.kind == IrOperandKind::Block) {
+        edge(statement.b.block);
+      } else if (statement.op == IrOp::Branch && statement.a.kind == IrOperandKind::Block) {
+        edge(statement.a.block);
+        falls_through = false;
+      } else if (statement.op == IrOp::Switch) {
+        if (statement.a.kind == IrOperandKind::Block) {
+          edge(statement.a.block);
+        }
+        for (const IrSwitchCase& c : statement.switch_cases) {
+          edge(c.target_block);
+        }
+        falls_through = false;
+      } else if (statement.op == IrOp::Return) {
+        falls_through = false;
+      }
+    }
+    if (falls_through && b + 1 < count) {
+      predecessors[b + 1].push_back(b);
+    }
+  }
+
+  // Carry compares into successors. Each pass extends a chain by one block.
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t b = 1; b < count; ++b) {
+      IrBlock& block = function.blocks[b];
+      std::vector<std::size_t> from = predecessors[b];
+      std::sort(from.begin(), from.end());
+      from.erase(std::unique(from.begin(), from.end()), from.end());
+      if (from.size() != 1 || from.front() == b) {
+        continue;
+      }
+      const auto consumer =
+          std::find_if(block.statements.begin(), block.statements.end(), consumes_flags);
+      if (consumer == block.statements.end() ||
+          last_flags_writer(block, static_cast<std::size_t>(consumer - block.statements.begin())) !=
+              kNoStatement) {
+        continue;
+      }
+      const IrBlock& pred = function.blocks[from.front()];
+      const std::size_t at = last_flags_writer(pred, pred.statements.size());
+      if (at == kNoStatement || !is_integer_compare(pred.statements[at]) ||
+          changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].a) ||
+          changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].b)) {
+        continue;
+      }
+      IrStatement copy = pred.statements[at];
+      copy.text = "carried";  // the printer shows the compare once, where the code has it
+      block.statements.insert(block.statements.begin(), std::move(copy));
+      changed = true;
+    }
+  }
+
+  std::uint32_t next_temporary = 0;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.dest.kind == IrOperandKind::Register &&
+          statement.dest.reg.rfind("var_", 0) == 0) {
+        next_temporary = std::max(
+            next_temporary, static_cast<std::uint32_t>(
+                                std::strtoul(statement.dest.reg.c_str() + 4, nullptr, 10) + 1));
+      }
+    }
+  }
+
+  bool unprintable = false;
+  for (IrBlock& block : function.blocks) {
+    for (std::size_t i = 0; i < block.statements.size(); ++i) {
+      if (!consumes_flags(block.statements[i])) {
+        continue;
+      }
+      const std::size_t at = last_flags_writer(block, i);
+      IrCondition condition = block.statements[i].condition;
+      if (at == kNoStatement) {
+        unprintable = true;
+        continue;
+      }
+      // Flags from ccmp, adds, adcs and floating compares still print as flags (#400).
+      if (!is_integer_compare(block.statements[at])) {
+        continue;
+      }
+      if (condition == IrCondition::Parity || condition == IrCondition::NoParity) {
+        unprintable = true;
+        continue;
+      }
+      const bool aarch64 = architecture == Architecture::AArch64;
+      if (block.statements[at].op == IrOp::Test) {
+        // A logical test clears carry and overflow, so some conditions are constants that the
+        // printed `(a & b) op 0` cannot say.
+        std::optional<bool> value;
+        if (condition == IrCondition::Carry || condition == IrCondition::Overflow) {
+          value = false;
+        } else if (condition == IrCondition::NoCarry || condition == IrCondition::NoOverflow) {
+          value = true;
+        } else if (aarch64 && (condition == IrCondition::UnsignedLess ||
+                               condition == IrCondition::UnsignedLessEqual)) {
+          value = true;
+        } else if (aarch64 && (condition == IrCondition::UnsignedGreater ||
+                               condition == IrCondition::UnsignedGreaterEqual)) {
+          value = false;
+        }
+        if (value.has_value()) {
+          block.statements[i].text = *value ? "always" : "never";
+          continue;
+        }
+      } else if (condition == IrCondition::Overflow || condition == IrCondition::NoOverflow) {
+        unprintable = true;
+        continue;
+      } else if (condition == IrCondition::Carry || condition == IrCondition::NoCarry) {
+        // The carry of a subtraction is x86's borrow and AArch64's not-borrow.
+        const bool below = (condition == IrCondition::Carry) != aarch64;
+        block.statements[i].condition =
+            below ? IrCondition::UnsignedLess : IrCondition::UnsignedGreaterEqual;
+      }
+      std::string saved_register;  // the register operand `a` was saved from, and into where
+      IrOperand saved;
+      for (const bool first : {true, false}) {
+        const std::size_t compare = last_flags_writer(block, i);
+        const IrOperand operand = first ? block.statements[compare].a : block.statements[compare].b;
+        if (!changed_between(block, compare + 1, i, operand)) {
+          continue;
+        }
+        if (!first && operand.kind == IrOperandKind::Register && operand.reg == saved_register &&
+            operand.width == saved.width) {
+          block.statements[compare].b = saved;  // `test eax, eax` saves one value
+          continue;
+        }
+        IrStatement save;
+        save.op = operand.kind == IrOperandKind::Memory ? IrOp::Load : IrOp::Assign;
+        save.width = operand.width;
+        save.a = operand;
+        save.dest =
+            IrOperand::register_ref("var_" + std::to_string(next_temporary++), operand.width);
+        save.source_address = block.statements[compare].source_address;
+        (first ? block.statements[compare].a : block.statements[compare].b) = save.dest;
+        if (first && operand.kind == IrOperandKind::Register) {
+          saved_register = operand.reg;
+          saved = save.dest;
+        }
+        block.statements.insert(block.statements.begin() + static_cast<std::ptrdiff_t>(compare),
+                                std::move(save));
+        ++i;
+      }
+    }
+  }
+  if (unprintable) {
+    function.partial = true;
+    function.notes.push_back("a condition reads flags that have no C form; it prints as flags");
+  }
+}
+
+}  // namespace
+
 void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
   mark_mixed_parameters(function);
   if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
@@ -4677,6 +4921,7 @@ void finish_lifted_function(IrFunction& function, Architecture architecture, Bin
   if (architecture == Architecture::X86_64) {
     check_sign_only_results(function);
   }
+  keep_condition_operands(function, architecture);
 }
 
 }  // namespace internal

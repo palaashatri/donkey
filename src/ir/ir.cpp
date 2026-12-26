@@ -318,6 +318,10 @@ class Renderer {
   /// exists (`==` becomes `!=`); otherwise the whole condition is wrapped.
   std::string condition(const IrStatement& statement, const IrStatement* previous,
                         bool negate = false) const {
+    // A condition the lifter proved constant (flags after a logical test).
+    if (statement.text == "always" || statement.text == "never") {
+      return (statement.text == "always") != negate ? "1" : "0";
+    }
     IrCondition condition_kind = statement.condition;
     bool wrap = false;
     if (negate) {
@@ -684,9 +688,15 @@ class Renderer {
                     : " when " + std::string(ir_condition_operator(statement.condition))) +
                ", else nzcv " + operand(statement.c) + " */";
       case IrOp::Compare:
+        if (statement.text == "carried") {
+          return "";
+        }
         return "/* flags = " + operand(statement.a) + " " +
                ir_condition_operator(statement.condition) + " " + operand(statement.b) + " */";
       case IrOp::Test:
+        if (statement.text == "carried") {
+          return "";
+        }
         return "/* flags = " + operand(statement.a) + " & " + operand(statement.b) + " */";
       case IrOp::Unsupported:
         return "/* unsupported: " + statement.text + " */";
