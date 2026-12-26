@@ -294,3 +294,49 @@ TEST(Pdata, ReadsArm64PackedAndUnpackedEntriesAndRefusesMalformed) {
   EXPECT_TRUE(found_packed);
   EXPECT_TRUE(found_unpacked);
 }
+
+TEST(Pdata, X64EntryWrappingPastAddressSpaceTopIsMalformed) {
+  constexpr std::uint64_t kImageBase = 0xFFFFFFFFFFFFE000ULL;
+  std::vector<std::byte> file(0x600, std::byte{0});
+  put_u32(file, 0x3c, 0x40);     // e_lfanew
+  file[0x58] = std::byte{0x0b};  // PE32+ magic 0x20b
+  file[0x59] = std::byte{0x02};
+  put_u32(file, 0x58 + 108, 16);              // NumberOfRvaAndSizes
+  put_u32(file, 0x58 + 112 + 3 * 8, 0x500);   // exception directory RVA
+  put_u32(file, 0x58 + 112 + 3 * 8 + 4, 24);  // 2 entries
+  // Entry 0: begin fits, end wraps to 0x0.
+  put_u32(file, 0x400, 0x1000);
+  put_u32(file, 0x404, 0x2000);
+  put_u32(file, 0x408, 0x600);
+  // Entry 1: begin wraps past UINT64_MAX.
+  put_u32(file, 0x40c, 0x2000);
+  put_u32(file, 0x410, 0x2010);
+  put_u32(file, 0x414, 0x600);
+  file[0x500] = std::byte{0x01};  // UNWIND_INFO version 1, no chain
+
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Pe;
+  image.architecture = donkey::Architecture::X86_64;
+  image.image_base = kImageBase;
+  image.file_size = file.size();
+  donkey::Section pdata;
+  pdata.name = ".pdata";
+  pdata.address = kImageBase + 0x500;
+  pdata.file_offset = 0x400;
+  pdata.file_size = 0x20;
+  pdata.virtual_size = 0x20;
+  image.sections.push_back(pdata);
+  donkey::Section xdata;
+  xdata.name = ".xdata";
+  xdata.address = kImageBase + 0x600;
+  xdata.file_offset = 0x500;
+  xdata.file_size = 0x10;
+  xdata.virtual_size = 0x10;
+  image.sections.push_back(xdata);
+
+  auto read = donkey::read_pdata_of_image(image, file, 1000);
+  ASSERT_TRUE(read.has_value()) << read.diagnostic().message;
+  EXPECT_EQ(read.value().malformed, 2U);
+  EXPECT_TRUE(read.value().directory.empty());
+  EXPECT_TRUE(read.value().functions.empty());
+}
