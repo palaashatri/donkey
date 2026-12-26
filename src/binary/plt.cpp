@@ -12,6 +12,7 @@
 #include "donkey/binary/byte_reader.h"
 #include "donkey/core/checked.h"
 #include "elf_dynamic.h"
+#include "parsers.h"
 
 namespace donkey {
 namespace {
@@ -309,7 +310,11 @@ std::map<std::uint64_t, std::string> got_import_slots(const BinaryImage& image,
 std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image,
                                                         std::span<const std::byte> data) {
   std::map<std::uint64_t, std::string> stubs;
-  if (image.format != BinaryFormat::MachO || data.size() < 28U) {
+  if (image.format != BinaryFormat::MachO) {
+    return stubs;
+  }
+  data = binary::detail::macho_slice_bytes(data, image.architecture);
+  if (data.size() < 28U) {
     return stubs;
   }
   const ByteReader reader(data);
@@ -388,12 +393,12 @@ std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image
   const std::uint64_t end = header_size + sizeofcmds.value();
   for (std::uint32_t i = 0; i < ncmds.value(); ++i) {
     if (cursor > end || end - cursor < 8U) {
-      break;
+      return stubs;
     }
     const auto cmd = reader.u32(cursor, endian);
     const auto cmdsize = reader.u32(cursor + 4U, endian);
     if (!cmd || !cmdsize || cmdsize.value() < 8U || cmdsize.value() > end - cursor) {
-      break;
+      return stubs;
     }
     const std::uint32_t c = cmd.value();
     const std::uint32_t sz = cmdsize.value();
@@ -477,9 +482,14 @@ std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image
     return stubs;
   }
 
+  // Sections may share one indirect table, so the entries looked at are bounded, not only the
+  // names found.
+  std::size_t examined = 0;
   for (const StubSection& sect : stub_sections) {
     const std::uint64_t entry_count = sect.size / sect.reserved2;
-    for (std::uint64_t k = 0; k < entry_count && stubs.size() < kMaxStubEntries; ++k) {
+    for (std::uint64_t k = 0;
+         k < entry_count && stubs.size() < kMaxStubEntries && examined < 4U * kMaxStubEntries;
+         ++k, ++examined) {
       std::uint64_t ind_idx = 0;
       if (checked::add_overflow(sect.reserved1, k, ind_idx) || ind_idx >= nindirectsyms) {
         break;
@@ -517,7 +527,7 @@ std::map<std::uint64_t, std::string> macho_stub_imports(const BinaryImage& image
           checked::add_overflow(sect.addr, stub_offset, stub_addr)) {
         continue;
       }
-      stubs.emplace(stub_addr, std::string(name.value()));
+      stubs.emplace(stub_addr, sanitize_name(name.value()));
     }
   }
   return stubs;

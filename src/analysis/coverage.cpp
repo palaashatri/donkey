@@ -13,6 +13,30 @@
 namespace donkey {
 namespace {
 
+/// Answers "does one segment contain [start, end)?" without scanning every segment per block.
+class SegmentSpans {
+ public:
+  void add(const DrcovModule& segment) { spans_.emplace_back(segment.base, segment.end); }
+
+  /// Call after the last add: each entry gets the highest end at or below its base.
+  void index() {
+    std::sort(spans_.begin(), spans_.end());
+    for (std::size_t i = 1; i < spans_.size(); ++i) {
+      spans_[i].second = std::max(spans_[i].second, spans_[i - 1].second);
+    }
+  }
+
+  [[nodiscard]] bool contains(std::uint64_t start, std::uint64_t end) const {
+    const auto it =
+        std::upper_bound(spans_.begin(), spans_.end(), start,
+                         [](std::uint64_t value, const auto& span) { return value < span.first; });
+    return it != spans_.begin() && std::prev(it)->second >= end;
+  }
+
+ private:
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> spans_;
+};
+
 std::string_view trim_sv(std::string_view sv) {
   while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) {
     sv.remove_prefix(1);
@@ -411,10 +435,13 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
   const std::size_t min_entry_bytes = looks_text ? 14U : 8U;
   trace.blocks.reserve(std::min<std::size_t>(bb_count, remaining_bytes / min_entry_bytes));
 
-  std::unordered_map<std::uint32_t, std::vector<const DrcovModule*>> segments_by_container;
+  std::unordered_map<std::uint32_t, SegmentSpans> segments_by_container;
   for (const DrcovModule& mod : trace.modules) {
     const std::uint32_t container_id = mod.containing_id.value_or(mod.id);
-    segments_by_container[container_id].push_back(&mod);
+    segments_by_container[container_id].add(mod);
+  }
+  for (auto& [container_id, spans] : segments_by_container) {
+    spans.index();
   }
 
   auto validate_block_span = [&](const DrcovBlock& block) -> bool {
@@ -446,12 +473,7 @@ Result<DrcovTrace> parse_drcov(std::string_view bytes, const DrcovLimits& limits
     if (seg_it == segments_by_container.end()) {
       return false;
     }
-    for (const DrcovModule* seg : seg_it->second) {
-      if (rt_start >= seg->base && rt_end <= seg->end) {
-        return true;
-      }
-    }
-    return false;
+    return seg_it->second.contains(rt_start, rt_end);
   };
 
   if (looks_text) {
@@ -570,7 +592,7 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
   matched_ids.insert(matched_id);
   std::unordered_map<std::uint32_t, const DrcovModule*> module_by_id;
   module_by_id.reserve(trace.modules.size());
-  std::vector<const DrcovModule*> matched_segments;
+  SegmentSpans matched_segments;
   for (std::size_t i = 0; i < trace.modules.size(); ++i) {
     module_by_id.emplace(trace.modules[i].id, &trace.modules[i]);
     const bool same_container = trace.modules[i].id == matched_containing_id ||
@@ -578,7 +600,7 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
                                  *trace.modules[i].containing_id == matched_containing_id);
     if (same_container) {
       matched_ids.insert(trace.modules[i].id);
-      matched_segments.push_back(&trace.modules[i]);
+      matched_segments.add(trace.modules[i]);
     } else if (i != *matched_idx) {
       result.unmatched_modules.push_back(trace.modules[i]);
     }
@@ -589,6 +611,7 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
 
   // Collect rebased [start, end) ranges for the matched module (and any v3/v4/v5 sibling segments).
   std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+  matched_segments.index();
   for (const DrcovBlock& block : trace.blocks) {
     if (matched_ids.count(block.module_id) == 0 || block.size == 0) {
       continue;
@@ -603,14 +626,7 @@ ImageCoverage map_drcov_to_analysis(const DrcovTrace& trace, const BinaryImage& 
         checked::add_overflow(rt_start, static_cast<std::uint64_t>(block.size), rt_end)) {
       continue;
     }
-    bool covered = false;
-    for (const DrcovModule* seg : matched_segments) {
-      if (rt_start >= seg->base && rt_end <= seg->end) {
-        covered = true;
-        break;
-      }
-    }
-    if (!covered) {
+    if (!matched_segments.contains(rt_start, rt_end)) {
       continue;
     }
     std::uint64_t start = 0;

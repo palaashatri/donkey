@@ -76,6 +76,30 @@ TEST(ReportExport, FormatsSortedPatchDiffTextAndJson) {
   EXPECT_NE(json.find("\"replacement\": \"eb 05\""), std::string::npos);
 }
 
+TEST(ReportExport, AnnotatesDataRowsAndSharedAddressesOnce) {
+  BinaryImage image;
+  image.architecture = Architecture::X86_64;
+  AnalysisResult analysis;
+  Instruction insn;
+  insn.address = 0x1010;
+  insn.length = 1;
+  insn.bytes[0] = 0x90;
+  insn.mnemonic = "nop";
+  analysis.instructions = {insn};
+
+  ListingExportOptions opts;
+  opts.data_definitions[0x1000] = "db 1";
+  opts.data_definitions[0x1010] = "db 2";
+  opts.comments[0x1000] = "on data";
+  opts.comments[0x1010] = "shared";
+  auto text = export_annotated_listing(image, analysis, opts);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  const std::string& t = text.value();
+  EXPECT_NE(t.find("0x1000  db 1  ; on data"), std::string::npos);
+  EXPECT_EQ(t.find("; shared"), t.rfind("; shared"));
+  EXPECT_NE(t.find("; shared"), std::string::npos);
+}
+
 TEST(ReportExport, EmitsBookmarksNonFunctionLabelsAndDataDefinitionsInOrder) {
   BinaryImage image;
   image.path = "sample.bin";

@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -98,28 +98,6 @@ std::size_t x86_opcode_offset(const Instruction& instr, bool is_64bit) noexcept 
   return idx < instr.length ? idx : 0U;
 }
 
-bool matches_le_signed_or_unsigned(const Instruction& instr, std::size_t start, std::size_t width,
-                                   std::int64_t expected) noexcept {
-  std::uint64_t raw = 0;
-  for (std::size_t i = 0; i < width; ++i) {
-    raw |= static_cast<std::uint64_t>(instr.bytes[start + i]) << (8U * i);
-  }
-  const std::uint64_t expected_u = static_cast<std::uint64_t>(expected);
-  if (width == 8U) {
-    return raw == expected_u;
-  }
-  const std::uint64_t mask = (std::uint64_t{1} << (8U * width)) - 1U;
-  if (raw != (expected_u & mask)) {
-    return false;
-  }
-  if (expected_u == raw) {
-    return true;
-  }
-  const unsigned shift = static_cast<unsigned>(64U - 8U * width);
-  const std::int64_t sign_ext = static_cast<std::int64_t>(raw << shift) >> shift;
-  return sign_ext == expected;
-}
-
 void mask_range(std::vector<MaskedByte>& out, std::size_t base, std::size_t start,
                 std::size_t count) {
   for (std::size_t i = 0; i < count; ++i) {
@@ -153,59 +131,20 @@ void mask_x86_instruction(const Instruction& instr, bool is_64bit,
     return;
   }
 
-  std::size_t tail_end = len;
-  if (options.mask_immediates) {
-    for (auto it = instr.structured_operands.rbegin(); it != instr.structured_operands.rend();
-         ++it) {
-      if (it->kind != OperandKind::Immediate) {
-        continue;
-      }
-      bool masked = false;
-      for (const std::size_t width : {8U, 4U, 2U, 1U}) {
-        if (tail_end <= op_off + width) {
-          continue;
-        }
-        if (matches_le_signed_or_unsigned(instr, tail_end - width, width, it->immediate)) {
-          mask_range(out, base, tail_end - width, width);
-          tail_end -= width;
-          masked = true;
-          break;
-        }
-      }
-      if (masked) {
-        break;
-      }
+  // The encoding says which bytes hold each field; matching operand values against the bytes
+  // cannot (a zero immediate equals a ModR/M byte, and an encoded zero has no value to match).
+  const auto mask_field = [&](std::size_t offset, std::size_t size) {
+    if (size != 0U && offset > op_off && offset + size <= len) {
+      mask_range(out, base, offset, size);
     }
+  };
+  if (options.mask_immediates && !instr.direct_target.has_value()) {
+    mask_field(instr.imm_offset, instr.imm_size);
   }
-
-  if (options.mask_memory_displacements) {
-    for (const Operand& op : instr.structured_operands) {
-      if (op.kind != OperandKind::Memory) {
-        continue;
-      }
-      if (is_64bit && op.memory.base == "rip") {
-        if (tail_end >= op_off + 5U) {
-          mask_range(out, base, tail_end - 4U, 4U);
-        }
-        break;
-      }
-      if (op.memory.displacement == 0) {
-        continue;
-      }
-      const std::int64_t disp = op.memory.displacement;
-      if (tail_end >= op_off + 5U && disp >= std::numeric_limits<std::int32_t>::min() &&
-          disp <= std::numeric_limits<std::int32_t>::max() &&
-          matches_le_signed_or_unsigned(instr, tail_end - 4U, 4U, disp)) {
-        mask_range(out, base, tail_end - 4U, 4U);
-        break;
-      }
-      if (tail_end >= op_off + 2U && disp >= std::numeric_limits<std::int8_t>::min() &&
-          disp <= std::numeric_limits<std::int8_t>::max() &&
-          matches_le_signed_or_unsigned(instr, tail_end - 1U, 1U, disp)) {
-        mask_range(out, base, tail_end - 1U, 1U);
-        break;
-      }
-    }
+  if (options.mask_memory_displacements &&
+      std::any_of(instr.structured_operands.begin(), instr.structured_operands.end(),
+                  [](const Operand& op) { return op.kind == OperandKind::Memory; })) {
+    mask_field(instr.disp_offset, instr.disp_size);
   }
 }
 
@@ -413,8 +352,8 @@ Result<PatternSearchHits> search_masked_pattern(const BinaryImage& image,
   const std::size_t pat_len = pattern.bytes.size();
   std::vector<const Section*> sections;
   for (const Section& section : image.sections) {
-    if (!section.has_file_data) {
-      continue;
+    if (!section.has_file_data || section.compressed) {
+      continue;  // a compressed section's file bytes are not its contents
     }
     if (options.executable_only && !section.executable) {
       continue;
@@ -424,6 +363,7 @@ Result<PatternSearchHits> search_masked_pattern(const BinaryImage& image,
   std::sort(sections.begin(), sections.end(),
             [](const Section* a, const Section* b) { return a->address < b->address; });
 
+  std::set<std::uint64_t> found;
   for (const Section* section : sections) {
     if (!checked::in_range(section->file_offset, section->file_size, file.size())) {
       continue;
@@ -454,20 +394,20 @@ Result<PatternSearchHits> search_masked_pattern(const BinaryImage& image,
       if (checked::add_overflow(section->address, offset, hit_va)) {
         continue;
       }
-      if (hits.addresses.size() >= options.max_hits) {
+      // Sections may overlap: the limit counts distinct addresses.
+      if (found.contains(hit_va)) {
+        continue;
+      }
+      if (found.size() >= options.max_hits) {
         hits.truncated = true;
-        std::sort(hits.addresses.begin(), hits.addresses.end());
-        hits.addresses.erase(std::unique(hits.addresses.begin(), hits.addresses.end()),
-                             hits.addresses.end());
+        hits.addresses.assign(found.begin(), found.end());
         return hits;
       }
-      hits.addresses.push_back(hit_va);
+      found.insert(hit_va);
     }
   }
 
-  std::sort(hits.addresses.begin(), hits.addresses.end());
-  hits.addresses.erase(std::unique(hits.addresses.begin(), hits.addresses.end()),
-                       hits.addresses.end());
+  hits.addresses.assign(found.begin(), found.end());
   return hits;
 }
 
@@ -519,11 +459,12 @@ Result<PatternSearchHits> search_instruction_sequence(std::span<const Instructio
     if (ok && matched == pat_len) {
       if (hits.addresses.size() >= options.max_hits) {
         hits.truncated = true;
-        return hits;
+        break;
       }
       hits.addresses.push_back(instructions[i].address);
     }
   }
+  std::sort(hits.addresses.begin(), hits.addresses.end());
   return hits;
 }
 

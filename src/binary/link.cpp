@@ -8,6 +8,7 @@
 
 #include "donkey/binary/byte_reader.h"
 #include "donkey/core/checked.h"
+#include "parsers.h"
 
 namespace donkey {
 namespace {
@@ -398,7 +399,11 @@ ElfLibraryNames read_library_names(const BinaryImage& image, std::span<const std
 MachoLibraryNames read_macho_library_names(const BinaryImage& image,
                                            std::span<const std::byte> data) {
   MachoLibraryNames out;
-  if (image.format != BinaryFormat::MachO || data.size() < 28U) {
+  if (image.format != BinaryFormat::MachO) {
+    return out;
+  }
+  data = binary::detail::macho_slice_bytes(data, image.architecture);
+  if (data.size() < 28U) {
     return out;
   }
   const ByteReader reader(data);
@@ -515,6 +520,9 @@ LinkResult resolve_imports(std::span<const LinkInput> inputs) {
       ImportBinding binding;
       binding.importer = importer;
       binding.name = symbol.name;
+      // A Mach-O import's dylib ordinal is not kept, so two libraries that could supply it
+      // leave it unbound rather than taking the first.
+      std::size_t eligible = 0;
       for (std::size_t provider = 0; provider < inputs.size(); ++provider) {
         const BinaryImage* candidate = inputs[provider].image;
         if (provider == importer || candidate == nullptr) {
@@ -528,6 +536,12 @@ LinkResult resolve_imports(std::span<const LinkInput> inputs) {
         if (export_symbol == nullptr) {
           continue;
         }
+        if (++eligible > 1) {
+          binding.provider = kUnboundImport;
+          binding.address = 0;
+          binding.library.clear();
+          break;
+        }
         binding.provider = provider;
         binding.address = export_symbol->address;
         if (candidate->format == BinaryFormat::MachO) {
@@ -538,7 +552,9 @@ LinkResult resolve_imports(std::span<const LinkInput> inputs) {
           binding.library =
               names[provider].soname.empty() ? file_names[provider] : names[provider].soname;
         }
-        break;
+        if (image->format != BinaryFormat::MachO || !symbol.module.empty()) {
+          break;
+        }
       }
       if (binding.provider == kUnboundImport) {
         ++result.unbound;

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "donkey/analysis/pattern_search.h"
@@ -123,6 +124,33 @@ TEST(PatternSearch, X86_64MasksCallsRipRelativeDisplacementsAndImmediates) {
       donkey::search_instruction_sequence(stream.value().instructions, pat.value());
   ASSERT_TRUE(instr_hits.has_value());
   EXPECT_EQ(instr_hits.value().addresses, (std::vector<std::uint64_t>{0x1000, 0x1012}));
+}
+
+TEST(PatternSearch, MasksFieldsWhereTheyAreEncoded) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::X86_64, donkey::Endian::Little);
+  ASSERT_TRUE(decoder.has_value());
+  const auto masked = [&](const std::vector<std::uint8_t>& code, bool immediates) {
+    std::vector<std::byte> bytes;
+    for (const std::uint8_t b : code) {
+      bytes.push_back(static_cast<std::byte>(b));
+    }
+    auto instruction = decoder.value().decode_one(bytes, 0x1000);
+    EXPECT_TRUE(instruction.has_value());
+    donkey::InstructionMaskOptions options;
+    options.mask_immediates = immediates;
+    auto pattern = donkey::build_masked_instruction_pattern(
+        donkey::Architecture::X86_64, std::span(&instruction.value(), 1), options);
+    EXPECT_TRUE(pattern.has_value());
+    return pattern.has_value() ? donkey::format_masked_pattern(pattern.value()) : std::string();
+  };
+  // add byte ptr [rax], 0: only the immediate is masked, not the ModR/M byte before it.
+  EXPECT_EQ(masked({0x80, 0x00, 0x00}, true), "80 00 ??");
+  EXPECT_EQ(masked({0xc6, 0x00, 0x00}, true), "c6 00 ??");
+  // mov dword ptr [rip+0x10], 0x11223344 with immediates kept: the displacement is masked.
+  EXPECT_EQ(masked({0xc7, 0x05, 0x10, 0, 0, 0, 0x44, 0x33, 0x22, 0x11}, false),
+            "c7 05 ?? ?? ?? ?? 44 33 22 11");
+  // mov eax, [rax+0] with an encoded one-byte displacement.
+  EXPECT_EQ(masked({0x8b, 0x40, 0x00}, true), "8b 40 ??");
 }
 
 TEST(PatternSearch, AArch64BitmasksAdrpAddBlSequences) {

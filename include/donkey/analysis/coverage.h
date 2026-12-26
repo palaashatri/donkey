@@ -22,7 +22,8 @@ struct DrcovModule {
   std::uint64_t base = 0;
   std::uint64_t end = 0;
   std::uint64_t entry = 0;
-  /// Module-table v4/v5 segment offset relative to the containing image when present.
+  /// Module-table v4/v5 "offset" column when present: the segment's offset in the backing file,
+  /// stored as DynamoRIO wrote it (not an image-relative address).
   std::optional<std::uint64_t> segment_offset;
   std::uint32_t checksum = 0;
   std::uint32_t timestamp = 0;

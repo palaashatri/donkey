@@ -1931,44 +1931,37 @@ struct SeedCollection {
   std::vector<Diagnostic> diagnostics;
 };
 
-/// Canonical GP register family for straight-line `_start` argument tracking.
+/// Canonical GP register family for straight-line `_start` argument tracking: every width of a
+/// register (`dil`, `di`, `edi`, `rdi`; `r8b` .. `r8`; `w0`, `x0`) names one entry.
 std::string entry_reg_family(Architecture arch, const std::string& reg) {
   if (reg.empty()) {
     return {};
   }
-  if (arch == Architecture::X86_64) {
-    if (reg == "rax" || reg == "eax") return "rax";
-    if (reg == "rbx" || reg == "ebx") return "rbx";
-    if (reg == "rcx" || reg == "ecx") return "rcx";
-    if (reg == "rdx" || reg == "edx") return "rdx";
-    if (reg == "rsi" || reg == "esi") return "rsi";
-    if (reg == "rdi" || reg == "edi") return "rdi";
-    if (reg == "rbp" || reg == "ebp") return "rbp";
-    if (reg == "rsp" || reg == "esp") return "rsp";
-    if (reg.size() >= 2 && reg[0] == 'r') {
-      if (reg.back() == 'd' && reg.size() >= 3) {
-        return reg.substr(0, reg.size() - 1);
+  if (arch == Architecture::X86_64 || arch == Architecture::X86) {
+    const bool wide = arch == Architecture::X86_64;
+    static constexpr const char* kLegacy[][6] = {
+        {"a", "rax", "eax", "ax", "al", "ah"},    {"b", "rbx", "ebx", "bx", "bl", "bh"},
+        {"c", "rcx", "ecx", "cx", "cl", "ch"},    {"d", "rdx", "edx", "dx", "dl", "dh"},
+        {"si", "rsi", "esi", "si", "sil", "sil"}, {"di", "rdi", "edi", "di", "dil", "dil"},
+        {"bp", "rbp", "ebp", "bp", "bpl", "bpl"}, {"sp", "rsp", "esp", "sp", "spl", "spl"}};
+    for (const auto& names : kLegacy) {
+      for (std::size_t i = 1; i < 6; ++i) {
+        if (reg == names[i]) {
+          return names[wide ? 1 : 2];
+        }
       }
-      return reg;
+    }
+    if (reg[0] == 'r' && reg.size() >= 3 &&
+        (reg.back() == 'd' || reg.back() == 'w' || reg.back() == 'b')) {
+      return reg.substr(0, reg.size() - 1);
     }
     return reg;
   }
   if (arch == Architecture::AArch64) {
-    if ((reg[0] == 'x' || reg[0] == 'w') && reg.size() >= 2) {
-      bool digits = true;
-      for (std::size_t i = 1; i < reg.size(); ++i) {
-        if (reg[i] < '0' || reg[i] > '9') {
-          digits = false;
-          break;
-        }
-      }
-      if (digits) {
-        return "x" + reg.substr(1);
-      }
+    if ((reg[0] == 'x' || reg[0] == 'w') && reg.size() >= 2 &&
+        reg.find_first_not_of("0123456789", 1) == std::string::npos) {
+      return "x" + reg.substr(1);
     }
-    return reg;
-  }
-  if (arch == Architecture::X86) {
     return reg;
   }
   return {};
@@ -2008,7 +2001,11 @@ std::optional<std::uint64_t> discover_elf_main(
   }
 
   std::optional<CodePointerScan> code_ptrs;
+  bool memory_written = false;  // a store may have changed any slot's initial value
   const auto resolve_slot_pointer = [&](std::uint64_t slot_va) -> std::optional<std::uint64_t> {
+    if (memory_written) {
+      return std::nullopt;
+    }
     if (!code_ptrs.has_value()) {
       code_ptrs = read_code_pointers(image, file);
     }
@@ -2095,12 +2092,28 @@ std::optional<std::uint64_t> discover_elf_main(
 
     const auto& ops = ins.structured_operands;
     const std::string& m = ins.mnemonic;
+    if (ins.classification == InstructionClass::Call) {
+      // Another function may change any register, stack slot or data slot tracked here.
+      regs.clear();
+      pushed.clear();
+      memory_written = true;
+      continue;
+    }
+    const bool stores = image.architecture == Architecture::AArch64
+                            ? m.starts_with("st") || m.starts_with("cas") || m.starts_with("swp")
+                            : !ops.empty() && ops[0].kind == OperandKind::Memory && m != "push";
+    if (stores) {
+      memory_written = true;
+      pushed.clear();
+    }
 
     if (image.architecture == Architecture::X86_64) {
       if (ops.size() >= 2 && ops[0].kind == OperandKind::Register) {
         const std::string dst = entry_reg_family(image.architecture, ops[0].reg);
-        if (m == "lea" && ops[1].kind == OperandKind::Memory && ops[1].memory.base == "rip" &&
-            ops[1].memory.index.empty()) {
+        if (ops[0].size < 4) {
+          regs.erase(dst);
+        } else if (m == "lea" && ops[1].kind == OperandKind::Memory &&
+                   ops[1].memory.base == "rip" && ops[1].memory.index.empty()) {
           regs[dst] =
               ins.address + ins.length + static_cast<std::uint64_t>(ops[1].memory.displacement);
         } else if (m == "mov" && ops[1].kind == OperandKind::Immediate) {
@@ -2181,29 +2194,40 @@ std::optional<std::uint64_t> discover_elf_main(
         } else {
           regs.erase(dst);
         }
+        if (ops[0].size == 4) {
+          if (const auto it = regs.find(dst); it != regs.end()) {
+            it->second &= 0xffffffffULL;
+          }
+        }
       }
     } else if (image.architecture == Architecture::X86) {
       if (m == "push" && ops.size() == 1) {
         if (ops[0].kind == OperandKind::Immediate) {
           pushed.emplace_back(static_cast<std::uint32_t>(ops[0].immediate));
         } else if (ops[0].kind == OperandKind::Register) {
-          const auto it = regs.find(ops[0].reg);
+          const auto it = regs.find(entry_reg_family(image.architecture, ops[0].reg));
           pushed.emplace_back(it != regs.end() ? std::optional<std::uint64_t>(it->second)
                                                : std::nullopt);
         } else {
           pushed.emplace_back(std::nullopt);
         }
       } else if (m == "pop" && ops.size() == 1 && ops[0].kind == OperandKind::Register) {
-        regs.erase(ops[0].reg);
+        regs.erase(entry_reg_family(image.architecture, ops[0].reg));
         if (!pushed.empty()) {
           pushed.pop_back();
         }
       } else if (ops.size() >= 2 && ops[0].kind == OperandKind::Register) {
-        const std::string& dst = ops[0].reg;
-        if (m == "mov" && ops[1].kind == OperandKind::Immediate) {
+        const std::string dst = entry_reg_family(image.architecture, ops[0].reg);
+        if (dst == "esp") {
+          pushed.clear();  // the pushed words are no longer at the top of the stack
+        }
+        if (ops[0].size < 4) {
+          regs.erase(dst);
+        } else if (m == "mov" && ops[1].kind == OperandKind::Immediate) {
           regs[dst] = static_cast<std::uint32_t>(ops[1].immediate);
         } else if (m == "mov" && ops[1].kind == OperandKind::Register) {
-          if (const auto it = regs.find(ops[1].reg); it != regs.end()) {
+          if (const auto it = regs.find(entry_reg_family(image.architecture, ops[1].reg));
+              it != regs.end()) {
             regs[dst] = it->second;
           } else {
             regs.erase(dst);
@@ -2217,7 +2241,8 @@ std::optional<std::uint64_t> discover_elf_main(
           }
         } else if (m == "lea" && ops[1].kind == OperandKind::Memory &&
                    !ops[1].memory.base.empty() && ops[1].memory.index.empty()) {
-          if (const auto it = regs.find(ops[1].memory.base); it != regs.end()) {
+          if (const auto it = regs.find(entry_reg_family(image.architecture, ops[1].memory.base));
+              it != regs.end()) {
             regs[dst] = static_cast<std::uint32_t>(
                 it->second + static_cast<std::uint64_t>(ops[1].memory.displacement));
           } else {
@@ -2707,7 +2732,7 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
         result.partial = true;
         result.diagnostics.push_back(
             Diagnostic::make(Status::Partial, "analysis.section_out_of_bounds",
-                             "executable section is not backed by the file", section.file_offset));
+                             "executable section is not backed by the file", section.address));
         continue;
       }
       // The section is decoded in the parts the user did not declare as data (G12-T1) and in the
@@ -2763,11 +2788,11 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
           // Data in code or encodings the decoder does not know: skipped, so
           // the code after them is still decoded, but the sweep is Partial.
           result.partial = true;
-          result.diagnostics.push_back(Diagnostic::make(
-              Status::Partial, "analysis.undecodable_bytes",
-              std::to_string(stream.value().invalid_bytes) + " undecodable byte(s) skipped in '" +
-                  section.name + "'",
-              section.file_offset + (stream.value().first_invalid_address - section.address)));
+          result.diagnostics.push_back(
+              Diagnostic::make(Status::Partial, "analysis.undecodable_bytes",
+                               std::to_string(stream.value().invalid_bytes) +
+                                   " undecodable byte(s) skipped in '" + section.name + "'",
+                               stream.value().first_invalid_address));
         }
         if (stream.value().truncated) {
           result.partial = true;
@@ -2775,7 +2800,7 @@ Result<AnalysisResult> analyze_pass(const BinaryImage& image, std::span<const st
               Status::Partial,
               stream.value().stop_reason.empty() ? "analysis.decode_stopped"
                                                  : stream.value().stop_reason,
-              "disassembly stopped inside section '" + section.name + "'", section.file_offset));
+              "disassembly stopped inside section '" + section.name + "'", section.address));
         }
       }
     }

@@ -359,6 +359,51 @@ TEST(Link, AMachoImportIsNotBoundToADylibTheImporterDoesNotLoad) {
   EXPECT_EQ(bound->address, 0U);
 }
 
+// The dylib ordinal is not kept, so two loaded libraries exporting one name are ambiguous.
+TEST(Link, AMachoImportTwoLoadedDylibsExportIsUnbound) {
+  const SyntheticMacho consumer =
+      make_macho_64("consumer", false, "", {"@rpath/liba.dylib", "@rpath/libb.dylib"},
+                    {"_provided_fn"}, {});
+  const SyntheticMacho a = make_macho_64("liba.dylib", true, "@rpath/liba.dylib", {}, {},
+                                         {{"_provided_fn", 0x100000410ULL}});
+  const SyntheticMacho b = make_macho_64("libb.dylib", true, "@rpath/libb.dylib", {}, {},
+                                         {{"_provided_fn", 0x100000420ULL}});
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.image, consumer.bytes}, {&a.image, a.bytes}, {&b.image, b.bytes}};
+  const donkey::LinkResult result = donkey::resolve_imports(inputs);
+  const donkey::ImportBinding* bound = binding_named(result, "_provided_fn", 0);
+  ASSERT_NE(bound, nullptr);
+  EXPECT_EQ(bound->provider, donkey::kUnboundImport);
+  EXPECT_EQ(result.unbound, 1U);
+}
+
+// The names are read from the slice the loader took, not from the universal header.
+TEST(Link, ReadsMachoLibraryNamesFromTheLoadedSliceOfAUniversalFile) {
+  const SyntheticMacho dylib = make_macho_64("liba.dylib", true, "@rpath/liba.dylib", {}, {}, {});
+  std::vector<std::byte> fat;
+  const auto append_be = [&](std::uint32_t value) {
+    for (int shift = 24; shift >= 0; shift -= 8) {
+      fat.push_back(static_cast<std::byte>(value >> shift));
+    }
+  };
+  constexpr std::uint32_t kSliceOffset = 0x1000;
+  append_be(0xCAFEBABEU);
+  append_be(1U);
+  append_be(0x01000007U);  // CPU_TYPE_X86_64
+  append_be(3U);
+  append_be(kSliceOffset);
+  append_be(static_cast<std::uint32_t>(dylib.bytes.size()));
+  append_be(12U);
+  fat.resize(kSliceOffset);
+  fat.insert(fat.end(), dylib.bytes.begin(), dylib.bytes.end());
+
+  const auto image = donkey::parse_binary(fat, "liba.dylib");
+  ASSERT_TRUE(image.has_value()) << image.diagnostic().message;
+  const donkey::MachoLibraryNames names = donkey::read_macho_library_names(image.value(), fat);
+  EXPECT_TRUE(names.has_header);
+  EXPECT_EQ(names.install_name, "@rpath/liba.dylib");
+}
+
 TEST(Link, ReadsMachoInstallNameAndLoadedDylibsAndFlagsTruncatedCommands) {
   const SyntheticMacho dylib =
       make_macho_64("libprovider.dylib", true, "@rpath/libprovider.dylib",

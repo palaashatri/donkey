@@ -317,11 +317,16 @@ bool collect_elf_relocations(EdgeCollector& collector, const BinaryImage& image,
                       : pointer_at(image, file, *place, pointer);
       } else if ((type == absolute || type == glob_dat) && symbol_index != 0U) {
         const SymbolValue symbol = elf_dynsym_value(image, file, symbol_index, pointer);
-        const auto addend = rela ? word_at_file(image, file, at + 2U * pointer, pointer)
-                                 : pointer_at(image, file, *place, pointer);
-        if (symbol.defined && addend.has_value() &&
-            symbol.value <= std::numeric_limits<std::uint64_t>::max() - *addend) {
-          target = symbol.value + *addend;
+        // The x86 psABIs define GLOB_DAT as S; AArch64 and every absolute type are S + A.
+        const bool symbol_only =
+            type == glob_dat && type != absolute &&
+            (image.architecture == Architecture::X86 || image.architecture == Architecture::X86_64);
+        const auto addend = symbol_only ? std::optional<std::uint64_t>(0U)
+                            : rela      ? word_at_file(image, file, at + 2U * pointer, pointer)
+                                        : pointer_at(image, file, *place, pointer);
+        if (symbol.defined && addend.has_value()) {
+          // A signed addend is two's complement at the pointer width, so the sum wraps there.
+          target = (symbol.value + *addend) & (pointer == 4U ? 0xffffffffULL : ~0ULL);
         }
       }
       if (target.has_value() && *target != 0U && image.section_for_va(*target) != nullptr) {
@@ -330,8 +335,36 @@ bool collect_elf_relocations(EdgeCollector& collector, const BinaryImage& image,
         }
       }
     }
+    if (section.file_size % entry_size != 0U) {
+      collector.mark_unreadable(section.address,
+                                "ELF relocation section ends with a partial entry");
+    }
   }
   return true;
+}
+
+/// The base relocation data directory, read from the headers; nothing for a file without them.
+std::optional<std::pair<std::uint32_t, std::uint32_t>> pe_relocation_directory(
+    std::span<const std::byte> file) {
+  const ByteReader reader(file);
+  const auto mz = reader.u16(0, Endian::Little);
+  const auto lfanew = reader.u32(0x3c, Endian::Little);
+  if (!mz || mz.value() != 0x5a4dU || !lfanew) {
+    return std::nullopt;
+  }
+  const std::uint64_t optional_header = std::uint64_t{lfanew.value()} + 24U;
+  const auto magic = reader.u16(optional_header, Endian::Little);
+  if (!magic || (magic.value() != 0x10bU && magic.value() != 0x20bU)) {
+    return std::nullopt;
+  }
+  const std::uint64_t counts = optional_header + (magic.value() == 0x20bU ? 108U : 92U);
+  const auto count = reader.u32(counts, Endian::Little);
+  const auto rva = reader.u32(counts + 4U + 5U * 8U, Endian::Little);
+  const auto size = reader.u32(counts + 8U + 5U * 8U, Endian::Little);
+  if (!count || count.value() < 6U || !rva || !size) {
+    return std::nullopt;
+  }
+  return std::make_pair(rva.value(), size.value());
 }
 
 bool collect_pe_relocations(EdgeCollector& collector, const BinaryImage& image,
@@ -346,17 +379,29 @@ bool collect_pe_relocations(EdgeCollector& collector, const BinaryImage& image,
   if (table == nullptr || !table->has_file_data || table->file_size == 0U) {
     return true;
   }
-  if (!checked::in_range(table->file_offset, table->file_size, file.size())) {
+  // The section is padded to the file alignment; the directory gives the table's real span.
+  std::uint64_t table_offset = table->file_offset;
+  std::uint64_t table_size = table->file_size;
+  if (const auto directory = pe_relocation_directory(file);
+      directory && table->address >= image.image_base) {
+    const std::uint64_t section_rva = table->address - image.image_base;
+    if (directory->first >= section_rva && directory->first - section_rva < table->file_size) {
+      const std::uint64_t skip = directory->first - section_rva;
+      table_offset += skip;
+      table_size = std::min<std::uint64_t>(directory->second, table->file_size - skip);
+    }
+  }
+  if (!checked::in_range(table_offset, table_size, file.size())) {
     collector.mark_unreadable(table->address, "PE .reloc section lies outside the file");
     return true;
   }
   const ByteReader reader(file);
   std::uint64_t processed = 0;
   std::uint64_t cursor = 0;
-  while (cursor + 8U <= table->file_size) {
-    auto page = reader.u32(table->file_offset + cursor, Endian::Little);
-    auto block = reader.u32(table->file_offset + cursor + 4U, Endian::Little);
-    if (!page || !block || block.value() < 8U || block.value() > table->file_size - cursor) {
+  while (cursor + 8U <= table_size) {
+    auto page = reader.u32(table_offset + cursor, Endian::Little);
+    auto block = reader.u32(table_offset + cursor + 4U, Endian::Little);
+    if (!page || !block || block.value() < 8U || block.value() > table_size - cursor) {
       collector.mark_unreadable(table->address, "PE .reloc block header is invalid or truncated");
       return true;
     }
@@ -372,7 +417,7 @@ bool collect_pe_relocations(EdgeCollector& collector, const BinaryImage& image,
         return true;
       }
       ++processed;
-      auto raw = reader.u16(table->file_offset + entry, Endian::Little);
+      auto raw = reader.u16(table_offset + entry, Endian::Little);
       if (!raw) {
         collector.mark_unreadable(table->address, "PE .reloc entry could not be read");
         return true;
@@ -398,9 +443,12 @@ bool collect_pe_relocations(EdgeCollector& collector, const BinaryImage& image,
         }
       }
     }
+    if ((block.value() - 8U) % 2U != 0U) {
+      collector.mark_unreadable(table->address, "PE .reloc block ends with a partial entry");
+    }
     cursor += block.value();
   }
-  if (cursor != table->file_size) {
+  if (cursor != table_size) {
     collector.mark_unreadable(table->address, "PE .reloc section ends with a partial block");
   }
   return true;

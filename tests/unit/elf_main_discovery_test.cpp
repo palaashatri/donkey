@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
@@ -32,7 +33,72 @@ const donkey::Function* find_by_name(const donkey::AnalysisResult& analysis,
   return nullptr;
 }
 
+// Whether `_start` (at 0x401000) is read as passing 0x401080 to `__libc_start_main`. The bytes
+// from 0x401000 are `start`; 0x401060 is a helper that writes edi, 0x401070 stands for
+// `__libc_start_main` and 0x401080 is the candidate.
+bool finds_main(donkey::Architecture architecture, std::vector<std::uint8_t> start) {
+  std::vector<std::byte> data(0x90, std::byte{0xcc});
+  const auto place = [&](std::size_t at, const std::vector<std::uint8_t>& bytes) {
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+      data[at + i] = static_cast<std::byte>(bytes[i]);
+    }
+  };
+  place(0, start);
+  place(0x60, {0xbf, 0x60, 0x10, 0x40, 0x00, 0xc3});  // mov edi, 0x401060; ret
+  place(0x70, {0xc3});
+  place(0x80, {0xc3});
+  donkey::BinaryImage image;
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = architecture;
+  image.bits = architecture == donkey::Architecture::X86_64 ? 64 : 32;
+  image.entry_point = 0x401000;
+  donkey::Section text;
+  text.name = ".text";
+  text.address = 0x401000;
+  text.file_size = data.size();
+  text.virtual_size = data.size();
+  text.executable = true;
+  text.has_file_data = true;
+  image.sections.push_back(text);
+  donkey::Symbol start_main;
+  start_main.name = "__libc_start_main";
+  start_main.address = 0x401070;
+  start_main.kind = donkey::SymbolKind::Function;
+  image.symbols.push_back(start_main);
+  auto analyzed = donkey::analyze(image, data);
+  EXPECT_TRUE(analyzed.has_value());
+  if (!analyzed.has_value()) {
+    return false;
+  }
+  const donkey::Function* candidate = find_function(analyzed.value(), 0x401080);
+  return candidate != nullptr && candidate->from_entry_main;
+}
+
 }  // namespace
+
+// The tracked argument is dropped when anything may have changed it.
+TEST(ElfMainDiscovery, DropsAnArgumentThatMayHaveChanged) {
+  using donkey::Architecture;
+  // mov edi, 0x401080; call 0x401070
+  EXPECT_TRUE(finds_main(Architecture::X86_64,
+                         {0xbf, 0x80, 0x10, 0x40, 0x00, 0xe8, 0x66, 0x00, 0x00, 0x00, 0xc3}));
+  // mov edi, 0x401080; call 0x401060 (writes edi); call 0x401070
+  EXPECT_FALSE(finds_main(Architecture::X86_64, {0xbf, 0x80, 0x10, 0x40, 0x00, 0xe8, 0x56, 0x00,
+                                                 0x00, 0x00, 0xe8, 0x61, 0x00, 0x00, 0x00, 0xc3}));
+  // mov edi, 0x401080; mov dil, 0; call 0x401070
+  EXPECT_FALSE(finds_main(Architecture::X86_64, {0xbf, 0x80, 0x10, 0x40, 0x00, 0x40, 0xb7, 0x00,
+                                                 0xe8, 0x63, 0x00, 0x00, 0x00, 0xc3}));
+  // push 0x401080; call 0x401070
+  EXPECT_TRUE(finds_main(Architecture::X86,
+                         {0x68, 0x80, 0x10, 0x40, 0x00, 0xe8, 0x66, 0x00, 0x00, 0x00, 0xc3}));
+  // push 0x401080; mov dword ptr [esp], 0x401060; call 0x401070
+  EXPECT_FALSE(
+      finds_main(Architecture::X86, {0x68, 0x80, 0x10, 0x40, 0x00, 0xc7, 0x04, 0x24, 0x60, 0x10,
+                                     0x40, 0x00, 0xe8, 0x5f, 0x00, 0x00, 0x00, 0xc3}));
+  // mov eax, 0x401080; xor al, al; push eax; call 0x401070
+  EXPECT_FALSE(finds_main(Architecture::X86, {0xb8, 0x80, 0x10, 0x40, 0x00, 0x30, 0xc0, 0x50, 0xe8,
+                                              0x63, 0x00, 0x00, 0x00, 0xc3}));
+}
 
 TEST(ElfMainDiscovery, FindsMainInStrippedX86_64PieFixture) {
   auto loaded = donkey::load_binary(fixture("stubs", "stubs_x86_64"));
@@ -79,9 +145,7 @@ TEST(ElfMainDiscovery, PreservesUnstrippedMainSymbol) {
   ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
 
   const donkey::Function* main_fn = find_by_name(analyzed.value(), "main");
-  if (main_fn == nullptr) {
-    GTEST_SKIP() << "add_three fixture has no main symbol";
-  }
+  ASSERT_NE(main_fn, nullptr) << "add_three fixture has no main symbol";
   EXPECT_TRUE(main_fn->from_symbol);
   EXPECT_FALSE(main_fn->from_entry_main);
 }

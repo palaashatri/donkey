@@ -45,6 +45,11 @@ struct MachoContainerContext {
 [[nodiscard]] Result<void> parse_firmware_image(ByteReader reader, BinaryImage& image,
                                                 const MemoryMap& map, const SvdIndex* svd);
 
+/// The bytes of the thin Mach-O that parse_macho took `architecture` from: `file` itself unless it
+/// is universal, else the first slice of that architecture (empty when there is none).
+[[nodiscard]] std::span<const std::byte> macho_slice_bytes(std::span<const std::byte> file,
+                                                           Architecture architecture);
+
 // Helpers shared by format parsers.
 [[nodiscard]] Result<std::uint64_t> rva_to_file_offset(const BinaryImage& image, std::uint64_t rva);
 
