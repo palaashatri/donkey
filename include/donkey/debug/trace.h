@@ -10,6 +10,7 @@
 
 #include "donkey/core/json.h"
 #include "donkey/core/result.h"
+#include "donkey/debug/debug.h"
 
 namespace donkey::debug {
 
@@ -20,6 +21,8 @@ struct TraceLimits {
   std::size_t max_reg_deltas_per_step = 128;
   std::size_t max_mem_writes_per_step = 64;
   std::size_t max_mem_write_bytes = 4096;
+  std::size_t max_tenet_bytes = 16U * 1024U * 1024U;
+  std::size_t max_tenet_line_bytes = 65536;
 };
 
 struct TraceRegisterDelta {
@@ -137,5 +140,73 @@ struct TraceDiff {
 /// `json_limits`. A non-empty parsed trace resets `cursor()` to `0` for replay from the start.
 [[nodiscard]] Result<TraceLog> parse_trace_json(std::string_view json, TraceLimits limits = {},
                                                 const JsonLimits& json_limits = {});
+
+/// Parse a bounded Tenet-compatible comma-separated text trace (`reg=hex`, `mr=addr:hex`,
+/// `mw=addr:hex`; blank lines and `#` comments ignored) into a `TraceLog`.
+/// `mr=` entries are validated (hex syntax, byte limits, and address wrap) and skipped because
+/// `TraceStep` stores state mutations only. Because Tenet `mw=` records only new bytes,
+/// `old_bytes` is populated from tracked shadow memory (`initial_memory`, prior writes, or `0x00`
+/// if previously unseen). A step without `rip`/`eip`/`pc` inherits the previous step's PC; the
+/// first step must supply one. On success, a non-empty parsed trace resets `cursor()` to `0`.
+[[nodiscard]] Result<TraceLog> parse_tenet_trace(
+    std::string_view text, TraceLimits limits = {},
+    const std::map<std::uint64_t, std::uint8_t>& initial_memory = {});
+
+/// Read-only `DebugAdapter` backed by a recorded `TraceLog`, supporting forward/backward
+/// stepping, jump-to-step, forward/reverse continue to breakpoints, and state reconstruction at
+/// the current cursor. Writes, launch, attach, and `step_out` refuse with `Status::Unsupported`.
+class TraceReplayAdapter final : public DebugAdapter {
+ public:
+  explicit TraceReplayAdapter(TraceLog log,
+                              std::map<std::uint64_t, std::uint8_t> initial_memory = {},
+                              AddressTranslator translator = {});
+
+  [[nodiscard]] DebugCapabilities capabilities() const noexcept override;
+  [[nodiscard]] Result<bool> launch(const LaunchConfig& config) override;
+  [[nodiscard]] Result<bool> attach(std::uint32_t pid) override;
+  [[nodiscard]] Result<bool> detach() override;
+  [[nodiscard]] Result<bool> terminate() override;
+  [[nodiscard]] Result<bool> resume() override;
+  [[nodiscard]] Result<bool> pause() override;
+  [[nodiscard]] Result<bool> step_into() override;
+  [[nodiscard]] Result<bool> step_over() override;
+  [[nodiscard]] Result<bool> step_out() override;
+  [[nodiscard]] Result<Breakpoint> set_breakpoint(std::uint64_t address) override;
+  [[nodiscard]] Result<bool> remove_breakpoint(std::uint64_t id_or_address) override;
+  [[nodiscard]] Result<std::vector<std::byte>> read_memory(std::uint64_t address,
+                                                           std::size_t size) override;
+  [[nodiscard]] Result<std::size_t> write_memory(std::uint64_t address,
+                                                 std::span<const std::byte> data) override;
+  [[nodiscard]] Result<std::vector<RegisterValue>> read_registers() override;
+  [[nodiscard]] Result<bool> write_register(const std::string& name, std::uint64_t value) override;
+  [[nodiscard]] Result<std::vector<StackFrame>> call_stack() override;
+  [[nodiscard]] Result<std::vector<DebugThread>> threads() override;
+  [[nodiscard]] Result<std::vector<DebugModule>> modules() override;
+  [[nodiscard]] Result<StopInfo> poll_events() override;
+  [[nodiscard]] SessionState state() const noexcept override;
+  [[nodiscard]] const AddressTranslator& address_translator() const noexcept override;
+
+  /// Step one recorded instruction backward. Refuses at step 0 with `trace.start_of_trace`.
+  [[nodiscard]] Result<bool> step_backward();
+  /// Continue backward to the latest enabled breakpoint strictly before `cursor()`. Returns true
+  /// if a breakpoint was hit, or false when stopping at step 0 without hitting a breakpoint.
+  [[nodiscard]] Result<bool> reverse_continue();
+  /// Jump directly to `index` (clamped to `[0, trace().size() - 1]`).
+  [[nodiscard]] Result<bool> jump_to(std::size_t index);
+
+  [[nodiscard]] const TraceLog& trace() const noexcept { return log_; }
+  [[nodiscard]] std::size_t cursor() const noexcept { return log_.cursor(); }
+
+ private:
+  void update_stop(StopReason reason, std::string description);
+
+  TraceLog log_;
+  std::map<std::uint64_t, std::uint8_t> initial_memory_;
+  AddressTranslator translator_;
+  std::vector<Breakpoint> breakpoints_;
+  std::uint64_t next_bp_id_ = 1;
+  SessionState state_ = SessionState::Exited;
+  StopInfo last_stop_;
+};
 
 }  // namespace donkey::debug

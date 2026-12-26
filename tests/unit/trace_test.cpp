@@ -385,5 +385,153 @@ TEST(TraceLog, RejectsInvalidRegisterNamesAndRoundTripsValidUtf8) {
   EXPECT_EQ(round.value().find_next_register_write(utf8_4, 0), 0u);
 }
 
+TEST(TraceTenet, ParsesDeltasCommentsAndShadowMemoryAndRejectsBadInputs) {
+  const std::string_view input =
+      "# Tenet sample trace\r\n"
+      "\n"
+      "rip=0x401000,rax=1,mr=0x2000:aabb,mw=0x3000:1122\n"
+      "rbx=0xbeef,mw=0x3001:99\r\n"
+      "RIP=401008,mw=0x3000:ff\n";
+  const std::map<std::uint64_t, std::uint8_t> initial = {{0x3000, 0xaa}, {0x3001, 0xbb}};
+  auto parsed = parse_tenet_trace(input, TraceLimits{}, initial);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  const TraceLog& log = parsed.value();
+  ASSERT_EQ(log.size(), 3u);
+  EXPECT_EQ(log.cursor(), 0u);
+  EXPECT_EQ(log.at(0)->pc, 0x401000u);
+  EXPECT_EQ(log.at(1)->pc, 0x401000u);  // inherited PC
+  EXPECT_EQ(log.at(2)->pc, 0x401008u);
+
+  // Check tracked old_bytes from initial memory and prior writes.
+  ASSERT_EQ(log.at(0)->mem_writes.size(), 1u);
+  EXPECT_EQ(log.at(0)->mem_writes[0].old_bytes, (std::vector<std::uint8_t>{0xaa, 0xbb}));
+  EXPECT_EQ(log.at(0)->mem_writes[0].new_bytes, (std::vector<std::uint8_t>{0x11, 0x22}));
+  ASSERT_EQ(log.at(1)->mem_writes.size(), 1u);
+  EXPECT_EQ(log.at(1)->mem_writes[0].old_bytes, (std::vector<std::uint8_t>{0x22}));
+  EXPECT_EQ(log.at(1)->mem_writes[0].new_bytes, (std::vector<std::uint8_t>{0x99}));
+  ASSERT_EQ(log.at(2)->mem_writes.size(), 1u);
+  EXPECT_EQ(log.at(2)->mem_writes[0].old_bytes, (std::vector<std::uint8_t>{0x11}));
+  EXPECT_EQ(log.at(2)->mem_writes[0].new_bytes, (std::vector<std::uint8_t>{0xff}));
+
+  // First step missing PC is rejected.
+  auto no_pc = parse_tenet_trace("rax=0x1\n");
+  ASSERT_FALSE(no_pc.has_value());
+  EXPECT_EQ(no_pc.diagnostic().code, "trace.invalid_tenet");
+
+  // Wrapping mr= is rejected even though mr= is not stored.
+  auto wrap_mr = parse_tenet_trace("rip=0x1000,mr=0xffffffffffffffff:0102\n");
+  ASSERT_FALSE(wrap_mr.has_value());
+  EXPECT_EQ(wrap_mr.diagnostic().code, "trace.mem_write_address_overflow");
+
+  // Odd hex, empty memory bytes, malformed token, control/space in register name, and limits.
+  EXPECT_FALSE(parse_tenet_trace("rip=0x1000,mw=0x2000:a\n").has_value());
+  EXPECT_FALSE(parse_tenet_trace("rip=0x1000,mw=0x2000:\n").has_value());
+  EXPECT_FALSE(parse_tenet_trace("rip=0x1000,not_kv\n").has_value());
+  auto bad_space = parse_tenet_trace("rip=0x1000,r ax=1\n");
+  ASSERT_FALSE(bad_space.has_value());
+  EXPECT_EQ(bad_space.diagnostic().code, "trace.invalid_reg_name");
+  auto bad_ctrl = parse_tenet_trace("rip=0x1000,r\x01x=1\n");
+  ASSERT_FALSE(bad_ctrl.has_value());
+  EXPECT_EQ(bad_ctrl.diagnostic().code, "trace.invalid_reg_name");
+
+  TraceLimits lim;
+  lim.max_tenet_bytes = 5;
+  auto too_big = parse_tenet_trace("rip=0x1000\n", lim);
+  ASSERT_FALSE(too_big.has_value());
+  EXPECT_EQ(too_big.diagnostic().code, "trace.too_large");
+
+  TraceLimits line_lim;
+  line_lim.max_tenet_line_bytes = 8;
+  auto long_line = parse_tenet_trace("rip=0x1000\n", line_lim);
+  ASSERT_FALSE(long_line.has_value());
+  EXPECT_EQ(long_line.diagnostic().code, "trace.line_too_long");
+}
+
+TEST(TraceReplayAdapter, StepsForwardBackwardReverseContinuesAndProtectsState) {
+  TraceLog log;
+  ASSERT_TRUE(log.record_step(0x1000, 3, {{"rax", 1}}, {{0x2000, {0x10}, {0x20}}}).has_value());
+  ASSERT_TRUE(log.record_step(0x1004, 3, {{"rax", 2}}, {{0x2000, {0x20}, {0x30}}}).has_value());
+  ASSERT_TRUE(log.record_step(0x1008, 3, {{"rbx", 9}}, {}).has_value());
+  ASSERT_TRUE(log.record_step(0x1004, 3, {{"rax", 4}}, {{0x2000, {0x30}, {0x40}}}).has_value());
+
+  TraceReplayAdapter adapter(log, {{0x2001, 0x77}}, AddressTranslator{0x1000, 0x4000, 0x100});
+  EXPECT_EQ(adapter.state(), SessionState::Stopped);
+  EXPECT_FALSE(adapter.capabilities().can_write_memory);
+  EXPECT_FALSE(adapter.capabilities().can_launch);
+  EXPECT_EQ(adapter.cursor(), 0u);
+  EXPECT_FALSE(adapter.step_backward().has_value());
+  EXPECT_EQ(adapter.launch(LaunchConfig{}).status(), Status::Unsupported);
+  EXPECT_EQ(adapter.attach(1).status(), Status::Unsupported);
+  EXPECT_EQ(adapter.write_register("rax", 0).status(), Status::Unsupported);
+  EXPECT_EQ(adapter.step_out().status(), Status::Unsupported);
+
+  const std::byte one[1] = {std::byte{0xaa}};
+  EXPECT_EQ(adapter.write_memory(0x2000, one).status(), Status::Unsupported);
+
+  // Read recorded bytes at step 0; unrecorded byte refuses cleanly.
+  auto mem0 = adapter.read_memory(0x2000, 2);
+  ASSERT_TRUE(mem0.has_value());
+  EXPECT_EQ(mem0.value()[0], std::byte{0x20});
+  EXPECT_EQ(mem0.value()[1], std::byte{0x77});
+  auto missing = adapter.read_memory(0x2000, 3);
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(missing.diagnostic().code, "trace.memory_unrecorded");
+
+  // Forward stepping and breakpoint continue.
+  auto bp = adapter.set_breakpoint(0x1004);
+  ASSERT_TRUE(bp.has_value());
+  auto hit1 = adapter.resume();
+  ASSERT_TRUE(hit1.has_value());
+  EXPECT_EQ(adapter.cursor(), 1u);
+  EXPECT_EQ(adapter.poll_events().value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(adapter.read_memory(0x2000, 1).value()[0], std::byte{0x30});
+
+  ASSERT_TRUE(adapter.resume().has_value());
+  EXPECT_EQ(adapter.cursor(), 3u);
+  EXPECT_EQ(adapter.read_memory(0x2000, 1).value()[0], std::byte{0x40});
+  EXPECT_EQ(adapter.call_stack().value()[0].static_address, 0x4004u);
+
+  // Resume past end lands at final step with Exited reason while remaining scrubbable.
+  ASSERT_TRUE(adapter.resume().has_value());
+  EXPECT_EQ(adapter.cursor(), 3u);
+  EXPECT_EQ(adapter.poll_events().value().reason, StopReason::Exited);
+  EXPECT_EQ(adapter.state(), SessionState::Stopped);
+
+  // Reverse continue hits step 1 breakpoint, then stops at step 0.
+  auto rev1 = adapter.reverse_continue();
+  ASSERT_TRUE(rev1.has_value());
+  EXPECT_TRUE(rev1.value());
+  EXPECT_EQ(adapter.cursor(), 1u);
+  EXPECT_EQ(adapter.poll_events().value().reason, StopReason::Breakpoint);
+
+  auto rev0 = adapter.reverse_continue();
+  ASSERT_TRUE(rev0.has_value());
+  EXPECT_FALSE(rev0.value());
+  EXPECT_EQ(adapter.cursor(), 0u);
+  EXPECT_EQ(adapter.poll_events().value().reason, StopReason::Entrypoint);
+
+  // Jump, remove breakpoint, and read registers.
+  ASSERT_TRUE(adapter.jump_to(2).has_value());
+  EXPECT_EQ(adapter.cursor(), 2u);
+  const auto regs = adapter.read_registers().value();
+  ASSERT_EQ(regs.size(), 2u);
+  EXPECT_EQ(regs[0].name, "rax");
+  EXPECT_EQ(regs[0].value, 2u);
+  EXPECT_EQ(regs[1].name, "rbx");
+  EXPECT_EQ(regs[1].value, 9u);
+
+  ASSERT_TRUE(adapter.remove_breakpoint(bp.value().id).has_value());
+  EXPECT_FALSE(adapter.remove_breakpoint(bp.value().id).has_value());
+
+  // Forward single-step reaches step 3 then refuses past end; backward returns to step 2.
+  ASSERT_TRUE(adapter.step_into().has_value());
+  EXPECT_EQ(adapter.cursor(), 3u);
+  EXPECT_EQ(adapter.step_into().diagnostic().code, "trace.end_of_trace");
+  ASSERT_TRUE(adapter.step_backward().has_value());
+  EXPECT_EQ(adapter.cursor(), 2u);
+  ASSERT_TRUE(adapter.jump_to(999).has_value());
+  EXPECT_EQ(adapter.cursor(), 3u);
+}
+
 }  // namespace
 }  // namespace donkey::debug
