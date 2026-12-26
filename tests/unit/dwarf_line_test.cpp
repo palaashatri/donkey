@@ -221,5 +221,87 @@ TEST(DwarfLine, RejectsTruncatedUnsupportedAndMalformedHeaders) {
   EXPECT_EQ(bad_range_res.diagnostic().code, "dwarf_line.malformed");
 }
 
+TEST(DwarfLine, ParsesDwarf5LineTableWithDebugStrFormStrpAndValidatesErrors) {
+  auto build_unit = [](std::uint32_t dir_off, std::uint32_t file_off) {
+    std::vector<std::byte> header;
+    append_u8(header, 1);
+    append_u8(header, 1);
+    append_u8(header, 1);
+    append_u8(header, static_cast<std::uint8_t>(-5));
+    append_u8(header, 14);
+    append_u8(header, 13);
+    for (std::uint8_t len : {0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1}) {
+      append_u8(header, len);
+    }
+    append_u8(header, 1);     // 1 dir format
+    append_u8(header, 1);     // DW_LNCT_path
+    append_u8(header, 0x0e);  // DW_FORM_strp
+    append_u8(header, 1);     // 1 directory
+    append_u32(header, dir_off);
+    append_u8(header, 2);     // 2 file formats
+    append_u8(header, 1);     // DW_LNCT_path
+    append_u8(header, 0x0e);  // DW_FORM_strp
+    append_u8(header, 2);     // DW_LNCT_directory_index
+    append_u8(header, 0x0f);  // DW_FORM_udata
+    append_u8(header, 1);     // 1 file
+    append_u32(header, file_off);
+    append_u8(header, 0);
+
+    std::vector<std::byte> prog;
+    append_set_address(prog, 0x2000);
+    append_u8(prog, 4);  // DW_LNS_set_file
+    append_u8(prog, 0);
+    append_u8(prog, 3);  // DW_LNS_advance_line
+    append_u8(prog, 9);  // line 10
+    append_u8(prog, 1);  // DW_LNS_copy
+    append_u8(prog, 2);  // DW_LNS_advance_pc
+    append_u8(prog, 8);
+    append_end_sequence(prog);
+
+    std::vector<std::byte> unit;
+    append_u32(unit, static_cast<std::uint32_t>(2 + 1 + 1 + 4 + header.size() + prog.size()));
+    append_u16(unit, 5);
+    append_u8(unit, 8);
+    append_u8(unit, 0);
+    append_u32(unit, static_cast<std::uint32_t>(header.size()));
+    unit.insert(unit.end(), header.begin(), header.end());
+    unit.insert(unit.end(), prog.begin(), prog.end());
+    return unit;
+  };
+
+  std::vector<std::byte> debug_str;
+  append_cstr(debug_str, "/work/proj");
+  const std::uint32_t file_off = static_cast<std::uint32_t>(debug_str.size());
+  append_cstr(debug_str, "unit.c");
+  const auto unit = build_unit(0, file_off);
+
+  // Resolved when .debug_str is supplied.
+  const auto parsed = parse_dwarf_line_tables(unit, {}, {}, debug_str);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().code << ": "
+                                  << parsed.diagnostic().message;
+  const DwarfLineEntry* e = find_dwarf_line(parsed.value(), 0x2000);
+  ASSERT_NE(e, nullptr);
+  EXPECT_EQ(e->directory, "/work/proj");
+  EXPECT_EQ(e->file_name, "unit.c");
+  EXPECT_EQ(e->line, 10);
+
+  // Without .debug_str, DW_LNCT_path with DW_FORM_strp stays unsupported.
+  const auto missing_str = parse_dwarf_line_tables(unit);
+  ASSERT_FALSE(missing_str.has_value());
+  EXPECT_EQ(missing_str.diagnostic().code, "dwarf_line.unsupported_form");
+
+  // Out-of-bounds offset into .debug_str is malformed.
+  const auto bad_off_unit = build_unit(999, file_off);
+  const auto bad_off = parse_dwarf_line_tables(bad_off_unit, {}, {}, debug_str);
+  ASSERT_FALSE(bad_off.has_value());
+  EXPECT_EQ(bad_off.diagnostic().code, "dwarf_line.malformed");
+
+  // Unterminated string in .debug_str is malformed.
+  const std::vector<std::byte> unterminated{std::byte{'a'}, std::byte{'b'}};
+  const auto bad_term = parse_dwarf_line_tables(build_unit(0, 0), {}, {}, unterminated);
+  ASSERT_FALSE(bad_term.has_value());
+  EXPECT_EQ(bad_term.diagnostic().code, "dwarf_line.malformed");
+}
+
 }  // namespace
 }  // namespace donkey
