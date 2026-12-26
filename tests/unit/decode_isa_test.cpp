@@ -665,3 +665,216 @@ TEST(DecodeIsa, ElfThumbHintsStopAtTheNextFunctionStart) {
   EXPECT_TRUE(parsed.value().is_thumb_address(kBase + 8));
   EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 12));
 }
+
+// A32 unconditional return forms (`bx lr`, `pop {..., pc}`, `mov pc, lr`) are classified as
+// Return, while conditional `bxeq lr` / `bxlt lr` stay non-return jumps.
+TEST(DecodeIsa, ArmA32ReturnsAndConditionalBxStayDistinct) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                         donkey::ArmMode::Arm);
+  ASSERT_TRUE(decoder.has_value());
+  const std::vector<std::uint8_t> code = {
+      0x1E, 0xFF, 0x2F, 0xE1,  // bx lr
+      0x1E, 0xFF, 0x2F, 0x01,  // bxeq lr
+      0x10, 0x80, 0xBD, 0xE8,  // pop {r4, pc}
+      0x0E, 0xF0, 0xA0, 0xE1,  // mov pc, lr
+      0x30, 0x00, 0xBD, 0xE8,  // pop {r4, r5} (not a return)
+  };
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t b : code) {
+    bytes.push_back(static_cast<std::byte>(b));
+  }
+  auto stream = decoder.value().decode(bytes, 0x1000, 32);
+  ASSERT_TRUE(stream.has_value());
+  ASSERT_EQ(stream.value().instructions.size(), 5U);
+  EXPECT_EQ(stream.value().instructions[0].classification, donkey::InstructionClass::Return);
+  EXPECT_NE(stream.value().instructions[1].classification, donkey::InstructionClass::Return);
+  EXPECT_EQ(stream.value().instructions[1].classification, donkey::InstructionClass::Jump);
+  EXPECT_EQ(stream.value().instructions[2].classification, donkey::InstructionClass::Return);
+  EXPECT_EQ(stream.value().instructions[3].classification, donkey::InstructionClass::Return);
+  EXPECT_EQ(stream.value().instructions[4].classification, donkey::InstructionClass::Other);
+
+  const auto loaded = load("arm-a32");
+  const auto elf_stream = decode_text(loaded, donkey::Architecture::Arm);
+  const donkey::Instruction* bxlt = at(elf_stream, 0x2010c);
+  ASSERT_NE(bxlt, nullptr);
+  EXPECT_NE(bxlt->classification, donkey::InstructionClass::Return);
+  const donkey::Instruction* bxlr = at(elf_stream, 0x20134);
+  ASSERT_NE(bxlr, nullptr);
+  EXPECT_EQ(bxlr->classification, donkey::InstructionClass::Return);
+  const donkey::Instruction* pop_pc = at(elf_stream, 0x201d8);
+  ASSERT_NE(pop_pc, nullptr);
+  EXPECT_EQ(pop_pc->classification, donkey::InstructionClass::Return);
+}
+
+// A32 and Thumb PC-relative literal-pool loads resolve exact data_references (and Data xrefs
+// through analyze()).
+TEST(DecodeIsa, ArmAndThumbLiteralLoadsRecordPcRelativeDataReferences) {
+  {
+    auto a32 = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                       donkey::ArmMode::Arm);
+    ASSERT_TRUE(a32.has_value());
+    const std::vector<std::uint8_t> code = {
+        0x10, 0x00, 0x9F, 0xE5,  // ldr r0, [pc, #0x10]  -> 0x1000 + 8 + 0x10 = 0x1018
+        0x10, 0x00, 0x1F, 0xE5,  // ldr r0, [pc, #-0x10] -> 0x1004 + 8 - 0x10 = 0x0FFC
+        0x00, 0x00, 0x91, 0xE5,  // ldr r0, [r1]         -> no PC-relative data ref
+    };
+    std::vector<std::byte> bytes;
+    for (const std::uint8_t b : code) {
+      bytes.push_back(static_cast<std::byte>(b));
+    }
+    auto stream = a32.value().decode(bytes, 0x1000, 16);
+    ASSERT_TRUE(stream.has_value());
+    ASSERT_EQ(stream.value().instructions.size(), 3U);
+    EXPECT_EQ(stream.value().instructions[0].data_references,
+              (std::vector<std::uint64_t>{0x1018U}));
+    EXPECT_EQ(stream.value().instructions[1].data_references,
+              (std::vector<std::uint64_t>{0x0FFCU}));
+    EXPECT_TRUE(stream.value().instructions[2].data_references.empty());
+  }
+  {
+    const std::vector<std::uint8_t> text = {
+        0x02, 0x48,              // ldr r0, [pc, #8]     at 0x2002 -> Align4(0x2006) + 8 = 0x200C
+        0x5F, 0xF8, 0x10, 0x10,  // ldr.w r1, [pc, #-16] at 0x2004 -> Align4(0x2008) - 16 = 0x1FF8
+        0x70, 0x47,              // bx lr
+    };
+    const std::vector<std::byte> elf = arm_elf(text, 0x2002, 0x2003, {});
+    auto parsed = donkey::parse_binary(elf, "arm-thumb-lit");
+    ASSERT_TRUE(parsed.has_value());
+    auto analysis = donkey::analyze(parsed.value(), elf);
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    const donkey::Instruction* l0 = instruction_at(analysis.value().instructions, 0x2002);
+    ASSERT_NE(l0, nullptr);
+    EXPECT_EQ(l0->data_references, (std::vector<std::uint64_t>{0x200CU}));
+    const donkey::Instruction* l1 = instruction_at(analysis.value().instructions, 0x2004);
+    ASSERT_NE(l1, nullptr);
+    EXPECT_EQ(l1->data_references, (std::vector<std::uint64_t>{0x1FF8U}));
+    bool found_xref = false;
+    for (const auto& xref : analysis.value().xrefs) {
+      if (xref.kind == donkey::XrefKind::Data && xref.from == 0x2002U && xref.to == 0x200CU) {
+        found_xref = true;
+      }
+    }
+    EXPECT_TRUE(found_xref);
+  }
+}
+
+// RV64GC pseudo-branches, returns, jumps and indirect calls classify cleanly without inventing
+// direct targets for indirect transfers.
+TEST(DecodeIsa, RiscV64RefinesReturnsJumpsCallsAndPseudoBranches) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::RiscV64, donkey::Endian::Little);
+  ASSERT_TRUE(decoder.has_value());
+  const std::vector<std::uint8_t> code = {
+      0x82, 0x80,              // c.jr ra
+      0x67, 0x80, 0x00, 0x00,  // ret (jalr zero, 0(ra))
+      0xE7, 0x80, 0x82, 0x00,  // jalr ra, 8(t0)
+      0x67, 0x00, 0x02, 0x00,  // jr tp (jalr zero, 0(tp))
+      0xEF, 0x00, 0x80, 0x00,  // jal ra, +8
+      0x6F, 0x00, 0x80, 0x00,  // j +8 (jal zero, +8)
+      0x82, 0x92,              // c.jalr t0
+      0x63, 0x04, 0x05, 0x00,  // beqz a0, +8
+      0x63, 0x14, 0x05, 0x00,  // bnez a0, +8
+      0x67, 0x80, 0x82, 0x00,  // jalr zero, t0, 8 (indirect jump, not call/return)
+      0x67, 0x80, 0x40, 0x00,  // jalr zero, ra, 4 (non-zero offset: jump, not return)
+      0x67, 0x85, 0x00, 0x00,  // jalr a0, ra, 0 (links to a0: call, not return)
+  };
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t b : code) {
+    bytes.push_back(static_cast<std::byte>(b));
+  }
+  auto stream = decoder.value().decode(bytes, 0x4000, 32);
+  ASSERT_TRUE(stream.has_value());
+  const auto& ins = stream.value().instructions;
+  ASSERT_EQ(ins.size(), 12U);
+  EXPECT_EQ(ins[0].classification, donkey::InstructionClass::Return);
+  EXPECT_FALSE(ins[0].direct_target.has_value());
+  EXPECT_EQ(ins[1].classification, donkey::InstructionClass::Return);
+  EXPECT_FALSE(ins[1].direct_target.has_value());
+  EXPECT_EQ(ins[2].classification, donkey::InstructionClass::Call);
+  EXPECT_FALSE(ins[2].direct_target.has_value());
+  EXPECT_EQ(ins[3].classification, donkey::InstructionClass::Jump);
+  EXPECT_FALSE(ins[3].direct_target.has_value());
+  EXPECT_EQ(ins[4].classification, donkey::InstructionClass::Call);
+  EXPECT_EQ(ins[4].direct_target, std::optional<std::uint64_t>(0x4016U));
+  EXPECT_EQ(ins[5].classification, donkey::InstructionClass::Jump);
+  EXPECT_EQ(ins[5].direct_target, std::optional<std::uint64_t>(0x401AU));
+  EXPECT_EQ(ins[6].classification, donkey::InstructionClass::Call);
+  EXPECT_FALSE(ins[6].direct_target.has_value());
+  EXPECT_EQ(ins[7].classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(ins[7].direct_target, std::optional<std::uint64_t>(0x4020U));
+  EXPECT_EQ(ins[8].classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(ins[8].direct_target, std::optional<std::uint64_t>(0x4024U));
+  EXPECT_EQ(ins[9].classification, donkey::InstructionClass::Jump);
+  EXPECT_FALSE(ins[9].direct_target.has_value());
+  EXPECT_EQ(ins[10].classification, donkey::InstructionClass::Jump);
+  EXPECT_FALSE(ins[10].direct_target.has_value());
+  EXPECT_EQ(ins[11].classification, donkey::InstructionClass::Call);
+  EXPECT_FALSE(ins[11].direct_target.has_value());
+
+  const auto loaded = load("riscv64");
+  const auto elf_stream = decode_text(loaded, donkey::Architecture::RiscV64);
+  const donkey::Instruction* blez = at(elf_stream, 0x11158);
+  ASSERT_NE(blez, nullptr);
+  EXPECT_EQ(blez->classification, donkey::InstructionClass::ConditionalJump);
+  EXPECT_EQ(blez->direct_target, std::optional<std::uint64_t>(0x11174U));
+  const donkey::Instruction* cjr_ra = at(elf_stream, 0x11172);
+  ASSERT_NE(cjr_ra, nullptr);
+  EXPECT_EQ(cjr_ra->classification, donkey::InstructionClass::Return);
+}
+
+// Structured operands are populated for ARM32, Thumb, RV64GC, MIPS32/64 and PPC32/64.
+TEST(DecodeIsa, StructuredOperandsArePopulatedAcrossDecodedArchitectures) {
+  auto decode_one_vec = [](donkey::Architecture arch, donkey::Endian endian, donkey::ArmMode mode,
+                           const std::vector<std::uint8_t>& raw,
+                           std::uint64_t addr) -> donkey::Instruction {
+    auto d = donkey::Decoder::create(arch, endian, mode);
+    EXPECT_TRUE(d.has_value());
+    std::vector<std::byte> bytes;
+    for (const std::uint8_t b : raw) {
+      bytes.push_back(static_cast<std::byte>(b));
+    }
+    auto ins = d.value().decode_one(bytes, addr);
+    EXPECT_TRUE(ins.has_value());
+    return ins.has_value() ? ins.value() : donkey::Instruction{};
+  };
+
+  const auto a32 = decode_one_vec(donkey::Architecture::Arm, donkey::Endian::Little,
+                                  donkey::ArmMode::Arm, {0x10, 0x00, 0x9F, 0xE5}, 0x1000);
+  ASSERT_EQ(a32.structured_operands.size(), 2U);
+  EXPECT_EQ(a32.structured_operands[0].kind, donkey::OperandKind::Register);
+  EXPECT_EQ(a32.structured_operands[0].reg, "r0");
+  EXPECT_EQ(a32.structured_operands[1].kind, donkey::OperandKind::Memory);
+  EXPECT_EQ(a32.structured_operands[1].memory.base, "pc");
+  EXPECT_EQ(a32.structured_operands[1].memory.displacement, 16);
+
+  const auto thumb = decode_one_vec(donkey::Architecture::Arm, donkey::Endian::Little,
+                                    donkey::ArmMode::Thumb, {0x02, 0x48}, 0x2002);
+  ASSERT_EQ(thumb.structured_operands.size(), 2U);
+  EXPECT_EQ(thumb.structured_operands[0].reg, "r0");
+  EXPECT_EQ(thumb.structured_operands[1].kind, donkey::OperandKind::Memory);
+  EXPECT_EQ(thumb.structured_operands[1].memory.displacement, 8);
+
+  const auto rv = decode_one_vec(donkey::Architecture::RiscV64, donkey::Endian::Little,
+                                 donkey::ArmMode::Arm, {0x83, 0x35, 0x81, 0x00}, 0x4000);
+  ASSERT_EQ(rv.structured_operands.size(), 2U);
+  EXPECT_EQ(rv.structured_operands[0].kind, donkey::OperandKind::Register);
+  EXPECT_EQ(rv.structured_operands[0].reg, "a1");
+  EXPECT_EQ(rv.structured_operands[1].kind, donkey::OperandKind::Memory);
+  EXPECT_EQ(rv.structured_operands[1].memory.base, "sp");
+  EXPECT_EQ(rv.structured_operands[1].memory.displacement, 8);
+
+  const auto mips = decode_one_vec(donkey::Architecture::Mips32, donkey::Endian::Little,
+                                   donkey::ArmMode::Arm, {0x04, 0x00, 0xA2, 0x8F}, 0x5000);
+  ASSERT_EQ(mips.structured_operands.size(), 2U);
+  EXPECT_EQ(mips.structured_operands[0].reg, "v0");
+  EXPECT_EQ(mips.structured_operands[1].kind, donkey::OperandKind::Memory);
+  EXPECT_EQ(mips.structured_operands[1].memory.base, "sp");
+  EXPECT_EQ(mips.structured_operands[1].memory.displacement, 4);
+
+  const auto ppc = decode_one_vec(donkey::Architecture::Ppc32, donkey::Endian::Big,
+                                  donkey::ArmMode::Arm, {0x80, 0x61, 0x00, 0x08}, 0x6000);
+  ASSERT_EQ(ppc.structured_operands.size(), 2U);
+  EXPECT_EQ(ppc.structured_operands[0].reg, "r3");
+  EXPECT_EQ(ppc.structured_operands[1].kind, donkey::OperandKind::Memory);
+  EXPECT_EQ(ppc.structured_operands[1].memory.base, "r1");
+  EXPECT_EQ(ppc.structured_operands[1].memory.displacement, 8);
+}
