@@ -163,6 +163,35 @@ def _build_tools() -> tuple[ToolSpec, ...]:
             ),
         ),
         ToolSpec(
+            "donkey_emulate",
+            "emulate",
+            "Emulate the verified IR of the function at `address` over a copy of the image bytes (never executes native code); preserves stop code, partial and notes verbatim.",
+            _obj_schema(
+                {
+                    "address": _addr_schema("Function start address (hex string or integer)."),
+                    "args": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": _addr_schema("Positional ABI argument."),
+                        "description": "Optional positional integer arguments (up to 16).",
+                    },
+                    "registers": {
+                        "type": "object",
+                        "maxProperties": 32,
+                        "additionalProperties": _addr_schema("Initial register value."),
+                        "description": "Optional initial register presets (up to 32).",
+                    },
+                    "max_steps": _int_schema(1, 1000000, "Maximum IR steps (default 100000)."),
+                    "writable_image": {
+                        "type": "boolean",
+                        "description": "Allow writes to an in-memory copy of the image (default false).",
+                    },
+                    "heap_size": _int_schema(0, 16777216, "Optional stub heap size in bytes (max 16 MiB)."),
+                },
+                required=("address",),
+            ),
+        ),
+        ToolSpec(
             "donkey_analyze",
             "analyze",
             "Force re-analysis of the open binary using current project annotations.",
