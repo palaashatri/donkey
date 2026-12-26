@@ -767,6 +767,29 @@ Result<void> parse_macho(ByteReader reader, BinaryImage& image,
   return parse_thin(thin, image, slice_context, slice_is_64, true);
 }
 
+std::span<const std::byte> macho_slice_bytes(std::span<const std::byte> file,
+                                             Architecture architecture) {
+  const ByteReader reader(file);
+  const auto magic = reader.u32(0, Endian::Big);
+  const auto little = reader.u32(0, Endian::Little);
+  if (!magic || !little || (magic.value() != 0xCAFEBABEU && little.value() != 0xCAFEBABEU)) {
+    return file;
+  }
+  const Endian endian = magic.value() == 0xCAFEBABEU ? Endian::Big : Endian::Little;
+  const auto count = reader.u32(4, endian);
+  for (std::uint64_t i = 0; count && i < count.value() && i < kMaxFatArchitectures; ++i) {
+    const std::uint64_t at = 8 + i * 20;
+    const auto cpu = reader.u32(at, endian);
+    const auto offset = reader.u32(at + 8, endian);
+    const auto size = reader.u32(at + 12, endian);
+    if (cpu && offset && size && cpu_to_architecture(cpu.value()) == architecture &&
+        checked::in_range(offset.value(), size.value(), file.size())) {
+      return file.subspan(offset.value(), size.value());
+    }
+  }
+  return {};
+}
+
 Result<void> parse_macho_at(ByteReader reader, BinaryImage& image,
                             const MachoContainerContext& context) {
   const std::uint64_t at = context.header_offset;

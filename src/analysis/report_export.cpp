@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -127,24 +128,37 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     out += "; Architecture: " + std::string(architecture_name(image.architecture)) + "\n\n";
   }
 
-  const std::size_t count = std::min(ordered.size(), options.max_instructions);
-  for (std::size_t i = 0; i < count; ++i) {
-    const Instruction& insn = *ordered[i];
-    if (const auto fn_it = fn_by_addr.find(insn.address); fn_it != fn_by_addr.end()) {
-      const auto ren_it = options.renames.find(insn.address);
-      const std::string fn_name =
-          ren_it != options.renames.end() ? ren_it->second : fn_it->second->name;
-      const std::string header = "; ---- function " + sanitize_single_line(fn_name) + " @ " +
-                                 hex_addr(insn.address) + " ----";
-      if (html) {
-        out += "<div class=\"fn\">" + escape_html(header) + "</div>\n";
-      } else {
-        out += "\n" + header + "\n";
+  auto emit_label_and_bookmark = [&](std::uint64_t address, bool is_function) {
+    if (!is_function) {
+      if (const auto ren_it = options.renames.find(address); ren_it != options.renames.end()) {
+        const std::string label = sanitize_single_line(ren_it->second) + ":";
+        if (html) {
+          out += "<div class=\"fn\">" + escape_html(label) + "</div>\n";
+        } else {
+          out += label + "\n";
+        }
       }
     }
+    if (const auto bm_it = options.bookmarks.find(address); bm_it != options.bookmarks.end()) {
+      const std::string bm = "; bookmark: " + sanitize_single_line(bm_it->second);
+      if (html) {
+        out += "<div class=\"cmt\">" + escape_html(bm) + "</div>\n";
+      } else {
+        out += bm + "\n";
+      }
+    }
+  };
 
+  // An instruction and a data definition may share an address: its annotations print once.
+  std::optional<std::uint64_t> annotated;
+  auto annotate = [&](std::uint64_t address, bool is_function) -> std::string {
+    if (annotated == address) {
+      return {};
+    }
+    annotated = address;
+    emit_label_and_bookmark(address, is_function);
     if (options.include_xrefs) {
-      if (const auto xr_it = xrefs_to.find(insn.address); xr_it != xrefs_to.end()) {
+      if (const auto xr_it = xrefs_to.find(address); xr_it != xrefs_to.end()) {
         std::string xr_line = "; xrefs from:";
         for (const std::uint64_t from : xr_it->second) {
           xr_line += " " + hex_addr(from);
@@ -156,6 +170,56 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
         }
       }
     }
+    const auto cmt_it = options.comments.find(address);
+    return cmt_it != options.comments.end() ? "  ; " + sanitize_single_line(cmt_it->second) : "";
+  };
+
+  auto emit_row = [&](std::uint64_t address, const std::string& body, const std::string& comment) {
+    if (html) {
+      out += "<div><span class=\"addr\">" + hex_addr(address) + "</span>  " + escape_html(body);
+      if (!comment.empty()) {
+        out += "<span class=\"cmt\">" + escape_html(comment) + "</span>";
+      }
+      out += "</div>\n";
+    } else {
+      out += hex_addr(address) + "  " + body + comment + "\n";
+    }
+  };
+
+  auto emit_data_row = [&](std::uint64_t address, const std::string& def) {
+    const std::string comment = annotate(address, false);
+    emit_row(address, sanitize_single_line(def), comment);
+  };
+
+  const std::size_t total_rows = ordered.size() + options.data_definitions.size();
+  std::size_t emitted = 0;
+  auto data_it = options.data_definitions.begin();
+  for (std::size_t i = 0; i < ordered.size() && emitted < options.max_instructions; ++i) {
+    const Instruction& insn = *ordered[i];
+    while (data_it != options.data_definitions.end() && data_it->first < insn.address &&
+           emitted < options.max_instructions) {
+      emit_data_row(data_it->first, data_it->second);
+      ++data_it;
+      ++emitted;
+    }
+    if (emitted >= options.max_instructions) {
+      break;
+    }
+    bool is_function = false;
+    if (const auto fn_it = fn_by_addr.find(insn.address); fn_it != fn_by_addr.end()) {
+      is_function = true;
+      const auto ren_it = options.renames.find(insn.address);
+      const std::string fn_name =
+          ren_it != options.renames.end() ? ren_it->second : fn_it->second->name;
+      const std::string header = "; ---- function " + sanitize_single_line(fn_name) + " @ " +
+                                 hex_addr(insn.address) + " ----";
+      if (html) {
+        out += "<div class=\"fn\">" + escape_html(header) + "</div>\n";
+      } else {
+        out += "\n" + header + "\n";
+      }
+    }
+    const std::string comment = annotate(insn.address, is_function);
 
     std::string line_body;
     if (options.include_bytes && insn.length > 0) {
@@ -166,24 +230,19 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     if (!insn.operands.empty()) {
       line_body += " " + insn.operands;
     }
-    const auto cmt_it = options.comments.find(insn.address);
-    const std::string comment =
-        cmt_it != options.comments.end() ? "  ; " + sanitize_single_line(cmt_it->second) : "";
-    if (html) {
-      out += "<div><span class=\"addr\">" + hex_addr(insn.address) + "</span>  " +
-             escape_html(line_body);
-      if (!comment.empty()) {
-        out += "<span class=\"cmt\">" + escape_html(comment) + "</span>";
-      }
-      out += "</div>\n";
-    } else {
-      out += hex_addr(insn.address) + "  " + line_body + comment + "\n";
-    }
+    emit_row(insn.address, line_body, comment);
+    ++emitted;
   }
 
-  if (count < ordered.size()) {
-    const std::string note = "; truncated: showing " + std::to_string(count) + " of " +
-                             std::to_string(ordered.size()) + " instructions";
+  while (data_it != options.data_definitions.end() && emitted < options.max_instructions) {
+    emit_data_row(data_it->first, data_it->second);
+    ++data_it;
+    ++emitted;
+  }
+
+  if (emitted < total_rows) {
+    const std::string note = "; truncated: showing " + std::to_string(emitted) + " of " +
+                             std::to_string(total_rows) + " entries";
     out += html ? "<div class=\"cmt\">" + escape_html(note) + "</div>\n" : note + "\n";
   }
   if (html) {
@@ -202,7 +261,16 @@ std::string format_patch_diff(const std::vector<PatchDiffEntry>& patches, PatchD
     if (a->address != b->address) {
       return a->address < b->address;
     }
-    return a->file_offset < b->file_offset;
+    if (a->file_offset != b->file_offset) {
+      return a->file_offset < b->file_offset;
+    }
+    if (a->original_bytes != b->original_bytes) {
+      return a->original_bytes < b->original_bytes;
+    }
+    if (a->replacement_bytes != b->replacement_bytes) {
+      return a->replacement_bytes < b->replacement_bytes;
+    }
+    return a->comment < b->comment;
   });
 
   if (format == PatchDiffFormat::Json) {

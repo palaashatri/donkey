@@ -276,4 +276,70 @@ Result<std::vector<std::uint64_t>> find_reachable_callees(const CallGraph& call_
   return result;
 }
 
+Result<std::vector<std::uint64_t>> find_reaching_callers(const CallGraph& call_graph,
+                                                         std::uint64_t target,
+                                                         const CallPathOptions& options) {
+  if (options.cancellation_token.is_cancelled()) {
+    return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
+                            "Reverse reachability search was cancelled");
+  }
+
+  std::vector<std::uint64_t> result;
+  if (options.excluded_functions.count(target) != 0) {
+    return result;
+  }
+
+  std::map<std::uint64_t, std::set<std::uint64_t>> rev_adj;
+  std::size_t iter = 0;
+  for (const auto& edge : call_graph.edges) {
+    if ((iter++ & kCancelCheckMask) == 0 && options.cancellation_token.is_cancelled()) {
+      return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
+                              "Reverse reachability search was cancelled");
+    }
+    if (options.excluded_functions.count(edge.caller) != 0 ||
+        options.excluded_functions.count(edge.callee) != 0) {
+      continue;
+    }
+    rev_adj[edge.callee].insert(edge.caller);
+  }
+
+  std::set<std::uint64_t> visited;
+  std::deque<std::pair<std::uint64_t, std::size_t>> queue;
+  visited.insert(target);
+  queue.emplace_back(target, 0);
+
+  std::size_t expansions = 0;
+  while (!queue.empty()) {
+    if (options.cancellation_token.is_cancelled()) {
+      return Diagnostic::make(Status::Cancelled, "call_paths.cancelled",
+                              "Reverse reachability search was cancelled");
+    }
+    const auto [node, depth] = queue.front();
+    queue.pop_front();
+    if (depth >= options.max_depth) {
+      continue;
+    }
+    if (expansions >= options.max_expansions) {
+      return Diagnostic::make(
+          Status::ResourceLimit, "call_paths.expansion_limit",
+          "Reverse reachability search exceeded max_expansions before completing traversal");
+    }
+    ++expansions;
+
+    const auto it = rev_adj.find(node);
+    if (it == rev_adj.end()) {
+      continue;
+    }
+
+    for (const std::uint64_t caller : it->second) {
+      if (visited.insert(caller).second && depth + 1 < options.max_depth) {
+        queue.emplace_back(caller, depth + 1);
+      }
+    }
+  }
+
+  result.assign(visited.begin(), visited.end());
+  return result;
+}
+
 }  // namespace donkey
