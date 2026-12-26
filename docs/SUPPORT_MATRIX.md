@@ -282,14 +282,18 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `Ir.Variadic*`.
 - C library calls (G21-T7): on x86-64 and AArch64, a call of an import shown to bind to the C library (the
   G24-T3 load scope on ELF, with `--program` for a shared library; a C runtime DLL on PE) to
-  `strlen`, `strnlen`, `memchr`, `strchr`, `strrchr`, `strspn`, `strcspn`, `memcpy`, `memmove` or
-  `memset` carries the function's prototype, and the interpreter runs an executable model of it.
-  Every model is compared with the host C library on random inputs
+  `strlen`, `strnlen`, `memchr`, `strchr`, `strrchr`, `strspn`, `strcspn`, `strpbrk`, `strstr`,
+  `strcpy`, `strncpy`, `strcat`, `strncat`, `memcpy`, `memmove` or `memset` carries the function's
+  prototype, and the interpreter runs an executable model of it (overlapping copies/concats stop
+  with `ir.eval_model`). Every model is compared with the host C library on random inputs
   (`LibcModels.AgreeWithTheHostCLibrary`). Under GCC 13.3 on Linux x86-64, all 44 `c_lib_*`
   corpus results are Complete and verified (48 vectors each), `c_lib_memcpy_sum`'s zeroing `xor`
   after the call included. On AArch64 the arguments are in `x0`-`x2` (an `int` in `w0`-`w2`) and the
   result in `x0`, and the call clobbers every caller-saved register and `x30`; under GCC 13.3 on Linux
   AArch64 (`qemu-aarch64`), all 33 `c_lib_*` results (-O0, -O2, -O3) are Complete and verified.
+  The six added string models (`strpbrk`, `strstr`, `strcpy`, `strncpy`, `strcat`, `strncat`) have
+  no corpus function or R1 re-measurement yet; calls of imports beyond these sixteen exact models
+  and the three sign-only comparison models (`strcmp`, `strncmp`, `memcmp`) stay Partial.
   Not tested on Windows, macOS (Mach-O imports are not bound) or FreeBSD hosts.
 - Calls that do not return (G21-T5): on x86-64 and AArch64, a call or tail call of an import bound to its
   runtime library as no-return (G24-T3) whose C prototype is fixed (`abort`, `__stack_chk_fail`,
@@ -314,7 +318,7 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   structure is checked edge by edge against the IR before it is shown (no candidate was refused on the
   sample). Under the default goto-reduction rules, interior switch-case branches targeting the switch's join block also fold into `break;` (`GotoSwitchBreak.*`, synthetic fixtures; the 1,986-function sample was not re-measured for it, and remaining non-join/cross-region gotos stay open). The gotos are the open part: most go to a block that is already printed (shared joins and
   short-circuit conditions; `docs/AUDIT.md`, W1 and W1b).
-- Not done: calls of imports beyond the ten C library models and the three sign-only comparison models (Partial); calls to other images;
+- Not done: calls of imports beyond the sixteen exact C library models and the three sign-only comparison models (Partial); calls to other images;
   Win64 calls with floating-point arguments or results (integer arguments are carried, `Ir.Win64CallCarriesFourRegisterArguments`; a callee with floating-point arguments or a floating-point result stays unresolved, `Ir.Win64CalleeWithFloatingPointArgumentsStaysUnresolved`, `Ir.Win64CalleeReturningInXmm0StaysUnresolved`); .xdata and ARM64
   unwind; structured output without gotos for the 913 functions that G04-T5 prints with gotos.
 
