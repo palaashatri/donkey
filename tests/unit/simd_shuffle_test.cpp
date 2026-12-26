@@ -686,4 +686,544 @@ TEST(SimdShuffle, EvexBroadcastIsNotLiftedAsVexShuffleOrUnpack) {
   EXPECT_TRUE(has_unsupported(fn_unpack));
 }
 
+namespace {
+
+Bytes32 ref_pshuflw_pshufhw(const Bytes32& src, std::uint8_t imm, bool high, bool vex256) {
+  Bytes32 out{};
+  const std::size_t halves = vex256 ? 2 : 1;
+  for (std::size_t h = 0; h < halves; ++h) {
+    const std::size_t base = h * 16;
+    const std::size_t shuf_base = base + (high ? 8 : 0);
+    const std::size_t copy_base = base + (high ? 0 : 8);
+    for (std::size_t w = 0; w < 4; ++w) {
+      const std::size_t sel = (imm >> (w * 2)) & 0x3U;
+      for (std::size_t k = 0; k < 2; ++k) {
+        out[shuf_base + w * 2 + k] = src[shuf_base + sel * 2 + k];
+        out[copy_base + w * 2 + k] = src[copy_base + w * 2 + k];
+      }
+    }
+  }
+  return out;
+}
+
+Bytes32 ref_shufps(const Bytes32& a, const Bytes32& b, std::uint8_t imm, bool vex256) {
+  Bytes32 out{};
+  const std::size_t halves = vex256 ? 2 : 1;
+  for (std::size_t h = 0; h < halves; ++h) {
+    const std::size_t base = h * 16;
+    const std::size_t s0 = (imm >> 0) & 0x3U;
+    const std::size_t s1 = (imm >> 2) & 0x3U;
+    const std::size_t s2 = (imm >> 4) & 0x3U;
+    const std::size_t s3 = (imm >> 6) & 0x3U;
+    std::memcpy(out.data() + base + 0, a.data() + base + s0 * 4, 4);
+    std::memcpy(out.data() + base + 4, a.data() + base + s1 * 4, 4);
+    std::memcpy(out.data() + base + 8, b.data() + base + s2 * 4, 4);
+    std::memcpy(out.data() + base + 12, b.data() + base + s3 * 4, 4);
+  }
+  return out;
+}
+
+Bytes32 ref_shufpd(const Bytes32& a, const Bytes32& b, std::uint8_t imm, bool vex256) {
+  Bytes32 out{};
+  const std::size_t halves = vex256 ? 2 : 1;
+  for (std::size_t h = 0; h < halves; ++h) {
+    const std::size_t base = h * 16;
+    const std::size_t s0 = (imm >> (2 * h)) & 0x1U;
+    const std::size_t s1 = (imm >> (2 * h + 1)) & 0x1U;
+    std::memcpy(out.data() + base + 0, a.data() + base + s0 * 8, 8);
+    std::memcpy(out.data() + base + 8, b.data() + base + s1 * 8, 8);
+  }
+  return out;
+}
+
+Bytes32 ref_broadcast(const Bytes32& src, std::size_t lane_width, bool vex256) {
+  Bytes32 out{};
+  const std::size_t total = vex256 ? 32 : 16;
+  for (std::size_t offset = 0; offset < total; offset += lane_width) {
+    std::memcpy(out.data() + offset, src.data(), lane_width);
+  }
+  return out;
+}
+
+Bytes32 eval_ymm_with_mem_source(const std::vector<std::byte>& middle, const Bytes32& a,
+                                 const Bytes32& mem_src, const Bytes32& initial_dst,
+                                 std::size_t mem_bytes) {
+  std::vector<std::byte> code = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x01},  // vmovups ymm0, [rcx]
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x10}, std::byte{0x0f},  // vmovups ymm1, [rdi]
+  };
+  code.insert(code.end(), middle.begin(), middle.end());
+  const std::vector<std::byte> tail = {
+      std::byte{0xc5}, std::byte{0xfc}, std::byte{0x11}, std::byte{0x02},  // vmovups [rdx], ymm0
+      std::byte{0xc3},                                                     // ret
+  };
+  code.insert(code.end(), tail.begin(), tail.end());
+
+  const IrFunction fn = lift_x86_64(code);
+  EXPECT_FALSE(has_unsupported(fn));
+  const auto verified = donkey::verify_ir(fn);
+  EXPECT_TRUE(verified.has_value()) << (verified.has_value() ? "" : verified.diagnostic().message);
+
+  constexpr std::uint64_t kA = 0x20000;
+  constexpr std::uint64_t kMem = 0x21000;
+  constexpr std::uint64_t kOut = 0x22000;
+  constexpr std::uint64_t kInit = 0x23000;
+  IrEvalMemory mem;
+  EXPECT_TRUE(mem.add_region(kA, std::vector<std::uint8_t>(a.begin(), a.end()), false));
+  // Size the memory source region to exactly mem_bytes to prove broadcasts do not over-read.
+  EXPECT_TRUE(mem.add_region(
+      kMem, std::vector<std::uint8_t>(mem_src.begin(), mem_src.begin() + mem_bytes), false));
+  EXPECT_TRUE(mem.add_region(kOut, std::vector<std::uint8_t>(32, 0xCC), true));
+  EXPECT_TRUE(mem.add_region(
+      kInit, std::vector<std::uint8_t>(initial_dst.begin(), initial_dst.end()), false));
+
+  IrEvalOptions opts;
+  opts.architecture = Architecture::X86_64;
+  opts.convention = IrCallingConvention::SysV64;
+  const std::uint64_t args[] = {kA, kMem, kOut, kInit};
+  const auto res = donkey::evaluate_ir(fn, args, mem, opts);
+  EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.diagnostic().message);
+
+  Bytes32 out{};
+  if (const auto* written = mem.region(kOut)) {
+    std::copy_n(written->begin(), 32, out.begin());
+  }
+  return out;
+}
+
+Bytes16 low16(const Bytes32& v) {
+  Bytes16 out{};
+  std::copy_n(v.begin(), 16, out.begin());
+  return out;
+}
+
+Bytes32 with_upper(const Bytes16& low, const Bytes32& orig) {
+  Bytes32 out{};
+  std::copy_n(low.begin(), 16, out.begin());
+  std::copy_n(orig.begin() + 16, 16, out.begin() + 16);
+  return out;
+}
+
+}  // namespace
+
+TEST(SimdShuffle, PshuflwAndPshufhwMatchNativeAndSdmLegacyAndVex) {
+  Bytes32 sentinel;
+  sentinel.fill(0xA5);
+  constexpr std::uint8_t kImms[] = {0x1b, 0x93, 0x4e, 0xd8};
+  for (const std::uint8_t imm : kImms) {
+    for (const bool high : {false, true}) {
+      const std::byte prefix = high ? std::byte{0xf3} : std::byte{0xf2};
+      // Legacy reg: xmm0 <- pshuf{l,h}w(xmm1, imm), preserving upper 128 bits of ymm0.
+      const Bytes32 legacy_reg = eval_ymm_sequence(
+          {prefix, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc1}, std::byte{imm}}, kPatternA32,
+          kPatternB32, sentinel);
+      const Bytes32 expected_low = ref_pshuflw_pshufhw(kPatternA32, imm, high, false);
+      EXPECT_EQ(legacy_reg, with_upper(low16(expected_low), sentinel));
+
+      // Legacy self: xmm0 <- pshuf{l,h}w(xmm0, imm), preserving upper 128 bits of ymm0.
+      const Bytes32 legacy_self = eval_ymm_sequence(
+          {prefix, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0}, std::byte{imm}}, kPatternA32,
+          kPatternB32, kPatternB32);
+      EXPECT_EQ(legacy_self,
+                with_upper(low16(ref_pshuflw_pshufhw(kPatternB32, imm, high, false)), kPatternB32));
+
+      // Legacy memory source: [rsi].
+      const Bytes32 legacy_mem = eval_ymm_with_mem_source(
+          {prefix, std::byte{0x0f}, std::byte{0x70}, std::byte{0x06}, std::byte{imm}}, kPatternA32,
+          kPatternB32, sentinel, 16);
+      EXPECT_EQ(legacy_mem,
+                with_upper(low16(ref_pshuflw_pshufhw(kPatternB32, imm, high, false)), sentinel));
+
+      // VEX.128: zeros upper 128 bits.
+      const std::byte pp128 = high ? std::byte{0xfa} : std::byte{0xfb};
+      const Bytes32 vex128 = eval_ymm_sequence(
+          {std::byte{0xc5}, pp128, std::byte{0x70}, std::byte{0xc1}, std::byte{imm}}, kPatternA32,
+          kPatternB32, sentinel);
+      EXPECT_EQ(vex128, expected_low);
+
+      // VEX.256: independent per-128-bit-lane shuffle.
+      const std::byte pp256 = high ? std::byte{0xfe} : std::byte{0xff};
+      const Bytes32 vex256 = eval_ymm_sequence(
+          {std::byte{0xc5}, pp256, std::byte{0x70}, std::byte{0xc1}, std::byte{imm}}, kPatternA32,
+          kPatternB32, sentinel);
+      EXPECT_EQ(vex256, ref_pshuflw_pshufhw(kPatternA32, imm, high, true));
+    }
+  }
+
+  // Native SSE2 check on x86-64 for one low and one high immediate.
+#if defined(__x86_64__) || defined(_M_X64)
+  EXPECT_EQ(store_xmm(_mm_shufflelo_epi16(load_xmm(low16(kPatternA32)), 0x93)),
+            low16(ref_pshuflw_pshufhw(kPatternA32, 0x93, false, false)));
+  EXPECT_EQ(store_xmm(_mm_shufflehi_epi16(load_xmm(low16(kPatternA32)), 0x1b)),
+            low16(ref_pshuflw_pshufhw(kPatternA32, 0x1b, true, false)));
+#endif
+
+  // Verify pseudocode and JSON names (write xmm0 so neither instruction is removed as dead).
+  const std::vector<std::byte> code{std::byte{0xf2}, std::byte{0x0f}, std::byte{0x70},
+                                    std::byte{0xc1}, std::byte{0x1b}, std::byte{0xf3},
+                                    std::byte{0x0f}, std::byte{0x70}, std::byte{0xc0},
+                                    std::byte{0x93}, std::byte{0xc3}};
+  const IrFunction fn = lift_x86_64(code);
+  const auto text = donkey::format_pseudocode(fn);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("v_shufflelo_epi16("), std::string::npos);
+  EXPECT_NE(text.value().find("v_shufflehi_epi16("), std::string::npos);
+  const auto json = donkey::ir_to_json(fn);
+  ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
+  EXPECT_NE(json.value().find("\"packed_shuffle_low_words\""), std::string::npos);
+  EXPECT_NE(json.value().find("\"packed_shuffle_high_words\""), std::string::npos);
+}
+
+TEST(SimdShuffle, ShufpsAndShufpdMatchNativeAndSdmLegacyAndVex) {
+  Bytes32 sentinel;
+  sentinel.fill(0x5A);
+
+  for (const std::uint8_t imm : {std::uint8_t{0x00}, std::uint8_t{0x1b}, std::uint8_t{0x8e},
+                                 std::uint8_t{0xd2}, std::uint8_t{0xff}}) {
+    // Legacy shufps xmm0, xmm1, imm (preserves upper 128 bits of ymm0)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc1}, std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              with_upper(low16(ref_shufps(sentinel, kPatternA32, imm, false)), sentinel));
+    // Legacy shufps xmm0, xmm0, imm (self)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc0}, std::byte{imm}},
+                                kPatternA32, kPatternB32, kPatternB32),
+              with_upper(low16(ref_shufps(kPatternB32, kPatternB32, imm, false)), kPatternB32));
+    // Legacy shufps xmm0, [rsi], imm (mem)
+    EXPECT_EQ(eval_ymm_with_mem_source(
+                  {std::byte{0x0f}, std::byte{0xc6}, std::byte{0x06}, std::byte{imm}}, kPatternA32,
+                  kPatternB32, sentinel, 16),
+              with_upper(low16(ref_shufps(sentinel, kPatternB32, imm, false)), sentinel));
+    // VEX.128 vshufps xmm0, xmm1, xmm2, imm (zeros upper 128 bits)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf0}, std::byte{0xc6}, std::byte{0xc2},
+                                 std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_shufps(kPatternA32, kPatternB32, imm, false));
+    // VEX.256 vshufps ymm0, ymm1, ymm2, imm
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf4}, std::byte{0xc6}, std::byte{0xc2},
+                                 std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_shufps(kPatternA32, kPatternB32, imm, true));
+  }
+
+  // Include distinct bits 0:1 vs 2:3 to verify 256-bit vshufpd uses bits 2 and 3 in the upper lane.
+  for (const std::uint8_t imm : {std::uint8_t{0x0}, std::uint8_t{0x5}, std::uint8_t{0x6},
+                                 std::uint8_t{0x9}, std::uint8_t{0xa}, std::uint8_t{0xf}}) {
+    // Legacy shufpd xmm0, xmm1, imm (preserves upper 128 bits of ymm0)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0x66}, std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc1},
+                                 std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              with_upper(low16(ref_shufpd(sentinel, kPatternA32, imm, false)), sentinel));
+    // Legacy shufpd xmm0, [rsi], imm
+    EXPECT_EQ(eval_ymm_with_mem_source({std::byte{0x66}, std::byte{0x0f}, std::byte{0xc6},
+                                        std::byte{0x06}, std::byte{imm}},
+                                       kPatternA32, kPatternB32, sentinel, 16),
+              with_upper(low16(ref_shufpd(sentinel, kPatternB32, imm, false)), sentinel));
+    // VEX.128 vshufpd xmm0, xmm1, xmm2, imm (zeros upper 128 bits)
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf1}, std::byte{0xc6}, std::byte{0xc2},
+                                 std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_shufpd(kPatternA32, kPatternB32, imm, false));
+    // VEX.256 vshufpd ymm0, ymm1, ymm2, imm
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xf5}, std::byte{0xc6}, std::byte{0xc2},
+                                 std::byte{imm}},
+                                kPatternA32, kPatternB32, sentinel),
+              ref_shufpd(kPatternA32, kPatternB32, imm, true));
+  }
+
+  // Native SSE/SSE2 checks on x86-64.
+#if defined(__x86_64__) || defined(_M_X64)
+  __m128 fa, fb;
+  const Bytes16 a16 = low16(kPatternA32);
+  const Bytes16 b16 = low16(kPatternB32);
+  std::memcpy(&fa, a16.data(), 16);
+  std::memcpy(&fb, b16.data(), 16);
+  const __m128 sf = _mm_shuffle_ps(fa, fb, 0x8e);
+  Bytes16 sf_bytes{};
+  std::memcpy(sf_bytes.data(), &sf, 16);
+  EXPECT_EQ(sf_bytes, low16(ref_shufps(kPatternA32, kPatternB32, 0x8e, false)));
+
+  __m128d da, db;
+  std::memcpy(&da, a16.data(), 16);
+  std::memcpy(&db, b16.data(), 16);
+  const __m128d sd = _mm_shuffle_pd(da, db, 0x2);
+  Bytes16 sd_bytes{};
+  std::memcpy(sd_bytes.data(), &sd, 16);
+  EXPECT_EQ(sd_bytes, low16(ref_shufpd(kPatternA32, kPatternB32, 0x2, false)));
+#endif
+
+  // Verify pseudocode and JSON names (write xmm0 so neither instruction is removed as dead).
+  const std::vector<std::byte> code{
+      std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc1}, std::byte{0x8e}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc0}, std::byte{0x02}, std::byte{0xc3}};
+  const IrFunction fn = lift_x86_64(code);
+  const auto text = donkey::format_pseudocode(fn);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("v_shuffle_ps("), std::string::npos);
+  EXPECT_NE(text.value().find("v_shuffle_pd("), std::string::npos);
+  const auto json = donkey::ir_to_json(fn);
+  ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
+  EXPECT_NE(json.value().find("\"packed_shuffle_two\""), std::string::npos);
+}
+
+TEST(SimdShuffle, FpUnpacksMatchNativeAndSdmLegacyAndVex) {
+  Bytes32 sentinel;
+  sentinel.fill(0x3C);
+  struct Case {
+    std::byte opcode;
+    bool dbl;
+    bool high;
+    std::size_t lane_width;
+  };
+  const Case cases[] = {
+      {std::byte{0x14}, false, false, 4},
+      {std::byte{0x15}, false, true, 4},
+      {std::byte{0x14}, true, false, 8},
+      {std::byte{0x15}, true, true, 8},
+  };
+  for (const Case& c : cases) {
+    // Legacy reg (preserves upper lane).
+    std::vector<std::byte> legacy;
+    if (c.dbl) {
+      legacy.push_back(std::byte{0x66});
+    }
+    legacy.push_back(std::byte{0x0f});
+    legacy.push_back(c.opcode);
+    legacy.push_back(std::byte{0xc1});
+    EXPECT_EQ(eval_ymm_sequence(legacy, kPatternA32, kPatternB32, sentinel),
+              with_upper(low16(ref_vpunpck(sentinel, kPatternA32, c.lane_width, c.high, false)),
+                         sentinel));
+    // Legacy mem ([rsi]).
+    std::vector<std::byte> legacy_mem;
+    if (c.dbl) {
+      legacy_mem.push_back(std::byte{0x66});
+    }
+    legacy_mem.push_back(std::byte{0x0f});
+    legacy_mem.push_back(c.opcode);
+    legacy_mem.push_back(std::byte{0x06});
+    EXPECT_EQ(eval_ymm_with_mem_source(legacy_mem, kPatternA32, kPatternB32, sentinel, 16),
+              with_upper(low16(ref_vpunpck(sentinel, kPatternB32, c.lane_width, c.high, false)),
+                         sentinel));
+    // VEX.128 (zeros upper lane).
+    const std::byte p128 = c.dbl ? std::byte{0xf1} : std::byte{0xf0};
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, p128, c.opcode, std::byte{0xc2}}, kPatternA32,
+                                kPatternB32, sentinel),
+              ref_vpunpck(kPatternA32, kPatternB32, c.lane_width, c.high, false));
+    // VEX.256 reg.
+    const std::byte p256 = c.dbl ? std::byte{0xf5} : std::byte{0xf4};
+    EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, p256, c.opcode, std::byte{0xc2}}, kPatternA32,
+                                kPatternB32, sentinel),
+              ref_vpunpck(kPatternA32, kPatternB32, c.lane_width, c.high, true));
+    // VEX.256 mem ([rsi]).
+    EXPECT_EQ(eval_ymm_with_mem_source({std::byte{0xc5}, p256, c.opcode, std::byte{0x06}},
+                                       kPatternA32, kPatternB32, sentinel, 32),
+              ref_vpunpck(kPatternA32, kPatternB32, c.lane_width, c.high, true));
+  }
+}
+
+TEST(SimdShuffle, VexFpLogicalsMatchSdmAcross128And256) {
+  Bytes32 sentinel;
+  sentinel.fill(0x7E);
+  const auto apply_ref = [](std::uint8_t op, const Bytes32& a, const Bytes32& b, bool vex256) {
+    Bytes32 out{};
+    const std::size_t n = vex256 ? 32 : 16;
+    for (std::size_t i = 0; i < n; ++i) {
+      if (op == 0x54)
+        out[i] = static_cast<std::uint8_t>(a[i] & b[i]);
+      else if (op == 0x55)
+        out[i] = static_cast<std::uint8_t>(~a[i] & b[i]);
+      else if (op == 0x56)
+        out[i] = static_cast<std::uint8_t>(a[i] | b[i]);
+      else
+        out[i] = static_cast<std::uint8_t>(a[i] ^ b[i]);
+    }
+    return out;
+  };
+  for (const std::uint8_t op :
+       {std::uint8_t{0x54}, std::uint8_t{0x55}, std::uint8_t{0x56}, std::uint8_t{0x57}}) {
+    for (const bool dbl : {false, true}) {
+      const std::byte p128 = dbl ? std::byte{0xf1} : std::byte{0xf0};
+      const std::byte p256 = dbl ? std::byte{0xf5} : std::byte{0xf4};
+      EXPECT_EQ(
+          eval_ymm_sequence({std::byte{0xc5}, p128, static_cast<std::byte>(op), std::byte{0xc2}},
+                            kPatternA32, kPatternB32, sentinel),
+          apply_ref(op, kPatternA32, kPatternB32, false));
+      EXPECT_EQ(
+          eval_ymm_sequence({std::byte{0xc5}, p256, static_cast<std::byte>(op), std::byte{0xc2}},
+                            kPatternA32, kPatternB32, sentinel),
+          apply_ref(op, kPatternA32, kPatternB32, true));
+      EXPECT_EQ(eval_ymm_with_mem_source(
+                    {std::byte{0xc5}, p256, static_cast<std::byte>(op), std::byte{0x06}},
+                    kPatternA32, kPatternB32, sentinel, 32),
+                apply_ref(op, kPatternA32, kPatternB32, true));
+    }
+  }
+  // vxorps ymm0, ymm0, ymm0 zeroes all 32 bytes.
+  Bytes32 zeros{};
+  EXPECT_EQ(eval_ymm_sequence({std::byte{0xc5}, std::byte{0xfc}, std::byte{0x57}, std::byte{0xc0}},
+                              kPatternA32, kPatternB32, sentinel),
+            zeros);
+}
+
+TEST(SimdShuffle, VexBroadcastsMatchSdmAcrossRegAndMemory) {
+  Bytes32 sentinel;
+  sentinel.fill(0x91);
+  struct Case {
+    std::byte opcode;
+    std::size_t lane_width;
+    bool ymm_only;
+  };
+  const Case cases[] = {
+      {std::byte{0x78}, 1, false},  // vpbroadcastb
+      {std::byte{0x79}, 2, false},  // vpbroadcastw
+      {std::byte{0x58}, 4, false},  // vpbroadcastd
+      {std::byte{0x59}, 8, false},  // vpbroadcastq
+      {std::byte{0x18}, 4, false},  // vbroadcastss
+      {std::byte{0x19}, 8, true},   // vbroadcastsd (YMM only)
+  };
+  for (const Case& c : cases) {
+    if (!c.ymm_only) {
+      // VEX.128 register source (zeros upper 128 bits).
+      EXPECT_EQ(eval_ymm_sequence(
+                    {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x79}, c.opcode, std::byte{0xc1}},
+                    kPatternA32, kPatternB32, sentinel),
+                ref_broadcast(kPatternA32, c.lane_width, false));
+      // VEX.128 exact-sized memory source at [rsi].
+      EXPECT_EQ(eval_ymm_with_mem_source(
+                    {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x79}, c.opcode, std::byte{0x06}},
+                    kPatternA32, kPatternB32, sentinel, c.lane_width),
+                ref_broadcast(kPatternB32, c.lane_width, false));
+    }
+    // VEX.256 register source.
+    EXPECT_EQ(eval_ymm_sequence(
+                  {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x7d}, c.opcode, std::byte{0xc1}},
+                  kPatternA32, kPatternB32, sentinel),
+              ref_broadcast(kPatternA32, c.lane_width, true));
+    // VEX.256 exact-sized memory source at [rsi].
+    EXPECT_EQ(eval_ymm_with_mem_source(
+                  {std::byte{0xc4}, std::byte{0xe2}, std::byte{0x7d}, c.opcode, std::byte{0x06}},
+                  kPatternA32, kPatternB32, sentinel, c.lane_width),
+              ref_broadcast(kPatternB32, c.lane_width, true));
+  }
+
+  // Verify pseudocode and JSON names for broadcast.
+  const std::vector<std::byte> code{std::byte{0xc4}, std::byte{0xe2}, std::byte{0x7d},
+                                    std::byte{0x58}, std::byte{0xc1}, std::byte{0xc3}};
+  const IrFunction fn = lift_x86_64(code);
+  const auto text = donkey::format_pseudocode(fn);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("v_broadcast_epi32("), std::string::npos);
+  const auto json = donkey::ir_to_json(fn);
+  ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
+  EXPECT_NE(json.value().find("\"packed_broadcast\""), std::string::npos);
+}
+
+TEST(SimdShuffle, NewOpsVerifierRejectsMalformedShapesAndEvexRejected) {
+  auto make_bad_word_shuffle = []() {
+    IrStatement s;
+    s.op = IrOp::PackedShuffleLowWords;
+    s.dest = IrOperand::register_ref("xmm0", 16);
+    s.a = IrOperand::register_ref("xmm1", 16);
+    s.b = IrOperand::constant_value(0x1b, 4);  // must be 1-byte constant
+    s.width = 16;
+    s.lane_width = 2;
+    return one_statement_function(s);
+  };
+  EXPECT_FALSE(donkey::verify_ir(make_bad_word_shuffle()).has_value());
+
+  auto make_bad_word_lane = []() {
+    IrStatement s;
+    s.op = IrOp::PackedShuffleHighWords;
+    s.dest = IrOperand::register_ref("xmm0", 16);
+    s.a = IrOperand::register_ref("xmm1", 16);
+    s.b = IrOperand::constant_value(0x1b, 1);
+    s.width = 16;
+    s.lane_width = 4;  // must be 2
+    return one_statement_function(s);
+  };
+  EXPECT_FALSE(donkey::verify_ir(make_bad_word_lane()).has_value());
+
+  auto make_bad_shuf_two_no_imm = []() {
+    IrStatement s;
+    s.op = IrOp::PackedShuffleTwo;
+    s.dest = IrOperand::register_ref("xmm0", 16);
+    s.a = IrOperand::register_ref("xmm0", 16);
+    s.b = IrOperand::register_ref("xmm1", 16);
+    s.width = 16;
+    s.lane_width = 4;
+    return one_statement_function(s);
+  };
+  EXPECT_FALSE(donkey::verify_ir(make_bad_shuf_two_no_imm()).has_value());
+
+  auto make_bad_broadcast_extra_b = []() {
+    IrStatement s;
+    s.op = IrOp::PackedBroadcast;
+    s.dest = IrOperand::register_ref("xmm0", 16);
+    s.a = IrOperand::register_ref("xmm1", 4);
+    s.b = IrOperand::register_ref("xmm2", 4);
+    s.width = 16;
+    s.lane_width = 4;
+    return one_statement_function(s);
+  };
+  EXPECT_FALSE(donkey::verify_ir(make_bad_broadcast_extra_b()).has_value());
+
+  auto make_bad_broadcast_width = []() {
+    IrStatement s;
+    s.op = IrOp::PackedBroadcast;
+    s.dest = IrOperand::register_ref("ymm0", 32);
+    s.a = IrOperand::register_ref("xmm1", 8);  // mismatches lane_width 4
+    s.width = 32;
+    s.lane_width = 4;
+    return one_statement_function(s);
+  };
+  EXPECT_FALSE(donkey::verify_ir(make_bad_broadcast_width()).has_value());
+
+  // Unmapped memory on vpbroadcastd -> ir.eval_memory.
+  const std::vector<std::byte> bcast_mem{std::byte{0xc4}, std::byte{0xe2}, std::byte{0x7d},
+                                         std::byte{0x58}, std::byte{0x06}, std::byte{0xc3}};
+  const IrFunction bcast_fn = lift_x86_64(bcast_mem);
+  ASSERT_TRUE(donkey::verify_ir(bcast_fn).has_value());
+  IrEvalMemory empty_mem;
+  IrEvalOptions opts;
+  opts.architecture = Architecture::X86_64;
+  opts.convention = IrCallingConvention::SysV64;
+  const auto res =
+      donkey::evaluate_ir(bcast_fn, std::vector<std::uint64_t>{0, 0x50000}, empty_mem, opts);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.diagnostic().code, "ir.eval_memory");
+
+  // EVEX vpbroadcastd ymm0, dword ptr [rsi] must remain Unsupported.
+  const std::vector<std::byte> evex_bcast{std::byte{0x62}, std::byte{0xf2}, std::byte{0x7d},
+                                          std::byte{0x28}, std::byte{0x58}, std::byte{0x06},
+                                          std::byte{0xc3}};
+  EXPECT_TRUE(has_unsupported(lift_x86_64(evex_bcast)));
+
+  // EVEX vshufps ymm0, ymm1, dword ptr [rsi]{1to8}, 0x1b must remain Unsupported.
+  const std::vector<std::byte> evex_shufps{std::byte{0x62}, std::byte{0xf1}, std::byte{0x74},
+                                           std::byte{0x38}, std::byte{0xc6}, std::byte{0x06},
+                                           std::byte{0x1b}, std::byte{0xc3}};
+  EXPECT_TRUE(has_unsupported(lift_x86_64(evex_shufps)));
+
+  // Flag preservation across pshuflw, shufps, unpckhpd and vpbroadcastd.
+  const std::vector<std::byte> flag_code{
+      std::byte{0x39}, std::byte{0xf7},  // cmp edi, esi
+      std::byte{0xf2}, std::byte{0x0f}, std::byte{0x70}, std::byte{0xc1}, std::byte{0x1b},
+      std::byte{0x0f}, std::byte{0xc6}, std::byte{0xc2}, std::byte{0x8e}, std::byte{0x66},
+      std::byte{0x0f}, std::byte{0x15}, std::byte{0xc3}, std::byte{0xc4}, std::byte{0xe2},
+      std::byte{0x79}, std::byte{0x58}, std::byte{0xc1}, std::byte{0x0f}, std::byte{0x94},
+      std::byte{0xc0},                                    // sete al
+      std::byte{0x0f}, std::byte{0xb6}, std::byte{0xc0},  // movzx eax, al
+      std::byte{0xc3}};
+  const IrFunction flag_fn = lift_x86_64(flag_code);
+  EXPECT_FALSE(has_unsupported(flag_fn));
+  ASSERT_TRUE(donkey::verify_ir(flag_fn).has_value());
+  IrEvalMemory flag_mem_eq;
+  const auto eq = donkey::evaluate_ir(flag_fn, std::vector<std::uint64_t>{7, 7}, flag_mem_eq, opts);
+  ASSERT_TRUE(eq.has_value()) << eq.diagnostic().message;
+  EXPECT_EQ(eq.value().return_value, 1U);
+  IrEvalMemory flag_mem_ne;
+  const auto ne = donkey::evaluate_ir(flag_fn, std::vector<std::uint64_t>{7, 8}, flag_mem_ne, opts);
+  ASSERT_TRUE(ne.has_value()) << ne.diagnostic().message;
+  EXPECT_EQ(ne.value().return_value, 0U);
+}
+
 }  // namespace
