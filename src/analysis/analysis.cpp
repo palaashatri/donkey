@@ -1931,6 +1931,320 @@ struct SeedCollection {
   std::vector<Diagnostic> diagnostics;
 };
 
+/// Canonical GP register family for straight-line `_start` argument tracking.
+std::string entry_reg_family(Architecture arch, const std::string& reg) {
+  if (reg.empty()) {
+    return {};
+  }
+  if (arch == Architecture::X86_64) {
+    if (reg == "rax" || reg == "eax") return "rax";
+    if (reg == "rbx" || reg == "ebx") return "rbx";
+    if (reg == "rcx" || reg == "ecx") return "rcx";
+    if (reg == "rdx" || reg == "edx") return "rdx";
+    if (reg == "rsi" || reg == "esi") return "rsi";
+    if (reg == "rdi" || reg == "edi") return "rdi";
+    if (reg == "rbp" || reg == "ebp") return "rbp";
+    if (reg == "rsp" || reg == "esp") return "rsp";
+    if (reg.size() >= 2 && reg[0] == 'r') {
+      if (reg.back() == 'd' && reg.size() >= 3) {
+        return reg.substr(0, reg.size() - 1);
+      }
+      return reg;
+    }
+    return reg;
+  }
+  if (arch == Architecture::AArch64) {
+    if ((reg[0] == 'x' || reg[0] == 'w') && reg.size() >= 2) {
+      bool digits = true;
+      for (std::size_t i = 1; i < reg.size(); ++i) {
+        if (reg[i] < '0' || reg[i] > '9') {
+          digits = false;
+          break;
+        }
+      }
+      if (digits) {
+        return "x" + reg.substr(1);
+      }
+    }
+    return reg;
+  }
+  if (arch == Architecture::X86) {
+    return reg;
+  }
+  return {};
+}
+
+/// Proves the `main` address passed as the first argument to `__libc_start_main` in a stripped
+/// ELF image's `_start` (`image.entry_point`). Never guesses: stops on branches/traps and erases
+/// any register modified by an unmodelled instruction.
+std::optional<std::uint64_t> discover_elf_main(
+    const BinaryImage& image, std::span<const std::byte> file,
+    std::span<const Instruction> instructions, const std::map<std::uint64_t, std::string>& stubs,
+    const std::map<std::uint64_t, std::string>& stub_targets,
+    const std::map<std::uint64_t, std::string>& import_slots,
+    const std::unordered_map<std::uint64_t, const Symbol*>& naming_symbol) {
+  if (image.format != BinaryFormat::Elf || !image.has_entry_point()) {
+    return std::nullopt;
+  }
+  if (image.architecture != Architecture::X86_64 && image.architecture != Architecture::AArch64 &&
+      image.architecture != Architecture::X86) {
+    return std::nullopt;
+  }
+  for (const Symbol& sym : image.symbols) {
+    if (!sym.imported && sym.name == "main" && sym.address != 0) {
+      return std::nullopt;
+    }
+  }
+
+  std::size_t start_index = instructions.size();
+  for (std::size_t i = 0; i < instructions.size(); ++i) {
+    if (instructions[i].address == image.entry_point) {
+      start_index = i;
+      break;
+    }
+  }
+  if (start_index == instructions.size()) {
+    return std::nullopt;
+  }
+
+  std::optional<CodePointerScan> code_ptrs;
+  const auto resolve_slot_pointer = [&](std::uint64_t slot_va) -> std::optional<std::uint64_t> {
+    if (!code_ptrs.has_value()) {
+      code_ptrs = read_code_pointers(image, file);
+    }
+    for (const CodePointer& cp : code_ptrs->pointers) {
+      if (cp.place == slot_va && cp.source == CodePointerSource::Relocation &&
+          executable_contains(image, cp.address)) {
+        return cp.address;
+      }
+    }
+    if (!import_slots.contains(slot_va)) {
+      for (const CodePointer& cp : code_ptrs->pointers) {
+        if (cp.place == slot_va && cp.source == CodePointerSource::Word &&
+            executable_contains(image, cp.address)) {
+          return cp.address;
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  const auto is_libc_start_main_call = [&](const Instruction& ins) {
+    if (ins.classification != InstructionClass::Call) {
+      return false;
+    }
+    if (ins.direct_target.has_value()) {
+      const std::uint64_t target = *ins.direct_target;
+      if (const auto it = stubs.find(target);
+          it != stubs.end() && it->second == "__libc_start_main") {
+        return true;
+      }
+      if (const auto it = stub_targets.find(target);
+          it != stub_targets.end() && it->second == "__libc_start_main") {
+        return true;
+      }
+      if (const auto it = naming_symbol.find(target);
+          it != naming_symbol.end() && (it->second->name == "__libc_start_main" ||
+                                        it->second->name == "__libc_start_main@plt")) {
+        return true;
+      }
+      return false;
+    }
+    if (ins.data_references.size() == 1) {
+      const auto it = import_slots.find(ins.data_references[0]);
+      return it != import_slots.end() && it->second == "__libc_start_main";
+    }
+    return false;
+  };
+
+  std::unordered_map<std::string, std::uint64_t> regs;
+  std::vector<std::optional<std::uint64_t>> pushed;
+  std::uint64_t expected = image.entry_point;
+  std::optional<std::uint64_t> candidate;
+  constexpr std::size_t kMaxEntryInsns = 48;
+
+  for (std::size_t step = 0; step < kMaxEntryInsns && start_index + step < instructions.size();
+       ++step) {
+    const Instruction& ins = instructions[start_index + step];
+    if (ins.address != expected) {
+      break;
+    }
+    expected = ins.address + ins.length;
+    if (ins.classification == InstructionClass::Unknown || is_trap_instruction(ins) ||
+        ins.classification == InstructionClass::Return ||
+        ins.classification == InstructionClass::Jump ||
+        ins.classification == InstructionClass::ConditionalJump) {
+      break;
+    }
+    if (is_libc_start_main_call(ins)) {
+      if (image.architecture == Architecture::X86_64) {
+        if (const auto it = regs.find("rdi"); it != regs.end()) {
+          candidate = it->second;
+        }
+      } else if (image.architecture == Architecture::AArch64) {
+        if (const auto it = regs.find("x0"); it != regs.end()) {
+          candidate = it->second;
+        }
+      } else if (image.architecture == Architecture::X86) {
+        if (!pushed.empty() && pushed.back().has_value()) {
+          candidate = pushed.back();
+        }
+      }
+      break;
+    }
+
+    const auto& ops = ins.structured_operands;
+    const std::string& m = ins.mnemonic;
+
+    if (image.architecture == Architecture::X86_64) {
+      if (ops.size() >= 2 && ops[0].kind == OperandKind::Register) {
+        const std::string dst = entry_reg_family(image.architecture, ops[0].reg);
+        if (m == "lea" && ops[1].kind == OperandKind::Memory && ops[1].memory.base == "rip" &&
+            ops[1].memory.index.empty()) {
+          regs[dst] =
+              ins.address + ins.length + static_cast<std::uint64_t>(ops[1].memory.displacement);
+        } else if (m == "mov" && ops[1].kind == OperandKind::Immediate) {
+          std::uint64_t val = static_cast<std::uint64_t>(ops[1].immediate);
+          if (ops[0].size == 4) {
+            val &= 0xffffffffULL;
+          }
+          regs[dst] = val;
+        } else if (m == "mov" && ops[1].kind == OperandKind::Register) {
+          const std::string src = entry_reg_family(image.architecture, ops[1].reg);
+          if (const auto it = regs.find(src); it != regs.end()) {
+            regs[dst] = ops[0].size == 4 ? (it->second & 0xffffffffULL) : it->second;
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "mov" && ops[1].kind == OperandKind::Memory &&
+                   ops[1].memory.base == "rip" && ops[1].memory.index.empty()) {
+          const std::uint64_t slot =
+              ins.address + ins.length + static_cast<std::uint64_t>(ops[1].memory.displacement);
+          if (const auto target = resolve_slot_pointer(slot); target.has_value()) {
+            regs[dst] = *target;
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "xor" && ops[1].kind == OperandKind::Register && ops[0].reg == ops[1].reg) {
+          regs[dst] = 0;
+        } else {
+          regs.erase(dst);
+        }
+      } else if (ops.size() == 1 && ops[0].kind == OperandKind::Register &&
+                 (m == "pop" || m == "inc" || m == "dec" || m == "neg" || m == "not")) {
+        regs.erase(entry_reg_family(image.architecture, ops[0].reg));
+      }
+    } else if (image.architecture == Architecture::AArch64) {
+      if (!ops.empty() && ops[0].kind == OperandKind::Register) {
+        const std::string dst = entry_reg_family(image.architecture, ops[0].reg);
+        if ((m == "adr" || m == "adrp") && ops.size() >= 2 &&
+            ops[1].kind == OperandKind::Immediate) {
+          regs[dst] = static_cast<std::uint64_t>(ops[1].immediate);
+        } else if (m == "add" && ops.size() >= 3 && ops[1].kind == OperandKind::Register &&
+                   ops[2].kind == OperandKind::Immediate) {
+          const std::string src = entry_reg_family(image.architecture, ops[1].reg);
+          if (const auto it = regs.find(src); it != regs.end()) {
+            regs[dst] = it->second + static_cast<std::uint64_t>(ops[2].immediate);
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "mov" && ops.size() >= 2 && ops[1].kind == OperandKind::Register) {
+          const std::string src = entry_reg_family(image.architecture, ops[1].reg);
+          if (const auto it = regs.find(src); it != regs.end()) {
+            regs[dst] = it->second;
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "mov" && ops.size() >= 2 && ops[1].kind == OperandKind::Immediate) {
+          regs[dst] = static_cast<std::uint64_t>(ops[1].immediate);
+        } else if (m == "ldr" && ops.size() >= 2 && ops[1].kind == OperandKind::Memory &&
+                   ops[1].memory.index.empty()) {
+          std::optional<std::uint64_t> slot;
+          if (!ops[1].memory.base.empty()) {
+            const std::string base = entry_reg_family(image.architecture, ops[1].memory.base);
+            if (const auto it = regs.find(base); it != regs.end()) {
+              slot = it->second + static_cast<std::uint64_t>(ops[1].memory.displacement);
+            }
+          }
+          if (!slot.has_value() && ins.data_references.size() == 1) {
+            slot = ins.data_references[0];
+          }
+          if (slot.has_value()) {
+            if (const auto target = resolve_slot_pointer(*slot); target.has_value()) {
+              regs[dst] = *target;
+            } else {
+              regs.erase(dst);
+            }
+          } else {
+            regs.erase(dst);
+          }
+        } else {
+          regs.erase(dst);
+        }
+      }
+    } else if (image.architecture == Architecture::X86) {
+      if (m == "push" && ops.size() == 1) {
+        if (ops[0].kind == OperandKind::Immediate) {
+          pushed.emplace_back(static_cast<std::uint32_t>(ops[0].immediate));
+        } else if (ops[0].kind == OperandKind::Register) {
+          const auto it = regs.find(ops[0].reg);
+          pushed.emplace_back(it != regs.end() ? std::optional<std::uint64_t>(it->second)
+                                               : std::nullopt);
+        } else {
+          pushed.emplace_back(std::nullopt);
+        }
+      } else if (m == "pop" && ops.size() == 1 && ops[0].kind == OperandKind::Register) {
+        regs.erase(ops[0].reg);
+        if (!pushed.empty()) {
+          pushed.pop_back();
+        }
+      } else if (ops.size() >= 2 && ops[0].kind == OperandKind::Register) {
+        const std::string& dst = ops[0].reg;
+        if (m == "mov" && ops[1].kind == OperandKind::Immediate) {
+          regs[dst] = static_cast<std::uint32_t>(ops[1].immediate);
+        } else if (m == "mov" && ops[1].kind == OperandKind::Register) {
+          if (const auto it = regs.find(ops[1].reg); it != regs.end()) {
+            regs[dst] = it->second;
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "add" && ops[1].kind == OperandKind::Immediate) {
+          if (const auto it = regs.find(dst); it != regs.end()) {
+            regs[dst] = static_cast<std::uint32_t>(it->second +
+                                                   static_cast<std::uint64_t>(ops[1].immediate));
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "lea" && ops[1].kind == OperandKind::Memory &&
+                   !ops[1].memory.base.empty() && ops[1].memory.index.empty()) {
+          if (const auto it = regs.find(ops[1].memory.base); it != regs.end()) {
+            regs[dst] = static_cast<std::uint32_t>(
+                it->second + static_cast<std::uint64_t>(ops[1].memory.displacement));
+          } else {
+            regs.erase(dst);
+          }
+        } else if (m == "xor" && ops[1].kind == OperandKind::Register && ops[0].reg == ops[1].reg) {
+          regs[dst] = 0;
+        } else {
+          regs.erase(dst);
+        }
+      }
+    }
+  }
+
+  if (!candidate.has_value() || *candidate == 0 || *candidate == image.entry_point ||
+      !executable_contains(image, *candidate)) {
+    return std::nullopt;
+  }
+  const bool matches_instruction =
+      std::any_of(instructions.begin(), instructions.end(),
+                  [&](const Instruction& ins) { return ins.address == *candidate; });
+  if (!matches_instruction) {
+    return std::nullopt;
+  }
+  return candidate;
+}
+
 SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte> file,
                              std::span<const Instruction> instructions,
                              const AnalysisOptions& options, const ByteRanges& user_data) {
@@ -2265,6 +2579,14 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
       }
     }
   }
+  const std::optional<std::uint64_t> entry_main = discover_elf_main(
+      image, file, instructions, stubs, stub_targets, collection.import_slots, naming_symbol);
+  if (entry_main.has_value() && !in_user_data(user_data, *entry_main) &&
+      (user_defined.count(*entry_main) != 0 ||
+       std::find(options.removed_function_starts.begin(), options.removed_function_starts.end(),
+                 *entry_main) == options.removed_function_starts.end())) {
+    seeds.insert(*entry_main);
+  }
   for (const std::uint64_t address : seeds) {
     Function seed;
     seed.address = address;
@@ -2275,6 +2597,7 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
     seed.from_gopclntab = go_starts.count(address) != 0;
     seed.from_init_fini = init_fini_starts.count(address) != 0;
     seed.from_objc = objc_starts.count(address) != 0;
+    seed.from_entry_main = entry_main.has_value() && address == *entry_main;
     if (const auto ranges = exception_ranges.find(address); ranges != exception_ranges.end()) {
       seed.exception_ranges = ranges->second;
     }
@@ -2304,6 +2627,9 @@ SeedCollection collect_seeds(const BinaryImage& image, std::span<const std::byte
       if (const auto objc_name = objc_names.find(address); objc_name != objc_names.end()) {
         seed.name = objc_name->second;
       }
+    }
+    if (seed.name.empty() && seed.from_entry_main) {
+      seed.name = "main";
     }
     if (seed.name.empty()) {
       seed.name = synthetic_function_name(address);
