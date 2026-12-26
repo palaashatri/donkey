@@ -282,18 +282,22 @@ What these tests prove, beyond the state of `main` at `1a92abf`.
   `Ir.Variadic*`.
 - C library calls (G21-T7): on x86-64 and AArch64, a call of an import shown to bind to the C library (the
   G24-T3 load scope on ELF, with `--program` for a shared library; a C runtime DLL on PE) to
-  `strlen`, `strnlen`, `memchr`, `strchr`, `strrchr`, `strspn`, `strcspn`, `strpbrk`, `strstr`,
-  `strcpy`, `strncpy`, `strcat`, `strncat`, `memcpy`, `memmove` or `memset` carries the function's
-  prototype, and the interpreter runs an executable model of it (overlapping copies/concats stop
-  with `ir.eval_model`). Every model is compared with the host C library on random inputs
+  `strlen`, `strnlen`, `memchr`, `memrchr`, `rawmemchr`, `strchr`, `strchrnul`, `strrchr`, `strspn`,
+  `strcspn`, `strpbrk`, `strstr`, `strcpy`, `stpcpy`, `strncpy`, `stpncpy`, `strlcpy`, `strcat`,
+  `strncat`, `strlcat`, `memcpy`, `mempcpy`, `memmove` or `memset` carries the function's prototype,
+  and the interpreter runs an executable model of it (overlapping copies/concats and non-ASCII char
+  searches stop with `ir.eval_model`). Every model is compared with the host C library (or exact
+  POSIX/GNU/BSD specification where the host lacks the function) on random inputs
   (`LibcModels.AgreeWithTheHostCLibrary`). Under GCC 13.3 on Linux x86-64, all 44 `c_lib_*`
   corpus results are Complete and verified (48 vectors each), `c_lib_memcpy_sum`'s zeroing `xor`
   after the call included. On AArch64 the arguments are in `x0`-`x2` (an `int` in `w0`-`w2`) and the
   result in `x0`, and the call clobbers every caller-saved register and `x30`; under GCC 13.3 on Linux
   AArch64 (`qemu-aarch64`), all 33 `c_lib_*` results (-O0, -O2, -O3) are Complete and verified.
-  The six added string models (`strpbrk`, `strstr`, `strcpy`, `strncpy`, `strcat`, `strncat`) have
-  no corpus function or R1 re-measurement yet; calls of imports beyond these sixteen exact models
-  and the three sign-only comparison models (`strcmp`, `strncmp`, `memcmp`) stay Partial.
+  The six added ISO C string models (`strpbrk`, `strstr`, `strcpy`, `strncpy`, `strcat`, `strncat`)
+  and the eight added POSIX/GNU/BSD models (`mempcpy`, `memrchr`, `rawmemchr`, `stpcpy`, `stpncpy`,
+  `strchrnul`, `strlcpy`, `strlcat`) have no corpus function or R1 re-measurement yet; calls of
+  imports beyond these twenty-four exact models and the three sign-only comparison models (`strcmp`,
+  `strncmp`, `memcmp`) stay Partial.
   Not tested on Windows, macOS (Mach-O imports are not bound) or FreeBSD hosts.
 - Calls that do not return (G21-T5): on x86-64 and AArch64, a call or tail call of an import bound to its
   runtime library as no-return (G24-T3) whose C prototype is fixed (`abort`, `__stack_chk_fail`,
