@@ -546,3 +546,145 @@ TEST(ScriptRunner, StopDropsSupersededResult) {
   }
   EXPECT_TRUE(contains(joined, "donkey.rpc.v1")) << joined;
 }
+
+TEST(RpcBackend, LiveExposesProjectTypesTypeApplicationsAndLocalTypes) {
+  // Plain binary: no project type store yet, while local_types works via Session edits.
+  {
+    Session session;
+    LiveRpcBackend live(session);
+    ASSERT_TRUE(call(live,
+                     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"open\",\"params\":"
+                     "{\"path\":\"" +
+                         json_escape_path(fixture_path("tiny-elf-x86_64")) + "\"}}")
+                    .has_value());
+    EXPECT_EQ(
+        error_code_of(*call(live, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"types.list\"}")),
+        "rpc.no_project");
+    EXPECT_EQ(error_code_of(
+                  *call(live, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"type.applications\"}")),
+              "rpc.no_project");
+    EXPECT_EQ(
+        error_code_of(*call(live,
+                            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"type.apply\",\"params\":"
+                            "{\"address\":\"0x400100\",\"kind\":\"prototype\",\"type_id\":1}}")),
+        "rpc.no_project");
+
+    const auto set_local =
+        call(live,
+             "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"local_type\",\"params\":"
+             "{\"address\":\"0x400100\",\"variable\":\"arg:0\",\"type\":\"int *\"}}");
+    ASSERT_TRUE(set_local.has_value()) << *set_local;
+    EXPECT_EQ(error_code_of(*set_local), "") << *set_local;
+    const auto listed =
+        call(live, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"local_types.list\"}");
+    ASSERT_TRUE(listed.has_value()) << *listed;
+    const JsonValue res = result_value(*listed);
+    const JsonValue* rows = member(res, "local_types");
+    ASSERT_NE(rows, nullptr);
+    ASSERT_EQ(rows->items.size(), 1U);
+    EXPECT_EQ(text_of(rows->items[0], "variable"), "arg:0");
+
+    // Register local types are still refused cleanly with rpc.invalid_params.
+    const auto bad = call(live,
+                          "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"local_type\",\"params\":"
+                          "{\"address\":\"0x400100\",\"variable\":\"reg:rax\",\"type\":\"int\"}}");
+    ASSERT_TRUE(bad.has_value());
+    EXPECT_EQ(error_code_of(*bad), "rpc.invalid_params");
+
+    // Clearing removes the local type, and undo restores it.
+    const auto cleared = call(live,
+                              "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"local_type\",\"params\":"
+                              "{\"address\":\"0x400100\",\"variable\":\"arg:0\",\"type\":\"\"}}");
+    ASSERT_TRUE(cleared.has_value());
+    EXPECT_EQ(error_code_of(*cleared), "");
+    EXPECT_TRUE(session.annotations()->local_types.empty());
+    EXPECT_TRUE(session.undo());
+    EXPECT_NE(session.annotations()->local_type_at(0x400100, "arg:0"), nullptr);
+  }
+
+  // Project-backed live session exposes stored types, type applications, and local types.
+  const std::string bin_path = fixture_path("tiny-elf-x86_64");
+  const std::string db_path =
+      (std::filesystem::temp_directory_path() /
+       ("donkey-live-rpc-types-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db"))
+          .string();
+  {
+    auto loaded = donkey::load_binary(bin_path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+    auto analysis = donkey::analyze(loaded.value().image, loaded.value().data);
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    auto project = donkey::Project::create(db_path);
+    ASSERT_TRUE(project.has_value()) << project.diagnostic().message;
+    auto img_id = project.value().import(loaded.value(), analysis.value());
+    ASSERT_TRUE(img_id.has_value()) << img_id.diagnostic().message;
+
+    donkey::TypeTable table;
+    donkey::TypeDefinition i32;
+    i32.id = donkey::TypeId(1);
+    i32.kind = donkey::TypeKind::Integer;
+    i32.name = "int";
+    i32.size = 4;
+    i32.is_signed = true;
+    table.put(i32);
+    donkey::TypeDefinition fn;
+    fn.id = donkey::TypeId(2);
+    fn.kind = donkey::TypeKind::Function;
+    fn.name = "entry_sig";
+    fn.target = donkey::TypeId(1);
+    table.put(fn);
+    ASSERT_TRUE(project.value().replace_types(table).has_value());
+    ASSERT_TRUE(project.value()
+                    .set_type_application(img_id.value(),
+                                          donkey::TypeApplicationKind::FunctionPrototype, 0x400100,
+                                          donkey::TypeId(2), donkey::TypeProvenance::User)
+                    .has_value());
+    ASSERT_TRUE(project.value()
+                    .set_local_type(img_id.value(), 0x400100, "arg:0", "int *__donkey_local_type__")
+                    .has_value());
+  }
+
+  Session session;
+  session.open_project(db_path);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+  while (session.busy()) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "open_project timed out";
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_NE(session.document(), nullptr) << session.status();
+
+  LiveRpcBackend live(session);
+  const auto types_reply = call(live, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"types.list\"}");
+  ASSERT_TRUE(types_reply.has_value()) << *types_reply;
+  EXPECT_EQ(error_code_of(*types_reply), "") << *types_reply;
+  EXPECT_TRUE(contains(*types_reply, "entry_sig")) << *types_reply;
+
+  const auto apps_reply =
+      call(live, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"type.applications\"}");
+  ASSERT_TRUE(apps_reply.has_value()) << *apps_reply;
+  EXPECT_EQ(error_code_of(*apps_reply), "") << *apps_reply;
+  const JsonValue apps_result = result_value(*apps_reply);
+  const JsonValue* apps = member(apps_result, "applications");
+  ASSERT_NE(apps, nullptr);
+  ASSERT_EQ(apps->items.size(), 1U);
+  EXPECT_EQ(text_of(apps->items[0], "address"), "0x400100");
+  EXPECT_EQ(text_of(apps->items[0], "kind"), "prototype");
+
+  const auto lt_reply =
+      call(live, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"local_types.list\"}");
+  ASSERT_TRUE(lt_reply.has_value()) << *lt_reply;
+  EXPECT_EQ(error_code_of(*lt_reply), "") << *lt_reply;
+  EXPECT_TRUE(contains(*lt_reply, "int *__donkey_local_type__")) << *lt_reply;
+
+  // type.apply remains explicitly refused on the live session (read-only snapshot).
+  EXPECT_EQ(
+      error_code_of(*call(live,
+                          "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"type.apply\",\"params\":"
+                          "{\"address\":\"0x400100\",\"kind\":\"prototype\",\"type_id\":2}}")),
+      "rpc.no_project");
+
+  std::error_code ignored;
+  std::filesystem::remove(db_path, ignored);
+  std::filesystem::remove(db_path + "-wal", ignored);
+  std::filesystem::remove(db_path + "-shm", ignored);
+}

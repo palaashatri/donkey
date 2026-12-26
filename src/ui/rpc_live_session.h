@@ -49,13 +49,19 @@ class LiveRpcBackend final : public rpc::Backend {
                                               const std::string& variable,
                                               const std::string& name) override;
 
-  // The live session holds no in-memory type store (types persist with an
-  // explicit project save), so the type methods refuse as a project-less
-  // server does.
+  // Reads the open project's immutable type-store and type-application
+  // snapshots (`Document::types` / `Document::type_applications`); plain
+  // binaries without a project type store refuse with `rpc.no_project`.
+  // `set_type_application` remains refused live (read-only snapshot), while
+  // `local_types.list` and `local_type` go through `Session`'s undoable edits.
   std::optional<rpc::RpcError> types_table(TypeTable& out) const override;
   std::optional<rpc::RpcError> type_applications(std::vector<TypeApplication>& out) const override;
   std::optional<rpc::RpcError> set_type_application(TypeApplicationKind kind, std::uint64_t address,
                                                     TypeId type_id) override;
+  std::optional<rpc::RpcError> local_types(std::vector<LocalType>& out) const override;
+  std::optional<rpc::RpcError> set_local_type(std::uint64_t function_address,
+                                              const std::string& variable, const std::string& type,
+                                              std::string& stored_type) override;
 
   void prepare_patches() override;
 

@@ -36,10 +36,10 @@ rpc::RpcError LiveRpcBackend::no_image() {
 }
 
 rpc::RpcError LiveRpcBackend::no_type_store(std::string_view method) {
-  return rpc::RpcError{rpc::kNoProject, "rpc.no_project",
-                       std::string(method) +
-                           " needs the project type store, which the live session does not "
-                           "hold in memory (types persist with Save Project)"};
+  return rpc::RpcError{
+      rpc::kNoProject, "rpc.no_project",
+      std::string(method) +
+          " needs a project type store (open a project first; plain binaries have no type store)"};
 }
 
 rpc::RpcError LiveRpcBackend::cancelled(std::string_view what) {
@@ -186,19 +186,71 @@ std::optional<rpc::RpcError> LiveRpcBackend::set_local_name(std::uint64_t functi
   return std::nullopt;
 }
 
-std::optional<rpc::RpcError> LiveRpcBackend::types_table(TypeTable& /*out*/) const {
-  return no_type_store("types.list");
+std::optional<rpc::RpcError> LiveRpcBackend::types_table(TypeTable& out) const {
+  const auto document = session_.document();
+  if (!document) {
+    return no_image();
+  }
+  if (!document->types) {
+    return no_type_store("types.list");
+  }
+  out = *document->types;
+  return std::nullopt;
 }
 
 std::optional<rpc::RpcError> LiveRpcBackend::type_applications(
-    std::vector<TypeApplication>& /*out*/) const {
-  return no_type_store("type.applications");
+    std::vector<TypeApplication>& out) const {
+  const auto document = session_.document();
+  if (!document) {
+    return no_image();
+  }
+  if (!document->type_applications) {
+    return no_type_store("type.applications");
+  }
+  out = *document->type_applications;
+  return std::nullopt;
 }
 
 std::optional<rpc::RpcError> LiveRpcBackend::set_type_application(TypeApplicationKind /*kind*/,
                                                                   std::uint64_t /*address*/,
                                                                   TypeId /*type_id*/) {
-  return no_type_store("type.apply");
+  return rpc::RpcError{
+      rpc::kNoProject, "rpc.no_project",
+      "type.apply is not wired for the live session (type_applications snapshot is read-only)"};
+}
+
+std::optional<rpc::RpcError> LiveRpcBackend::local_types(std::vector<LocalType>& out) const {
+  if (!session_.document()) {
+    return no_image();
+  }
+  out.clear();
+  if (const auto annotations = session_.annotations()) {
+    out.reserve(annotations->local_types.size());
+    for (const auto& [key, type] : annotations->local_types) {
+      out.push_back(LocalType{key.first, key.second, type});
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<rpc::RpcError> LiveRpcBackend::set_local_type(std::uint64_t function_address,
+                                                            const std::string& variable,
+                                                            const std::string& type,
+                                                            std::string& stored_type) {
+  if (!session_.document()) {
+    return no_image();
+  }
+  if (!session_.set_local_type(function_address, variable, type)) {
+    return rpc::RpcError{rpc::kInvalidParams, "rpc.invalid_params",
+                         session_.take_error().value_or("local type refused")};
+  }
+  stored_type.clear();
+  if (const auto annotations = session_.annotations()) {
+    if (const std::string* stored = annotations->local_type_at(function_address, variable)) {
+      stored_type = *stored;
+    }
+  }
+  return std::nullopt;
 }
 
 void LiveRpcBackend::prepare_patches() {
