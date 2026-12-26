@@ -1476,6 +1476,31 @@ TEST(Ir, PrintsArithmeticRightShiftAsSigned) {
   EXPECT_NE(shr32.find("= (u32)rdi >> 0x1f;"), std::string::npos) << shr32;
 }
 
+// A variable shift count prints with the mask the CPU applies, at the operand's width (#398).
+TEST(Ir, PrintsVariableShiftCountWithTheCpuMask) {
+  // mov eax, edi; mov ecx, esi; <shift> eax, cl; ret
+  const std::string sar = printed_x86_64({0x89, 0xF8, 0x89, 0xF1, 0xD3, 0xF8, 0xC3});
+  EXPECT_NE(sar.find("& 0x1f)"), std::string::npos) << sar;
+  const std::string shl = printed_x86_64({0x89, 0xF8, 0x89, 0xF1, 0xD3, 0xE0, 0xC3});
+  EXPECT_NE(shl.find("<< ("), std::string::npos) << shl;
+  EXPECT_NE(shl.find("& 0x1f)"), std::string::npos) << shl;
+  // mov rax, rdi; mov ecx, esi; shr rax, cl; ret
+  const std::string shr64 = printed_x86_64({0x48, 0x89, 0xF8, 0x89, 0xF1, 0x48, 0xD3, 0xE8, 0xC3});
+  EXPECT_NE(shr64.find("& 0x3f)"), std::string::npos) << shr64;
+}
+
+// `js`/`jns` after `cmp` tests the sign of the wrapped difference, which a signed
+// comparison of the operands gets wrong on overflow (#399).
+TEST(Ir, PrintsSignFlagAfterCompareFromTheDifference) {
+  // cmp edi, esi; js +6; mov eax, 3; ret; mov eax, 7; ret
+  const std::string js =
+      printed_x86_64({0x39, 0xF7, 0x78, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  EXPECT_NE(js.find("(i32)((u32)rdi - (u32)rsi) < 0"), std::string::npos) << js;
+  const std::string jns =
+      printed_x86_64({0x39, 0xF7, 0x79, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  EXPECT_NE(jns.find("(i32)((u32)rdi - (u32)rsi) >= 0"), std::string::npos) << jns;
+}
+
 TEST(Ir, LiftsElfEntryPointIntoVerifiedIr) {
   auto loaded = donkey::load_binary(fixture_path("tiny-elf-x86_64"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;

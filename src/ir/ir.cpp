@@ -334,7 +334,18 @@ class Renderer {
                            condition_kind == IrCondition::SignedLessEqual ||
                            condition_kind == IrCondition::Negative ||
                            condition_kind == IrCondition::Positive;
-    if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
+    if (previous != nullptr && previous->op == IrOp::Compare &&
+        (condition_kind == IrCondition::Negative || condition_kind == IrCondition::Positive)) {
+      // SF is the sign of the wrapped difference, not a signed comparison: the
+      // two differ when the subtraction overflows.
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      const std::string bits = std::to_string(width * 8U);
+      text = "(i" + bits + ")(" + operand(previous->a) + " - " + operand(previous->b) + ") " +
+             ir_condition_operator(condition_kind) + " 0";
+    } else if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
       text = signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
              signed_operand(previous->b);
     } else if (previous != nullptr && previous->op == IrOp::Test && is_signed) {
@@ -432,15 +443,25 @@ class Renderer {
           default:
             break;
         }
+        // The CPU masks a variable shift count: to 5 bits, or 6 for 8-byte
+        // operands. A C count at or above the operand's width is undefined.
+        // Constant counts were masked when lifted.
+        const bool shift =
+            statement.op == IrOp::Shl || statement.op == IrOp::Shr || statement.op == IrOp::Sar;
+        std::string count = operand(statement.b);
+        if (shift && statement.width >= 1 && statement.width <= 8 &&
+            statement.b.kind != IrOperandKind::Constant) {
+          count = "(" + count + (statement.width == 8 ? " & 0x3f)" : " & 0x1f)");
+        }
         if (statement.op == IrOp::Sar && statement.width >= 1 && statement.width <= 8) {
           // The shift copies the sign bit, so its operand is signed; the result is written back at
           // its own width, without the sign extension C would give a wider register.
           const std::string bits = std::to_string(static_cast<unsigned>(statement.width) * 8U);
           return destination(statement.dest) + " = (u" + bits + ")(" + signed_operand(statement.a) +
-                 " >> " + operand(statement.b) + ");";
+                 " >> " + count + ");";
         }
         return destination(statement.dest) + " = " + operand(statement.a) + " " + symbol + " " +
-               operand(statement.b) + ";";
+               count + ";";
       }
       case IrOp::SaturatingAddSigned:
       case IrOp::SaturatingAddUnsigned:

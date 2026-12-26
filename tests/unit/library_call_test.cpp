@@ -700,3 +700,21 @@ TEST(Ir, AArch64LibraryPrototypeChecksVoidReturnEightArgsMismatchAndRejections) 
     EXPECT_TRUE(fn.partial);
   }
 }
+
+// A prototype may pass an argument of 3, 5, 6 or 7 bytes. The call keeps that width,
+// and the parameter inferred from it takes a width the verifier accepts.
+TEST(Ir, AArch64OddWidthPrototypeArgumentInfersAValidParameterWidth) {
+  const auto kTail = bytes({0x04, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20,
+                            0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6});
+  for (const auto& [argument, parameter] :
+       std::vector<std::pair<std::uint8_t, unsigned>>{{3, 4}, {5, 8}, {6, 8}, {7, 8}}) {
+    const IrFunction fn = lift_aarch64_with(kTail, {{0x1010, a64_prototype({argument}, 0)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value()) << static_cast<unsigned>(argument);
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 1U);
+    EXPECT_EQ(call->call_arguments[0].width, argument);
+    ASSERT_EQ(fn.parameters.size(), 1U);
+    EXPECT_EQ(fn.parameters[0].width, parameter);
+  }
+}
