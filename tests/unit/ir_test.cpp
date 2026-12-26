@@ -9028,7 +9028,22 @@ TEST(Ir, FallbackDoesNotCopyAReturnBlockOverEightStatements) {
   });
   auto text = donkey::format_pseudocode(f);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("goto"), std::string::npos) << text.value();
+  // With kGotoRuleFallbackJoin, the merge block is printed once after the `if` with no goto or
+  // copy; without it, the over-eight-statement block is still not copied and keeps its goto.
+  EXPECT_EQ(text.value().find("goto"), std::string::npos) << text.value();
+  std::size_t copies = 0;
+  for (std::size_t at = text.value().find("rcx = 0x7;"); at != std::string::npos;
+       at = text.value().find("rcx = 0x7;", at + 1)) {
+    ++copies;
+  }
+  EXPECT_EQ(copies, 1U) << text.value();
+  constexpr std::uint32_t kNoFallbackJoin =
+      donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy |
+      donkey::detail::kGotoRuleCompound | donkey::detail::kGotoRuleSwitchBreak |
+      donkey::detail::kGotoRuleCopyChain;
+  auto without_join = donkey::detail::structure_with_gotos(f, nullptr, kNoFallbackJoin);
+  ASSERT_TRUE(without_join.has_value());
+  EXPECT_GT(without_join->gotos, 0U);
 }
 
 TEST(Ir, FallbackStopsCopyingAtTheFunctionBudget) {
@@ -9049,7 +9064,22 @@ TEST(Ir, FallbackStopsCopyingAtTheFunctionBudget) {
   const IrFunction f = fb_function(blocks);
   auto text = donkey::format_pseudocode(f);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("goto"), std::string::npos) << text.value();
+  // With kGotoRuleFallbackJoin, the merge block is printed once after the nested checks with no
+  // goto or copy; without it, copying still stops at the function budget and emits a goto.
+  EXPECT_EQ(text.value().find("goto"), std::string::npos) << text.value();
+  std::size_t copies = 0;
+  for (std::size_t at = text.value().find("rcx = 0x6;"); at != std::string::npos;
+       at = text.value().find("rcx = 0x6;", at + 1)) {
+    ++copies;
+  }
+  EXPECT_EQ(copies, 1U) << text.value();
+  constexpr std::uint32_t kNoFallbackJoin =
+      donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy |
+      donkey::detail::kGotoRuleCompound | donkey::detail::kGotoRuleSwitchBreak |
+      donkey::detail::kGotoRuleCopyChain;
+  auto without_join = donkey::detail::structure_with_gotos(f, nullptr, kNoFallbackJoin);
+  ASSERT_TRUE(without_join.has_value());
+  EXPECT_GT(without_join->gotos, 0U);
 }
 
 TEST(Ir, ALoopWithManyReturnExitsChoosesItsFollowInBoundedTime) {
@@ -14075,5 +14105,272 @@ TEST(Ir, Is64BitGprFunctionIgnoresWideFloatAndMemoryOperands) {
     wide.blocks[0].statements.insert(wide.blocks[0].statements.begin(),
                                      make_assign_const(gpr, 1, 8));
     EXPECT_TRUE(donkey::detail::is_64bit_gpr_function(wide)) << gpr;
+  }
+}
+
+TEST(Ir, FallbackJoinMergesIfElseWithEarlyReturnWithoutGoto) {
+  // b0: if (rdi == 0) b3 else b1
+  // b1: rax = 1; if (rsi == 0) b4 else b2   (b4 returns early -> ipdom[b0] is VIRTUAL_EXIT)
+  // b2: rax = 3; branch b5
+  // b3: rax = 2; branch b5
+  // b4: return 99
+  // b5: rax = rax + 15; return rax (too big for copyable: 5 stmts)
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "fallback_join_if_else";
+  function.return_width = 8;
+  for (int i = 0; i < 6; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  function.blocks[0].statements = {
+      make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+               IrCondition::Equal, 8, 0x1000),
+      make_cbranch(IrCondition::Equal, 3, 0x1004),
+  };
+  function.blocks[1].statements = {
+      make_assign_const("rax", 1, 8, 0x1010),
+      make_cmp(IrOperand::register_ref("rsi", 8), IrOperand::constant_value(0, 8),
+               IrCondition::Equal, 8, 0x1014),
+      make_cbranch(IrCondition::Equal, 4, 0x1018),
+  };
+  function.blocks[2].statements = {
+      make_assign_const("rax", 3, 8, 0x1020),
+      branch_statement(5),
+  };
+  function.blocks[3].statements = {
+      make_assign_const("rax", 2, 8, 0x1030),
+      branch_statement(5),
+  };
+  function.blocks[4].statements = {
+      make_assign_const("rax", 99, 8, 0x1040),
+      make_ret_reg("rax"),
+  };
+  function.blocks[5].statements = {
+      make_add_const("rax", 1, 8, 0x1050), make_add_const("rax", 2, 8, 0x1054),
+      make_add_const("rax", 3, 8, 0x1058), make_add_const("rax", 4, 8, 0x105c),
+      make_add_const("rax", 5, 8, 0x1060), make_ret_reg("rax"),
+  };
+
+  auto verified = donkey::verify_ir(function);
+  ASSERT_TRUE(verified.has_value()) << verified.diagnostic().message;
+  constexpr std::uint32_t kWithout = donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy |
+                                     donkey::detail::kGotoRuleCompound |
+                                     donkey::detail::kGotoRuleSwitchBreak |
+                                     donkey::detail::kGotoRuleCopyChain;
+  auto without = donkey::detail::structure_with_gotos(function, nullptr, kWithout);
+  ASSERT_TRUE(without.has_value());
+  EXPECT_GT(without->gotos, 0U);
+
+  auto with =
+      donkey::detail::structure_with_gotos(function, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(with.has_value());
+  EXPECT_EQ(with->gotos, 0U);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, with->lines).has_value());
+}
+
+TEST(Ir, FallbackJoinMergesIfWithoutElseAndNestedIfWithEarlyReturn) {
+  // Outer b0: if (rdi == 0) b2 else b1; b1 -> b3 (merge), b2: if (rsi == 0) return 42 else b3.
+  // b3 has 5 statements so copyable() does not hide a missing join.
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "fallback_join_if_arm";
+  function.return_width = 8;
+  for (int i = 0; i < 5; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  function.blocks[0].statements = {
+      make_assign_const("rax", 0, 8, 0x1000),
+      make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+               IrCondition::Equal, 8, 0x1004),
+      make_cbranch(IrCondition::Equal, 2, 0x1008),
+  };
+  function.blocks[1].statements = {
+      make_assign_const("rax", 1, 8, 0x1010),
+      branch_statement(3),
+  };
+  function.blocks[2].statements = {
+      make_cmp(IrOperand::register_ref("rsi", 8), IrOperand::constant_value(0, 8),
+               IrCondition::Equal, 8, 0x1020),
+      make_cbranch(IrCondition::Equal, 4, 0x1024),
+  };
+  function.blocks[3].statements = {
+      make_add_const("rax", 1, 8, 0x1030), make_add_const("rax", 2, 8, 0x1034),
+      make_add_const("rax", 3, 8, 0x1038), make_add_const("rax", 4, 8, 0x103c),
+      make_add_const("rax", 5, 8, 0x1040), make_ret_reg("rax"),
+  };
+  function.blocks[4].statements = {
+      make_assign_const("rax", 42, 8, 0x1050),
+      make_ret_reg("rax"),
+  };
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  constexpr std::uint32_t kWithout = donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy |
+                                     donkey::detail::kGotoRuleCompound |
+                                     donkey::detail::kGotoRuleSwitchBreak |
+                                     donkey::detail::kGotoRuleCopyChain;
+  auto without = donkey::detail::structure_with_gotos(function, nullptr, kWithout);
+  ASSERT_TRUE(without.has_value());
+  EXPECT_GT(without->gotos, 0U);
+
+  auto with =
+      donkey::detail::structure_with_gotos(function, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(with.has_value());
+  EXPECT_EQ(with->gotos, 0U);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, with->lines).has_value());
+}
+
+TEST(Ir, FallbackJoinInSwitchWithReturningCaseUsesBreak) {
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "fallback_join_switch";
+  function.return_width = 8;
+  for (int i = 0; i < 5; ++i) {
+    function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+  }
+  IrStatement sw;
+  sw.op = IrOp::Switch;
+  sw.dest = IrOperand::register_ref("rdi", 8);
+  sw.a = IrOperand::block_ref(3);
+  sw.width = 8;
+  sw.switch_cases.push_back(IrSwitchCase{0, 1});
+  sw.switch_cases.push_back(IrSwitchCase{1, 2});
+  function.blocks[0].statements = {sw};
+  function.blocks[1].statements = {make_assign_const("rax", 10, 8, 0x1010), branch_statement(4)};
+  function.blocks[2].statements = {make_assign_const("rax", 99, 8, 0x1020), make_ret_reg("rax")};
+  function.blocks[3].statements = {make_assign_const("rax", 20, 8, 0x1030), branch_statement(4)};
+  function.blocks[4].statements = {
+      make_add_const("rax", 1, 8, 0x1040), make_add_const("rax", 2, 8, 0x1044),
+      make_add_const("rax", 3, 8, 0x1048), make_add_const("rax", 4, 8, 0x104c),
+      make_add_const("rax", 5, 8, 0x1050), make_ret_reg("rax"),
+  };
+
+  ASSERT_TRUE(donkey::verify_ir(function).has_value());
+  auto with =
+      donkey::detail::structure_with_gotos(function, nullptr, donkey::detail::kGotoRuleDefault);
+  ASSERT_TRUE(with.has_value());
+  EXPECT_EQ(with->gotos, 0U);
+  bool saw_break = false;
+  for (const auto& line : with->lines) {
+    if (line.tag.kind == donkey::detail::LineKind::Break) {
+      saw_break = true;
+    }
+  }
+  EXPECT_TRUE(saw_break);
+  EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, with->lines).has_value());
+}
+
+TEST(Ir, CopyChainEliminatesThreeHopChainAndRespectsBudgetAndCycles) {
+  // (a) 3-hop chain b3 -> b4 -> b5 (return), reached from b1 (which also has early return b6)
+  // and b2. Without FallbackJoin, b3 is emitted inside b1's path and b2 hits copyable(b3).
+  {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "copy_chain_three_hop";
+    function.return_width = 8;
+    for (int i = 0; i < 7; ++i) {
+      function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+    }
+    function.blocks[0].statements = {
+        make_assign_const("rax", 0, 8, 0x1000),
+        make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::Equal, 8, 0x1004),
+        make_cbranch(IrCondition::Equal, 2, 0x1008),
+    };
+    function.blocks[1].statements = {
+        make_assign_const("rax", 1, 8, 0x1010),
+        make_cmp(IrOperand::register_ref("rsi", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::Equal, 8, 0x1014),
+        make_cbranch(IrCondition::Equal, 6, 0x1018),
+    };
+    function.blocks[2].statements = {make_assign_const("rax", 2, 8, 0x1020), branch_statement(3)};
+    function.blocks[3].statements = {make_add_const("rax", 10, 8, 0x1030), branch_statement(4)};
+    function.blocks[4].statements = {make_add_const("rax", 20, 8, 0x1040), branch_statement(5)};
+    function.blocks[5].statements = {make_add_const("rax", 30, 8, 0x1050), make_ret_reg("rax")};
+    function.blocks[6].statements = {make_assign_const("rax", 99, 8, 0x1060), make_ret_reg("rax")};
+    function.blocks[0].statements[2] = make_cbranch(IrCondition::Equal, 3, 0x1008);
+
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    constexpr std::uint32_t kOneHopOnly =
+        donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy;
+    auto one_hop = donkey::detail::structure_with_gotos(function, nullptr, kOneHopOnly);
+    ASSERT_TRUE(one_hop.has_value());
+    EXPECT_GT(one_hop->gotos, 0U);
+
+    constexpr std::uint32_t kChain = kOneHopOnly | donkey::detail::kGotoRuleCopyChain;
+    auto chained = donkey::detail::structure_with_gotos(function, nullptr, kChain);
+    ASSERT_TRUE(chained.has_value());
+    EXPECT_EQ(chained->gotos, 0U);
+    EXPECT_FALSE(
+        donkey::detail::check_structured_control_flow(function, chained->lines).has_value());
+  }
+  // (b) 5-hop chain b3 -> b4 -> b5 -> b6 -> b7 (exceeds kMaxCopyChain = 4): no partial copy.
+  {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "copy_chain_over_budget";
+    function.return_width = 8;
+    for (int i = 0; i < 9; ++i) {
+      function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+    }
+    function.blocks[0].statements = {
+        make_assign_const("rax", 0, 8, 0x1000),
+        make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::Equal, 8, 0x1004),
+        make_cbranch(IrCondition::Equal, 3, 0x1008),
+    };
+    function.blocks[1].statements = {
+        make_assign_const("rax", 1, 8, 0x1010),
+        make_cmp(IrOperand::register_ref("rsi", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::Equal, 8, 0x1014),
+        make_cbranch(IrCondition::Equal, 8, 0x1018),
+    };
+    function.blocks[2].statements = {make_assign_const("rax", 2, 8, 0x1020), branch_statement(3)};
+    function.blocks[3].statements = {make_add_const("rax", 111, 8, 0x1030), branch_statement(4)};
+    function.blocks[4].statements = {make_add_const("rax", 222, 8, 0x1040), branch_statement(5)};
+    function.blocks[5].statements = {make_add_const("rax", 333, 8, 0x1050), branch_statement(6)};
+    function.blocks[6].statements = {make_add_const("rax", 444, 8, 0x1060), branch_statement(7)};
+    function.blocks[7].statements = {make_add_const("rax", 555, 8, 0x1070), make_ret_reg("rax")};
+    function.blocks[8].statements = {make_assign_const("rax", 99, 8, 0x1080), make_ret_reg("rax")};
+
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    constexpr std::uint32_t kChain = donkey::detail::kGotoRuleAll | donkey::detail::kGotoRuleCopy |
+                                     donkey::detail::kGotoRuleCopyChain;
+    auto chained = donkey::detail::structure_with_gotos(function, nullptr, kChain);
+    ASSERT_TRUE(chained.has_value());
+    EXPECT_GT(chained->gotos, 0U);
+    std::size_t copies_of_b3 = 0;
+    for (const auto& line : chained->lines) {
+      if (line.tag.kind == donkey::detail::LineKind::Marker && line.tag.block == 3) {
+        ++copies_of_b3;
+      }
+    }
+    EXPECT_EQ(copies_of_b3, 1U);
+    EXPECT_FALSE(
+        donkey::detail::check_structured_control_flow(function, chained->lines).has_value());
+  }
+  // (c) 2-block cycle reached from a branch terminates cleanly and passes the control-flow check.
+  {
+    IrFunction function;
+    function.address = 0x1000;
+    function.name = "copy_chain_cycle_safe";
+    function.return_width = 8;
+    for (int i = 0; i < 4; ++i) {
+      function.blocks.push_back(make_block(0x1000ULL + static_cast<std::uint64_t>(i) * 0x10ULL));
+    }
+    function.blocks[0].statements = {
+        make_assign_const("rax", 0, 8, 0x1000),
+        make_cmp(IrOperand::register_ref("rdi", 8), IrOperand::constant_value(0, 8),
+                 IrCondition::Equal, 8, 0x1004),
+        make_cbranch(IrCondition::Equal, 2, 0x1008),
+    };
+    function.blocks[1].statements = {make_add_const("rax", 1, 8, 0x1010), branch_statement(3)};
+    function.blocks[2].statements = {make_add_const("rax", 2, 8, 0x1020), branch_statement(3)};
+    function.blocks[3].statements = {make_add_const("rax", 3, 8, 0x1030), branch_statement(2)};
+
+    ASSERT_TRUE(donkey::verify_ir(function).has_value());
+    auto res =
+        donkey::detail::structure_with_gotos(function, nullptr, donkey::detail::kGotoRuleDefault);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, res->lines).has_value());
   }
 }
