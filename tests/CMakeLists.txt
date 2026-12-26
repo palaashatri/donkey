@@ -851,6 +851,8 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(gallery_keyboard)
   # The mouse sweeps the window on the demo program; Dear ImGui must report no conflicting IDs.
   donkey_ui_script(id_conflicts FILE $<TARGET_FILE:donkey_demo>)
+  # Its time grows with the area of the panels it sweeps, one frame for each grid point.
+  set_tests_properties(ui.script_id_conflicts PROPERTIES TIMEOUT 600)
   donkey_ui_script(virtualization)
   donkey_ui_script(display_dpi_device)
   # Device loss on the default (SDL_GPU where available) renderer too.

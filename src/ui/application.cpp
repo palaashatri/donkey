@@ -520,7 +520,8 @@ int run(const AppOptions& options) {
 
     // An idle wake draws only if something changed (progress, a debugger stop, the text
     // cursor). The interface is still built, so nothing can go stale.
-    const std::size_t fingerprint = draw_fingerprint(*draw_data);
+    // Hashed only while waiting: scripted and busy frames are always shown.
+    const std::size_t fingerprint = wait_ms > 0 ? draw_fingerprint(*draw_data) : 0;
     if (wait_ms > 0 && !had_event && fingerprint != 0 && fingerprint == shown_fingerprint) {
       continue;
     }
