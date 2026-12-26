@@ -26,6 +26,7 @@
 #include "rpc_live_session.h"
 #include "script_runner.h"
 #include "session.h"
+#include "stack_frame_model.h"
 #include "theme.h"
 
 namespace donkey::ui {
@@ -71,6 +72,7 @@ struct AsyncDecompileState {
     /// The parameters and frame slots of the lifted function, in key order, so the view can
     /// offer to rename each (G12-T3).
     std::vector<LocalEntry> locals;
+    StackFrameLayout stack_frame;
   };
 
   std::mutex mutex;
@@ -84,6 +86,7 @@ struct AsyncDecompileState {
   std::string ready_text;
   std::vector<PseudocodeLine> ready_lines;
   std::vector<LocalEntry> ready_locals;
+  StackFrameLayout ready_stack_frame;
 
   /// Results for one document, keyed by "address:name|local names" (renames and local names change
   /// the printed text, so they are separate entries).
@@ -425,6 +428,7 @@ struct UiState {
   std::vector<PseudocodeLine> pseudocode_lines;
   /// The locals of the lifted function, and the row the rename gesture acts on (G12-T3).
   std::vector<LocalEntry> pseudocode_locals;
+  StackFrameLayout pseudocode_stack_frame;
   std::string selected_local;
   bool pseudocode_in_progress = false;
   std::shared_ptr<AsyncDecompileState> async_decompile = std::make_shared<AsyncDecompileState>();
