@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -62,6 +63,16 @@ bool scalar_of(const DebugInfo& info, std::uint64_t type, std::uint8_t& width, b
   return false;
 }
 
+/// Adds two signed 64-bit integers, returning false instead of overflowing.
+bool checked_add_i64(std::int64_t a, std::int64_t b, std::int64_t& out) {
+  if ((b > 0 && a > std::numeric_limits<std::int64_t>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<std::int64_t>::min() - b)) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
 /// Whether `name` is what some call of `function` prints for its target.
 bool names_a_call(const IrFunction& function, const std::string& name) {
   for (const auto& entry : function.call_names) {
@@ -117,12 +128,12 @@ Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& 
       if (delta == nullptr) {
         continue;
       }
-      for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-        if (operand->kind != IrOperandKind::Memory || operand->reg.empty() ||
-            !operand->index.empty()) {
-          continue;
+      const auto name_operand = [&](IrOperand& operand) {
+        if (operand.kind != IrOperandKind::Memory || operand.reg.empty() ||
+            !operand.index.empty()) {
+          return;
         }
-        const std::string family = internal::register_family(operand->reg);
+        const std::string family = internal::register_family(operand.reg);
         std::optional<std::int64_t> base;
         if (family == stack_family) {
           base = delta->before;
@@ -130,20 +141,31 @@ Result<bool> apply_debug_stack_names(IrFunction& function, const DebugFunction& 
                    index < deltas.frame_pointer[block].size()) {
           base = deltas.frame_pointer[block][index];
         } else {
-          continue;
+          return;
         }
         if (!base.has_value()) {
-          continue;
+          return;
         }
-        const auto displacement = static_cast<std::int64_t>(operand->constant);
-        const std::int64_t cfa_offset = cfa_base + *base + displacement;
+        const auto displacement = static_cast<std::int64_t>(operand.constant);
+        std::int64_t offset_from_entry = 0;
+        std::int64_t cfa_offset = 0;
+        if (!checked_add_i64(cfa_base, *base, offset_from_entry) ||
+            !checked_add_i64(offset_from_entry, displacement, cfa_offset)) {
+          return;
+        }
         const auto found = slots.find(cfa_offset);
         if (found == slots.end() || !found->second.usable || occurrences[cfa_offset] != 1 ||
-            found->second.width != operand->width) {
-          continue;
+            found->second.width != operand.width) {
+          return;
         }
-        operand->name = found->second.name;
+        operand.name = found->second.name;
         named = true;
+      };
+      for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+        name_operand(*operand);
+      }
+      for (IrOperand& argument : statement.call_arguments) {
+        name_operand(argument);
       }
     }
   }
