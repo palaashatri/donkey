@@ -1224,6 +1224,9 @@ struct EmulateOptions {
   std::vector<std::pair<std::string, std::uint64_t>> registers;
   std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> maps;
   std::vector<EmulateImportReturn> import_returns;
+  std::optional<std::uint64_t> start_address;
+  std::optional<IrFlagBits> initial_flags;
+  std::optional<std::uint64_t> canary;
   bool writable_image = false;
   std::size_t max_steps = 1'000'000;
   std::size_t stack_size = 64 * 1024;
@@ -1427,7 +1430,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli export c <binary> --out PATH [--project DB] [--split] [--skip-stubs] "
       "[--max-instructions N] [--max-functions N] [--json]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
-      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
+      "[--map ADDRESS=HEX]... [--start ADDRESS] [--flags SPEC] [--canary VALUE] "
+      "[--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
       "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
@@ -1465,7 +1469,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli debug launch <binary> [--arg A]... [--break SYMBOL|ADDR]... [--break-if "
       "SYMBOL|ADDR CONDITION]... [--watch "
       "SYMBOL|ADDR[:LEN][:rw]]... [--watch-if SYMBOL|ADDR[:LEN][:rw] CONDITION]... [--run]"
-      " [--emulate-at-stop] [--mock] [--json]\n"
+      " [--emulate-at-stop] [--emulate-capture ADDRESS:SIZE]... [--emulate-writable-image]"
+      " [--emulate-heap-size N] [--mock] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
@@ -2925,6 +2930,140 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
         spec.name = std::string(key);
       }
       request.import_returns.push_back(std::move(spec));
+    } else if (argument == "--start") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--start needs an address");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --start address");
+      }
+      if (request.start_address.has_value()) {
+        return usage_error("--start is given twice");
+      }
+      request.start_address = parsed;
+    } else if (argument == "--flags") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--flags needs a flag specification");
+      }
+      if (request.initial_flags.has_value()) {
+        return usage_error("--flags is given twice");
+      }
+      IrFlagBits parsed_flags;
+      const auto parse_flag_spec = [&](std::string_view spec, IrFlagBits& out) -> bool {
+        if (spec.empty()) {
+          return false;
+        }
+        bool saw_whole = false;
+        bool saw_bit = false;
+        std::set<std::string> seen;
+        std::size_t pos = 0;
+        while (pos <= spec.size()) {
+          const std::size_t comma = spec.find(',', pos);
+          const std::string_view token =
+              comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+          if (token.empty()) {
+            return false;
+          }
+          const std::size_t eq = token.find('=');
+          if (eq == std::string_view::npos || eq == 0 || eq + 1 == token.size()) {
+            return false;
+          }
+          std::string key(token.substr(0, eq));
+          for (char& ch : key) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          }
+          const std::string_view val_text = token.substr(eq + 1);
+          if (!seen.insert(key).second) {
+            return false;
+          }
+          std::uint64_t parsed = 0;
+          if (!parse_u64(val_text, parsed)) {
+            return false;
+          }
+          if (key == "rflags" || key == "nzcv" || key == "pstate") {
+            if (saw_bit || saw_whole) {
+              return false;
+            }
+            saw_whole = true;
+            if (key == "rflags") {
+              out.cf = (parsed & 0x1ULL) != 0;
+              out.pf = (parsed & 0x4ULL) != 0;
+              out.zf = (parsed & 0x40ULL) != 0;
+              out.sf = (parsed & 0x80ULL) != 0;
+              out.of = (parsed & 0x800ULL) != 0;
+              out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                                   (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+            } else if (key == "nzcv") {
+              if (parsed > 0xFU) {
+                return false;
+              }
+              out.nzcv = static_cast<std::uint8_t>(parsed);
+              out.sf = (out.nzcv & 8U) != 0;
+              out.zf = (out.nzcv & 4U) != 0;
+              out.cf = (out.nzcv & 2U) != 0;
+              out.of = (out.nzcv & 1U) != 0;
+              out.pf = false;
+            } else {
+              out.nzcv = static_cast<std::uint8_t>((parsed >> 28U) & 0xFU);
+              out.sf = (out.nzcv & 8U) != 0;
+              out.zf = (out.nzcv & 4U) != 0;
+              out.cf = (out.nzcv & 2U) != 0;
+              out.of = (out.nzcv & 1U) != 0;
+              out.pf = false;
+            }
+          } else if (key == "cf" || key == "zf" || key == "sf" || key == "of" || key == "pf") {
+            if (saw_whole || parsed > 1ULL) {
+              return false;
+            }
+            saw_bit = true;
+            const bool bit = parsed != 0;
+            if (key == "cf") {
+              out.cf = bit;
+            } else if (key == "zf") {
+              out.zf = bit;
+            } else if (key == "sf") {
+              out.sf = bit;
+            } else if (key == "of") {
+              out.of = bit;
+            } else {
+              out.pf = bit;
+            }
+          } else {
+            return false;
+          }
+          if (comma == std::string_view::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+        if (saw_bit) {
+          out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                               (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+        }
+        return saw_whole || saw_bit;
+      };
+      if (!parse_flag_spec(value, parsed_flags)) {
+        return usage_error(
+            "invalid --flags value (expected rflags=V, pstate=V, nzcv=0..15, or "
+            "cf/zf/sf/of/pf=0|1)");
+      }
+      request.initial_flags = parsed_flags;
+    } else if (argument == "--canary") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--canary needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --canary value");
+      }
+      if (request.canary.has_value()) {
+        return usage_error("--canary is given twice");
+      }
+      request.canary = parsed;
     } else if (argument == "--max-instructions") {
       std::string_view value;
       if (!take_value(arguments, i, value)) {
@@ -3100,6 +3239,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   emulate_options.eval.stack_size = request.stack_size;
   emulate_options.eval.stack_top = stack_top;
   emulate_options.eval.heap_size = request.heap_size;
+  emulate_options.eval.thread_canary = request.canary;
+  emulate_options.start_source_address = request.start_address;
+  emulate_options.initial_flags = request.initial_flags;
   emulate_options.eval.callees = callees.get();
   // The CLI's import hook (G27-T2): `--import-return` answers a call the
   // library models and the callee IR did not, by name or by called/slot
@@ -3170,6 +3312,13 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
     out += "],\n";
     out += std::string("  \"memory_writes_truncated\": ") +
            (result.memory_writes_truncated ? "true" : "false") + ",\n";
+    const auto boolean = [](bool value) { return value ? "true" : "false"; };
+    out += "  \"flags\": {\"cf\": " + std::string(boolean(result.flags.cf)) +
+           ", \"zf\": " + std::string(boolean(result.flags.zf)) +
+           ", \"sf\": " + std::string(boolean(result.flags.sf)) +
+           ", \"of\": " + std::string(boolean(result.flags.of)) +
+           ", \"pf\": " + std::string(boolean(result.flags.pf)) +
+           ", \"nzcv\": " + std::to_string(result.flags.nzcv) + "},\n";
     out += "  \"inputs\": {\"arguments\": [";
     for (std::size_t i = 0; i < request.arguments.size(); ++i) {
       out += i == 0 ? "" : ", ";
@@ -3196,7 +3345,10 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       out += i == 0 ? "" : ", ";
       out += quote((spec.by_address ? hex(spec.address) : spec.name) + "=" + hex(spec.value));
     }
-    out += "]}\n";
+    out += "], \"start_address\": " +
+           (request.start_address ? quote(hex(*request.start_address)) : std::string("null")) +
+           ", \"canary\": " + (request.canary ? quote(hex(*request.canary)) : std::string("null")) +
+           "}\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
   } else {
@@ -3215,6 +3367,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       std::printf(" (block %zu, statement %zu)\n", result.block, result.statement);
     }
     std::printf("Steps:     %zu of %zu\n", result.steps, request.max_steps);
+    std::printf("Flags:     cf=%u zf=%u sf=%u of=%u pf=%u nzcv=0x%x\n", result.flags.cf ? 1U : 0U,
+                result.flags.zf ? 1U : 0U, result.flags.sf ? 1U : 0U, result.flags.of ? 1U : 0U,
+                result.flags.pf ? 1U : 0U, static_cast<unsigned>(result.flags.nzcv));
     if (request.writable_image) {
       std::printf("Writable:  image copy (the file is unchanged)\n");
     }
@@ -6524,7 +6679,14 @@ std::string json_emulation(const DebugEmulationReport& report) {
   }
   out += "], \"stack_base\": " +
          std::string(report.capture.has_stack ? quote(hex(report.capture.stack_base)) : "null") +
-         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size());
+         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size()) +
+         ", \"extra_memory\": [";
+  for (std::size_t i = 0; i < report.capture.extra_memory.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"address\": " + quote(hex(report.capture.extra_memory[i].address)) +
+           ", \"size\": " + std::to_string(report.capture.extra_memory[i].bytes.size()) + "}";
+  }
+  out += "]";
   out += ", \"stop\": ";
   if (returned) {
     out += "null";
@@ -6674,6 +6836,9 @@ int command_debug(const std::vector<std::string_view>& arguments) {
   bool mock = false;
   bool run = false;
   bool emulate_at_stop = false;
+  bool emulate_writable_image = false;
+  std::size_t emulate_heap_size = 0;
+  std::vector<debug::StopMemoryCaptureRequest> emulate_captures;
   std::string binary_path;
   std::vector<std::string> args;
   std::vector<std::string> break_specs;
@@ -6691,6 +6856,34 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       run = true;
     } else if (arg == "--emulate-at-stop") {
       emulate_at_stop = true;
+    } else if (arg == "--emulate-writable-image") {
+      emulate_writable_image = true;
+    } else if (arg == "--emulate-heap-size") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--emulate-heap-size needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed > kMaxEmulateHeap) {
+        return usage_error("invalid --emulate-heap-size value (expected 0 to 67108864)");
+      }
+      emulate_heap_size = static_cast<std::size_t>(parsed);
+    } else if (arg == "--emulate-capture") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--emulate-capture needs ADDRESS:SIZE");
+      }
+      const std::size_t colon = value.find(':');
+      std::uint64_t addr = 0;
+      std::uint64_t size = 0;
+      if (colon == std::string_view::npos || colon == 0 || colon + 1 == value.size() ||
+          !parse_u64(value.substr(0, colon), addr) || !parse_u64(value.substr(colon + 1), size) ||
+          size == 0 || size > debug::kMaxStopExtraCaptureBytes ||
+          size > std::numeric_limits<std::uint64_t>::max() - addr) {
+        return usage_error("invalid --emulate-capture value (expected ADDRESS:SIZE within 16 MiB)");
+      }
+      emulate_captures.push_back(
+          debug::StopMemoryCaptureRequest{addr, static_cast<std::size_t>(size)});
     } else if (arg == "--break-if") {
       std::string_view spec;
       std::string_view condition;
@@ -6728,6 +6921,12 @@ int command_debug(const std::vector<std::string_view>& arguments) {
 
   if (binary_path.empty()) {
     return usage_error("debug launch needs a binary file path");
+  }
+  if (!emulate_at_stop &&
+      (emulate_writable_image || emulate_heap_size != 0 || !emulate_captures.empty())) {
+    return usage_error(
+        "--emulate-capture, --emulate-writable-image and --emulate-heap-size require "
+        "--emulate-at-stop");
   }
 
   auto adapter = debug::create_debug_adapter(mock);
@@ -6919,6 +7118,9 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     debug::EmulateFromStopOptions options;
     options.convention = emulate_convention(emulate_loaded->image);
     options.callees = callees.get();
+    options.writable_image = emulate_writable_image;
+    options.heap_size = emulate_heap_size;
+    options.extra_memory_captures = emulate_captures;
     auto ran = debug::emulate_from_stop(*adapter, emulate_loaded->image, emulate_loaded->data,
                                         lifted.value(), options);
     emulation.decided = true;

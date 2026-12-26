@@ -17,6 +17,17 @@
 namespace donkey::debug {
 namespace {
 
+bool ranges_overlap(std::uint64_t a, std::uint64_t na, std::uint64_t b, std::uint64_t nb) {
+  if (na == 0 || nb == 0) {
+    return false;
+  }
+  constexpr std::uint64_t kMax = std::numeric_limits<std::uint64_t>::max();
+  if (a > kMax - (na - 1) || b > kMax - (nb - 1)) {
+    return true;
+  }
+  return a < b ? (b - a < na) : (a - b < nb);
+}
+
 std::string hex_address(std::uint64_t value) {
   char buffer[32];
   std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
@@ -127,14 +138,48 @@ bool build_runtime_image(const BinaryImage& image, std::span<const std::byte> fi
 
 }  // namespace
 
-Result<StopEmulationCapture> capture_emulation_from_stop(DebugAdapter& adapter,
-                                                         Architecture architecture,
-                                                         std::size_t stack_capture_bytes) {
+Result<StopEmulationCapture> capture_emulation_from_stop(
+    DebugAdapter& adapter, Architecture architecture, std::size_t stack_capture_bytes,
+    std::span<const StopMemoryCaptureRequest> extra_captures) {
   using Captured = StopEmulationCapture;
   if (stack_capture_bytes > kMaxStopStackCaptureBytes) {
     return make_error<Captured>(Status::InvalidInput, "emulation.stack_capture_too_large",
                                 "a stack capture of " + std::to_string(stack_capture_bytes) +
                                     " bytes is over the 16 MiB cap");
+  }
+  if (extra_captures.size() > kMaxStopExtraCaptureRegions) {
+    return make_error<Captured>(Status::InvalidInput, "emulation.capture_too_many_regions",
+                                "requested " + std::to_string(extra_captures.size()) +
+                                    " extra memory capture regions, over the cap of " +
+                                    std::to_string(kMaxStopExtraCaptureRegions));
+  }
+  std::size_t total_extra_bytes = 0;
+  for (std::size_t i = 0; i < extra_captures.size(); ++i) {
+    const StopMemoryCaptureRequest& req = extra_captures[i];
+    if (req.size == 0) {
+      return make_error<Captured>(
+          Status::InvalidInput, "emulation.invalid_capture_range",
+          "extra memory capture at " + hex_address(req.address) + " has size 0");
+    }
+    if (req.size > kMaxStopExtraCaptureBytes ||
+        req.size > kMaxStopExtraCaptureBytes - total_extra_bytes) {
+      return make_error<Captured>(Status::InvalidInput, "emulation.capture_too_large",
+                                  "extra memory captures exceed the 16 MiB cap");
+    }
+    if (req.size > std::numeric_limits<std::uint64_t>::max() - req.address) {
+      return make_error<Captured>(Status::InvalidInput, "emulation.invalid_capture_range",
+                                  "extra memory capture at " + hex_address(req.address) +
+                                      " wraps past the 64-bit address space");
+    }
+    for (std::size_t j = 0; j < i; ++j) {
+      const StopMemoryCaptureRequest& prev = extra_captures[j];
+      if (ranges_overlap(prev.address, prev.size, req.address, req.size)) {
+        return make_error<Captured>(Status::InvalidInput, "emulation.capture_ranges_overlap",
+                                    "extra memory captures at " + hex_address(prev.address) +
+                                        " and " + hex_address(req.address) + " overlap");
+      }
+    }
+    total_extra_bytes += req.size;
   }
   if (architecture != Architecture::X86_64 && architecture != Architecture::X86 &&
       architecture != Architecture::AArch64) {
@@ -213,7 +258,53 @@ Result<StopEmulationCapture> capture_emulation_from_stop(DebugAdapter& adapter,
                                capture.runtime_pc - translator.runtime_base < translator.size);
   capture.static_pc = translator.runtime_to_static(capture.runtime_pc);
 
+  constexpr std::uint64_t kChunkBytes = 256;
+  const auto read_chunk = [&adapter](std::uint64_t address, std::uint64_t length,
+                                     std::optional<Diagnostic>& failure) {
+    auto read = adapter.read_memory(address, static_cast<std::size_t>(length));
+    if (read && read.value().size() == length) {
+      std::vector<std::uint8_t> bytes(read.value().size());
+      for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = static_cast<std::uint8_t>(read.value()[i]);
+      }
+      return std::optional<std::vector<std::uint8_t>>(std::move(bytes));
+    }
+    failure = read ? Diagnostic::make(Status::InternalError, "debug.memory_unreadable",
+                                      "a short read from the stopped target")
+                   : read.diagnostic();
+    return std::optional<std::vector<std::uint8_t>>(std::nullopt);
+  };
+  const auto capture_extra = [&]() -> std::optional<Diagnostic> {
+    for (const StopMemoryCaptureRequest& req : extra_captures) {
+      StopCapturedMemory entry;
+      entry.address = req.address;
+      entry.bytes.reserve(req.size);
+      std::size_t copied = 0;
+      while (copied < req.size) {
+        const std::uint64_t chunk_len =
+            std::min<std::uint64_t>(kChunkBytes, static_cast<std::uint64_t>(req.size - copied));
+        std::optional<Diagnostic> read_failure;
+        auto chunk = read_chunk(req.address + copied, chunk_len, read_failure);
+        if (!chunk.has_value()) {
+          return Diagnostic::make(
+              Status::InvalidInput, "emulation.memory_unreadable",
+              "extra memory capture at " + hex_address(req.address) +
+                  " could not be read in full from the stopped target (failed at " +
+                  hex_address(req.address + copied) + ")" +
+                  (read_failure.has_value() ? ": " + read_failure->message : std::string()));
+        }
+        entry.bytes.insert(entry.bytes.end(), chunk->begin(), chunk->end());
+        copied += chunk->size();
+      }
+      capture.extra_memory.push_back(std::move(entry));
+    }
+    return std::nullopt;
+  };
+
   if (stack_capture_bytes == 0) {
+    if (const auto err = capture_extra()) {
+      return Result<Captured>(*err);
+    }
     return capture;
   }
   if (!capture.stack_pointer.has_value()) {
@@ -231,7 +322,6 @@ Result<StopEmulationCapture> capture_emulation_from_stop(DebugAdapter& adapter,
   // within the budget -- every byte was read from the target, and no byte
   // is invented for a range it would not give up. If not even the bytes at
   // the stack pointer itself are readable, the capture refuses by name.
-  constexpr std::uint64_t kChunkBytes = 256;
   constexpr std::uint64_t kMinChunkBytes = 8;
   const std::uint64_t sp = *capture.stack_pointer;
   const std::uint64_t below = stack_capture_bytes / 2;
@@ -240,21 +330,6 @@ Result<StopEmulationCapture> capture_emulation_from_stop(DebugAdapter& adapter,
   const std::uint64_t high = above > std::numeric_limits<std::uint64_t>::max() - sp
                                  ? std::numeric_limits<std::uint64_t>::max()
                                  : sp + above;
-  const auto read_chunk = [&adapter](std::uint64_t address, std::uint64_t length,
-                                     std::optional<Diagnostic>& failure) {
-    auto read = adapter.read_memory(address, static_cast<std::size_t>(length));
-    if (read && read.value().size() == length) {
-      std::vector<std::uint8_t> bytes(read.value().size());
-      for (std::size_t i = 0; i < bytes.size(); ++i) {
-        bytes[i] = static_cast<std::uint8_t>(read.value()[i]);
-      }
-      return std::optional<std::vector<std::uint8_t>>(std::move(bytes));
-    }
-    failure = read ? Diagnostic::make(Status::InternalError, "debug.memory_unreadable",
-                                      "a short read from the stopped target")
-                   : read.diagnostic();
-    return std::optional<std::vector<std::uint8_t>>(std::nullopt);
-  };
   std::optional<Diagnostic> failure;
   std::vector<std::uint8_t> above_bytes;
   for (std::uint64_t pos = sp; pos < high;) {
@@ -303,6 +378,9 @@ Result<StopEmulationCapture> capture_emulation_from_stop(DebugAdapter& adapter,
   }
   capture.stack_bytes.insert(capture.stack_bytes.end(), above_bytes.begin(), above_bytes.end());
   capture.has_stack = true;
+  if (const auto err = capture_extra()) {
+    return Result<Captured>(*err);
+  }
   return capture;
 }
 
@@ -311,8 +389,26 @@ Result<EmulateFromStopResult> emulate_from_stop(DebugAdapter& adapter, const Bin
                                                 const IrFunction& function,
                                                 const EmulateFromStopOptions& options) {
   using Ran = EmulateFromStopResult;
-  auto captured =
-      capture_emulation_from_stop(adapter, image.architecture, options.stack_capture_bytes);
+  std::size_t extra_map_bytes = 0;
+  for (const StopMappedRegion& region : options.extra_maps) {
+    if (region.bytes.empty()) {
+      return make_error<Ran>(
+          Status::InvalidInput, "emulation.invalid_map",
+          "synthetic mapped region at " + hex_address(region.address) + " has size 0");
+    }
+    if (region.bytes.size() > std::numeric_limits<std::uint64_t>::max() - region.address) {
+      return make_error<Ran>(Status::InvalidInput, "emulation.invalid_map",
+                             "synthetic mapped region at " + hex_address(region.address) +
+                                 " wraps past the 64-bit address space");
+    }
+    if (region.bytes.size() > std::numeric_limits<std::size_t>::max() - extra_map_bytes) {
+      return make_error<Ran>(Status::InvalidInput, "emulation.invalid_map",
+                             "synthetic mapped regions overflow total byte count");
+    }
+    extra_map_bytes += region.bytes.size();
+  }
+  auto captured = capture_emulation_from_stop(
+      adapter, image.architecture, options.stack_capture_bytes, options.extra_memory_captures);
   if (!captured) {
     return Result<Ran>(captured.diagnostic());
   }
@@ -328,8 +424,26 @@ Result<EmulateFromStopResult> emulate_from_stop(DebugAdapter& adapter, const Bin
                                hex_address(capture.translator.size) +
                                "); it is not a statement of this image");
   }
-  if (const auto bounds =
-          emulation_memory_bounds(image, 0, capture.stack_bytes.size(), options.heap_size);
+  std::size_t extra_capture_bytes = 0;
+  for (const StopCapturedMemory& region : capture.extra_memory) {
+    if (region.bytes.size() > std::numeric_limits<std::size_t>::max() - extra_capture_bytes) {
+      return make_error<Ran>(Status::InvalidInput, "emulation.capture_too_large",
+                             "captured extra memory overflows total byte count");
+    }
+    extra_capture_bytes += region.bytes.size();
+  }
+  std::size_t caller_bytes = capture.stack_bytes.size();
+  if (extra_capture_bytes > std::numeric_limits<std::size_t>::max() - caller_bytes) {
+    return make_error<Ran>(Status::InvalidInput, "emulation.capture_too_large",
+                           "captured memory overflows total byte count");
+  }
+  caller_bytes += extra_capture_bytes;
+  if (extra_map_bytes > std::numeric_limits<std::size_t>::max() - caller_bytes) {
+    return make_error<Ran>(Status::InvalidInput, "emulation.invalid_map",
+                           "synthetic mapped regions overflow total byte count");
+  }
+  caller_bytes += extra_map_bytes;
+  if (const auto bounds = emulation_memory_bounds(image, 0, caller_bytes, options.heap_size);
       !bounds) {
     return Result<Ran>(bounds.diagnostic());
   }
@@ -366,6 +480,20 @@ Result<EmulateFromStopResult> emulate_from_stop(DebugAdapter& adapter, const Bin
     return make_error<Ran>(Status::InvalidInput, "emulation.stack_overlaps_image",
                            "the captured stack at " + hex_address(capture.stack_base) +
                                " overlaps the emulation image memory");
+  }
+  for (const StopCapturedMemory& region : capture.extra_memory) {
+    if (!memory.add_region(region.address, region.bytes, true)) {
+      return make_error<Ran>(Status::InvalidInput, "emulation.capture_overlaps_memory",
+                             "the captured memory at " + hex_address(region.address) +
+                                 " overlaps existing emulation memory");
+    }
+  }
+  for (const StopMappedRegion& region : options.extra_maps) {
+    if (!memory.add_region(region.address, region.bytes, region.writable)) {
+      return make_error<Ran>(Status::InvalidInput, "emulation.map_overlaps_memory",
+                             "the synthetic mapped region at " + hex_address(region.address) +
+                                 " overlaps existing emulation memory");
+    }
   }
 
   IrEmulationOptions emulate_options;
