@@ -45,6 +45,9 @@
 namespace donkey::detail {
 namespace {
 
+constexpr std::size_t kMaxJoinSearchBlocks = 256;
+constexpr std::size_t kMaxSwitchJoinTargets = 64;
+
 enum class Outcome : std::uint8_t { Falls, Jumps };
 
 /// What to do after a block: walk on to `block` (not printed yet), or stop with an outcome.
@@ -136,6 +139,20 @@ class Emitter {
     loop_of_.assign(count, -1);
     find_loops();
     order_ = reverse_postorder();
+    rank_.assign(count, count);
+    for (std::size_t index = 0; index < order_.size(); ++index) {
+      rank_[order_[index]] = index;
+    }
+    dom_children_.assign(count, {});
+    for (BlockId block = 0; block < count; ++block) {
+      const BlockId parent = dominators_.immediate(block);
+      if (parent != kNoBlock && parent < count && parent != block) {
+        dom_children_[parent].push_back(block);
+      }
+    }
+    mark_a_.assign(count, false);
+    mark_b_.assign(count, false);
+    reach_count_.assign(count, 0);
     std::vector<bool> in_order(count, false);
     for (const BlockId block : order_) {
       in_order[block] = true;
@@ -208,12 +225,24 @@ class Emitter {
   bool too_deep_ = false;
   std::string refusal_;
   std::vector<BlockId> order_;
+  std::vector<std::size_t> rank_;
+  std::vector<std::vector<BlockId>> dom_children_;
+  mutable std::vector<bool> mark_a_;
+  mutable std::vector<bool> mark_b_;
+  mutable std::vector<std::uint32_t> reach_count_;
+  mutable std::vector<BlockId> touched_a_;
+  mutable std::vector<BlockId> touched_b_;
+  mutable std::vector<BlockId> candidates_;
+  mutable std::vector<BlockId> dirty_;
+  mutable std::vector<BlockId> copy_check_seen_;
   std::vector<Frame> frames_;
   std::vector<StructuredLine> lines_;
   int depth_ = 1;
   std::size_t gotos_ = 0;
-  std::size_t copies_ = 0;  ///< blocks printed as a copy in place of a goto (W1b)
-  int copy_depth_ = 0;      ///< copies being printed inside a copy
+  std::size_t copies_ = 0;            ///< blocks printed as a copy in place of a goto (W1b)
+  int copy_depth_ = 0;                ///< copies being printed inside a copy
+  std::size_t copy_chain_stmts_ = 0;  ///< printed statements copied in the active chain (#105)
+  std::vector<BlockId> copy_seen_;    ///< blocks in the active copy chain (prevents cycles)
 
   // ---- analysis -----------------------------------------------------------------------------
 
@@ -510,8 +539,53 @@ class Emitter {
   /// verifies it like any printed block.
   [[nodiscard]] bool copyable(BlockId target, const Ctx& ctx) const {
     if ((rules_ & kGotoRuleCopy) == 0 || target >= function_.blocks.size() ||
-        copies_ >= kMaxBlockCopies || copy_depth_ > 1 || loop_of_[target] >= 0 ||
-        function_.blocks[target].statements.empty()) {
+        copies_ >= kMaxBlockCopies) {
+      return false;
+    }
+    if ((rules_ & kGotoRuleCopyChain) != 0) {
+      std::size_t chain_len = 0;
+      std::size_t total_stmts = copy_chain_stmts_;
+      copy_check_seen_ = copy_seen_;
+      BlockId cur = target;
+      for (;;) {
+        if (cur >= function_.blocks.size() || loop_of_[cur] >= 0 ||
+            function_.blocks[cur].statements.empty()) {
+          return false;
+        }
+        if (std::find(copy_check_seen_.begin(), copy_check_seen_.end(), cur) !=
+            copy_check_seen_.end()) {
+          return false;
+        }
+        const std::size_t stmts = printed_statements(cur, kMaxCopiedStatements);
+        if (stmts > kMaxCopiedStatements) {
+          return false;
+        }
+        ++chain_len;
+        total_stmts += stmts;
+        if (static_cast<std::size_t>(copy_depth_) + chain_len > kMaxCopyChain ||
+            copies_ + chain_len > kMaxBlockCopies || total_stmts > kMaxCopiedChainStatements) {
+          return false;
+        }
+        copy_check_seen_.push_back(cur);
+        const IrStatement& term = function_.blocks[cur].statements.back();
+        if (term.op == IrOp::Return) {
+          return true;
+        }
+        if (term.op != IrOp::Branch) {
+          return false;
+        }
+        const BlockId next = term.a.block;
+        if (std::find(copy_check_seen_.begin(), copy_check_seen_.end(), next) !=
+            copy_check_seen_.end()) {
+          return false;
+        }
+        if (exits_without_goto(next, ctx) || walkable(next, ctx)) {
+          return true;
+        }
+        cur = next;
+      }
+    }
+    if (copy_depth_ > 1 || loop_of_[target] >= 0 || function_.blocks[target].statements.empty()) {
       return false;
     }
     const IrStatement& terminator = function_.blocks[target].statements.back();
@@ -546,6 +620,10 @@ class Emitter {
   Next emit_copy(BlockId target, const Ctx& ctx) {
     ++copies_;
     ++copy_depth_;
+    const std::size_t stmts =
+        (rules_ & kGotoRuleCopyChain) != 0 ? printed_statements(target, kMaxCopiedStatements) : 0;
+    copy_chain_stmts_ += stmts;
+    copy_seen_.push_back(target);
     // A copy carries no label: the label, if any, stays on the block's first printing.
     push(std::string(), function_.blocks[target].address, make_tag(LineKind::Marker, target));
     const IrStatement& terminator = function_.blocks[target].statements.back();
@@ -556,6 +634,8 @@ class Emitter {
       emit_statements(target, false, false);
       result = decide(terminator.a.block, ctx);
     }
+    copy_seen_.pop_back();
+    copy_chain_stmts_ -= stmts;
     --copy_depth_;
     return result;
   }
@@ -774,102 +854,217 @@ class Emitter {
   /// level of the `if`, as the rest of the region: `if (c) { jump }` and then the rest. So a chain
   /// of checks does not nest deeper with each check, and it is walked by the caller's loop, not by
   /// recursion. Only when both arms fall out to the join is there an `else`.
-  Next conditional(BlockId block, const Ctx& ctx) {
-    const IrStatement& branch = function_.blocks[block].statements.back();
-    const BlockId taken = branch.b.block;
-    const BlockId fall = block + 1;
-    if ((rules_ & kGotoRuleIfElse) == 0) {
-      // Without the rule, the taken side is a goto and the fall-through goes on.
-      LineTag jump = make_tag(LineKind::IfJump, block, taken);
-      jump.jump = LineKind::Goto;
-      push("if (" + condition_of(block, false) + ") goto " + names_[taken] + ";",
-           function_.blocks[block].address, jump);
-      ++gotos_;
-      return decide(fall, ctx);
+  [[nodiscard]] bool is_frame_boundary(BlockId block) const {
+    for (const Frame& frame : frames_) {
+      if ((frame.header != kNoBlock && block == frame.header) ||
+          (frame.follow != kNoBlock && block == frame.follow)) {
+        return true;
+      }
     }
-    const BlockId join = ipdom_[block];
-    const bool has_join = join != kNoBlock && join < function_.blocks.size();
-    const bool falls = falls_to_join(join, ctx);
-    const BlockId arm_stop = has_join ? join : kNoBlock;
-    const std::uint64_t address = function_.blocks[block].address;
-    const int depth = depth_;
+    return false;
+  }
 
-    // A compound condition: one target of the branch is a block that holds only its test, is
-    // reached only from here, and shares its other target with this branch. Its two arms are then
-    // `inner` (the test block's own target) and `shared`.
-    const Compound compound = compound_of(block);
-    // The two arms: the branch's targets, or for a compound condition its two ends.
-    const BlockId arm_a = compound.test != kNoBlock ? compound.inner : taken;
-    const BlockId arm_b = compound.test != kNoBlock ? compound.shared : fall;
-    const Ctx a_ctx{arm_a, arm_stop, falls};
-    const Ctx b_ctx{arm_b, arm_stop, falls};
-
-    // The arm printed first: a short one, when the other one is not short.
-    const bool b_first = short_arm(arm_b, b_ctx) && !short_arm(arm_a, a_ctx);
-    const BlockId first = b_first ? arm_b : arm_a;
-    const BlockId second = b_first ? arm_a : arm_b;
-    const Ctx& first_ctx = b_first ? b_ctx : a_ctx;
-    const Ctx& second_ctx = b_first ? a_ctx : b_ctx;
-    // The condition under which control enters `arm_block`.
-    const auto arm_open = [&](BlockId arm_block) {
-      if (compound.test == kNoBlock) {
-        // Whether the arm is the fall-through (its condition is the complement of the branch's).
-        return "if (" + condition_of(block, arm_block == fall) + ") {";
-      }
-      const CompoundArm form = compound_arm(block, compound, arm_block);
-      return "if (" + compound_part(condition_of(block, form.first_negated)) +
-             (form.joined_by_or ? " || " : " && ") +
-             compound_part(condition_of(compound.test, form.second_negated)) + ") {";
-    };
-    const auto arm_tag = [&](BlockId arm_block) {
-      if (compound.test == kNoBlock) {
-        return make_tag(LineKind::IfOpen, block, kNoBlock, arm_block == fall);
-      }
-      const CompoundArm form = compound_arm(block, compound, arm_block);
-      LineTag tag = make_tag(LineKind::IfOpen, block, kNoBlock, form.first_negated);
-      tag.second = compound.test;
-      tag.second_negated = form.second_negated;
-      tag.second_or = form.joined_by_or;
-      return tag;
-    };
-    // A test block printed inside the condition, never on its own: its instructions map to the
-    // `if` line that says it.
-    std::vector<std::uint64_t> folded;
-    if (compound.test != kNoBlock) {
-      emitted_[compound.test] = true;
-      const std::uint64_t entry = function_.blocks[compound.test].address;
-      if (entry != 0 && entry != address) {
-        folded.push_back(entry);
-      }
-      for (const IrStatement& statement : function_.blocks[compound.test].statements) {
-        if (statement.source_address != 0 && statement.source_address != address &&
-            std::find(folded.begin(), folded.end(), statement.source_address) == folded.end()) {
-          folded.push_back(statement.source_address);
+  void collect_reachable(BlockId start, BlockId avoid, const Ctx& ctx, std::vector<bool>& mark,
+                         std::vector<BlockId>& touched) const {
+    touched.clear();
+    if (start >= function_.blocks.size() || start == avoid || emitted_[start] ||
+        (ctx.stop != kNoBlock && start == ctx.stop) || !dominators_[start].test(ctx.root) ||
+        is_frame_boundary(start)) {
+      return;
+    }
+    mark[start] = true;
+    touched.push_back(start);
+    std::size_t head = 0;
+    while (head < touched.size() && touched.size() < kMaxJoinSearchBlocks) {
+      const BlockId current = touched[head++];
+      for (const BlockId succ : graph_.successors[current]) {
+        if (succ >= function_.blocks.size() || succ == avoid || mark[succ] || emitted_[succ] ||
+            (ctx.stop != kNoBlock && succ == ctx.stop) || !dominators_[succ].test(ctx.root) ||
+            is_frame_boundary(succ)) {
+          continue;
+        }
+        mark[succ] = true;
+        touched.push_back(succ);
+        if (touched.size() >= kMaxJoinSearchBlocks) {
+          break;
         }
       }
     }
+  }
 
-    const std::size_t first_begin = lines_.size();
-    depth_ = depth + 1;
-    const Outcome first_outcome = arm(first, first_ctx);
-    depth_ = depth;
-    const std::size_t first_end = lines_.size();
-
-    if (first_outcome == Outcome::Jumps) {
-      // The first arm never falls out: `if (cond) { first }`, then the second arm is the rest here.
-      insert_line(first_begin, arm_open(first), address, arm_tag(first), depth, folded);
-      push("}", 0, make_tag(LineKind::Close));
-      return decide(second, ctx);
+  [[nodiscard]] BlockId choose_conditional_join(BlockId block, BlockId compound_test, BlockId arm_a,
+                                                BlockId arm_b, const Ctx& ctx) const {
+    const std::size_t count = function_.blocks.size();
+    const BlockId pdom = ipdom_[block];
+    if (pdom != kNoBlock && pdom < count && pdom != block) {
+      return pdom;
     }
+    if ((rules_ & kGotoRuleFallbackJoin) == 0) {
+      return kNoBlock;
+    }
+    bool any_candidate = false;
+    for (const BlockId candidate : dom_children_[block]) {
+      if (candidate != block && candidate != compound_test && walkable(candidate, ctx)) {
+        any_candidate = true;
+        break;
+      }
+    }
+    BlockId best = kNoBlock;
+    if (any_candidate) {
+      collect_reachable(arm_a, block, ctx, mark_a_, touched_a_);
+      collect_reachable(arm_b, block, ctx, mark_b_, touched_b_);
+      for (const BlockId candidate : dom_children_[block]) {
+        if (candidate == block || candidate == compound_test || !walkable(candidate, ctx)) {
+          continue;
+        }
+        const bool valid = candidate == arm_a   ? mark_b_[candidate]
+                           : candidate == arm_b ? mark_a_[candidate]
+                                                : (mark_a_[candidate] && mark_b_[candidate]);
+        if (valid && (best == kNoBlock || rank_[candidate] < rank_[best])) {
+          best = candidate;
+        }
+      }
+      for (const BlockId b : touched_a_) {
+        mark_a_[b] = false;
+      }
+      for (const BlockId b : touched_b_) {
+        mark_b_[b] = false;
+      }
+    }
+    if (best != kNoBlock) {
+      return best;
+    }
+    if (ctx.stop != kNoBlock && ctx.stop_falls && ctx.stop != block) {
+      return ctx.stop;
+    }
+    return kNoBlock;
+  }
 
-    // The first arm falls out. The second arm is emitted too, one level deeper.
-    depth_ = depth + 1;
-    const Outcome second_outcome = arm(second, second_ctx);
-    depth_ = depth;
-    const std::size_t second_end = lines_.size();
+  [[nodiscard]] BlockId choose_switch_join(BlockId block, const std::vector<BlockId>& targets,
+                                           const Ctx& ctx) const {
+    const std::size_t count = function_.blocks.size();
+    const BlockId pdom = ipdom_[block];
+    if (pdom != kNoBlock && pdom < count && pdom != block) {
+      return pdom;
+    }
+    if ((rules_ & kGotoRuleFallbackJoin) == 0) {
+      return kNoBlock;
+    }
+    candidates_.clear();
+    for (const BlockId candidate : dom_children_[block]) {
+      if (candidate != block && walkable(candidate, ctx)) {
+        candidates_.push_back(candidate);
+      }
+    }
+    BlockId best = kNoBlock;
+    if (!candidates_.empty() && targets.size() <= kMaxSwitchJoinTargets) {
+      dirty_.clear();
+      for (const BlockId target : targets) {
+        collect_reachable(target, block, ctx, mark_a_, touched_a_);
+        for (const BlockId b : touched_a_) {
+          if (reach_count_[b] == 0) {
+            dirty_.push_back(b);
+          }
+          ++reach_count_[b];
+          mark_a_[b] = false;
+        }
+      }
+      std::uint32_t best_count = 1;
+      for (const BlockId candidate : candidates_) {
+        const std::uint32_t c = reach_count_[candidate];
+        if (c > best_count ||
+            (c == best_count && c >= 2 && best != kNoBlock && rank_[candidate] < rank_[best])) {
+          best_count = c;
+          best = candidate;
+        }
+      }
+      for (const BlockId b : dirty_) {
+        reach_count_[b] = 0;
+      }
+    }
+    if (best != kNoBlock) {
+      return best;
+    }
+    if (ctx.stop != kNoBlock && ctx.stop_falls && ctx.stop != block) {
+      return ctx.stop;
+    }
+    return kNoBlock;
+  }
+
+  Next emit_if_goto(BlockId block, BlockId taken, BlockId fall, const Ctx& ctx) {
+    // Without the rule, the taken side is a goto and the fall-through goes on.
+    LineTag jump = make_tag(LineKind::IfJump, block, taken);
+    jump.jump = LineKind::Goto;
+    push("if (" + condition_of(block, false) + ") goto " + names_[taken] + ";",
+         function_.blocks[block].address, jump);
+    ++gotos_;
+    return decide(fall, ctx);
+  }
+
+  [[nodiscard]] std::string format_arm_open(BlockId block, const Compound& compound, BlockId fall,
+                                            BlockId arm_block) const {
+    if (compound.test == kNoBlock) {
+      // Whether the arm is the fall-through (its condition is the complement of the branch's).
+      return "if (" + condition_of(block, arm_block == fall) + ") {";
+    }
+    const CompoundArm form = compound_arm(block, compound, arm_block);
+    return "if (" + compound_part(condition_of(block, form.first_negated)) +
+           (form.joined_by_or ? " || " : " && ") +
+           compound_part(condition_of(compound.test, form.second_negated)) + ") {";
+  }
+
+  [[nodiscard]] LineTag make_arm_tag(BlockId block, const Compound& compound, BlockId fall,
+                                     BlockId arm_block) const {
+    if (compound.test == kNoBlock) {
+      return make_tag(LineKind::IfOpen, block, kNoBlock, arm_block == fall);
+    }
+    const CompoundArm form = compound_arm(block, compound, arm_block);
+    LineTag tag = make_tag(LineKind::IfOpen, block, kNoBlock, form.first_negated);
+    tag.second = compound.test;
+    tag.second_negated = form.second_negated;
+    tag.second_or = form.joined_by_or;
+    return tag;
+  }
+
+  // A test block printed inside the condition, never on its own: its instructions map to the
+  // `if` line that says it.
+  [[nodiscard]] std::vector<std::uint64_t> collect_folded(BlockId compound_test,
+                                                          std::uint64_t address) const {
+    std::vector<std::uint64_t> folded;
+    if (compound_test == kNoBlock) {
+      return folded;
+    }
+    const std::uint64_t entry = function_.blocks[compound_test].address;
+    if (entry != 0 && entry != address) {
+      folded.push_back(entry);
+    }
+    for (const IrStatement& statement : function_.blocks[compound_test].statements) {
+      if (statement.source_address != 0 && statement.source_address != address &&
+          std::find(folded.begin(), folded.end(), statement.source_address) == folded.end()) {
+        folded.push_back(statement.source_address);
+      }
+    }
+    return folded;
+  }
+
+  void finish_conditional_first_jumps(BlockId block, const Compound& compound, BlockId fall,
+                                      BlockId first, std::uint64_t address, int depth,
+                                      std::size_t first_begin) {
+    // The first arm never falls out: `if (cond) { first }`, then the second arm is the rest here.
+    insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
+                make_arm_tag(block, compound, fall, first), depth,
+                collect_folded(compound.test, address));
+    push("}", 0, make_tag(LineKind::Close));
+  }
+
+  void finish_conditional_second(BlockId block, const Compound& compound, BlockId fall,
+                                 BlockId first, BlockId second, std::uint64_t address, int depth,
+                                 std::size_t first_begin, std::size_t first_end,
+                                 std::size_t second_end, Outcome second_outcome) {
     const std::size_t second_length = second_end - first_end;
     const bool first_empty = first_end == first_begin;
     const bool second_empty = second_length == 0;
+    std::vector<std::uint64_t> folded = collect_folded(compound.test, address);
 
     if (second_outcome == Outcome::Jumps) {
       // The second arm jumps: `if (cond) { second }`, and the first arm, which falls out, follows
@@ -879,26 +1074,84 @@ class Emitter {
                     lines_.begin() + static_cast<std::ptrdiff_t>(first_end),
                     lines_.begin() + static_cast<std::ptrdiff_t>(second_end));
       }
-      insert_line(first_begin, arm_open(second), address, arm_tag(second), depth, folded);
+      insert_line(first_begin, format_arm_open(block, compound, fall, second), address,
+                  make_arm_tag(block, compound, fall, second), depth, std::move(folded));
       insert_line(first_begin + 1 + second_length, "}", 0, make_tag(LineKind::Close), depth);
       dedent_from(first_begin + 2 + second_length);
     } else if (first_empty && second_empty) {
       // Both arms are empty: the branch's two targets are the same block, the join. The test is
       // still printed, as an empty `if`, so that the printed code has the block's branch.
-      insert_line(first_begin, arm_open(first), address, arm_tag(first), depth, folded);
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
       push("}", 0, make_tag(LineKind::Close));
     } else if (first_empty) {
-      insert_line(first_begin, arm_open(second), address, arm_tag(second), depth, folded);
+      insert_line(first_begin, format_arm_open(block, compound, fall, second), address,
+                  make_arm_tag(block, compound, fall, second), depth, std::move(folded));
       push("}", 0, make_tag(LineKind::Close));
     } else if (second_empty) {
-      insert_line(first_begin, arm_open(first), address, arm_tag(first), depth, folded);
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
       push("}", 0, make_tag(LineKind::Close));
     } else {
       // Both arms fall out: `if (cond) { first } else { second }`, with the first printed first.
-      insert_line(first_begin, arm_open(first), address, arm_tag(first), depth, folded);
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
       insert_line(first_end + 1, "} else {", 0, make_tag(LineKind::Else), depth);
       push("}", 0, make_tag(LineKind::Close));
     }
+  }
+
+  Next conditional(BlockId block, const Ctx& ctx) {
+    const IrStatement& branch = function_.blocks[block].statements.back();
+    const BlockId taken = branch.b.block;
+    const BlockId fall = block + 1;
+    if ((rules_ & kGotoRuleIfElse) == 0) {
+      return emit_if_goto(block, taken, fall, ctx);
+    }
+    // A compound condition: one target of the branch is a block that holds only its test, is
+    // reached only from here, and shares its other target with this branch. Its two arms are then
+    // `inner` (the test block's own target) and `shared`.
+    const Compound compound = compound_of(block);
+    // The two arms: the branch's targets, or for a compound condition its two ends.
+    const BlockId arm_a = compound.test != kNoBlock ? compound.inner : taken;
+    const BlockId arm_b = compound.test != kNoBlock ? compound.shared : fall;
+    const BlockId join = choose_conditional_join(block, compound.test, arm_a, arm_b, ctx);
+    const bool has_join = join != kNoBlock && join < function_.blocks.size();
+    const bool falls = falls_to_join(join, ctx);
+    const BlockId arm_stop = has_join ? join : kNoBlock;
+    const std::uint64_t address = function_.blocks[block].address;
+    const int depth = depth_;
+    const Ctx a_ctx{arm_a, arm_stop, falls};
+    const Ctx b_ctx{arm_b, arm_stop, falls};
+
+    // The arm printed first: a short one, when the other one is not short.
+    const bool b_first = short_arm(arm_b, b_ctx) && !short_arm(arm_a, a_ctx);
+    const BlockId first = b_first ? arm_b : arm_a;
+    const BlockId second = b_first ? arm_a : arm_b;
+    const Ctx& first_ctx = b_first ? b_ctx : a_ctx;
+    const Ctx& second_ctx = b_first ? a_ctx : b_ctx;
+    if (compound.test != kNoBlock) {
+      emitted_[compound.test] = true;
+    }
+
+    const std::size_t first_begin = lines_.size();
+    depth_ = depth + 1;
+    const Outcome first_outcome = arm(first, first_ctx);
+    depth_ = depth;
+    const std::size_t first_end = lines_.size();
+
+    if (first_outcome == Outcome::Jumps) {
+      finish_conditional_first_jumps(block, compound, fall, first, address, depth, first_begin);
+      return decide(second, ctx);
+    }
+
+    // The first arm falls out. The second arm is emitted too, one level deeper.
+    depth_ = depth + 1;
+    const Outcome second_outcome = arm(second, second_ctx);
+    depth_ = depth;
+    const std::size_t second_end = lines_.size();
+    finish_conditional_second(block, compound, fall, first, second, address, depth, first_begin,
+                              first_end, second_end, second_outcome);
     // The first arm fell out, so the join is next.
     if (!has_join) {
       return done(Outcome::Jumps);
@@ -908,11 +1161,7 @@ class Emitter {
 
   Next switch_block(BlockId block, const Ctx& ctx) {
     const IrStatement& terminator = function_.blocks[block].statements.back();
-    const BlockId join = ipdom_[block];
-    const bool has_join = join != kNoBlock && join < function_.blocks.size() && join != block;
     const BlockId def = terminator.a.block;
-    const bool falls = falls_to_join(join, ctx);
-    const BlockId arm_stop = has_join ? join : kNoBlock;
 
     // Arms: one per distinct target, in the order the cases name them; the default is an arm too.
     std::vector<BlockId> targets;
@@ -924,6 +1173,11 @@ class Emitter {
     if (std::find(targets.begin(), targets.end(), def) == targets.end()) {
       targets.push_back(def);
     }
+
+    const BlockId join = choose_switch_join(block, targets, ctx);
+    const bool has_join = join != kNoBlock && join < function_.blocks.size() && join != block;
+    const bool falls = falls_to_join(join, ctx);
+    const BlockId arm_stop = has_join ? join : kNoBlock;
 
     frames_.push_back(
         Frame{false, kNoBlock, arm_stop,
@@ -978,14 +1232,19 @@ std::optional<GotoStructure> structure_with_gotos(
     const IrFunction& function, const std::map<std::uint64_t, std::string>* string_literals,
     std::uint32_t rules, std::string* refusal) {
   // The first run finds the labels; the second prints them. The structure is the same in both.
-  Emitter first(function, string_literals, rules, {});
-  if (!first.prepare() || !first.run()) {
-    if (refusal != nullptr) {
-      *refusal = first.refusal().empty() ? std::string("the graph is not valid") : first.refusal();
+  std::vector<bool> targets;
+  {
+    Emitter first(function, string_literals, rules, {});
+    if (!first.prepare() || !first.run()) {
+      if (refusal != nullptr) {
+        *refusal =
+            first.refusal().empty() ? std::string("the graph is not valid") : first.refusal();
+      }
+      return std::nullopt;
     }
-    return std::nullopt;
+    targets = first.goto_targets();
   }
-  Emitter second(function, string_literals, rules, first.goto_targets());
+  Emitter second(function, string_literals, rules, std::move(targets));
   if (!second.prepare() || !second.run()) {
     if (refusal != nullptr) {
       *refusal =

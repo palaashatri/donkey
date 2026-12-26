@@ -344,6 +344,8 @@ std::optional<std::string> instruction_fingerprint(
       out.push_back(':');
       out += std::to_string(static_cast<unsigned>(operand.shift_amount));
       out.push_back(':');
+      out += operand.shift_register;
+      out.push_back(':');
       out += std::to_string(static_cast<unsigned>(operand.extend));
       if (operand.kind == OperandKind::Memory) {
         const MemoryOperand& memory = operand.memory;

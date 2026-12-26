@@ -529,3 +529,192 @@ TEST(Ir, VerifierAcceptsLibraryArgumentsAndRefusesUnsourcedOnes) {
   ASSERT_FALSE(refused.has_value());
   EXPECT_EQ(refused.diagnostic().code, "ir.call_signature");
 }
+
+namespace {
+
+donkey::BinaryImage raw_aarch64_image(std::size_t size) {
+  donkey::BinaryImage image = raw_image(size);
+  image.architecture = donkey::Architecture::AArch64;
+  return image;
+}
+
+IrFunction lift_aarch64_with(const std::vector<std::byte>& code,
+                             std::map<std::uint64_t, donkey::CallPrototype> prototypes) {
+  donkey::BinaryImage image = raw_aarch64_image(code.size());
+  auto analyzed = donkey::analyze(image, code);
+  EXPECT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+  IrFunction none;
+  if (!analyzed) {
+    return none;
+  }
+  const auto& functions = analyzed.value().functions;
+  const auto found = std::find_if(functions.begin(), functions.end(),
+                                  [](const donkey::Function& f) { return f.address == 0x1000; });
+  EXPECT_NE(found, functions.end());
+  if (found == functions.end()) {
+    return none;
+  }
+  donkey::LiftOptions options;
+  options.resolve_calls = false;
+  options.file_bytes = std::span<const std::byte>(code);
+  options.call_prototypes =
+      std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(std::move(prototypes));
+  auto lifted = donkey::lift_function(image, analyzed.value(), *found, options);
+  EXPECT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  return lifted ? lifted.value() : none;
+}
+
+donkey::CallPrototype a64_prototype(std::vector<std::uint8_t> widths, std::uint8_t result,
+                                    bool variadic = false, std::string source = "test-a64 1") {
+  donkey::CallPrototype proto;
+  proto.parameter_widths = std::move(widths);
+  proto.return_width = result;
+  proto.variadic = variadic;
+  proto.source = std::move(source);
+  return proto;
+}
+
+}  // namespace
+
+// Real stripped AArch64 ELF fixture (`stubs_aarch64`): `0x630 <puts@plt>`.
+TEST(Ir, AArch64LibraryPrototypeSuppliesTheArgumentsOfAnImportCall) {
+  auto loaded = donkey::load_binary(std::string(DONKEY_FIXTURE_DIR) + "/stubs/stubs_aarch64");
+  ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
+  auto analyzed = donkey::analyze(loaded.value().image, loaded.value().data);
+  ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+
+  const auto callers = analyzed.value().call_graph.callers_of(0x630);
+  ASSERT_FALSE(callers.empty()) << "expected a caller of puts@plt (0x630)";
+  const std::uint64_t caller_addr = callers.front().caller;
+  const auto found =
+      std::find_if(analyzed.value().functions.begin(), analyzed.value().functions.end(),
+                   [&](const donkey::Function& f) { return f.address == caller_addr; });
+  ASSERT_NE(found, analyzed.value().functions.end());
+
+  donkey::LiftOptions options;
+  options.resolve_calls = false;
+  options.file_bytes = loaded.value().data;
+  options.call_prototypes = std::make_shared<const std::map<std::uint64_t, donkey::CallPrototype>>(
+      std::map<std::uint64_t, donkey::CallPrototype>{{0x630, a64_prototype({8}, 4)}});
+  auto lifted = donkey::lift_function(loaded.value().image, analyzed.value(), *found, options);
+  ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+  ASSERT_TRUE(donkey::verify_ir(lifted.value()).has_value());
+  EXPECT_TRUE(lifted.value().partial);
+
+  const IrStatement* call = nullptr;
+  for (const auto& block : lifted.value().blocks) {
+    for (const IrStatement& stmt : block.statements) {
+      if (stmt.op == IrOp::Call && stmt.a.kind == donkey::IrOperandKind::Constant &&
+          stmt.a.constant == 0x630) {
+        call = &stmt;
+        break;
+      }
+    }
+  }
+  ASSERT_NE(call, nullptr);
+  ASSERT_EQ(call->call_arguments.size(), 1U);
+  EXPECT_EQ(call->call_arguments[0].reg, "x0");
+  EXPECT_EQ(call->call_arguments[0].width, 8U);
+  EXPECT_EQ(call->dest.kind, donkey::IrOperandKind::Register);
+  EXPECT_EQ(call->dest.reg, "x0");
+  EXPECT_EQ(call->dest.width, 8U);
+  EXPECT_EQ(call->signature_source, "test-a64 1");
+
+  auto text = donkey::format_pseudocode(lifted.value());
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  EXPECT_NE(text.value().find("puts("), std::string::npos) << text.value();
+}
+
+TEST(Ir, AArch64LibraryPrototypeChecksVoidReturnEightArgsMismatchAndRejections) {
+  // 0x1000: mov x2, #1 (0xd2800022)
+  // 0x1004: bl 0x1010  (0x94000003)
+  // 0x1008: ret        (0xd65f03c0)
+  // 0x100c: nop        (0xd503201f)
+  // 0x1010: ret        (0xd65f03c0)
+  const auto kCallWithX2 = bytes({0x22, 0x00, 0x80, 0xd2, 0x03, 0x00, 0x00, 0x94, 0xc0, 0x03,
+                                  0x5f, 0xd6, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6});
+
+  // 8-parameter prototype with void return.
+  {
+    const IrFunction fn =
+        lift_aarch64_with(kCallWithX2, {{0x1010, a64_prototype({8, 8, 4, 8, 8, 8, 8, 8}, 0)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 8U);
+    EXPECT_EQ(call->call_arguments[0].reg, "x0");
+    EXPECT_EQ(call->call_arguments[2].reg, "x2");
+    EXPECT_EQ(call->call_arguments[2].width, 4U);
+    EXPECT_EQ(call->call_arguments[7].reg, "x7");
+    EXPECT_EQ(call->dest.kind, donkey::IrOperandKind::None);
+    EXPECT_FALSE(has_note(fn, "possible argument mismatch"));
+  }
+
+  // Unused write to x2 before a 1-arg call reports a possible argument mismatch.
+  {
+    const IrFunction fn = lift_aarch64_with(kCallWithX2, {{0x1010, a64_prototype({8}, 4)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 1U);
+    EXPECT_TRUE(has_note(fn, "possible argument mismatch: x2 is written at 0x1000"));
+    EXPECT_TRUE(fn.partial);
+  }
+
+  // Rejections: 9 parameters, width 0, and empty source leave the call unresolved.
+  for (const donkey::CallPrototype& bad :
+       {a64_prototype({8, 8, 8, 8, 8, 8, 8, 8, 8}, 4), a64_prototype({0}, 4),
+        a64_prototype({8}, 4, false, "")}) {
+    const IrFunction fn = lift_aarch64_with(kCallWithX2, {{0x1010, bad}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    EXPECT_TRUE(call->call_arguments.empty());
+    EXPECT_TRUE(call->signature_source.empty());
+  }
+
+  // Variadic prototype keeps fixed arguments and notes partial variadic handling.
+  {
+    const IrFunction fn = lift_aarch64_with(kCallWithX2, {{0x1010, a64_prototype({8}, 4, true)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 1U);
+    EXPECT_TRUE(has_note(fn, "a variadic call shows its fixed arguments only"));
+  }
+
+  // Tail jump (`0x1000: b 0x1010` = 0x14000004, `0x1010: ret`).
+  {
+    const auto kTail = bytes({0x04, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20,
+                              0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6});
+    const IrFunction fn = lift_aarch64_with(kTail, {{0x1010, a64_prototype({8, 4}, 8)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value());
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 2U);
+    EXPECT_EQ(call->call_arguments[0].reg, "x0");
+    EXPECT_EQ(call->call_arguments[1].reg, "x1");
+    EXPECT_EQ(call->call_arguments[1].width, 4U);
+    EXPECT_EQ(call->dest.reg, "x0");
+    EXPECT_EQ(call->signature_source, "test-a64 1");
+    EXPECT_TRUE(fn.partial);
+  }
+}
+
+// A prototype may pass an argument of 3, 5, 6 or 7 bytes. The call keeps that width,
+// and the parameter inferred from it takes a width the verifier accepts.
+TEST(Ir, AArch64OddWidthPrototypeArgumentInfersAValidParameterWidth) {
+  const auto kTail = bytes({0x04, 0x00, 0x00, 0x14, 0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20,
+                            0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6});
+  for (const auto& [argument, parameter] :
+       std::vector<std::pair<std::uint8_t, unsigned>>{{3, 4}, {5, 8}, {6, 8}, {7, 8}}) {
+    const IrFunction fn = lift_aarch64_with(kTail, {{0x1010, a64_prototype({argument}, 0)}});
+    ASSERT_TRUE(donkey::verify_ir(fn).has_value()) << static_cast<unsigned>(argument);
+    const IrStatement* call = the_call(fn);
+    ASSERT_NE(call, nullptr);
+    ASSERT_EQ(call->call_arguments.size(), 1U);
+    EXPECT_EQ(call->call_arguments[0].width, argument);
+    ASSERT_EQ(fn.parameters.size(), 1U);
+    EXPECT_EQ(fn.parameters[0].width, parameter);
+  }
+}
