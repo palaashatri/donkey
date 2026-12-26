@@ -361,9 +361,8 @@ TEST(Link, AMachoImportIsNotBoundToADylibTheImporterDoesNotLoad) {
 
 // The dylib ordinal is not kept, so two loaded libraries exporting one name are ambiguous.
 TEST(Link, AMachoImportTwoLoadedDylibsExportIsUnbound) {
-  const SyntheticMacho consumer =
-      make_macho_64("consumer", false, "", {"@rpath/liba.dylib", "@rpath/libb.dylib"},
-                    {"_provided_fn"}, {});
+  const SyntheticMacho consumer = make_macho_64(
+      "consumer", false, "", {"@rpath/liba.dylib", "@rpath/libb.dylib"}, {"_provided_fn"}, {});
   const SyntheticMacho a = make_macho_64("liba.dylib", true, "@rpath/liba.dylib", {}, {},
                                          {{"_provided_fn", 0x100000410ULL}});
   const SyntheticMacho b = make_macho_64("libb.dylib", true, "@rpath/libb.dylib", {}, {},
