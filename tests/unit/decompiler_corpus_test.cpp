@@ -3610,3 +3610,147 @@ TEST(GotoSwitchBreak, SwitchWhereEveryArmReturnsEmitsNothingAfterClose) {
   ASSERT_FALSE(res->lines.empty());
   EXPECT_EQ(res->lines.back().tag.kind, donkey::detail::LineKind::Close) << sb_text(res->lines);
 }
+
+TEST(DecompilerCorpus, DebugStackNamesCoverCallArgumentsAndSkipOverflow) {
+  donkey::IrFunction function;
+  function.address = 0x4000;
+  function.name = "debug_call_arg";
+  function.return_width = 8;
+  donkey::IrBlock block;
+  block.address = 0x4000;
+
+  donkey::IrStatement store;
+  store.op = donkey::IrOp::Assign;
+  store.source_address = 0x4000;
+  store.width = 4;
+  store.dest = donkey::IrOperand::memory_reference("rsp", "", 1, -16, 4);
+  store.a = donkey::IrOperand::register_ref("edi", 4);
+  block.statements.push_back(store);
+
+  donkey::IrStatement call;
+  call.op = donkey::IrOp::Call;
+  call.source_address = 0x4004;
+  call.a = donkey::IrOperand::constant_value(0x5000, 8);
+  call.call_arguments.push_back(donkey::IrOperand::memory_reference("rsp", "", 1, -16, 4));
+  call.call_arguments.push_back(donkey::IrOperand::memory_reference(
+      "rsp", "", 1, std::numeric_limits<std::int64_t>::min(), 4));
+  block.statements.push_back(call);
+
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  ret.source_address = 0x4009;
+  ret.a = donkey::IrOperand::register_ref("rax", 8);
+  block.statements.push_back(ret);
+  function.blocks.push_back(block);
+
+  donkey::DebugInfo info;
+  donkey::DebugType int_type;
+  int_type.kind = donkey::DebugTypeKind::Base;
+  int_type.name = "int";
+  int_type.byte_size = 4;
+  info.types.emplace(1, int_type);
+
+  donkey::DebugFunction debug;
+  debug.address = 0x4000;
+  debug.stack_slots.push_back(donkey::DebugStackSlot{"local_arg", 1, -24, false, 1});
+
+  auto applied =
+      donkey::apply_debug_stack_names(function, debug, info, donkey::Architecture::X86_64);
+  ASSERT_TRUE(applied.has_value()) << applied.diagnostic().code;
+  EXPECT_TRUE(applied.value());
+  EXPECT_EQ(function.blocks[0].statements[0].dest.name, "local_arg");
+  EXPECT_EQ(function.blocks[0].statements[1].call_arguments[0].name, "local_arg");
+  EXPECT_TRUE(function.blocks[0].statements[1].call_arguments[1].name.empty());
+
+  donkey::IrFunction overflow_only;
+  overflow_only.address = 0x4100;
+  overflow_only.name = "debug_overflow";
+  donkey::IrBlock oblock;
+  oblock.address = 0x4100;
+  donkey::IrStatement ocall;
+  ocall.op = donkey::IrOp::Call;
+  ocall.source_address = 0x4100;
+  ocall.a = donkey::IrOperand::constant_value(0x5000, 8);
+  ocall.call_arguments.push_back(donkey::IrOperand::memory_reference(
+      "rsp", "", 1, std::numeric_limits<std::int64_t>::min(), 4));
+  oblock.statements.push_back(ocall);
+  oblock.statements.push_back(ret);
+  overflow_only.blocks.push_back(oblock);
+
+  auto skipped =
+      donkey::apply_debug_stack_names(overflow_only, debug, info, donkey::Architecture::X86_64);
+  ASSERT_TRUE(skipped.has_value()) << skipped.diagnostic().code;
+  EXPECT_FALSE(skipped.value());
+  EXPECT_TRUE(overflow_only.blocks[0].statements[0].call_arguments[0].name.empty());
+}
+
+TEST(DecompilerCorpus, PrototypeMayOverlapHandlesExtremeOffsetsWithoutOverflow) {
+  const auto run_case = [](std::int64_t store_offset, const char* expected_name) {
+    donkey::IrFunction function;
+    function.address = 0x6000;
+    function.name = "c_point_sum";
+    function.return_width = 8;
+    donkey::IrParameter parameter;
+    parameter.name = "a0";
+    parameter.width = 8;
+    parameter.abi_register = "rdi";
+    function.parameters.push_back(std::move(parameter));
+    donkey::IrBlock block;
+    block.address = 0x6000;
+
+    // Spill typed parameter rdi into [rsp - 16].
+    donkey::IrStatement spill;
+    spill.op = donkey::IrOp::Assign;
+    spill.source_address = 0x6000;
+    spill.width = 8;
+    spill.dest = donkey::IrOperand::memory_reference("rsp", "", 1, -16, 8);
+    spill.a = donkey::IrOperand::register_ref("rdi", 8);
+    block.statements.push_back(spill);
+
+    // Store at an extreme offset (non-overlapping when ending at INT64_MAX; conservative overlap
+    // when wrapping past INT64_MAX).
+    donkey::IrStatement extreme_store;
+    extreme_store.op = donkey::IrOp::Store;
+    extreme_store.source_address = 0x6004;
+    extreme_store.width = 8;
+    extreme_store.a = donkey::IrOperand::memory_reference("rsp", "", 1, store_offset, 8);
+    extreme_store.b = donkey::IrOperand::register_ref("rax", 8);
+    block.statements.push_back(extreme_store);
+
+    // Reload the spilled slot into r8 and read member z at offset 8.
+    donkey::IrStatement reload;
+    reload.op = donkey::IrOp::Load;
+    reload.source_address = 0x6008;
+    reload.width = 8;
+    reload.dest = donkey::IrOperand::register_ref("r8", 8);
+    reload.a = donkey::IrOperand::memory_reference("rsp", "", 1, -16, 8);
+    block.statements.push_back(reload);
+
+    donkey::IrStatement member_load;
+    member_load.op = donkey::IrOp::Load;
+    member_load.source_address = 0x600c;
+    member_load.width = 8;
+    member_load.dest = donkey::IrOperand::register_ref("r9", 8);
+    member_load.a = donkey::IrOperand::memory_reference("r8", "", 1, 8, 8);
+    block.statements.push_back(member_load);
+
+    donkey::IrStatement ret;
+    ret.op = donkey::IrOp::Return;
+    ret.source_address = 0x6010;
+    ret.a = donkey::IrOperand::register_ref("r9", 8);
+    block.statements.push_back(ret);
+    function.blocks.push_back(block);
+
+    auto applied = donkey::apply_prototype(function, corpus_point_prototype());
+    ASSERT_TRUE(applied.has_value())
+        << applied.diagnostic().code << ": " << applied.diagnostic().message;
+    EXPECT_EQ(function.blocks[0].statements[3].a.name, expected_name);
+  };
+
+  // Ends exactly at INT64_MAX: does not overlap [rsp - 16, rsp - 8).
+  run_case(std::numeric_limits<std::int64_t>::max() - 8, "p->z");
+  // Ends past INT64_MAX: conservatively treated as overlapping, so the slot fact is dropped.
+  run_case(std::numeric_limits<std::int64_t>::max() - 4, "");
+  // Starts at INT64_MIN (with width 8): does not overlap [rsp - 16, rsp - 8).
+  run_case(std::numeric_limits<std::int64_t>::min(), "p->z");
+}
