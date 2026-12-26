@@ -3663,8 +3663,12 @@ StructureResult structure_function(const IrFunction& function,
   std::vector<StructuredLine> best_lines;
   std::size_t best_gotos = 0;
   for (const std::uint32_t rules :
-       {kGotoRuleDefault, kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound,
-        kGotoRuleAll | kGotoRuleCopy, kGotoRuleAll}) {
+       {kGotoRuleDefault,
+        kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound | kGotoRuleSwitchBreak |
+            kGotoRuleCopyChain,
+        kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound | kGotoRuleSwitchBreak,
+        kGotoRuleAll | kGotoRuleCopy | kGotoRuleCompound, kGotoRuleAll | kGotoRuleCopy,
+        kGotoRuleAll}) {
     refusal.clear();
     auto goto_structure = structure_with_gotos(function, string_literals, rules, &refusal);
     if (!goto_structure) {

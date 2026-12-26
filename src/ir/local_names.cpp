@@ -153,6 +153,35 @@ void for_each_register_operand(IrStatement& statement, Visit&& visit) {
   }
 }
 
+/// Every direct frame memory operand of a statement, destination and call arguments included.
+template <typename Visit>
+void for_each_memory_operand(const IrStatement& statement, Visit&& visit) {
+  for (const IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+    if (operand->kind == IrOperandKind::Memory && operand->index.empty()) {
+      visit(*operand);
+    }
+  }
+  for (const IrOperand& operand : statement.call_arguments) {
+    if (operand.kind == IrOperandKind::Memory && operand.index.empty()) {
+      visit(operand);
+    }
+  }
+}
+
+template <typename Visit>
+void for_each_memory_operand(IrStatement& statement, Visit&& visit) {
+  for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
+    if (operand->kind == IrOperandKind::Memory && operand->index.empty()) {
+      visit(*operand);
+    }
+  }
+  for (IrOperand& operand : statement.call_arguments) {
+    if (operand.kind == IrOperandKind::Memory && operand.index.empty()) {
+      visit(operand);
+    }
+  }
+}
+
 }  // namespace
 
 bool user_local_name_usable(const std::string& name) noexcept {
@@ -256,14 +285,12 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
     std::uint8_t width = 0;
     for (const IrBlock& block : function.blocks) {
       for (const IrStatement& statement : block.statements) {
-        for (const IrOperand* operand :
-             {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-          if (width == 0 && operand->kind == IrOperandKind::Memory && operand->index.empty() &&
-              operand->reg == plan.key.base &&
-              static_cast<std::int64_t>(operand->constant) == plan.key.offset) {
-            width = operand->width != 0 ? operand->width : 4;
+        for_each_memory_operand(statement, [&](const IrOperand& operand) {
+          if (width == 0 && operand.reg == plan.key.base &&
+              static_cast<std::int64_t>(operand.constant) == plan.key.offset) {
+            width = operand.width != 0 ? operand.width : 4;
           }
-        }
+        });
       }
     }
     if (width == 0) {
@@ -320,16 +347,15 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
   }
   for (IrBlock& block : function.blocks) {
     for (IrStatement& statement : block.statements) {
-      for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-        if (operand->kind != IrOperandKind::Memory || operand->name.empty() ||
-            !operand->index.empty()) {
-          continue;
+      for_each_memory_operand(statement, [&](const IrOperand& operand) {
+        if (operand.name.empty()) {
+          return;
         }
-        const auto key = std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+        const auto key = std::make_pair(operand.reg, static_cast<std::int64_t>(operand.constant));
         if (frame_names.count(key) == 0) {
-          staying.insert(operand->name);
+          staying.insert(operand.name);
         }
-      }
+      });
       // A register operand that already carries a display name (a debug name, say) keeps it
       // unless its register is the one being renamed.
       for_each_register_operand(statement, [&staying, &register_names](const IrOperand& operand) {
@@ -369,17 +395,16 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
   }
   for (IrBlock& block : function.blocks) {
     for (IrStatement& statement : block.statements) {
-      for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-        if (operand->kind != IrOperandKind::Memory || operand->name.empty() ||
-            !operand->index.empty()) {
-          continue;
+      for_each_memory_operand(statement, [&](IrOperand& operand) {
+        if (operand.name.empty()) {
+          return;
         }
-        const auto key = std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+        const auto key = std::make_pair(operand.reg, static_cast<std::int64_t>(operand.constant));
         const auto found = frame_names.find(key);
         if (found != frame_names.end()) {
-          operand->name = found->second;
+          operand.name = found->second;
         }
-      }
+      });
     }
   }
   if (!register_names.empty()) {
@@ -518,19 +543,17 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
     std::string access_name;
     for (const IrBlock& block : function.blocks) {
       for (const IrStatement& statement : block.statements) {
-        for (const IrOperand* operand :
-             {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-          if (operand->kind == IrOperandKind::Memory && operand->index.empty() &&
-              operand->reg == plan.key.base &&
-              static_cast<std::int64_t>(operand->constant) == plan.key.offset) {
+        for_each_memory_operand(statement, [&](const IrOperand& operand) {
+          if (operand.reg == plan.key.base &&
+              static_cast<std::int64_t>(operand.constant) == plan.key.offset) {
             if (width == 0) {
-              width = operand->width != 0 ? operand->width : 4;
+              width = operand.width != 0 ? operand.width : 4;
             }
             if (access_name.empty()) {
-              access_name = operand->name;
+              access_name = operand.name;
             }
           }
-        }
+        });
       }
     }
     if (found != function.local_variables.size()) {
@@ -591,18 +614,15 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
     }
     for (const IrBlock& block : function.blocks) {
       for (const IrStatement& statement : block.statements) {
-        for (const IrOperand* operand :
-             {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-          if (operand->kind != IrOperandKind::Memory || operand->name.empty() ||
-              !operand->index.empty()) {
-            continue;
+        for_each_memory_operand(statement, [&](const IrOperand& operand) {
+          if (operand.name.empty()) {
+            return;
           }
-          const auto key =
-              std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+          const auto key = std::make_pair(operand.reg, static_cast<std::int64_t>(operand.constant));
           if (created_names.count(key) == 0) {
-            staying.insert(operand->name);
+            staying.insert(operand.name);
           }
-        }
+        });
       }
     }
     for (const auto& entry : function.call_names) {
@@ -653,17 +673,13 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
   if (!created_names.empty()) {
     for (IrBlock& block : function.blocks) {
       for (IrStatement& statement : block.statements) {
-        for (IrOperand* operand : {&statement.dest, &statement.a, &statement.b, &statement.c}) {
-          if (operand->kind != IrOperandKind::Memory || !operand->index.empty()) {
-            continue;
-          }
-          const auto key =
-              std::make_pair(operand->reg, static_cast<std::int64_t>(operand->constant));
+        for_each_memory_operand(statement, [&](IrOperand& operand) {
+          const auto key = std::make_pair(operand.reg, static_cast<std::int64_t>(operand.constant));
           const auto found = created_names.find(key);
           if (found != created_names.end()) {
-            operand->name = found->second;
+            operand.name = found->second;
           }
-        }
+        });
       }
     }
   }

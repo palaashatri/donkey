@@ -506,6 +506,72 @@ IrWideValue packed_unpack_wide(bool high, const IrWideValue& x, const IrWideValu
   return out;
 }
 
+/// Packed low/high 16-bit word shuffle (pshuflw/pshufhw and VEX forms): within
+/// each 128-bit lane, shuffles the low or high four words by `order` and copies
+/// the other four words unchanged.
+IrWideValue packed_shuffle_words_wide(bool high, const IrWideValue& x, std::uint64_t order,
+                                      std::uint8_t width) {
+  IrWideValue out;
+  const unsigned lanes128 = width / 16U;
+  for (unsigned half = 0; half < lanes128; ++half) {
+    const unsigned base_word = half * 8U;
+    const unsigned shuf_base = base_word + (high ? 4U : 0U);
+    const unsigned copy_base = base_word + (high ? 0U : 4U);
+    for (unsigned lane = 0; lane < 4U; ++lane) {
+      const unsigned source_lane = shuf_base + static_cast<unsigned>((order >> (lane * 2U)) & 0x3U);
+      put_wide_lane(out, shuf_base + lane, 2, wide_lane(x, source_lane, 2));
+      put_wide_lane(out, copy_base + lane, 2, wide_lane(x, copy_base + lane, 2));
+    }
+  }
+  return out;
+}
+
+/// Two-operand packed shuffle (shufps/vshufps at lane width 4, shufpd/vshufpd
+/// at lane width 8): selects the low half of each 128-bit lane from `x` and
+/// the high half from `y`. On 256-bit `vshufpd`, the upper 128-bit lane uses
+/// bits 2 and 3 of `order`.
+IrWideValue packed_shuffle_two_wide(const IrWideValue& x, const IrWideValue& y, std::uint64_t order,
+                                    std::uint8_t lane_width, std::uint8_t width) {
+  IrWideValue out;
+  const unsigned lanes128 = width / 16U;
+  if (lane_width == 4) {
+    for (unsigned half = 0; half < lanes128; ++half) {
+      const unsigned base = half * 4U;
+      put_wide_lane(out, base + 0U, 4,
+                    wide_lane(x, base + static_cast<unsigned>((order >> 0U) & 0x3U), 4));
+      put_wide_lane(out, base + 1U, 4,
+                    wide_lane(x, base + static_cast<unsigned>((order >> 2U) & 0x3U), 4));
+      put_wide_lane(out, base + 2U, 4,
+                    wide_lane(y, base + static_cast<unsigned>((order >> 4U) & 0x3U), 4));
+      put_wide_lane(out, base + 3U, 4,
+                    wide_lane(y, base + static_cast<unsigned>((order >> 6U) & 0x3U), 4));
+    }
+    return out;
+  }
+  for (unsigned half = 0; half < lanes128; ++half) {
+    const unsigned base = half * 2U;
+    put_wide_lane(out, base + 0U, 8,
+                  wide_lane(x, base + static_cast<unsigned>((order >> (2U * half)) & 0x1U), 8));
+    put_wide_lane(
+        out, base + 1U, 8,
+        wide_lane(y, base + static_cast<unsigned>((order >> (2U * half + 1U)) & 0x1U), 8));
+  }
+  return out;
+}
+
+/// Scalar broadcast (vpbroadcastb/w/d/q, vbroadcastss/sd): replicates the low
+/// `lane_width` bytes of `value` across every lane of a `width`-byte value.
+IrWideValue packed_broadcast_wide(std::uint64_t value, std::uint8_t lane_width,
+                                  std::uint8_t width) {
+  IrWideValue out;
+  const std::uint64_t lane_value = value & mask(lane_width);
+  const unsigned lanes = width / lane_width;
+  for (unsigned lane = 0; lane < lanes; ++lane) {
+    put_wide_lane(out, lane, lane_width, lane_value);
+  }
+  return out;
+}
+
 /// a * b + c with one rounding (FMulAdd), or c - a * b (FMulSub). The rules were
 /// checked against AArch64 hardware (qemu-aarch64). An inf times zero is invalid
 /// whatever the addend is. Otherwise a NaN addend propagates first, then the NaN
@@ -1820,7 +1886,12 @@ class Machine {
               ((s.op == IrOp::PackedShuffleDwords && s.lane_width == 4) ||
                ((s.op == IrOp::PackedUnpackLow || s.op == IrOp::PackedUnpackHigh) &&
                 (s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 ||
-                 s.lane_width == 8)));
+                 s.lane_width == 8)) ||
+               ((s.op == IrOp::PackedShuffleLowWords || s.op == IrOp::PackedShuffleHighWords) &&
+                s.lane_width == 2) ||
+               (s.op == IrOp::PackedShuffleTwo && (s.lane_width == 4 || s.lane_width == 8)) ||
+               (s.op == IrOp::PackedBroadcast && (s.lane_width == 1 || s.lane_width == 2 ||
+                                                  s.lane_width == 4 || s.lane_width == 8)));
           const bool vector_return = s.op == IrOp::Return && s.a.width >= 16;
           if (!packed_fp && !packed_int && !packed_remainder && !packed_logical && !packed_high &&
               !packed_shuffle_unpack && !vector_return) {
@@ -2023,6 +2094,57 @@ class Machine {
                      s.dest,
                      packed_unpack_wide(s.op == IrOp::PackedUnpackHigh, *x, *y, s.lane_width, w),
                      s.preserve_upper_lane);
+            break;
+          }
+          case IrOp::PackedShuffleLowWords:
+          case IrOp::PackedShuffleHighWords: {
+            if ((w != 16 && w != 32) || s.lane_width != 2 || s.b.kind != IrOperandKind::Constant ||
+                s.b.width != 1) {
+              fail("ir.eval_unsupported",
+                   "packed word shuffle requires width 16 or 32, lane width 2 and a 1-byte "
+                   "immediate");
+              return std::nullopt;
+            }
+            const auto x = value_of_wide(s.a);
+            const auto order = x ? value_of(s.b) : std::nullopt;
+            ok = x.has_value() && order.has_value() &&
+                 assign_wide(
+                     s.dest,
+                     packed_shuffle_words_wide(s.op == IrOp::PackedShuffleHighWords, *x, *order, w),
+                     s.preserve_upper_lane);
+            break;
+          }
+          case IrOp::PackedShuffleTwo: {
+            if ((w != 16 && w != 32) || (s.lane_width != 4 && s.lane_width != 8) ||
+                s.c.kind != IrOperandKind::Constant || s.c.width != 1) {
+              fail("ir.eval_unsupported",
+                   "packed two-operand shuffle requires width 16 or 32, lane width 4 or 8 and a "
+                   "1-byte immediate");
+              return std::nullopt;
+            }
+            const auto x = value_of_wide(s.a);
+            const auto y = x ? value_of_wide(s.b) : std::nullopt;
+            const auto order = y ? value_of(s.c) : std::nullopt;
+            ok = x.has_value() && y.has_value() && order.has_value() &&
+                 assign_wide(s.dest, packed_shuffle_two_wide(*x, *y, *order, s.lane_width, w),
+                             s.preserve_upper_lane);
+            break;
+          }
+          case IrOp::PackedBroadcast: {
+            const bool lane_ok =
+                s.lane_width == 1 || s.lane_width == 2 || s.lane_width == 4 || s.lane_width == 8;
+            const bool src_ok =
+                s.a.width != 0 && (s.a.kind == IrOperandKind::Constant ? s.a.width <= s.lane_width
+                                                                       : s.a.width == s.lane_width);
+            if ((w != 16 && w != 32) || !lane_ok || !src_ok) {
+              fail("ir.eval_unsupported",
+                   "packed broadcast requires width 16 or 32, lane width 1, 2, 4 or 8 and a "
+                   "matching scalar source");
+              return std::nullopt;
+            }
+            const auto v = value_of(s.a);
+            ok = v.has_value() && assign_wide(s.dest, packed_broadcast_wide(*v, s.lane_width, w),
+                                              s.preserve_upper_lane);
             break;
           }
           case IrOp::MultiplyHighSigned:

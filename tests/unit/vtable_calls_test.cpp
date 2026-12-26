@@ -427,3 +427,30 @@ TEST(VtableCall, NamesAnMsvcVirtualCallWhoseVptrIsWrittenInTheFunction) {
   }
   EXPECT_EQ(names, (std::vector<std::string>{"Derived::vtable[1]"}));
 }
+
+TEST(VtableCall, EmptyBlockAndOverflowingArithmeticDoNotCrashOrAlias) {
+  // An empty fallthrough block must not call back() on an empty statement vector, and
+  // subtracting INT64_MIN from a cell address must turn it unknown without signed overflow.
+  IrFunction empty_flow;
+  empty_flow.blocks.resize(2);
+  donkey::IrStatement ret;
+  ret.op = donkey::IrOp::Return;
+  empty_flow.blocks[1].statements.push_back(ret);
+  donkey::name_vtable_calls(empty_flow, foo_rtti(), donkey::Architecture::X86_64,
+                            donkey::BinaryFormat::Elf);
+  EXPECT_TRUE(virtual_call_names(empty_flow).empty());
+
+  donkey::IrStatement sub_min;
+  sub_min.op = donkey::IrOp::Sub;
+  sub_min.width = 8;
+  sub_min.dest = reg("rax");
+  sub_min.a = reg("rsp");
+  sub_min.b = IrOperand::constant_value(0x8000000000000000ULL, 8);
+  IrFunction overflow =
+      straight_line_function({store(frame(0), value(0x4000)), sub_min,
+                              load(reg("rcx"), IrOperand::memory_reference("rax", "", 1, 0, 8)),
+                              call(IrOperand::memory_reference("rcx", "", 1, 8, 8))});
+  donkey::name_vtable_calls(overflow, foo_rtti(), donkey::Architecture::X86_64,
+                            donkey::BinaryFormat::Elf);
+  EXPECT_TRUE(virtual_call_names(overflow).empty());
+}

@@ -240,6 +240,7 @@ add_executable(donkey_unit_tests
   unit/init_fini_test.cpp
   unit/data_pointers_test.cpp
   unit/objc_test.cpp
+  unit/overrides_test.cpp
   unit/gap_starts_test.cpp
   unit/debug_info_test.cpp
   unit/debug_test.cpp
@@ -261,11 +262,16 @@ add_executable(donkey_unit_tests
   unit/interchange_test.cpp
   unit/ir_test.cpp
   unit/simd_shuffle_test.cpp
+  unit/deobfuscate_test.cpp
+  unit/emu_stubs_test.cpp
   unit/emulation_test.cpp
   unit/ir_json_test.cpp
+  unit/slice_test.cpp
   unit/local_names_test.cpp
   unit/local_types_test.cpp
   unit/stack_delta_test.cpp
+  unit/text_search_test.cpp
+  unit/stack_strings_test.cpp
   unit/stack_delta_measure_test.cpp
   unit/large_file_test.cpp
   unit/native_debug_test.cpp
