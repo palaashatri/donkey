@@ -186,6 +186,7 @@ add_library(donkey_ir STATIC
   src/ir/debug_names.cpp
   src/ir/local_names.cpp
   src/ir/optimize.cpp
+  src/ir/overrides.cpp
   src/ir/prototype.cpp
   src/ir/structure.cpp
   src/ir/structure_check.cpp
