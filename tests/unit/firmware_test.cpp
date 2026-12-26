@@ -407,6 +407,48 @@ TEST(Svd, ReadsPeripheralsRegistersFieldsAndInterrupts) {
   EXPECT_EQ(index.value().interrupts.size(), 2U);
 }
 
+TEST(Svd, ReadsBracketBitRangeAndDirectLsbMsbFields) {
+  const std::string xml =
+      "<device><peripherals><peripheral><name>P</name><baseAddress>0x40000000</baseAddress>"
+      "<registers><register><name>R</name><addressOffset>0</addressOffset><fields>"
+      "<field><name>BR</name><bitRange>[15:8]</bitRange></field>"
+      "<field><name>ONE</name><bitRange>[0:0]</bitRange></field>"
+      "<field><name>LM</name><lsb>4</lsb><msb>7</msb></field>"
+      "</fields></register></registers></peripheral></peripherals></device>";
+  const auto parsed = donkey::read_svd(as_bytes(xml));
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().peripherals.size(), 1U);
+  ASSERT_EQ(parsed.value().peripherals[0].registers.size(), 1U);
+  const auto& fields = parsed.value().peripherals[0].registers[0].fields;
+  ASSERT_EQ(fields.size(), 3U);
+  EXPECT_EQ(fields[0].name, "BR");
+  EXPECT_EQ(fields[0].bit_offset, 8U);
+  EXPECT_EQ(fields[0].bit_width, 8U);
+  EXPECT_EQ(fields[1].name, "ONE");
+  EXPECT_EQ(fields[1].bit_offset, 0U);
+  EXPECT_EQ(fields[1].bit_width, 1U);
+  EXPECT_EQ(fields[2].name, "LM");
+  EXPECT_EQ(fields[2].bit_offset, 4U);
+  EXPECT_EQ(fields[2].bit_width, 4U);
+
+  const auto wrap_field = [](const char* inner) {
+    return std::string(
+               "<device><peripherals><peripheral><name>P</name><baseAddress>0x40000000</"
+               "baseAddress><registers><register><name>R</name><addressOffset>0</"
+               "addressOffset><fields><field><name>F</name>") +
+           inner + "</field></fields></register></registers></peripheral></peripherals></device>";
+  };
+  for (const char* bad : {"<bitRange>[4:8]</bitRange>", "<bitRange>[8:]</bitRange>",
+                          "<bitRange>8:4</bitRange>", "<bitRange>[0x8:0]</bitRange>"}) {
+    const auto res = donkey::read_svd(as_bytes(wrap_field(bad)));
+    ASSERT_FALSE(res.has_value()) << bad;
+    EXPECT_EQ(res.diagnostic().code, "svd.bad_field") << bad;
+  }
+  const auto missing_msb = donkey::read_svd(as_bytes(wrap_field("<lsb>4</lsb>")));
+  ASSERT_FALSE(missing_msb.has_value());
+  EXPECT_EQ(missing_msb.diagnostic().code, "svd.bad_number");
+}
+
 TEST(Svd, ResolvesDerivedFromAndRefusesCycles) {
   const auto index = donkey::read_svd(read_fixture_bytes("device.svd"));
   ASSERT_TRUE(index.has_value()) << index.diagnostic().message;

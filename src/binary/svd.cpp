@@ -325,6 +325,37 @@ std::string child_text(const Node& node, std::string_view name) {
   return std::string(trimmed(child->text));
 }
 
+/// Parses CMSIS-SVD bracketed `<bitRange>[msb:lsb]</bitRange>` syntax (base-10
+/// unsigned integers only). Returns false on any malformed input.
+bool parse_bit_range_bracket(std::string_view text, std::uint64_t& msb,
+                             std::uint64_t& lsb) noexcept {
+  text = trimmed(text);
+  if (text.size() < 5 || text.front() != '[' || text.back() != ']') {
+    return false;
+  }
+  text.remove_prefix(1);
+  text.remove_suffix(1);
+  const std::size_t colon = text.find(':');
+  if (colon == std::string_view::npos || text.find(':', colon + 1) != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view msb_text = trimmed(text.substr(0, colon));
+  const std::string_view lsb_text = trimmed(text.substr(colon + 1));
+  if (msb_text.empty() || lsb_text.empty()) {
+    return false;
+  }
+  const auto parse_dec = [](std::string_view part, std::uint64_t& out) noexcept {
+    if (part.front() == '+' || part.front() == '-') {
+      return false;
+    }
+    const char* begin = part.data();
+    const char* end = begin + part.size();
+    const auto res = std::from_chars(begin, end, out, 10);
+    return res.ec == std::errc{} && res.ptr == end;
+  };
+  return parse_dec(msb_text, msb) && parse_dec(lsb_text, lsb);
+}
+
 /// Parses a decimal or `0x`-hex unsigned integer (the SVD number forms).
 bool parse_number(std::string_view text, std::uint64_t& out) noexcept {
   text = trimmed(text);
@@ -555,29 +586,59 @@ Result<SvdIndex> read_svd(std::span<const std::byte> data, const SvdOptions& opt
               return field_name.diagnostic();
             }
             field.name = field_name.value();
+            const auto assign_lsb_msb = [&](std::uint64_t lsb_val,
+                                            std::uint64_t msb_val) -> std::optional<Diagnostic> {
+              if (msb_val < lsb_val) {
+                return fail(Status::InvalidInput, "svd.bad_field",
+                            "field '" + field.name + "' has a bit range with msb below lsb",
+                            field_node.offset);
+              }
+              std::uint64_t diff = 0;
+              if (checked::sub_overflow(msb_val, lsb_val, diff) ||
+                  checked::add_overflow(diff, 1, field.bit_width)) {
+                return fail(Status::InvalidInput, "svd.bad_field",
+                            "field '" + field.name + "' has a wrapping bit range",
+                            field_node.offset);
+              }
+              field.bit_offset = lsb_val;
+              return std::nullopt;
+            };
             if (const Node* range = child_named(field_node, "bitRange")) {
-              auto lsb = required_number(*range, "lsb", "field '" + field.name + "'");
-              auto msb = required_number(*range, "msb", "field '" + field.name + "'");
+              std::uint64_t lsb_val = 0;
+              std::uint64_t msb_val = 0;
+              if (child_named(*range, "lsb") != nullptr || child_named(*range, "msb") != nullptr) {
+                auto lsb = required_number(*range, "lsb", "field '" + field.name + "'");
+                auto msb = required_number(*range, "msb", "field '" + field.name + "'");
+                if (!lsb) {
+                  return lsb.diagnostic();
+                }
+                if (!msb) {
+                  return msb.diagnostic();
+                }
+                lsb_val = lsb.value();
+                msb_val = msb.value();
+              } else if (!parse_bit_range_bracket(range->text, msb_val, lsb_val)) {
+                return make_error<SvdIndex>(
+                    Status::InvalidInput, "svd.bad_field",
+                    "field '" + field.name + "' has a malformed bitRange (expected [msb:lsb])",
+                    range->offset);
+              }
+              if (auto err = assign_lsb_msb(lsb_val, msb_val)) {
+                return *err;
+              }
+            } else if (child_named(field_node, "lsb") != nullptr ||
+                       child_named(field_node, "msb") != nullptr) {
+              auto lsb = required_number(field_node, "lsb", "field '" + field.name + "'");
+              auto msb = required_number(field_node, "msb", "field '" + field.name + "'");
               if (!lsb) {
                 return lsb.diagnostic();
               }
               if (!msb) {
                 return msb.diagnostic();
               }
-              if (msb.value() < lsb.value()) {
-                return make_error<SvdIndex>(
-                    Status::InvalidInput, "svd.bad_field",
-                    "field '" + field.name + "' has a bitRange with msb below lsb",
-                    field_node.offset);
+              if (auto err = assign_lsb_msb(lsb.value(), msb.value())) {
+                return *err;
               }
-              std::uint64_t width = 0;
-              if (checked::sub_overflow(msb.value(), lsb.value(), width)) {
-                return make_error<SvdIndex>(Status::InvalidInput, "svd.bad_field",
-                                            "field '" + field.name + "' has an wrapping bitRange",
-                                            field_node.offset);
-              }
-              field.bit_offset = lsb.value();
-              field.bit_width = width + 1;
             } else {
               auto bit_offset =
                   required_number(field_node, "bitOffset", "field '" + field.name + "'");
