@@ -312,12 +312,22 @@ class Renderer {
     return "?";
   }
 
+  /// The operand behind an unsigned cast, added only when it does not print with one already.
+  std::string unsigned_operand(const IrOperand& value, const std::string& cast) const {
+    const std::string text = operand(value);
+    return text.rfind(cast, 0) == 0 ? text : cast + text;
+  }
+
   /// The condition of a conditional branch. A compare/test statement directly
   /// before the branch supplies the operands; otherwise only the condition
   /// kind is known. `negate` selects an exactly complementary condition when one
   /// exists (`==` becomes `!=`); otherwise the whole condition is wrapped.
   std::string condition(const IrStatement& statement, const IrStatement* previous,
                         bool negate = false) const {
+    // A condition the lifter proved constant (flags after a logical test).
+    if (statement.text == "always" || statement.text == "never") {
+      return (statement.text == "always") != negate ? "1" : "0";
+    }
     IrCondition condition_kind = statement.condition;
     bool wrap = false;
     if (negate) {
@@ -335,7 +345,23 @@ class Renderer {
                            condition_kind == IrCondition::Negative ||
                            condition_kind == IrCondition::Positive;
     if (previous != nullptr && previous->op == IrOp::Compare &&
-        (condition_kind == IrCondition::Negative || condition_kind == IrCondition::Positive)) {
+        (condition_kind == IrCondition::Overflow || condition_kind == IrCondition::NoOverflow)) {
+      // Signed overflow of a - b: the operands' signs differ and the wrapped difference does not
+      // have the sign of a.
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      // Unsigned casts: a frame local may carry a signed type, and signed overflow in the
+      // printed subtraction would be undefined.
+      const std::string cast = "(u" + std::to_string(width * 8U) + ")";
+      const std::string a = unsigned_operand(previous->a, cast);
+      const std::string b = unsigned_operand(previous->b, cast);
+      text = "(i" + std::to_string(width * 8U) + ")((" + a + " ^ " + b + ") & (" + a + " ^ (" + a +
+             " - " + b + "))) " + (condition_kind == IrCondition::Overflow ? "<" : ">=") + " 0";
+    } else if (previous != nullptr && previous->op == IrOp::Compare &&
+               (condition_kind == IrCondition::Negative ||
+                condition_kind == IrCondition::Positive)) {
       // SF is the sign of the wrapped difference, not a signed comparison: the
       // two differ when the subtraction overflows.
       const unsigned width =
@@ -343,7 +369,8 @@ class Renderer {
               ? previous->a.width
               : 8;
       const std::string bits = std::to_string(width * 8U);
-      text = "(i" + bits + ")(" + operand(previous->a) + " - " + operand(previous->b) + ") " +
+      text = "(i" + bits + ")(" + unsigned_operand(previous->a, "(u" + bits + ")") + " - " +
+             unsigned_operand(previous->b, "(u" + bits + ")") + ") " +
              ir_condition_operator(condition_kind) + " 0";
     } else if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
       text = signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
@@ -684,9 +711,15 @@ class Renderer {
                     : " when " + std::string(ir_condition_operator(statement.condition))) +
                ", else nzcv " + operand(statement.c) + " */";
       case IrOp::Compare:
+        if (statement.text == "carried") {
+          return "";
+        }
         return "/* flags = " + operand(statement.a) + " " +
                ir_condition_operator(statement.condition) + " " + operand(statement.b) + " */";
       case IrOp::Test:
+        if (statement.text == "carried") {
+          return "";
+        }
         return "/* flags = " + operand(statement.a) + " & " + operand(statement.b) + " */";
       case IrOp::Unsupported:
         return "/* unsupported: " + statement.text + " */";

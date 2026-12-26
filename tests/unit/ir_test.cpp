@@ -1530,6 +1530,41 @@ TEST(Ir, PrintsSignFlagAfterCompareFromTheDifference) {
   EXPECT_NE(jns.find("(i32)((u32)rdi - (u32)rsi) >= 0"), std::string::npos) << jns;
 }
 
+// Signed overflow has no C operator, so it prints as the sign test that defines it.
+TEST(Ir, PrintsOverflowAfterCompareFromTheOperandSigns) {
+  // cmp edi, esi; jo +6; mov eax, 3; ret; mov eax, 7; ret
+  const std::string jo =
+      printed_x86_64({0x39, 0xF7, 0x70, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  const std::string sign = "(i32)(((u32)rdi ^ (u32)rsi) & ((u32)rdi ^ ((u32)rdi - (u32)rsi)))";
+  EXPECT_NE(jo.find(sign + " < 0"), std::string::npos) << jo;
+  EXPECT_EQ(jo.find("flags ?"), std::string::npos) << jo;
+  const std::string jno =
+      printed_x86_64({0x39, 0xF7, 0x71, 0x06, 0xB8, 3, 0, 0, 0, 0xC3, 0xB8, 7, 0, 0, 0, 0xC3});
+  EXPECT_NE(jno.find(sign + " >= 0"), std::string::npos) << jno;
+}
+
+// The compared register is overwritten before the branch reads the flags, so it is saved (#400).
+TEST(Ir, ConditionsKeepTheirOperandsAcrossAnOverwrite) {
+  // cmp esi, 1; mov esi, ecx; jg +6; mov eax, 7; ret; mov eax, 3; ret
+  const std::string code = printed_x86_64(
+      {0x83, 0xFE, 0x01, 0x89, 0xCE, 0x7F, 0x06, 0xB8, 7, 0, 0, 0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(code.find("var_0 = (u32)rsi;"), std::string::npos) << code;
+  EXPECT_NE(code.find("(i32)var_0 > 0x1"), std::string::npos) << code;
+  EXPECT_EQ(code.find("flags >"), std::string::npos) << code;
+}
+
+// A flag-neutral instruction between the compare and the branch leaves the condition as it is
+// (#400).
+TEST(Ir, ConditionsKeepTheirOperandsAcrossAFlagNeutralInstruction) {
+  // cmp esi, 1; mov edx, ecx; jg +3; mov eax, edx; ret; mov eax, 3; ret
+  const std::string code = printed_x86_64(
+      {0x83, 0xFE, 0x01, 0x89, 0xCA, 0x7F, 0x03, 0x89, 0xD0, 0xC3, 0xB8, 3, 0, 0, 0, 0xC3});
+  EXPECT_NE(code.find("rcx"), std::string::npos) << code;  // the neutral move is live
+  EXPECT_NE(code.find("(i32)rsi > 0x1"), std::string::npos) << code;
+  EXPECT_EQ(code.find("var_0"), std::string::npos) << code;
+  EXPECT_EQ(code.find("flags >"), std::string::npos) << code;
+}
+
 TEST(Ir, LiftsElfEntryPointIntoVerifiedIr) {
   auto loaded = donkey::load_binary(fixture_path("tiny-elf-x86_64"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;

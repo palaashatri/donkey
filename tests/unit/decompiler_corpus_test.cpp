@@ -1543,6 +1543,10 @@ TEST(DecompilerCorpus, StatementPassesShortenThePseudocode) {
       // sign-only-result checks) run here too, through the same helper.
       donkey::internal::finish_lifted_function(piped, loaded.value().image.architecture,
                                                loaded.value().image.format);
+      // Both sides: it adds the statements that keep a condition's operands (#400), which the
+      // passes neither add nor remove.
+      donkey::internal::finish_lifted_function(before, loaded.value().image.architecture,
+                                               loaded.value().image.format);
 
       // Statement lines: the lines of the body that hold a C statement. Headers, notes,
       // labels and braces are not counted, so the measure does not depend on them.
