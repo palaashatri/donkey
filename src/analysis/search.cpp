@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "donkey/core/checked.h"
+
 namespace donkey {
 namespace {
 
@@ -14,9 +16,22 @@ constexpr std::size_t kCancelStride = 1U << 20U;  // bytes between cancellation 
 constexpr std::size_t kInstructionStride = 4096;  // instructions between cancellation checks
 
 struct PatternByte {
-  bool wildcard = false;
   std::uint8_t value = 0;
+  std::uint8_t mask = 0;
 };
+
+int hex_digit_value(char c) noexcept {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return 10 + (c - 'a');
+  }
+  if (c >= 'A' && c <= 'F') {
+    return 10 + (c - 'A');
+  }
+  return -1;
+}
 
 Result<std::vector<PatternByte>> parse_pattern(std::string_view text, std::size_t max_length) {
   std::vector<PatternByte> bytes;
@@ -33,17 +48,31 @@ Result<std::vector<PatternByte>> parse_pattern(std::string_view text, std::size_
       ++i;
     }
     const std::string_view token = text.substr(start, i - start);
-    if (token == "??") {
-      bytes.push_back(PatternByte{true, 0});
-    } else if (token.size() == 2 && std::isxdigit(static_cast<unsigned char>(token[0])) != 0 &&
-               std::isxdigit(static_cast<unsigned char>(token[1])) != 0) {
-      const std::string pair(token);
-      bytes.push_back(PatternByte{false, static_cast<std::uint8_t>(std::stoul(pair, nullptr, 16))});
-    } else {
+    if (token.size() != 2) {
       return make_error<std::vector<PatternByte>>(
           Status::InvalidInput, "search.pattern",
-          "'" + std::string(token) + "' is not a byte (two hex digits, or ?? for any byte)");
+          "'" + std::string(token) +
+              "' is not a byte (two hex digits, with ? for any wildcard nibble)");
     }
+    std::uint8_t value = 0;
+    std::uint8_t mask = 0;
+    for (std::size_t nibble = 0; nibble < 2; ++nibble) {
+      const char ch = token[nibble];
+      const unsigned shift = nibble == 0 ? 4U : 0U;
+      if (ch == '?') {
+        continue;
+      }
+      const int digit = hex_digit_value(ch);
+      if (digit < 0) {
+        return make_error<std::vector<PatternByte>>(
+            Status::InvalidInput, "search.pattern",
+            "'" + std::string(token) +
+                "' is not a byte (two hex digits, with ? for any wildcard nibble)");
+      }
+      value |= static_cast<std::uint8_t>(static_cast<unsigned>(digit) << shift);
+      mask |= static_cast<std::uint8_t>(0x0FU << shift);
+    }
+    bytes.push_back(PatternByte{value, mask});
     if (bytes.size() > max_length) {
       return make_error<std::vector<PatternByte>>(
           Status::InvalidInput, "search.pattern",
@@ -55,17 +84,17 @@ Result<std::vector<PatternByte>> parse_pattern(std::string_view text, std::size_
                                                 "the pattern is empty");
   }
   const bool fixed =
-      std::any_of(bytes.begin(), bytes.end(), [](const PatternByte& b) { return !b.wildcard; });
+      std::any_of(bytes.begin(), bytes.end(), [](const PatternByte& b) { return b.mask != 0; });
   if (!fixed) {
     return make_error<std::vector<PatternByte>>(Status::InvalidInput, "search.pattern",
-                                                "a pattern needs at least one fixed byte");
+                                                "a pattern needs at least one fixed nibble");
   }
   return bytes;
 }
 
 bool matches_at(std::span<const std::byte> bytes, const std::vector<PatternByte>& pattern) {
   for (std::size_t k = 0; k < pattern.size(); ++k) {
-    if (!pattern[k].wildcard && std::to_integer<std::uint8_t>(bytes[k]) != pattern[k].value) {
+    if ((std::to_integer<std::uint8_t>(bytes[k]) & pattern[k].mask) != pattern[k].value) {
       return false;
     }
   }
@@ -135,8 +164,9 @@ Result<SearchHits> search_bytes(const BinaryImage& image, std::span<const std::b
       continue;
     }
     const std::size_t begin = static_cast<std::size_t>(section.file_offset);
-    const std::size_t end = static_cast<std::size_t>(
-        std::min<std::uint64_t>(section.file_offset + section.file_size, file.size()));
+    const std::uint64_t avail = file.size() - section.file_offset;
+    const std::size_t end =
+        begin + static_cast<std::size_t>(std::min<std::uint64_t>(section.file_size, avail));
     if (end - begin < bytes.size()) {
       continue;
     }
@@ -152,11 +182,16 @@ Result<SearchHits> search_bytes(const BinaryImage& image, std::span<const std::b
       if (!matches_at(file.subspan(at, bytes.size()), bytes)) {
         continue;
       }
+      std::uint64_t hit_addr = 0;
+      if (checked::add_overflow(section.address, static_cast<std::uint64_t>(at - begin),
+                                hit_addr)) {
+        continue;
+      }
       if (hits.addresses.size() >= options.max_hits) {
         hits.truncated = true;
         return hits;
       }
-      hits.addresses.push_back(section.address + (at - section.file_offset));
+      hits.addresses.push_back(hit_addr);
     }
   }
   return hits;
