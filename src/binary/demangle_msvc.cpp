@@ -717,13 +717,11 @@ class MsvcParser {
         append_escaped_unit(out, unit, /*wide=*/true);
       }
     } else {
-      // char16_t and char32_t literals share the `_0` form. Zero code units in an even-length
-      // string mean the width is not known to be one byte. A truncated wide literal whose first
-      // 32 bytes hold no zero cannot be told from a narrow one, and reads as narrow.
-      const bool maybe_wide =
-          byte_length > 32U
-              ? std::find(bytes.begin(), bytes.end(), 0U) != bytes.end()
-              : bytes.size() >= 2U && bytes.back() == 0U && bytes[bytes.size() - 2U] == 0U;
+      // char16_t and char32_t literals share the `_0` form. An even-length string is not decoded
+      // when it ends in a zero code unit, or is truncated (only the first 32 bytes are kept, so
+      // nothing shows that its width is one byte).
+      const bool maybe_wide = byte_length > 32U || (bytes.size() >= 2U && bytes.back() == 0U &&
+                                                    bytes[bytes.size() - 2U] == 0U);
       if (byte_length % 2U == 0U && maybe_wide) {
         return fail("demangle.unsupported", "UTF-16 and UTF-32 string literals are not decoded");
       }

@@ -312,6 +312,41 @@ donkey::BinaryImage make_dwarf_image(
 
 }  // namespace
 
+// An eleventh ULEB128 byte is past any 64-bit value, even when it adds no bits.
+TEST(DebugInfo, RefusesAUlebLongerThanSixtyFourBits) {
+  std::vector<std::byte> abbrev;
+  dbg_push_uleb(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x2e);  // DW_TAG_subprogram
+  dbg_push_u8(abbrev, 0);
+  dbg_push_uleb(abbrev, 0x03);
+  dbg_push_uleb(abbrev, 0x08);  // DW_AT_name, DW_FORM_string
+  dbg_push_uleb(abbrev, 0x11);
+  dbg_push_uleb(abbrev, 0x01);  // DW_AT_low_pc, DW_FORM_addr
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  const auto read_with_code = [&](const std::vector<int>& code) {
+    std::vector<std::byte> body;
+    dbg_push_u16(body, 4);  // DWARF 4
+    dbg_push_u32(body, 0);  // abbrev offset
+    dbg_push_u8(body, 8);   // addr size
+    for (const int byte : code) {
+      dbg_push_u8(body, static_cast<std::uint8_t>(byte));
+    }
+    dbg_push_cstr(body, "named");
+    dbg_push_u64(body, 0x1000);
+    std::vector<std::byte> info;
+    dbg_push_u32(info, static_cast<std::uint32_t>(body.size()));
+    info.insert(info.end(), body.begin(), body.end());
+    std::vector<std::byte> file;
+    const auto image = make_dwarf_image(file, {{".debug_info", info}, {".debug_abbrev", abbrev}});
+    const auto res = donkey::read_debug_info(image, file);
+    return res.has_value() ? res.value().functions.size() : std::size_t{0};
+  };
+  EXPECT_EQ(read_with_code({0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00}), 1U);
+  EXPECT_EQ(read_with_code({0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00}), 0U);
+}
+
 TEST(DebugInfo, ReadsDwarf4DebugRangesWithBaseSelectionAndSkipsEmpty) {
   // abbrev: 1 = DW_TAG_compile_unit (children, DW_AT_low_pc addr),
   //         2 = DW_TAG_subprogram (no children, DW_AT_name string, DW_AT_ranges sec_offset).

@@ -144,7 +144,7 @@ TEST(DemangleMsvc, DemanglesStringLiteralsMemberPointersAndArrays) {
       {"??_C@_02ABCDEFGH@?$AAx?$AA@", "\"\\0x\""},
       {"??_C@_01ABCDEFGH@?a?$AA@", "\"\\xE1\""},
       {"??_C@_01ABCDEFGH@?$AB?$AA@", "\"\\x01\""},
-      {"??_C@_0CE@ABCDEFGH@0123456789abcdef0123456789abcdef@",
+      {"??_C@_0CF@ABCDEFGH@0123456789abcdef0123456789abcdef@",
        "\"0123456789abcdef0123456789abcdef\"..."},
       {"??_C@_15GANGMFKL@?$AA?$CF?$AAs?$AA?$AA@", "L\"%s\""},
       {"??_C@_19CIJIHAKK@?$AAN?$AAU?$AAL?$AAL?$AA?$AA@", "L\"NULL\""},
@@ -194,4 +194,11 @@ TEST(DemangleMsvc, EnforcesTheInputAndOutputLimits) {
   const auto too_large = donkey::demangle_msvc("?plain@@YAXXZ", small_output);
   ASSERT_FALSE(too_large);
   EXPECT_EQ(too_large.diagnostic().code, "demangle.too_large");
+}
+
+// 16 copies of u"\u4141" keep 32 bytes of 'A', the same as a narrow literal of that length.
+TEST(DemangleMsvc, DeclinesATruncatedLiteralOfAmbiguousWidth) {
+  const auto ambiguous =
+      donkey::demangle_msvc("??_C@_0CC@ABCDEFGH@AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA@");
+  EXPECT_FALSE(ambiguous.has_value());
 }

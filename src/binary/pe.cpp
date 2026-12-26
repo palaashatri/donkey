@@ -709,10 +709,10 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
       bool delay_ended = false;
       for (std::uint64_t i = 0; i < descriptor_limit; ++i) {
         delay_ended = true;  // every break below is a terminator or has its own diagnostic
-        std::uint64_t desc_off = 0;
         const auto descriptor =
             backed_offset(image, directories[13].rva + i * 32, 32, reader.size());
-        if (checked::add_overflow(delay_offset.value(), i * 32, desc_off) || !descriptor) {
+        const std::uint64_t desc_off = descriptor.value_or(delay_offset.value() + i * 32);
+        if (!descriptor) {
           image.partial = true;
           image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
                                "delay-load import descriptor extends past its backing data",
@@ -769,9 +769,10 @@ Result<void> parse_pe(ByteReader reader, BinaryImage& image) {
         bool stopped = false;
         bool thunks_ended = false;
         for (std::uint64_t j = 0; j < kMaxThunks; ++j) {
-          std::uint64_t thunk_at = 0;
-          if (checked::add_overflow(thunk_offset.value(), j * pointer_size, thunk_at) ||
-              !backed_offset(image, int_rva + j * pointer_size, pointer_size, reader.size())) {
+          const auto thunk =
+              backed_offset(image, int_rva + j * pointer_size, pointer_size, reader.size());
+          const std::uint64_t thunk_at = thunk.value_or(thunk_offset.value() + j * pointer_size);
+          if (!thunk) {
             image.partial = true;
             image.add_diagnostic(Status::Partial, "pe.delay_import_out_of_bounds",
                                  "delay-load import thunk extends past its backing data", thunk_at);
