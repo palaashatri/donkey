@@ -79,7 +79,7 @@ run_cli(decompile "${FIXTURE}" --function ${ADDRESS} --project "${DATABASE}")
 require_success("decompile with types")
 require_output("u32 add_three(char *value)")
 require_output("point_t scratch;")
-require_output("scratch = (u32)rax;")
+require_output("scratch = (u32)rdi;")
 
 # An unknown type is refused and changes nothing.
 run_cli(project local-type "${DATABASE}" 1 ${ADDRESS} arg:0 "nosuchtype *")
