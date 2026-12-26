@@ -106,6 +106,14 @@ inline constexpr std::size_t kKeyActionCount = static_cast<std::size_t>(KeyActio
 [[nodiscard]] std::string format_key_chord(const KeyChord& chord);
 [[nodiscard]] Result<KeyChord> parse_key_chord(std::string_view text);
 
+/// The chord as a menu shows it: `format_key_chord`, with "Cmd" for "Ctrl" on Apple systems.
+[[nodiscard]] std::string shortcut_label(const KeyChord& chord, bool apple);
+
+/// The File menu's chords. They are fixed: the configurable map holds the analysis actions.
+inline constexpr KeyChord kOpenFileChord{KeyCode::O, true, false, false};
+inline constexpr KeyChord kSaveProjectChord{KeyCode::S, true, false, false};
+inline constexpr KeyChord kQuitChord{KeyCode::Q, true, false, false};
+
 class Keymap {
  public:
   [[nodiscard]] static Keymap defaults() noexcept;

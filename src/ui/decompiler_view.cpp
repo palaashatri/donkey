@@ -1110,7 +1110,7 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
   }
 
   ImGui::Separator();
-  if (!ImGui::CollapsingHeader("Emulate", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (!ImGui::CollapsingHeader("Emulate")) {
     return;
   }
   ImGui::TextDisabled(
@@ -1290,7 +1290,28 @@ void decompiler(const Document& document, UiState& state) {
     }
   }
 
-  components::heading("Pseudocode");
+  // The pseudocode keeps the symbol as the engine names it (a C identifier); the readable name is
+  // the first item of the header row, with the raw symbol as its tooltip (G10-T4).
+  const std::string header_name = shown_function_name(state, *function);
+  ImGui::TextUnformatted(header_name.c_str());
+  if (ImGui::IsItemHovered() && header_name != function->name) {
+    ImGui::SetTooltip("%s", function->name.c_str());
+  }
+  if (ImGui::BeginPopupContextItem("##functionmenu")) {
+    const std::string* rename =
+        state.annotations != nullptr ? state.annotations->rename_at(function->address) : nullptr;
+    if (ImGui::MenuItem("Rename function…")) {
+      state.request_annotation(AnnotationKind::Rename, function->address,
+                               rename != nullptr ? *rename : function->name);
+    }
+    if (ImGui::MenuItem("Comment…")) {
+      const std::string* comment =
+          state.annotations != nullptr ? state.annotations->comment_at(function->address) : nullptr;
+      state.request_annotation(AnnotationKind::Comment, function->address,
+                               comment != nullptr ? *comment : std::string());
+    }
+    ImGui::EndPopup();
+  }
   ImGui::SameLine();
   ImGui::TextDisabled("%s", components::format_address(function->address).c_str());
   ImGui::SameLine();
@@ -1317,36 +1338,12 @@ void decompiler(const Document& document, UiState& state) {
     }
   }
 
-  // The pseudocode keeps the symbol as the engine names it (a C identifier); the readable name is
-  // the header, with the raw symbol as its tooltip (G10-T4).
-  const std::string header_name = shown_function_name(state, *function);
-  ImGui::TextUnformatted(header_name.c_str());
-  if (ImGui::IsItemHovered() && header_name != function->name) {
-    ImGui::SetTooltip("%s", function->name.c_str());
-  }
-  if (ImGui::BeginPopupContextItem("##functionmenu")) {
-    const std::string* rename =
-        state.annotations != nullptr ? state.annotations->rename_at(function->address) : nullptr;
-    if (ImGui::MenuItem("Rename function…")) {
-      state.request_annotation(AnnotationKind::Rename, function->address,
-                               rename != nullptr ? *rename : function->name);
-    }
-    if (ImGui::MenuItem("Comment…")) {
-      const std::string* comment =
-          state.annotations != nullptr ? state.annotations->comment_at(function->address) : nullptr;
-      state.request_annotation(AnnotationKind::Comment, function->address,
-                               comment != nullptr ? *comment : std::string());
-    }
-    ImGui::EndPopup();
-  }
-
   // The locals of the lift (G12-T3): a parameter ("arg:<index>"), a frame slot
   // ("frame:<base>:<offset>") or a register ("reg:<register>"). A row is renamed by its context
   // menu, a double click or F2, and
   // typed from its context menu or the palette; the Type column shows the declaration the
   // pseudocode prints for a typed local.
-  if (!state.pseudocode_locals.empty() &&
-      ImGui::CollapsingHeader("Locals", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (!state.pseudocode_locals.empty() && ImGui::CollapsingHeader("Locals")) {
     const ImGuiTableFlags local_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
                                         ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
     if (ImGui::BeginTable("##locals", 3, local_flags, ImVec2(0.0f, 110.0f))) {
@@ -1525,7 +1522,9 @@ void decompiler(const Document& document, UiState& state) {
   }
   // The pseudocode child leaves room for the Emulate panel under it (G27-T3).
   const float available = ImGui::GetContentRegionAvail().y;
-  const float pseudocode_height = std::max(80.0f, available * 0.55f);
+  const bool emulate_open = ImGui::GetStateStorage()->GetBool(ImGui::GetID("Emulate"));
+  const float pseudocode_height = std::max(
+      80.0f, emulate_open ? available * 0.55f : available - ImGui::GetFrameHeightWithSpacing());
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, pseudocode_height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
   if (state.pseudocode_in_progress) {

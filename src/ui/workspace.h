@@ -835,13 +835,13 @@ class Workspace {
   bool show_data_ = true;
   bool show_debugger_ = true;
   bool show_diagnostics_ = true;
-  bool show_classes_ = true;
+  bool show_classes_ = false;
   bool show_types_ = false;
-  bool show_search_ = true;
+  bool show_search_ = false;
   bool show_diff_ = false;
   bool show_script_console_ = true;
-  bool show_symbols_ = true;
-  bool show_xref_graph_ = true;
+  bool show_symbols_ = false;
+  bool show_xref_graph_ = false;
   bool last_graph_focus_ = false;
   Keymap keymap_ = Keymap::defaults();
   bool show_about_ = false;
@@ -859,6 +859,8 @@ class Workspace {
   /// A window to focus once it is shown: a palette "Show ..." command sets it, and the next frame
   /// focuses the window, after draw_panels has shown it.
   const char* focus_window_ = nullptr;
+  /// Tabs a fresh default layout still has to bring forward, last first.
+  std::vector<const char*> startup_focus_;
   char goto_buffer_[256] = {};
   std::string goto_error_;
   GalleryState gallery_;

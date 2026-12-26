@@ -14,6 +14,14 @@
 namespace donkey::ui {
 namespace {
 
+std::string menu_shortcut(const KeyChord& chord) {
+#if defined(__APPLE__)
+  return shortcut_label(chord, true);
+#else
+  return shortcut_label(chord, false);
+#endif
+}
+
 constexpr const char* kSectionsWindow = "Sections";
 constexpr const char* kFunctionsWindow = "Functions";
 constexpr const char* kDisassemblyWindow = "Disassembly";
@@ -340,7 +348,14 @@ void Workspace::draw(bool& quit) {
       return chord_pressed(keymap_.chord(action), repeat);
     };
 
-    if (pressed(KeyAction::Redo, true)) {
+    if (chord_pressed(kOpenFileChord, false) && open_file_handler_ != nullptr) {
+      open_file_handler_();
+    } else if (chord_pressed(kSaveProjectChord, false) && session_.has_project() &&
+               !session_.busy()) {
+      session_.save_project(session_.project_path());
+    } else if (chord_pressed(kQuitChord, false)) {
+      quit = true;
+    } else if (pressed(KeyAction::Redo, true)) {
       session_.redo();
     } else if (pressed(KeyAction::Undo, true)) {
       session_.undo();
@@ -779,6 +794,11 @@ void Workspace::draw(bool& quit) {
   draw_command_palette();
   // A window a palette command showed is focused now, after draw_panels has shown it (the command
   // ran at the end of the previous frame). Then the command the palette chose runs.
+  if (focus_window_ == nullptr && !startup_focus_.empty() &&
+      ImGui::FindWindowByName(startup_focus_.back()) != nullptr) {
+    focus_window_ = startup_focus_.back();
+    startup_focus_.pop_back();
+  }
   if (focus_window_ != nullptr) {
     ImGui::SetWindowFocus(focus_window_);
     focus_window_ = nullptr;
@@ -1011,18 +1031,21 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                  }});
   const bool bookmarked =
       state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
-  entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B",
-                                 selected,
+  entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark",
+                                 menu_shortcut(keymap_.chord(KeyAction::ToggleBookmark)), selected,
                                  [this] { session_.toggle_bookmark(state_.selected_address); }});
-  entries.push_back(PaletteEntry{"Back", "Alt+Left", state_.can_nav_back(),
+  entries.push_back(PaletteEntry{"Back", menu_shortcut(keymap_.chord(KeyAction::NavigateBack)),
+                                 state_.can_nav_back(),
                                  [this] { state_.nav_back(session_.document().get()); }});
-  entries.push_back(PaletteEntry{"Forward", "Alt+Right", state_.can_nav_forward(),
-                                 [this] { state_.nav_forward(session_.document().get()); }});
-  entries.push_back(
-      PaletteEntry{"Undo", "Cmd+Z", session_.can_undo(), [this] { session_.undo(); }});
-  entries.push_back(
-      PaletteEntry{"Redo", "Cmd+Shift+Z", session_.can_redo(), [this] { session_.redo(); }});
-  entries.push_back(PaletteEntry{"Save Project", "Cmd+S", session_.has_project() && idle,
+  entries.push_back(PaletteEntry{
+      "Forward", menu_shortcut(keymap_.chord(KeyAction::NavigateForward)), state_.can_nav_forward(),
+      [this] { state_.nav_forward(session_.document().get()); }});
+  entries.push_back(PaletteEntry{"Undo", menu_shortcut(keymap_.chord(KeyAction::Undo)),
+                                 session_.can_undo(), [this] { session_.undo(); }});
+  entries.push_back(PaletteEntry{"Redo", menu_shortcut(keymap_.chord(KeyAction::Redo)),
+                                 session_.can_redo(), [this] { session_.redo(); }});
+  entries.push_back(PaletteEntry{"Save Project", menu_shortcut(kSaveProjectChord),
+                                 session_.has_project() && idle,
                                  [this] { session_.save_project(session_.project_path()); }});
   entries.push_back(PaletteEntry{"Reload", "", !session_.path().empty() && idle,
                                  [this] { session_.open(session_.path()); }});
@@ -1150,7 +1173,8 @@ void Workspace::draw_menu_bar(bool& quit) {
     return;
   }
   if (ImGui::BeginMenu("File")) {
-    if (ImGui::MenuItem("Open File…", "Cmd+O", false, open_file_handler_ != nullptr)) {
+    if (ImGui::MenuItem("Open File…", menu_shortcut(kOpenFileChord).c_str(), false,
+                        open_file_handler_ != nullptr)) {
       open_file_handler_();
     }
     if (ImGui::MenuItem("Open path…")) {
@@ -1160,7 +1184,7 @@ void Workspace::draw_menu_bar(bool& quit) {
       open_project_popup_ = true;
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Save Project", "Cmd+S", false,
+    if (ImGui::MenuItem("Save Project", menu_shortcut(kSaveProjectChord).c_str(), false,
                         session_.has_project() && !session_.busy())) {
       session_.save_project(session_.project_path());
     }
@@ -1190,22 +1214,25 @@ void Workspace::draw_menu_bar(bool& quit) {
       session_.open(session_.path());
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Quit", "Cmd+Q")) {
+    if (ImGui::MenuItem("Quit", menu_shortcut(kQuitChord).c_str())) {
       quit = true;
     }
     ImGui::EndMenu();
   }
   if (ImGui::BeginMenu("Edit")) {
-    if (ImGui::MenuItem("Undo", "Cmd+Z", false, session_.can_undo())) {
+    if (ImGui::MenuItem("Undo", menu_shortcut(keymap_.chord(KeyAction::Undo)).c_str(), false,
+                        session_.can_undo())) {
       session_.undo();
     }
-    if (ImGui::MenuItem("Redo", "Cmd+Shift+Z", false, session_.can_redo())) {
+    if (ImGui::MenuItem("Redo", menu_shortcut(keymap_.chord(KeyAction::Redo)).c_str(), false,
+                        session_.can_redo())) {
       session_.redo();
     }
     ImGui::Separator();
     const bool bookmarked =
         state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
-    if (ImGui::MenuItem(bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B", false,
+    if (ImGui::MenuItem(bookmarked ? "Remove Bookmark" : "Toggle Bookmark",
+                        menu_shortcut(keymap_.chord(KeyAction::ToggleBookmark)).c_str(), false,
                         state_.selected_address != 0)) {
       session_.toggle_bookmark(state_.selected_address);
     }
@@ -1917,12 +1944,9 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
   ImGui::DockBuilderSetNodeSize(root, ImGui::GetMainViewport()->WorkSize);
 
   ImGuiID center = root;
-  ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.24f, nullptr, &center);
-  ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.28f, nullptr, &center);
-  ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.28f, nullptr, &center);
-  ImGuiID decompiler = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.55f, nullptr, &center);
-  ImGuiID left_bottom = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.48f, nullptr, &left);
-  ImGuiID right_bottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.55f, nullptr, &right);
+  ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.18f, nullptr, &center);
+  ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.15f, nullptr, &center);
+  ImGuiID decompiler = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
 
   ImGui::DockBuilderDockWindow(kDisassemblyWindow, center);
   ImGui::DockBuilderDockWindow(kGraphWindow, center);
@@ -1934,10 +1958,18 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
   ImGui::DockBuilderDockWindow(kDataWindow, bottom);
   ImGui::DockBuilderDockWindow(kDebuggerWindow, bottom);
   ImGui::DockBuilderDockWindow(kScriptConsoleWindow, bottom);
+  ImGui::DockBuilderDockWindow(kSearchWindow, bottom);
+  ImGui::DockBuilderDockWindow(kFunctionsWindow, left);
   ImGui::DockBuilderDockWindow(kSectionsWindow, left);
-  ImGui::DockBuilderDockWindow(kFunctionsWindow, left_bottom);
-  ImGui::DockBuilderDockWindow(kOverviewWindow, right);
-  ImGui::DockBuilderDockWindow(kDiagnosticsWindow, right_bottom);
+  ImGui::DockBuilderDockWindow(kOverviewWindow, left);
+  ImGui::DockBuilderDockWindow(kDiagnosticsWindow, left);
+  ImGui::DockBuilderDockWindow(kTypesWindow, left);
+  ImGui::DockBuilderDockWindow(kClassesWindow, left);
+  ImGui::DockBuilderDockWindow(kSymbolsWindow, left);
+  ImGui::DockBuilderDockWindow(kXrefGraphWindow, center);
+  ImGui::DockBuilderDockWindow(kDiffWindow, center);
+  // The tab each group opens on, brought forward one per frame once the windows exist.
+  startup_focus_ = {kDisassemblyWindow, kXrefsWindow, kFunctionsWindow};
   ImGui::DockBuilderFinish(root);
 }
 

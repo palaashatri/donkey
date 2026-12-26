@@ -1,4 +1,5 @@
 #include "keymap.h"
+#include "frame_pacing.h"
 
 #include <gtest/gtest.h>
 
@@ -54,6 +55,22 @@ TEST(Keymap, RejectsConflictsUnknownActionsAndBadChords) {
   EXPECT_EQ(parse_keymap("rename = Ctrl+\n").diagnostic().code, "keymap.invalid_chord");
   EXPECT_EQ(parse_keymap("rename = N\nshow_xrefs = N\n").diagnostic().code, "keymap.conflict");
   EXPECT_EQ(parse_keymap("malformed line\n").diagnostic().code, "keymap.parse_error");
+}
+
+TEST(Keymap, ShortcutLabelsFollowThePlatform) {
+  const Keymap map = Keymap::defaults();
+  EXPECT_EQ(shortcut_label(kOpenFileChord, false), "Ctrl+O");
+  EXPECT_EQ(shortcut_label(kOpenFileChord, true), "Cmd+O");
+  EXPECT_EQ(shortcut_label(map.chord(KeyAction::Redo), false), "Ctrl+Shift+Z");
+  EXPECT_EQ(shortcut_label(map.chord(KeyAction::Redo), true), "Cmd+Shift+Z");
+  EXPECT_EQ(shortcut_label(map.chord(KeyAction::NavigateBack), true), "Alt+Left");
+}
+
+TEST(FramePacing, TheLoopWaitsOnlyWhenNothingIsHappening) {
+  EXPECT_EQ(frame_wait_ms(0, false, false), 0);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, false), kIdleWaitMs);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, true, false), 0);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, true), 0);
 }
 
 }  // namespace

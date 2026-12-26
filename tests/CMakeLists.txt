@@ -691,6 +691,14 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   set_tests_properties(ui.smoke_loads_pe ui.smoke_loads_macho ui.smoke_software_renderer
                        PROPERTIES TIMEOUT 120)
 
+  # An idle window must not keep drawing (#401). Reads /proc, so Linux only.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME ui.idle_cpu
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ui/idle_cpu.sh $<TARGET_FILE:donkey>
+                     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 40)
+    set_tests_properties(ui.idle_cpu PROPERTIES TIMEOUT 120)
+  endif()
+
   add_test(NAME ui.smoke_rejects_unknown_option COMMAND donkey --nope)
   set_tests_properties(ui.smoke_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
 
@@ -745,6 +753,7 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   endif()
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
   # Inline data/array/string/undefined rows in Disassembly (G12-T2), cross-platform fixture.
+  donkey_ui_script(default_layout)
   donkey_ui_script(data_inline FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings/hello-x86_64)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)

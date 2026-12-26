@@ -146,6 +146,14 @@ std::string format_key_chord(const KeyChord& chord) {
   return out;
 }
 
+std::string shortcut_label(const KeyChord& chord, bool apple) {
+  std::string out = format_key_chord(chord);
+  if (apple && chord.shortcut) {
+    out.replace(0, 4, "Cmd");
+  }
+  return out;
+}
+
 Result<KeyChord> parse_key_chord(std::string_view text) {
   const std::string cleaned = trim(text);
   if (cleaned.empty()) {
