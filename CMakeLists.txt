@@ -207,6 +207,7 @@ add_library(donkey_project STATIC
   src/project/interchange.cpp
   src/project/local_types.cpp
   src/project/project.cpp
+  src/project/sarif.cpp
   src/project/string_literals.cpp
   src/project/symbol_export.cpp
   src/project/typelib.cpp
