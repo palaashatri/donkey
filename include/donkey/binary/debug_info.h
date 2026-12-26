@@ -82,9 +82,17 @@ struct DebugStackSlot {
   std::uint32_t line = 0;
 };
 
+struct DebugAddressRange {
+  std::uint64_t start = 0;
+  std::uint64_t end = 0;
+};
+
 struct DebugFunction {
   std::uint64_t address = 0;
   std::uint64_t size = 0;  ///< 0 when only the start is known
+  /// Non-empty when code placement came from `DW_AT_ranges` (`.debug_ranges` or
+  /// `.debug_rnglists`). `address`/`size` mirror the first range.
+  std::vector<DebugAddressRange> ranges;
   std::string name;
   std::string linkage_name;
   std::uint64_t return_type = 0;  ///< 0 = void or unknown

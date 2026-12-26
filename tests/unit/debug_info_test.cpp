@@ -231,16 +231,286 @@ TEST(DebugInfo, FunctionsGivenByRangesAreReadOrReportedPartial) {
   }
   ASSERT_TRUE(info.has_value()) << info.diagnostic().message;
   bool split_read = false;
+  std::uint64_t split_addr = 0;
+  std::uint64_t split_size = 0;
   for (const auto& f : info.value().functions) {
-    split_read = split_read || f.name == "donkey_ranges_split";
+    if (f.name == "donkey_ranges_split") {
+      split_read = true;
+      split_addr = f.address;
+      split_size = f.size;
+    }
   }
-  bool reported = false;
-  for (const auto& d : info.value().diagnostics) {
-    reported = reported || d.code == "dwarf.ranges_unsupported";
-  }
-  EXPECT_TRUE(split_read || (info.value().partial && reported))
-      << "donkey_ranges_split was dropped without a diagnostic";
+  EXPECT_TRUE(split_read) << "donkey_ranges_split was not read from DW_AT_ranges";
+  EXPECT_NE(split_addr, 0U);
+  EXPECT_GT(split_size, 0U);
 #endif
+}
+
+namespace {
+
+void dbg_push_u8(std::vector<std::byte>& out, std::uint8_t v) {
+  out.push_back(static_cast<std::byte>(v));
+}
+
+void dbg_push_u16(std::vector<std::byte>& out, std::uint16_t v) {
+  dbg_push_u8(out, static_cast<std::uint8_t>(v & 0xFFU));
+  dbg_push_u8(out, static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void dbg_push_u32(std::vector<std::byte>& out, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) {
+    dbg_push_u8(out, static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+  }
+}
+
+void dbg_push_u64(std::vector<std::byte>& out, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    dbg_push_u8(out, static_cast<std::uint8_t>((v >> (i * 8)) & 0xFFU));
+  }
+}
+
+void dbg_push_uleb(std::vector<std::byte>& out, std::uint64_t v) {
+  do {
+    std::uint8_t b = static_cast<std::uint8_t>(v & 0x7FU);
+    v >>= 7U;
+    if (v != 0) b |= 0x80U;
+    dbg_push_u8(out, b);
+  } while (v != 0);
+}
+
+void dbg_push_cstr(std::vector<std::byte>& out, const char* s) {
+  for (; *s != '\0'; ++s) {
+    dbg_push_u8(out, static_cast<std::uint8_t>(*s));
+  }
+  dbg_push_u8(out, 0);
+}
+
+donkey::BinaryImage make_dwarf_image(
+    std::vector<std::byte>& file,
+    const std::vector<std::pair<const char*, std::vector<std::byte>>>& sections) {
+  donkey::BinaryImage image;
+  image.path = "<synthetic dwarf ranges>";
+  image.format = donkey::BinaryFormat::Elf;
+  image.architecture = donkey::Architecture::X86_64;
+  image.bits = 64;
+  image.endian = donkey::Endian::Little;
+  std::uint32_t next_id = 1;
+  for (const auto& [name, bytes] : sections) {
+    donkey::Section sec;
+    sec.id = donkey::SectionId{next_id++};
+    sec.name = name;
+    sec.file_offset = file.size();
+    sec.file_size = bytes.size();
+    sec.virtual_size = bytes.size();
+    sec.has_file_data = true;
+    file.insert(file.end(), bytes.begin(), bytes.end());
+    image.sections.push_back(std::move(sec));
+  }
+  image.file_size = file.size();
+  return image;
+}
+
+}  // namespace
+
+TEST(DebugInfo, ReadsDwarf4DebugRangesWithBaseSelectionAndSkipsEmpty) {
+  // abbrev: 1 = DW_TAG_compile_unit (children, DW_AT_low_pc addr),
+  //         2 = DW_TAG_subprogram (no children, DW_AT_name string, DW_AT_ranges sec_offset).
+  std::vector<std::byte> abbrev;
+  dbg_push_uleb(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x11);
+  dbg_push_u8(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x11);
+  dbg_push_uleb(abbrev, 0x01);  // DW_AT_low_pc, DW_FORM_addr
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 2);
+  dbg_push_uleb(abbrev, 0x2e);
+  dbg_push_u8(abbrev, 0);
+  dbg_push_uleb(abbrev, 0x03);
+  dbg_push_uleb(abbrev, 0x08);  // DW_AT_name, DW_FORM_string
+  dbg_push_uleb(abbrev, 0x55);
+  dbg_push_uleb(abbrev, 0x17);  // DW_AT_ranges, DW_FORM_sec_offset
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+
+  // .debug_ranges: base-select 0x4000, range [0x10, 0x30), empty [0x40, 0x40), range [0x100,
+  // 0x118), end.
+  std::vector<std::byte> ranges;
+  dbg_push_u64(ranges, ~std::uint64_t{0});
+  dbg_push_u64(ranges, 0x4000);
+  dbg_push_u64(ranges, 0x10);
+  dbg_push_u64(ranges, 0x30);
+  dbg_push_u64(ranges, 0x40);
+  dbg_push_u64(ranges, 0x40);
+  dbg_push_u64(ranges, 0x100);
+  dbg_push_u64(ranges, 0x118);
+  dbg_push_u64(ranges, 0);
+  dbg_push_u64(ranges, 0);
+
+  std::vector<std::byte> body;
+  dbg_push_u16(body, 4);   // DWARF 4
+  dbg_push_u32(body, 0);   // abbrev offset
+  dbg_push_u8(body, 8);    // addr size
+  dbg_push_uleb(body, 1);  // CU
+  dbg_push_u64(body, 0x1000);
+  dbg_push_uleb(body, 2);  // subprogram
+  dbg_push_cstr(body, "split_v4");
+  dbg_push_u32(body, 0);   // offset into .debug_ranges
+  dbg_push_uleb(body, 0);  // end children
+
+  std::vector<std::byte> info;
+  dbg_push_u32(info, static_cast<std::uint32_t>(body.size()));
+  info.insert(info.end(), body.begin(), body.end());
+
+  std::vector<std::byte> file;
+  const auto image = make_dwarf_image(
+      file, {{".debug_info", info}, {".debug_abbrev", abbrev}, {".debug_ranges", ranges}});
+  auto res = donkey::read_debug_info(image, file);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  EXPECT_FALSE(res.value().partial);
+  ASSERT_EQ(res.value().functions.size(), 1U);
+  const auto& fn = res.value().functions[0];
+  EXPECT_EQ(fn.name, "split_v4");
+  EXPECT_EQ(fn.address, 0x4010U);
+  EXPECT_EQ(fn.size, 0x20U);
+  ASSERT_EQ(fn.ranges.size(), 2U);
+  EXPECT_EQ(fn.ranges[0].start, 0x4010U);
+  EXPECT_EQ(fn.ranges[0].end, 0x4030U);
+  EXPECT_EQ(fn.ranges[1].start, 0x4100U);
+  EXPECT_EQ(fn.ranges[1].end, 0x4118U);
+}
+
+TEST(DebugInfo, ReadsDwarf5DebugRnglistsViaRnglistx) {
+  // abbrev: 1 = CU (DW_AT_rnglists_base sec_offset),
+  //         2 = subprogram (DW_AT_name string, DW_AT_ranges rnglistx).
+  std::vector<std::byte> abbrev;
+  dbg_push_uleb(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x11);
+  dbg_push_u8(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x74);
+  dbg_push_uleb(abbrev, 0x17);  // DW_AT_rnglists_base, DW_FORM_sec_offset
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 2);
+  dbg_push_uleb(abbrev, 0x2e);
+  dbg_push_u8(abbrev, 0);
+  dbg_push_uleb(abbrev, 0x03);
+  dbg_push_uleb(abbrev, 0x08);  // DW_AT_name, DW_FORM_string
+  dbg_push_uleb(abbrev, 0x55);
+  dbg_push_uleb(abbrev, 0x23);  // DW_AT_ranges, DW_FORM_rnglistx
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+
+  // .debug_rnglists: 12-byte header, offset table [4], list: base_address + offset_pair +
+  // start_length + end.
+  std::vector<std::byte> list_bytes;
+  dbg_push_u8(list_bytes, 0x05);  // DW_RLE_base_address
+  dbg_push_u64(list_bytes, 0x5000);
+  dbg_push_u8(list_bytes, 0x04);  // DW_RLE_offset_pair
+  dbg_push_uleb(list_bytes, 0x10);
+  dbg_push_uleb(list_bytes, 0x28);
+  dbg_push_u8(list_bytes, 0x07);  // DW_RLE_start_length
+  dbg_push_u64(list_bytes, 0x9000);
+  dbg_push_uleb(list_bytes, 0x14);
+  dbg_push_u8(list_bytes, 0x00);  // DW_RLE_end_of_list
+
+  std::vector<std::byte> rnglists;
+  dbg_push_u32(rnglists, static_cast<std::uint32_t>(8 + 4 + list_bytes.size()));
+  dbg_push_u16(rnglists, 5);  // version
+  dbg_push_u8(rnglists, 8);   // address_size
+  dbg_push_u8(rnglists, 0);   // segment_selector_size
+  dbg_push_u32(rnglists, 1);  // offset_entry_count
+  dbg_push_u32(rnglists, 4);  // offset[0] relative to base (12) -> 16
+  rnglists.insert(rnglists.end(), list_bytes.begin(), list_bytes.end());
+
+  std::vector<std::byte> body;
+  dbg_push_u16(body, 5);   // DWARF 5
+  dbg_push_u8(body, 1);    // DW_UT_compile
+  dbg_push_u8(body, 8);    // addr size
+  dbg_push_u32(body, 0);   // abbrev offset
+  dbg_push_uleb(body, 1);  // CU
+  dbg_push_u32(body, 12);  // DW_AT_rnglists_base
+  dbg_push_uleb(body, 2);  // subprogram
+  dbg_push_cstr(body, "split_v5");
+  dbg_push_uleb(body, 0);  // rnglistx index 0
+  dbg_push_uleb(body, 0);  // end children
+
+  std::vector<std::byte> info;
+  dbg_push_u32(info, static_cast<std::uint32_t>(body.size()));
+  info.insert(info.end(), body.begin(), body.end());
+
+  std::vector<std::byte> file;
+  const auto image = make_dwarf_image(
+      file, {{".debug_info", info}, {".debug_abbrev", abbrev}, {".debug_rnglists", rnglists}});
+  auto res = donkey::read_debug_info(image, file);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  EXPECT_FALSE(res.value().partial);
+  ASSERT_EQ(res.value().functions.size(), 1U);
+  const auto& fn = res.value().functions[0];
+  EXPECT_EQ(fn.name, "split_v5");
+  EXPECT_EQ(fn.address, 0x5010U);
+  EXPECT_EQ(fn.size, 0x18U);
+  ASSERT_EQ(fn.ranges.size(), 2U);
+  EXPECT_EQ(fn.ranges[0].start, 0x5010U);
+  EXPECT_EQ(fn.ranges[0].end, 0x5028U);
+  EXPECT_EQ(fn.ranges[1].start, 0x9000U);
+  EXPECT_EQ(fn.ranges[1].end, 0x9014U);
+}
+
+TEST(DebugInfo, MissingOrTruncatedRangesReportPartialDiagnostic) {
+  std::vector<std::byte> abbrev;
+  dbg_push_uleb(abbrev, 1);
+  dbg_push_uleb(abbrev, 0x11);
+  dbg_push_u8(abbrev, 1);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 2);
+  dbg_push_uleb(abbrev, 0x2e);
+  dbg_push_u8(abbrev, 0);
+  dbg_push_uleb(abbrev, 0x03);
+  dbg_push_uleb(abbrev, 0x08);
+  dbg_push_uleb(abbrev, 0x55);
+  dbg_push_uleb(abbrev, 0x17);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+  dbg_push_uleb(abbrev, 0);
+
+  std::vector<std::byte> body;
+  dbg_push_u16(body, 4);
+  dbg_push_u32(body, 0);
+  dbg_push_u8(body, 8);
+  dbg_push_uleb(body, 1);
+  dbg_push_uleb(body, 2);
+  dbg_push_cstr(body, "broken_ranges");
+  dbg_push_u32(body, 0);
+  dbg_push_uleb(body, 0);
+
+  std::vector<std::byte> info;
+  dbg_push_u32(info, static_cast<std::uint32_t>(body.size()));
+  info.insert(info.end(), body.begin(), body.end());
+
+  // Missing .debug_ranges and truncated .debug_ranges both report partial + diagnostic.
+  for (const std::vector<std::byte>& ranges :
+       {std::vector<std::byte>{}, std::vector<std::byte>(8, std::byte{1})}) {
+    std::vector<std::byte> file;
+    std::vector<std::pair<const char*, std::vector<std::byte>>> secs = {{".debug_info", info},
+                                                                        {".debug_abbrev", abbrev}};
+    if (!ranges.empty()) {
+      secs.emplace_back(".debug_ranges", ranges);
+    }
+    const auto image = make_dwarf_image(file, secs);
+    auto res = donkey::read_debug_info(image, file);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value().partial);
+    EXPECT_TRUE(res.value().functions.empty());
+    bool found = false;
+    for (const auto& d : res.value().diagnostics) {
+      found = found || d.code == "dwarf.ranges_unsupported";
+    }
+    EXPECT_TRUE(found);
+  }
 }
 
 TEST(DebugInfo, TypeRenderingIsBoundedOnCycles) {
