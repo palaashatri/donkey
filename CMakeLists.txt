@@ -201,6 +201,7 @@ target_compile_features(donkey_ir PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_ir)
 
 add_library(donkey_project STATIC
+  src/project/bsim_index.cpp
   src/project/carry.cpp
   src/project/cdecl.cpp
   src/project/equates.cpp
@@ -220,7 +221,7 @@ target_include_directories(donkey_project
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 target_link_libraries(donkey_project
-  PUBLIC donkey::analysis donkey::sqlite
+  PUBLIC donkey::analysis donkey::ir donkey::sqlite
 )
 target_compile_features(donkey_project PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_project)
