@@ -48,6 +48,91 @@ bool valid_identifier(std::string_view name) {
 
 }  // namespace
 
+Result<std::string> format_integer_repr(std::uint64_t value, std::uint8_t width, IntRepr repr) {
+  if (width != 1 && width != 2 && width != 4 && width != 8) {
+    return make_error<std::string>(Status::InvalidInput, "equates.invalid_width",
+                                   "integer representation width must be 1, 2, 4, or 8 bytes");
+  }
+  const std::uint64_t masked = value & width_mask(width);
+  switch (repr) {
+    case IntRepr::Hex:
+      return hex_value(masked);
+    case IntRepr::UnsignedDec:
+      return std::to_string(masked);
+    case IntRepr::SignedDec:
+      switch (width) {
+        case 1:
+          return std::to_string(static_cast<std::int8_t>(static_cast<std::uint8_t>(masked)));
+        case 2:
+          return std::to_string(static_cast<std::int16_t>(static_cast<std::uint16_t>(masked)));
+        case 4:
+          return std::to_string(static_cast<std::int32_t>(static_cast<std::uint32_t>(masked)));
+        default:
+          return std::to_string(static_cast<std::int64_t>(masked));
+      }
+    case IntRepr::Binary: {
+      if (masked == 0) {
+        return std::string("0b0");
+      }
+      const int top = 63 - std::countl_zero(masked);
+      std::string out = "0b";
+      out.reserve(static_cast<std::size_t>(top) + 3U);
+      for (int bit = top; bit >= 0; --bit) {
+        out.push_back(((masked >> static_cast<unsigned>(bit)) & 1U) != 0 ? '1' : '0');
+      }
+      return out;
+    }
+    case IntRepr::Char: {
+      if (width == 1) {
+        const auto ch = static_cast<unsigned char>(masked);
+        switch (ch) {
+          case '\0':
+            return std::string("'\\0'");
+          case '\n':
+            return std::string("'\\n'");
+          case '\r':
+            return std::string("'\\r'");
+          case '\t':
+            return std::string("'\\t'");
+          case '\\':
+            return std::string("'\\\\'");
+          case '\'':
+            return std::string("'\\''");
+          default:
+            if (ch >= 0x20U && ch <= 0x7eU) {
+              return std::string{'\'', static_cast<char>(ch), '\''};
+            }
+            return hex_value(masked);
+        }
+      }
+      if (masked == 0) {
+        return std::string("'\\0'");
+      }
+      std::string out = "'";
+      bool started = false;
+      for (int byte_idx = static_cast<int>(width) - 1; byte_idx >= 0; --byte_idx) {
+        const auto ch =
+            static_cast<unsigned char>((masked >> (static_cast<unsigned>(byte_idx) * 8U)) & 0xffU);
+        if (!started && ch == 0) {
+          continue;
+        }
+        started = true;
+        if (ch == '\\' || ch == '\'') {
+          out.push_back('\\');
+          out.push_back(static_cast<char>(ch));
+        } else if (ch >= 0x20U && ch <= 0x7eU) {
+          out.push_back(static_cast<char>(ch));
+        } else {
+          return hex_value(masked);
+        }
+      }
+      out.push_back('\'');
+      return out;
+    }
+  }
+  return hex_value(masked);
+}
+
 Result<bool> EquateTable::add_set(EquateSet set) {
   if (!valid_identifier(set.name)) {
     return make_error<bool>(Status::InvalidInput, "equates.invalid_name",
@@ -116,6 +201,44 @@ Result<bool> EquateTable::bind(std::uint64_t address, std::uint32_t operand_inde
   return true;
 }
 
+Result<bool> EquateTable::set_repr(std::uint64_t address, std::uint32_t operand_index, IntRepr repr,
+                                   std::uint8_t width) {
+  if (width != 1 && width != 2 && width != 4 && width != 8) {
+    return make_error<bool>(Status::InvalidInput, "equates.invalid_width",
+                            "integer representation width must be 1, 2, 4, or 8 bytes");
+  }
+  const auto key = std::make_pair(address, operand_index);
+  if (repr_bindings_.find(key) == repr_bindings_.end() && repr_bindings_.size() >= kMaxBindings) {
+    return make_error<bool>(Status::ResourceLimit, "equates.too_many_bindings",
+                            "equate table exceeds binding limit");
+  }
+  repr_bindings_[key] = ReprBinding{repr, width};
+  return true;
+}
+
+bool EquateTable::unbind(std::uint64_t address, std::uint32_t operand_index) noexcept {
+  const auto key = std::make_pair(address, operand_index);
+  const bool erased_set = bindings_.erase(key) > 0;
+  const bool erased_repr = repr_bindings_.erase(key) > 0;
+  return erased_set || erased_repr;
+}
+
+bool EquateTable::remove_set(std::string_view set_name) noexcept {
+  const auto it = sets_.find(set_name);
+  if (it == sets_.end()) {
+    return false;
+  }
+  sets_.erase(it);
+  for (auto bit = bindings_.begin(); bit != bindings_.end();) {
+    if (bit->second == set_name) {
+      bit = bindings_.erase(bit);
+    } else {
+      ++bit;
+    }
+  }
+  return true;
+}
+
 Result<std::string> EquateTable::format_value(std::string_view set_name,
                                               std::uint64_t value) const {
   const EquateSet* set = find_set(set_name);
@@ -181,12 +304,18 @@ Result<std::string> EquateTable::format_value(std::string_view set_name,
 std::optional<std::string> EquateTable::format_operand(std::uint64_t address,
                                                        std::uint32_t operand_index,
                                                        std::uint64_t value) const {
-  const auto it = bindings_.find(std::make_pair(address, operand_index));
-  if (it == bindings_.end()) {
-    return std::nullopt;
+  const auto key = std::make_pair(address, operand_index);
+  const auto it = bindings_.find(key);
+  if (it != bindings_.end()) {
+    auto formatted = format_value(it->second, value);
+    return formatted ? std::optional<std::string>(std::move(formatted.value())) : std::nullopt;
   }
-  auto formatted = format_value(it->second, value);
-  return formatted ? std::optional<std::string>(std::move(formatted.value())) : std::nullopt;
+  const auto rit = repr_bindings_.find(key);
+  if (rit != repr_bindings_.end()) {
+    auto formatted = format_integer_repr(value, rit->second.width, rit->second.repr);
+    return formatted ? std::optional<std::string>(std::move(formatted.value())) : std::nullopt;
+  }
+  return std::nullopt;
 }
 
 }  // namespace donkey
