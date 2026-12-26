@@ -153,6 +153,7 @@ add_library(donkey_analysis STATIC
   src/analysis/coverage.cpp
   src/analysis/report_export.cpp
   src/analysis/diff.cpp
+  src/analysis/problems.cpp
   src/analysis/no_return.cpp
   src/analysis/signatures.cpp
   src/analysis/signature_gen.cpp
