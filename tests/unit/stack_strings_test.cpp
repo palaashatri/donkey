@@ -38,5 +38,14 @@ TEST(StackStrings, RespectsMinLengthAndMaxResults) {
   EXPECT_EQ(hits[0].text, "one!");
 }
 
+TEST(StackStrings, FindsAUtf16StartInsideARejectedRunAndRefusesAWrappingBuffer) {
+  const std::vector<std::uint8_t> bytes = {'!', 'T', 0, 'e', 0, 's', 0, 't', 0, 0, 0};
+  const auto found = recover_stack_strings(0x100, bytes, {});
+  ASSERT_EQ(found.size(), 1u);
+  EXPECT_EQ(found[0].text, "Test");
+  const std::vector<std::uint8_t> wrap = {0, 'T', 'e', 's', 't', 0};
+  EXPECT_TRUE(recover_stack_strings(UINT64_MAX, wrap, {}).empty());
+}
+
 }  // namespace
 }  // namespace donkey

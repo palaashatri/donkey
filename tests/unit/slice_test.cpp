@@ -98,4 +98,75 @@ TEST(IrSlice, InvalidSeedAndBounds) {
 }
 
 }  // namespace
+IrFunction one_block(std::vector<IrStatement> statements) {
+  IrFunction fn;
+  IrBlock block;
+  block.statements = std::move(statements);
+  fn.blocks.push_back(std::move(block));
+  return fn;
+}
+
+TEST(IrSlice, FollowsFlagsIntoACarry) {
+  IrStatement compare;
+  compare.op = IrOp::Compare;
+  compare.a = IrOperand::register_ref("rdi", 8);
+  compare.b = IrOperand::constant_value(2, 8);
+  IrStatement adc = make_add("rax", "rsi", "rsi");
+  adc.op = IrOp::AddCarry;
+  const IrFunction fn = one_block({make_assign("rdi", 1), compare, adc, make_return("rax")});
+  auto back = backward_slice(fn, {0, 3});
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}, {0, 3}}));
+  auto fwd = forward_slice(fn, {0, 0});
+  ASSERT_TRUE(fwd.has_value());
+  EXPECT_EQ(fwd.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}, {0, 3}}));
+}
+
+TEST(IrSlice, KeptValuesAndReadModifyWritesStayInTheSlice) {
+  IrStatement cmov = make_assign("rax", 0);
+  cmov.op = IrOp::CondAssign;
+  cmov.condition = IrCondition::Equal;
+  cmov.a = IrOperand::register_ref("rbx", 8);
+  const IrFunction kept = one_block({make_assign("rax", 7), cmov, make_return("rax")});
+  auto back = backward_slice(kept, {0, 2});
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}}));
+
+  const IrFunction update =
+      one_block({make_assign("rax", 1), make_add("rax", "rax", "rdi"), make_return("eax")});
+  auto fwd = forward_slice(update, {0, 0});
+  ASSERT_TRUE(fwd.has_value());
+  EXPECT_EQ(fwd.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}}));
+}
+
+TEST(IrSlice, MatchesVectorViewsCallWritesAndAZeroCap) {
+  IrStatement wide = make_assign("ymm0", 0);
+  wide.dest.width = 32;
+  wide.a = IrOperand::register_ref("ymm1", 32);
+  IrStatement narrow = make_assign("xmm2", 0);
+  narrow.dest.width = 16;
+  narrow.a = IrOperand::register_ref("xmm0", 16);
+  const IrFunction views = one_block({wide, narrow, make_return("xmm2")});
+  auto back = backward_slice(views, {0, 2});
+  ASSERT_TRUE(back.has_value());
+  EXPECT_EQ(back.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}}));
+
+  IrStatement call;
+  call.op = IrOp::Call;
+  call.a = IrOperand::constant_value(0x1000, 8);
+  call.call_writes = {"r10"};
+  const IrFunction across = one_block({make_assign("r10", 1), call, make_return("r10")});
+  auto through = backward_slice(across, {0, 2});
+  ASSERT_TRUE(through.has_value());
+  EXPECT_EQ(through.value().statements, (std::vector<IrStmtRef>{{0, 0}, {0, 1}, {0, 2}}));
+  EXPECT_FALSE(through.value().partial);
+
+  IrSliceOptions none;
+  none.max_results = 0;
+  auto capped = backward_slice(across, {0, 2}, {}, none);
+  ASSERT_TRUE(capped.has_value());
+  EXPECT_TRUE(capped.value().statements.empty());
+  EXPECT_TRUE(capped.value().truncated);
+}
+
 }  // namespace donkey

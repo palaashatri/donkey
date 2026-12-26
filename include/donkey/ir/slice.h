@@ -41,6 +41,9 @@ struct IrSliceResult {
   std::vector<IrStmtRef> statements;
   /// True if `max_steps` or `max_results` stopped traversal before reaching a fixed point.
   bool truncated = false;
+  /// True if the slice crossed a call or an unmodelled instruction whose register effects the
+  /// IR does not say, so statements may be missing or extra.
+  bool partial = false;
   /// Initial register seeded into the slice (empty when seeded from all operands of `seed`).
   std::string target_register;
 };

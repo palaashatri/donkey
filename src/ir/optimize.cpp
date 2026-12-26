@@ -444,6 +444,12 @@ void add_return_obligations(Live& live) {
 /// Walks a block backward from its live-out set, and returns the live-in set. When
 /// `dead` is given, it marks each pure register write whose family is not live after it.
 Live walk_block(const IrBlock& block, Live live, std::vector<bool>* dead) {
+  // A memory source can fault, so the statement that reads it stays. Lea only takes the address.
+  const auto reads_memory = [](const IrStatement& statement) {
+    return statement.op != IrOp::Lea &&
+           (statement.a.kind == IrOperandKind::Memory ||
+            statement.b.kind == IrOperandKind::Memory || statement.c.kind == IrOperandKind::Memory);
+  };
   for (std::size_t i = block.statements.size(); i-- > 0;) {
     const IrStatement& statement = block.statements[i];
     if (statement.op == IrOp::Return && !statement.unreachable) {
@@ -453,7 +459,7 @@ Live walk_block(const IrBlock& block, Live live, std::vector<bool>* dead) {
       live.all = true;  // the callee or the unknown statement may read any register
       continue;
     }
-    if (dead != nullptr && is_pure(statement.op) &&
+    if (dead != nullptr && is_pure(statement.op) && !reads_memory(statement) &&
         statement.dest.kind == IrOperandKind::Register && !statement.dest.reg.empty() &&
         !is_temporary(statement.dest.reg)) {
       // Dead only when no view the write touches is live: a width-16 write
@@ -467,7 +473,8 @@ Live walk_block(const IrBlock& block, Live live, std::vector<bool>* dead) {
         continue;  // a dead write reads nothing that is needed
       }
     }
-    if (kills_family(statement)) {
+    // A write that keeps the upper lane leaves part of the old value, so it kills nothing.
+    if (kills_family(statement) && !statement.preserve_upper_lane) {
       // A width-16 write replaces the whole cell, so it kills both halves;
       // a narrower write kills only its own view, as before.
       for (const std::string& view : touched_views(statement.dest)) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <vector>
 
 namespace donkey {
 
@@ -14,22 +15,43 @@ bool char_equal(char a, char b, bool case_sensitive) noexcept {
   return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
 }
 
-std::size_t find_substring(std::string_view haystack, std::string_view needle, std::size_t start,
-                           bool case_sensitive) noexcept {
-  if (needle.empty() || start > haystack.size() || needle.size() > haystack.size() - start) {
-    return std::string_view::npos;
-  }
-  const std::size_t limit = haystack.size() - needle.size();
-  for (std::size_t pos = start; pos <= limit; ++pos) {
-    bool match = true;
-    for (std::size_t j = 0; j < needle.size(); ++j) {
-      if (!char_equal(haystack[pos + j], needle[j], case_sensitive)) {
-        match = false;
-        break;
-      }
+/// The Knuth-Morris-Pratt failure table: for each prefix of `needle`, the length of its
+/// longest proper prefix that is also its suffix.
+std::vector<std::size_t> failure_table(std::string_view needle, bool case_sensitive) {
+  std::vector<std::size_t> table(needle.size(), 0);
+  std::size_t k = 0;
+  for (std::size_t i = 1; i < needle.size(); ++i) {
+    while (k > 0 && !char_equal(needle[i], needle[k], case_sensitive)) {
+      k = table[k - 1];
     }
-    if (match) {
-      return pos;
+    if (char_equal(needle[i], needle[k], case_sensitive)) {
+      ++k;
+    }
+    table[i] = k;
+  }
+  return table;
+}
+
+/// The first match at or after `start`, in time linear in the text. Sets `cancelled` and gives
+/// up when the token is cancelled during the scan.
+std::size_t find_substring(std::string_view haystack, std::string_view needle,
+                           const std::vector<std::size_t>& table, std::size_t start,
+                           bool case_sensitive, const CancellationToken& token, bool& cancelled) {
+  constexpr std::size_t kCancelInterval = 4096;
+  std::size_t matched = 0;
+  for (std::size_t pos = start; pos < haystack.size(); ++pos) {
+    if ((pos - start) % kCancelInterval == 0 && token.is_cancelled()) {
+      cancelled = true;
+      break;
+    }
+    while (matched > 0 && !char_equal(haystack[pos], needle[matched], case_sensitive)) {
+      matched = table[matched - 1];
+    }
+    if (char_equal(haystack[pos], needle[matched], case_sensitive)) {
+      ++matched;
+    }
+    if (matched == needle.size()) {
+      return pos + 1 - needle.size();
     }
   }
   return std::string_view::npos;
@@ -49,6 +71,8 @@ Result<DecompiledTextSearchResult> search_decompiled_text(
                             "decompiled-text search was cancelled");
   }
 
+  const std::vector<std::size_t> table = failure_table(query, options.case_sensitive);
+  bool cancelled = false;
   DecompiledTextSearchResult out;
   for (const DecompiledTextDocument& doc : documents) {
     if (options.cancellation_token.is_cancelled()) {
@@ -69,7 +93,8 @@ Result<DecompiledTextSearchResult> search_decompiled_text(
       }
 
       std::size_t col = 0;
-      while ((col = find_substring(line, query, col, options.case_sensitive)) !=
+      while ((col = find_substring(line, query, table, col, options.case_sensitive,
+                                   options.cancellation_token, cancelled)) !=
              std::string_view::npos) {
         if (out.hits.size() >= options.max_hits) {
           out.truncated = true;
@@ -84,6 +109,11 @@ Result<DecompiledTextSearchResult> search_decompiled_text(
         hit.snippet = std::string(line.substr(0, len));
         out.hits.push_back(std::move(hit));
         col += query.size();
+      }
+
+      if (cancelled || options.cancellation_token.is_cancelled()) {
+        return Diagnostic::make(Status::Cancelled, "text_search.cancelled",
+                                "decompiled-text search was cancelled");
       }
 
       if (nl == std::string_view::npos) {

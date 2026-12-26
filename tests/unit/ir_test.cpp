@@ -1487,6 +1487,35 @@ TEST(Ir, PrintsVariableShiftCountWithTheCpuMask) {
   // mov rax, rdi; mov ecx, esi; shr rax, cl; ret
   const std::string shr64 = printed_x86_64({0x48, 0x89, 0xF8, 0x89, 0xF1, 0x48, 0xD3, 0xE8, 0xC3});
   EXPECT_NE(shr64.find("& 0x3f)"), std::string::npos) << shr64;
+  // The printed mask is the one the interpreter applies, at and above the operand's width.
+  struct Case {
+    std::vector<std::uint8_t> code;
+    std::uint64_t mask;
+    std::uint64_t first_count;
+  };
+  for (const Case& c : {Case{{0x89, 0xF8, 0x89, 0xF1, 0xD3, 0xE8, 0xC3}, 0x1f, 32},
+                        Case{{0x48, 0x89, 0xF8, 0x89, 0xF1, 0x48, 0xD3, 0xE8, 0xC3}, 0x3f, 64}}) {
+    std::vector<std::byte> code;
+    for (const std::uint8_t byte : c.code) {
+      code.push_back(static_cast<std::byte>(byte));
+    }
+    const auto image = synthetic_image(code.size());
+    auto analyzed = donkey::analyze(image, code);
+    ASSERT_TRUE(analyzed.has_value());
+    auto lifted =
+        donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+    ASSERT_TRUE(lifted.has_value());
+    for (const std::uint64_t count : {c.first_count, c.first_count + 1}) {
+      donkey::IrEvalMemory memory;
+      donkey::IrEvalOptions options;
+      options.architecture = Architecture::X86_64;
+      options.convention = donkey::IrCallingConvention::SysV64;
+      const std::uint64_t arguments[] = {0x80000000ULL, count};
+      const auto result = donkey::evaluate_ir(lifted.value(), arguments, memory, options);
+      ASSERT_TRUE(result.has_value()) << result.diagnostic().message;
+      EXPECT_EQ(result.value().return_value, 0x80000000ULL >> (count & c.mask)) << count;
+    }
+  }
 }
 
 // `js`/`jns` after `cmp` tests the sign of the wrapped difference, which a signed

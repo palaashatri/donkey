@@ -168,7 +168,9 @@ bool try_rewrite_identity(IrStatement& s) {
       if (same_reg(s.a, s.b)) {
         return assign_to(s.a);
       }
-      if (is_const_value(s.a, 0) || is_const_value(s.b, 0)) {
+      // The dropped operand must not be a memory read, which can fault.
+      if ((is_const_value(s.a, 0) && s.b.kind != IrOperandKind::Memory) ||
+          (is_const_value(s.b, 0) && s.a.kind != IrOperandKind::Memory)) {
         return assign_to(zero);
       }
       return false;
@@ -192,7 +194,8 @@ bool try_rewrite_identity(IrStatement& s) {
       }
       return false;
     case IrOp::Mul:
-      if (is_const_value(s.a, 0) || is_const_value(s.b, 0)) {
+      if ((is_const_value(s.a, 0) && s.b.kind != IrOperandKind::Memory) ||
+          (is_const_value(s.b, 0) && s.a.kind != IrOperandKind::Memory)) {
         return assign_to(zero);
       }
       if (is_const_value(s.b, 1)) {
@@ -300,7 +303,10 @@ MbaSimplifyStats simplify_mba_ir(IrFunction& fn, const MbaSimplifyOptions& optio
             ++stats.identity_rewrites;
           }
         }
-        if (s.dest.kind == IrOperandKind::Register && !s.dest.reg.empty()) {
+        if (s.op == IrOp::Call || s.op == IrOp::Unsupported) {
+          // Either can write registers that its destination does not name.
+          defs.clear();
+        } else if (s.dest.kind == IrOperandKind::Register && !s.dest.reg.empty()) {
           invalidate_dependents(defs, s.dest.reg);
           if (is_simple_def(s)) {
             // Do not record self-referential defs as stable expressions over their old inputs.
@@ -310,8 +316,6 @@ MbaSimplifyStats simplify_mba_ir(IrFunction& fn, const MbaSimplifyOptions& optio
               defs[s.dest.reg] = LocalDef{i, s.op, s.width, s.a, s.b};
             }
           }
-        } else if (s.op == IrOp::Call) {
-          defs.clear();
         }
       }
     }

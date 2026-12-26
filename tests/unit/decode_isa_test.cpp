@@ -666,6 +666,30 @@ TEST(DecodeIsa, ElfThumbHintsStopAtTheNextFunctionStart) {
   EXPECT_FALSE(parsed.value().is_thumb_address(kBase + 12));
 }
 
+// A register shift names its register, and a subtracted index carries a negative scale.
+TEST(DecodeIsa, ArmKeepsRegisterShiftsAndSubtractedIndexes) {
+  auto decoder = donkey::Decoder::create(donkey::Architecture::Arm, donkey::Endian::Little,
+                                         donkey::ArmMode::Arm);
+  ASSERT_TRUE(decoder.has_value());
+  std::vector<std::byte> bytes;
+  for (const std::uint8_t b : {0x12, 0x03, 0x81, 0xE0,     // add r0, r1, r2, lsl r3
+                               0x02, 0x00, 0x11, 0xE7}) {  // ldr r0, [r1, -r2]
+    bytes.push_back(static_cast<std::byte>(b));
+  }
+  auto stream = decoder.value().decode(bytes, 0x1000, 8);
+  ASSERT_TRUE(stream.has_value());
+  ASSERT_EQ(stream.value().instructions.size(), 2U);
+  const auto& add = stream.value().instructions[0].structured_operands;
+  ASSERT_EQ(add.size(), 3U);
+  EXPECT_EQ(add[2].shift, donkey::ShiftKind::Lsl);
+  EXPECT_EQ(add[2].shift_register, "r3");
+  EXPECT_EQ(add[2].shift_amount, 0U);
+  const auto& load = stream.value().instructions[1].structured_operands;
+  ASSERT_EQ(load.size(), 2U);
+  EXPECT_EQ(load[1].memory.index, "r2");
+  EXPECT_EQ(load[1].memory.scale, -1);
+}
+
 // A32 unconditional return forms (`bx lr`, `pop {..., pc}`, `mov pc, lr`) are classified as
 // Return, while conditional `bxeq lr` / `bxlt lr` stay non-return jumps.
 TEST(DecodeIsa, ArmA32ReturnsAndConditionalBxStayDistinct) {
@@ -688,7 +712,8 @@ TEST(DecodeIsa, ArmA32ReturnsAndConditionalBxStayDistinct) {
   ASSERT_EQ(stream.value().instructions.size(), 5U);
   EXPECT_EQ(stream.value().instructions[0].classification, donkey::InstructionClass::Return);
   EXPECT_NE(stream.value().instructions[1].classification, donkey::InstructionClass::Return);
-  EXPECT_EQ(stream.value().instructions[1].classification, donkey::InstructionClass::Jump);
+  EXPECT_EQ(stream.value().instructions[1].classification,
+            donkey::InstructionClass::ConditionalJump);
   EXPECT_EQ(stream.value().instructions[2].classification, donkey::InstructionClass::Return);
   EXPECT_EQ(stream.value().instructions[3].classification, donkey::InstructionClass::Return);
   EXPECT_EQ(stream.value().instructions[4].classification, donkey::InstructionClass::Other);

@@ -1,5 +1,7 @@
 #include "donkey/ir/stack_strings.h"
 
+#include <limits>
+
 namespace donkey {
 
 namespace {
@@ -14,8 +16,10 @@ std::vector<RecoveredStackString> recover_stack_strings(std::uint64_t base_addre
                                                         std::span<const std::uint8_t> bytes,
                                                         const StackStringOptions& options) {
   std::vector<RecoveredStackString> out;
-  if (options.min_length == 0 || options.max_results == 0 || options.max_length == 0) {
-    return out;
+  if (options.min_length == 0 || options.max_results == 0 || options.max_length == 0 ||
+      bytes.empty() ||
+      bytes.size() - 1 > std::numeric_limits<decltype(base_address)>::max() - base_address) {
+    return out;  // the buffer would wrap the address space
   }
 
   std::size_t i = 0;
@@ -49,7 +53,12 @@ std::vector<RecoveredStackString> recover_stack_strings(std::uint64_t base_addre
         i = j;
         continue;
       }
-      i = j;
+      // The last character of a rejected run can start a UTF-16LE string.
+      if (options.scan_utf16le && j - 1 > i && j < bytes.size() && bytes[j] == 0x00U) {
+        i = j - 1;
+      } else {
+        i = j;
+      }
       continue;
     }
 

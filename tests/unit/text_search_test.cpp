@@ -53,5 +53,18 @@ TEST(DecompiledTextSearch, RejectsEmptyQueryHonoursLimitsAndCancellation) {
   EXPECT_EQ(search_decompiled_text(docs, "aaa", cancelled).status(), Status::Cancelled);
 }
 
+TEST(DecompiledTextSearch, ARepetitiveLineMatchesInLinearTimeAndKeepsOverlaps) {
+  const std::vector<DecompiledTextDocument> docs = {{0x1000, "fn", std::string(65536, 'a')}};
+  const auto none = search_decompiled_text(docs, std::string(8191, 'a') + "b");
+  ASSERT_TRUE(none.has_value());
+  EXPECT_TRUE(none.value().hits.empty());
+  const std::vector<DecompiledTextDocument> short_docs = {{0x1000, "fn", "aaabaaab"}};
+  const auto two = search_decompiled_text(short_docs, "aab");
+  ASSERT_TRUE(two.has_value());
+  ASSERT_EQ(two.value().hits.size(), 2u);
+  EXPECT_EQ(two.value().hits[0].column, 1u);
+  EXPECT_EQ(two.value().hits[1].column, 5u);
+}
+
 }  // namespace
 }  // namespace donkey

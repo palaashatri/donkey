@@ -1,5 +1,7 @@
 #include "donkey/ir/slice.h"
 
+#include "registers.h"
+
 #include <algorithm>
 #include <deque>
 #include <set>
@@ -10,20 +12,86 @@
 namespace donkey {
 namespace {
 
+/// The pseudo-register that stands for the flags.
+constexpr const char* kFlags = "flags";
+
+/// The name a register is tracked under, so that overlapping views meet: eax, ax and al are
+/// rax, and xmm0, xmm0_hi and ymm0 are one vector register.
+std::string tracked_name(const std::string& name) {
+  if (name.rfind("xmm", 0) == 0 || name.rfind("ymm", 0) == 0) {
+    std::size_t end = 3;
+    while (end < name.size() && name[end] >= '0' && name[end] <= '9') {
+      ++end;
+    }
+    return "v" + name.substr(3, end - 3);
+  }
+  if (name.rfind("var_", 0) == 0) {
+    return name;
+  }
+  return internal::register_family(name);
+}
+
+bool is_vector(const std::string& name) {
+  return name.rfind("xmm", 0) == 0 || name.rfind("ymm", 0) == 0;
+}
+
 void collect_operand_reads(const IrOperand& op, bool include_memory_deps,
                            std::set<std::string>& out) {
   if (op.kind == IrOperandKind::Register) {
     if (!op.reg.empty()) {
-      out.insert(op.reg);
+      out.insert(tracked_name(op.reg));
     }
   } else if (include_memory_deps && op.kind == IrOperandKind::Memory) {
     if (!op.reg.empty()) {
-      out.insert(op.reg);
+      out.insert(tracked_name(op.reg));
     }
     if (!op.index.empty()) {
-      out.insert(op.index);
+      out.insert(tracked_name(op.index));
     }
   }
+}
+
+bool reads_flags(const IrStatement& stmt) {
+  switch (stmt.op) {
+    case IrOp::AddCarry:
+    case IrOp::SubBorrow:
+    case IrOp::AddCarryFlags:
+    case IrOp::CondCompare:
+    case IrOp::CondCompareAdd:
+      return true;
+    case IrOp::CondBranch:
+    case IrOp::CondAssign:
+      return stmt.condition != IrCondition::None;
+    default:
+      return false;
+  }
+}
+
+bool writes_flags(const IrStatement& stmt) {
+  switch (stmt.op) {
+    case IrOp::Compare:
+    case IrOp::Test:
+    case IrOp::CondCompare:
+    case IrOp::CondCompareAdd:
+    case IrOp::AddCarryFlags:
+    case IrOp::FCompare:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/// Whether the statement keeps part or all of its destination's old value.
+bool keeps_old_value(const IrStatement& stmt) {
+  if (stmt.op == IrOp::CondAssign || stmt.preserve_upper_lane) {
+    return true;
+  }
+  if (stmt.dest.kind != IrOperandKind::Register) {
+    return false;
+  }
+  // x86 8- and 16-bit writes keep the rest of the register; a vector write narrower than 16
+  // bytes keeps the other lanes.
+  return stmt.dest.width != 0 && stmt.dest.width < (is_vector(stmt.dest.reg) ? 16 : 4);
 }
 
 std::set<std::string> collect_stmt_reads(const IrStatement& stmt, bool include_memory_deps) {
@@ -39,17 +107,48 @@ std::set<std::string> collect_stmt_reads(const IrStatement& stmt, bool include_m
   } else if (include_memory_deps && stmt.dest.kind == IrOperandKind::Memory) {
     collect_operand_reads(stmt.dest, true, reads);
   }
+  if (reads_flags(stmt)) {
+    reads.insert(kFlags);
+  }
+  if (keeps_old_value(stmt) && stmt.dest.kind == IrOperandKind::Register &&
+      !stmt.dest.reg.empty()) {
+    reads.insert(tracked_name(stmt.dest.reg));
+  }
   return reads;
 }
 
-std::string defined_register(const IrStatement& stmt) {
-  if (stmt.op == IrOp::Switch) {
-    return {};
+/// What a statement may write.
+std::set<std::string> defined_names(const IrStatement& stmt) {
+  std::set<std::string> names;
+  if (stmt.op != IrOp::Switch && stmt.dest.kind == IrOperandKind::Register &&
+      !stmt.dest.reg.empty()) {
+    names.insert(tracked_name(stmt.dest.reg));
   }
-  if (stmt.dest.kind == IrOperandKind::Register && !stmt.dest.reg.empty()) {
-    return stmt.dest.reg;
+  for (const std::string& name : stmt.call_writes) {
+    names.insert(tracked_name(name));
   }
-  return {};
+  if (writes_flags(stmt)) {
+    names.insert(kFlags);
+  }
+  return names;
+}
+
+/// Whether the statement certainly replaces all of `name`. A call's `call_writes` are only
+/// what it may write.
+bool kills(const IrStatement& stmt, const std::string& name) {
+  if (name == kFlags) {
+    return writes_flags(stmt);
+  }
+  return stmt.op != IrOp::Switch && stmt.dest.kind == IrOperandKind::Register &&
+         tracked_name(stmt.dest.reg) == name && !keeps_old_value(stmt);
+}
+
+/// A call or unmodelled statement whose effect on `name` the IR does not say.
+bool hides_effect(const IrStatement& stmt, const std::string& name) {
+  if (stmt.op == IrOp::Unsupported) {
+    return true;
+  }
+  return stmt.op == IrOp::Call && stmt.call_writes.empty() && !defined_names(stmt).count(name);
 }
 
 bool valid_seed(const IrFunction& fn, IrStmtRef seed) {
@@ -130,6 +229,10 @@ Result<IrSliceResult> backward_slice(const IrFunction& fn, IrStmtRef seed, std::
   std::deque<WorkItem> queue;
 
   const IrStatement& seed_stmt = fn.blocks[seed.block].statements[seed.stmt];
+  if (options.max_results == 0) {
+    result.truncated = true;
+    return result;
+  }
   included.insert(seed);
 
   auto enqueue_from_stmt = [&](std::uint32_t block, std::uint32_t stmt_idx,
@@ -153,18 +256,14 @@ Result<IrSliceResult> backward_slice(const IrFunction& fn, IrStmtRef seed, std::
   };
 
   if (!reg.empty()) {
-    enqueue_from_stmt(seed.block, seed.stmt, std::string(reg));
+    enqueue_from_stmt(seed.block, seed.stmt, tracked_name(std::string(reg)));
   } else {
-    const auto reads = collect_stmt_reads(seed_stmt, options.include_memory_deps);
-    if (!reads.empty()) {
-      for (const std::string& r : reads) {
-        enqueue_from_stmt(seed.block, seed.stmt, r);
-      }
-    } else {
-      const std::string def = defined_register(seed_stmt);
-      if (!def.empty()) {
-        enqueue_from_stmt(seed.block, seed.stmt, def);
-      }
+    auto names = collect_stmt_reads(seed_stmt, options.include_memory_deps);
+    if (names.empty()) {
+      names = defined_names(seed_stmt);
+    }
+    for (const std::string& name : names) {
+      enqueue_from_stmt(seed.block, seed.stmt, name);
     }
   }
 
@@ -187,15 +286,18 @@ Result<IrSliceResult> backward_slice(const IrFunction& fn, IrStmtRef seed, std::
       ++steps;
       const auto si = static_cast<std::uint32_t>(i - 1);
       const IrStatement& stmt = stmts[si];
-      const std::string def = defined_register(stmt);
-      if (def == item.reg) {
+      if (hides_effect(stmt, item.reg)) {
+        result.partial = true;
+      }
+      if (defined_names(stmt).count(item.reg) > 0) {
         included.insert({item.block, si});
-        const auto reads = collect_stmt_reads(stmt, options.include_memory_deps);
-        for (const std::string& r : reads) {
+        for (const std::string& r : collect_stmt_reads(stmt, options.include_memory_deps)) {
           enqueue_from_stmt(item.block, si, r);
         }
-        killed = true;
-        break;
+        if (kills(stmt, item.reg)) {
+          killed = true;
+          break;
+        }
       }
     }
     if (!killed && !result.truncated) {
@@ -224,15 +326,24 @@ Result<IrSliceResult> forward_slice(const IrFunction& fn, IrStmtRef seed, std::s
 
   IrSliceResult result;
   const IrStatement& seed_stmt = fn.blocks[seed.block].statements[seed.stmt];
-  std::string initial_reg = std::string(reg);
-  if (initial_reg.empty()) {
-    initial_reg = defined_register(seed_stmt);
+  result.target_register = std::string(reg);
+  std::set<std::string> initial;
+  if (!reg.empty()) {
+    initial.insert(tracked_name(std::string(reg)));
+  } else {
+    initial = defined_names(seed_stmt);
+    if (seed_stmt.dest.kind == IrOperandKind::Register) {
+      result.target_register = seed_stmt.dest.reg;
+    }
   }
-  result.target_register = initial_reg;
 
   std::set<IrStmtRef> included;
   included.insert(seed);
-  if (initial_reg.empty()) {
+  if (options.max_results == 0) {
+    result.truncated = true;
+    return result;
+  }
+  if (initial.empty()) {
     result.statements.assign(included.begin(), included.end());
     return result;
   }
@@ -264,7 +375,9 @@ Result<IrSliceResult> forward_slice(const IrFunction& fn, IrStmtRef seed, std::s
     }
   };
 
-  enqueue_after_stmt(seed.block, seed.stmt, initial_reg);
+  for (const std::string& name : initial) {
+    enqueue_after_stmt(seed.block, seed.stmt, name);
+  }
 
   std::size_t steps = 0;
   while (!queue.empty()) {
@@ -286,14 +399,20 @@ Result<IrSliceResult> forward_slice(const IrFunction& fn, IrStmtRef seed, std::s
       const auto idx = static_cast<std::uint32_t>(si);
       const IrStatement& stmt = stmts[si];
       const auto reads = collect_stmt_reads(stmt, options.include_memory_deps);
-      const std::string def = defined_register(stmt);
-      if (reads.count(item.reg) > 0) {
+      if (hides_effect(stmt, item.reg)) {
+        result.partial = true;
+      }
+      const bool uses = reads.count(item.reg) > 0;
+      if (uses) {
         included.insert({item.block, idx});
-        if (!def.empty() && def != item.reg) {
-          enqueue_after_stmt(item.block, idx, def);
+        for (const std::string& def : defined_names(stmt)) {
+          if (def != item.reg) {
+            enqueue_after_stmt(item.block, idx, def);
+          }
         }
       }
-      if (def == item.reg) {
+      // A statement that reads the value and writes the same register passes it on.
+      if (kills(stmt, item.reg) && !uses) {
         killed = true;
         break;
       }

@@ -542,8 +542,16 @@ void name_vtable_calls(IrFunction& function, const RttiInfo& rtti, Architecture 
           // write to the register forgets them.
           source = cell_address(Cell{family(statement.a.reg), 0});
         }
-        set_register(state, statement.dest.reg,
-                     shifted(source, statement.b.constant, statement.op == IrOp::Sub));
+        const Value result = shifted(source, statement.b.constant, statement.op == IrOp::Sub);
+        if (result.empty()) {
+          // The pointer is lost, so a later callee could write its cells unseen: forget them now.
+          for (const Atom& a : source) {
+            if (a.kind == Atom::Kind::CellAddress) {
+              forget_rooted_at(state, a.cell.base);
+            }
+          }
+        }
+        set_register(state, statement.dest.reg, result);
         return;
       }
       case IrOp::Load: {

@@ -216,7 +216,9 @@ bool is_conditional_jump(Architecture architecture, const std::string& mnemonic)
     if (is_condition(rest)) {
       return true;
     }
-    return rest.size() > 1 && rest.front() == 'l' && is_condition(rest.substr(1));
+    // `bleq` links and `bxeq` exchanges; each falls through when the condition is false.
+    return rest.size() > 1 && (rest.front() == 'l' || rest.front() == 'x') &&
+           is_condition(rest.substr(1));
   }
   if (architecture == Architecture::RiscV64) {
     // The conditional branches of the base set, pseudo-instructions and compressed set.
@@ -668,7 +670,14 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
         default:
           break;
       }
-      parsed.shift_amount = static_cast<std::uint8_t>(operand.shift.value & 0xFFU);
+      // A `*_REG` shift takes its amount from a register, and `value` then names that
+      // register: it is not an amount.
+      if (operand.shift.type == ARM_SFT_LSL_REG || operand.shift.type == ARM_SFT_LSR_REG ||
+          operand.shift.type == ARM_SFT_ASR_REG || operand.shift.type == ARM_SFT_ROR_REG) {
+        parsed.shift_register = safe_reg_name(impl_->handle, operand.shift.value);
+      } else {
+        parsed.shift_amount = static_cast<std::uint8_t>(operand.shift.value & 0xFFU);
+      }
       switch (operand.type) {
         case ARM_OP_REG:
           parsed.kind = OperandKind::Register;
@@ -693,6 +702,11 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
                 safe_reg_name(impl_->handle, static_cast<unsigned int>(operand.mem.index));
           }
           parsed.memory.scale = operand.mem.scale;
+          // `[r1, -r2]` subtracts the index: a negative scale says so.
+          if (operand.subtracted && operand.mem.index != ARM_REG_INVALID &&
+              parsed.memory.scale > 0) {
+            parsed.memory.scale = -parsed.memory.scale;
+          }
           std::int64_t disp = operand.mem.disp;
           if (operand.subtracted && disp > 0) {
             disp = -disp;

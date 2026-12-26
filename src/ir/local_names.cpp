@@ -623,6 +623,19 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
             staying.insert(operand.name);
           }
         });
+        // A register the user renamed prints that name too.
+        const auto add_register = [&staying](const IrOperand& operand) {
+          if (operand.kind == IrOperandKind::Register && !operand.name.empty()) {
+            staying.insert(operand.name);
+          }
+        };
+        add_register(statement.dest);
+        add_register(statement.a);
+        add_register(statement.b);
+        add_register(statement.c);
+        for (const IrOperand& argument : statement.call_arguments) {
+          add_register(argument);
+        }
       }
     }
     for (const auto& entry : function.call_names) {

@@ -121,7 +121,7 @@ IrImportHook make_standard_import_stubs(IrCallingConvention convention,
       }
       const std::uint64_t req = *sz == 0 ? 1ULL : *sz;
       if (req > options.max_alloc_size) {
-        return IrImportHookResult{0, {}, 1};
+        return std::nullopt;  // the configured limit stops the run
       }
       const auto addr = ctx.allocate(static_cast<std::size_t>(req), 16);
       return IrImportHookResult{addr.value_or(0), {}, 1};
@@ -139,7 +139,7 @@ IrImportHook make_standard_import_stubs(IrCallingConvention convention,
       }
       const std::uint64_t req = total == 0 ? 1ULL : total;
       if (req > options.max_alloc_size) {
-        return IrImportHookResult{0, {}, 1};
+        return std::nullopt;  // the configured limit stops the run
       }
       const auto addr = ctx.allocate(static_cast<std::size_t>(req), 16);
       if (!addr) {
