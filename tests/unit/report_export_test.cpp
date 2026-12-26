@@ -76,5 +76,75 @@ TEST(ReportExport, FormatsSortedPatchDiffTextAndJson) {
   EXPECT_NE(json.find("\"replacement\": \"eb 05\""), std::string::npos);
 }
 
+TEST(ReportExport, EmitsBookmarksNonFunctionLabelsAndDataDefinitionsInOrder) {
+  BinaryImage image;
+  image.path = "sample.bin";
+  image.sha256 = "def456";
+  image.architecture = Architecture::X86_64;
+
+  AnalysisResult analysis;
+  Instruction i1;
+  i1.address = 0x1010;
+  i1.length = 1;
+  i1.bytes[0] = 0x90;
+  i1.mnemonic = "nop";
+  Instruction i2;
+  i2.address = 0x1030;
+  i2.length = 1;
+  i2.bytes[0] = 0xc3;
+  i2.mnemonic = "ret";
+  analysis.instructions = {i2, i1};
+
+  ListingExportOptions opts;
+  opts.renames[0x1010] = "loop_head";
+  opts.bookmarks[0x1010] = "hot <b>spot</b>";
+  opts.data_definitions[0x1000] = "db \"hdr\"";
+  opts.data_definitions[0x1020] = "dd 0x1234";
+  opts.data_definitions[0x1040] = "dq 0xdeadbeef";
+  opts.renames[0x1040] = "tail_slot";
+  opts.bookmarks[0x1040] = "end";
+
+  auto text = export_annotated_listing(image, analysis, opts);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  const std::string& t = text.value();
+  const std::size_t p_hdr = t.find("0x1000  db \"hdr\"");
+  const std::size_t p_lbl = t.find("loop_head:");
+  const std::size_t p_bm = t.find("; bookmark: hot <b>spot</b>");
+  const std::size_t p_i1 = t.find("0x1010  90  nop");
+  const std::size_t p_mid = t.find("0x1020  dd 0x1234");
+  const std::size_t p_i2 = t.find("0x1030  c3  ret");
+  const std::size_t p_tail_lbl = t.find("tail_slot:");
+  const std::size_t p_tail = t.find("0x1040  dq 0xdeadbeef");
+  ASSERT_NE(p_hdr, std::string::npos);
+  ASSERT_NE(p_lbl, std::string::npos);
+  ASSERT_NE(p_bm, std::string::npos);
+  ASSERT_NE(p_i1, std::string::npos);
+  ASSERT_NE(p_mid, std::string::npos);
+  ASSERT_NE(p_i2, std::string::npos);
+  ASSERT_NE(p_tail_lbl, std::string::npos);
+  ASSERT_NE(p_tail, std::string::npos);
+  EXPECT_LT(p_hdr, p_lbl);
+  EXPECT_LT(p_lbl, p_bm);
+  EXPECT_LT(p_bm, p_i1);
+  EXPECT_LT(p_i1, p_mid);
+  EXPECT_LT(p_mid, p_i2);
+  EXPECT_LT(p_i2, p_tail_lbl);
+  EXPECT_LT(p_tail_lbl, p_tail);
+
+  opts.format = ListingFormat::Html;
+  auto html = export_annotated_listing(image, analysis, opts);
+  ASSERT_TRUE(html.has_value()) << html.diagnostic().message;
+  EXPECT_EQ(html.value().find("<b>spot</b>"), std::string::npos);
+  EXPECT_NE(html.value().find("&lt;b&gt;spot&lt;/b&gt;"), std::string::npos);
+
+  // Deterministic tie-breaking when address and file_offset match.
+  std::vector<PatchDiffEntry> tied = {
+      {0x1000, 0x100, {std::byte{0x02}}, {std::byte{0x90}}, "b"},
+      {0x1000, 0x100, {std::byte{0x01}}, {std::byte{0x90}}, "a"},
+  };
+  const std::string diff_text = format_patch_diff(tied, PatchDiffFormat::Text);
+  EXPECT_LT(diff_text.find("01 -> 90"), diff_text.find("02 -> 90"));
+}
+
 }  // namespace
 }  // namespace donkey
