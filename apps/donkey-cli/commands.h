@@ -22,6 +22,7 @@ int command_export(const std::vector<std::string_view>& arguments);
 int command_emulate(const std::vector<std::string_view>& arguments);
 int command_xrefs(const std::vector<std::string_view>& arguments);
 int command_analyze(const std::vector<std::string_view>& arguments);
+int command_coverage(const std::vector<std::string_view>& arguments);
 int command_project(const std::vector<std::string_view>& arguments);
 int command_archive(const std::vector<std::string_view>& arguments);
 int command_dyld(const std::vector<std::string_view>& arguments);

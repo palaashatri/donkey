@@ -75,6 +75,9 @@ int main(int argc, char** argv) {
   if (command == "analyze") {
     return donkey::cli::command_analyze(rest);
   }
+  if (command == "coverage") {
+    return donkey::cli::command_coverage(rest);
+  }
   if (command == "project") {
     return donkey::cli::command_project(rest);
   }
