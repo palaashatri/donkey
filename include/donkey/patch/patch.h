@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "donkey/binary/image.h"
@@ -44,6 +45,30 @@ struct ExportResult {
 
 using InvalidationCallback = std::function<void(uint64_t offset, size_t size)>;
 
+struct AssembleOptions {
+  Architecture architecture = Architecture::Unknown;
+  uint64_t address = 0;        ///< Virtual address of the first instruction
+  bool pad_with_nops = false;  ///< Pad output with architecture NOPs up to target_size
+  size_t target_size = 0;      ///< Target byte size when pad_with_nops is true
+};
+
+struct AssembleResult {
+  std::vector<uint8_t> bytes;
+  size_t instruction_bytes = 0;
+  size_t nop_padding_bytes = 0;
+};
+
+/// Assemble a single instruction for a lifted architecture (X86_64, X86, AArch64).
+/// Returns Status::Unsupported for unimplemented architectures/mnemonics and
+/// Status::InvalidInput for malformed syntax, register/width mismatches, or out-of-range operands.
+[[nodiscard]] Result<AssembleResult> assemble_instruction(std::string_view text,
+                                                          const AssembleOptions& options);
+
+/// Assemble one or more instructions separated by newlines or ';', advancing `address` per
+/// instruction. Bounded by maximum input length (4096 bytes) and statement count (128).
+[[nodiscard]] Result<AssembleResult> assemble_instructions(std::string_view text,
+                                                           const AssembleOptions& options);
+
 class PatchManager {
  public:
   PatchManager() = default;
@@ -56,6 +81,15 @@ class PatchManager {
   Result<uint64_t> stage_patch(uint64_t file_offset, std::span<const uint8_t> original,
                                std::span<const uint8_t> replacement, std::string comment = "",
                                std::string author = "", std::optional<uint64_t> va = std::nullopt);
+
+  /// Assemble instructions and stage them as a patch against `original`.
+  /// When `options.pad_with_nops` is true and `options.target_size == 0`, pads to
+  /// `original.size()`. Refuses if assembled bytes exceed `original.size()` when `pad_with_nops` is
+  /// true.
+  Result<uint64_t> stage_assembly_patch(uint64_t file_offset, std::span<const uint8_t> original,
+                                        std::string_view assembly, const AssembleOptions& options,
+                                        std::string comment = "", std::string author = "",
+                                        std::optional<uint64_t> va = std::nullopt);
 
   /// Apply a staged patch to an in-memory buffer representing file bytes.
   Result<void> apply_patch(uint64_t patch_id, std::span<uint8_t> file_bytes);
