@@ -1710,24 +1710,212 @@ Result<AnnotationBundle> parse_annotations_json(std::string_view json,
   return bundle;
 }
 
+Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
+  if (bundle.schema != kAnnotationInterchangeSchema) {
+    return invalid<void>("interchange.unsupported_schema",
+                         "unsupported annotation schema '" + bundle.schema + "' (expected '" +
+                             std::string(kAnnotationInterchangeSchema) + "')");
+  }
+  if (!is_lower_hex_sha256(bundle.image.sha256)) {
+    return invalid<void>("interchange.invalid_image",
+                         "bundle image sha256 is not a 64-character lowercase hex digest");
+  }
+  if (auto valid = bundle.types.validate(); !valid) {
+    return Result<void>(valid.diagnostic());
+  }
+
+  std::set<std::int64_t> seen_lib_ids;
+  for (const TypeLibraryRecord& rec : bundle.type_libraries) {
+    if (rec.id <= 0) {
+      return invalid<void>("interchange.invalid_type_library", "type library id must be positive");
+    }
+    if (!rec.body_sha256.empty() && !is_lower_hex_sha256(rec.body_sha256)) {
+      return invalid<void>("interchange.invalid_type_library",
+                           "type library body_sha256 must be empty or 64 lowercase hex digits");
+    }
+    if (!seen_lib_ids.insert(rec.id).second) {
+      return invalid<void>("interchange.duplicate_type_library",
+                           "duplicate type library id " + format_i64(rec.id));
+    }
+  }
+  for (const TypeDefinition& def : bundle.types.list()) {
+    if (def.library != 0 && seen_lib_ids.find(def.library) == seen_lib_ids.end()) {
+      return invalid<void>("interchange.dangling_type_library_ref",
+                           "type refers to missing type library id " + format_i64(def.library));
+    }
+  }
+
+  std::set<std::pair<AnnotationKind, std::uint64_t>> seen_annotations;
+  for (const Annotation& ann : bundle.annotations) {
+    if (ann.text.empty()) {
+      return invalid<void>("interchange.invalid_annotation", "annotation text must not be empty");
+    }
+    if (ann.kind == AnnotationKind::FunctionStart && ann.text != "define" && ann.text != "remove") {
+      return invalid<void>("interchange.invalid_annotation",
+                           "function annotation text must be 'define' or 'remove'");
+    }
+    if (ann.kind == AnnotationKind::CodeStart && ann.text != "code") {
+      return invalid<void>("interchange.invalid_annotation", "code annotation text must be 'code'");
+    }
+    if (ann.kind == AnnotationKind::DataRange) {
+      std::uint64_t element_size = 0;
+      std::uint64_t count = 0;
+      StringEncoding encoding = StringEncoding::None;
+      if (!parse_data_extent(ann.text, element_size, count, encoding)) {
+        return invalid<void>("interchange.invalid_annotation",
+                             "data annotation text '" + ann.text + "' is invalid");
+      }
+    }
+    if (!seen_annotations.emplace(ann.kind, ann.address).second) {
+      return invalid<void>("interchange.duplicate_annotation",
+                           "duplicate annotation for kind '" +
+                               std::string(annotation_kind_name(ann.kind)) + "' at " +
+                               format_hex(ann.address));
+    }
+  }
+
+  std::set<std::pair<std::uint64_t, std::string>> seen_local_names;
+  for (const LocalName& ln : bundle.local_names) {
+    if (!local_variable_key_valid(ln.variable)) {
+      return invalid<void>("interchange.invalid_local_name",
+                           "invalid local variable key '" + ln.variable + "'");
+    }
+    if (!local_name_valid(ln.name)) {
+      return invalid<void>("interchange.invalid_local_name",
+                           "local name must be a C identifier of at most 128 bytes");
+    }
+    if (!seen_local_names.emplace(ln.function_address, ln.variable).second) {
+      return invalid<void>(
+          "interchange.duplicate_local_name",
+          "duplicate local name for '" + ln.variable + "' at " + format_hex(ln.function_address));
+    }
+  }
+
+  std::set<std::pair<std::uint64_t, std::string>> seen_local_types;
+  for (const LocalType& lt : bundle.local_types) {
+    if (!local_variable_key_valid(lt.variable)) {
+      return invalid<void>("interchange.invalid_local_type",
+                           "invalid local variable key '" + lt.variable + "'");
+    }
+    if (lt.variable.rfind("reg:", 0) == 0) {
+      return invalid<void>("interchange.invalid_local_type",
+                           "register locals cannot carry a local type");
+    }
+    if (!local_type_valid(lt.type)) {
+      return invalid<void>("interchange.invalid_local_type", "local type template is invalid");
+    }
+    if (!seen_local_types.emplace(lt.function_address, lt.variable).second) {
+      return invalid<void>(
+          "interchange.duplicate_local_type",
+          "duplicate local type for '" + lt.variable + "' at " + format_hex(lt.function_address));
+    }
+  }
+
+  std::set<std::pair<TypeApplicationKind, std::uint64_t>> seen_apps;
+  for (const TypeApplication& app : bundle.type_applications) {
+    if (!app.type_id.valid() || bundle.types.find(app.type_id) == nullptr) {
+      return invalid<void>(
+          "interchange.dangling_type_ref",
+          "type application refers to missing type id " + format_u64(app.type_id.value()));
+    }
+    if (app.kind == TypeApplicationKind::FunctionPrototype &&
+        !bundle.types.names_function(app.type_id)) {
+      return invalid<void>("interchange.type_not_function",
+                           "prototype application refers to non-function type id " +
+                               format_u64(app.type_id.value()));
+    }
+    if (!seen_apps.emplace(app.kind, app.address).second) {
+      return invalid<void>("interchange.duplicate_type_application",
+                           "duplicate type application for kind '" +
+                               std::string(type_application_kind_name(app.kind)) + "' at " +
+                               format_hex(app.address));
+    }
+  }
+  return Result<void>();
+}
+
+template <typename Key, typename Value, typename FormatVal, typename EqualVal, typename OnKeep,
+          typename MakeConflict>
+void merge_three_way_map(const std::map<Key, Value>& base_map, const std::map<Key, Value>& ours_map,
+                         const std::map<Key, Value>& theirs_map, FormatVal&& format_val,
+                         EqualVal&& equal_val, OnKeep&& on_keep, MakeConflict&& make_conflict,
+                         std::vector<AnnotationMergeConflict>& conflicts) {
+  std::set<Key> all_keys;
+  for (const auto& [k, v] : base_map) {
+    (void)v;
+    all_keys.insert(k);
+  }
+  for (const auto& [k, v] : ours_map) {
+    (void)v;
+    all_keys.insert(k);
+  }
+  for (const auto& [k, v] : theirs_map) {
+    (void)v;
+    all_keys.insert(k);
+  }
+  for (const Key& key : all_keys) {
+    const auto b = base_map.find(key);
+    const auto o = ours_map.find(key);
+    const auto t = theirs_map.find(key);
+    const bool has_b = b != base_map.end();
+    const bool has_o = o != ours_map.end();
+    const bool has_t = t != theirs_map.end();
+    if (!has_b) {
+      if (has_o && !has_t) {
+        on_keep(key, o->second, false);
+      } else if (!has_o && has_t) {
+        on_keep(key, t->second, true);
+      } else if (has_o && has_t) {
+        if (equal_val(o->second, t->second, 1)) {
+          on_keep(key, o->second, false);
+        } else {
+          on_keep(key, o->second, false);
+          conflicts.push_back(make_conflict(key, std::nullopt, format_val(o->second, false),
+                                            format_val(t->second, true), "modify_modify"));
+        }
+      }
+      continue;
+    }
+    if (!has_o && !has_t) {
+      continue;
+    }
+    if (has_o && !has_t) {
+      if (!equal_val(o->second, b->second, 0)) {
+        on_keep(key, o->second, false);
+        conflicts.push_back(make_conflict(key, format_val(b->second, false),
+                                          format_val(o->second, false), std::nullopt,
+                                          "modify_delete"));
+      }
+      continue;
+    }
+    if (!has_o && has_t) {
+      if (!equal_val(t->second, b->second, 2)) {
+        conflicts.push_back(make_conflict(key, format_val(b->second, false), std::nullopt,
+                                          format_val(t->second, true), "modify_delete"));
+      }
+      continue;
+    }
+    // Present in all three.
+    if (equal_val(o->second, b->second, 0)) {
+      on_keep(key, t->second, true);
+    } else if (equal_val(t->second, b->second, 2) || equal_val(o->second, t->second, 1)) {
+      on_keep(key, o->second, false);
+    } else {
+      on_keep(key, o->second, false);
+      conflicts.push_back(make_conflict(key, format_val(b->second, false),
+                                        format_val(o->second, false), format_val(t->second, true),
+                                        "modify_modify"));
+    }
+  }
+}
+
 Result<AnnotationImportReport> import_annotations(Project& project, std::int64_t image_id,
                                                   const AnnotationBundle& bundle,
                                                   const AnnotationImportOptions& options) {
   if (!project.is_open()) {
     return invalid<AnnotationImportReport>("project.not_open", "no project database is open");
   }
-  if (bundle.schema != kAnnotationInterchangeSchema) {
-    return invalid<AnnotationImportReport>("interchange.unsupported_schema",
-                                           "unsupported annotation schema '" + bundle.schema +
-                                               "' (expected '" +
-                                               std::string(kAnnotationInterchangeSchema) + "')");
-  }
-  if (!is_lower_hex_sha256(bundle.image.sha256)) {
-    return invalid<AnnotationImportReport>(
-        "interchange.invalid_image",
-        "bundle image sha256 is not a 64-character lowercase hex digest");
-  }
-  if (auto valid = bundle.types.validate(); !valid) {
+  if (auto valid = validate_bundle_entries(bundle); !valid) {
     return Result<AnnotationImportReport>(valid.diagnostic());
   }
   if (!options.apply) {
@@ -1746,6 +1934,282 @@ Result<AnnotationImportReport> import_annotations(Project& project, std::int64_t
     return Result<AnnotationImportReport>(tx.diagnostic());
   }
   return report;
+}
+
+Result<AnnotationMergeResult> merge_annotation_bundles(const AnnotationBundle& base,
+                                                       const AnnotationBundle& ours,
+                                                       const AnnotationBundle& theirs) {
+  for (const AnnotationBundle* b : {&base, &ours, &theirs}) {
+    if (auto valid = validate_bundle_entries(*b); !valid) {
+      return Result<AnnotationMergeResult>(valid.diagnostic());
+    }
+  }
+  if (base.image.sha256 != ours.image.sha256 || ours.image.sha256 != theirs.image.sha256) {
+    return invalid<AnnotationMergeResult>("interchange.sha256_mismatch",
+                                          "cannot merge annotation bundles for different images");
+  }
+
+  AnnotationMergeResult result;
+  result.merged.schema = std::string(kAnnotationInterchangeSchema);
+  result.merged.tool = std::string(kInterchangeToolName);
+  result.merged.tool_version = std::string(version());
+  result.merged.project_schema_version = std::max(
+      {base.project_schema_version, ours.project_schema_version, theirs.project_schema_version});
+  result.merged.image = ours.image;
+
+  // Merge type library records by identity, preserving `ours` ids and allocating fresh ids for
+  // additions from `theirs`.
+  std::map<TypeLibraryIdentity, std::int64_t> lib_id_by_identity;
+  std::int64_t max_lib_id = 0;
+  for (const TypeLibraryRecord& rec : ours.type_libraries) {
+    lib_id_by_identity.emplace(type_library_identity(rec), rec.id);
+    max_lib_id = std::max(max_lib_id, rec.id);
+    result.merged.type_libraries.push_back(rec);
+  }
+  std::map<std::int64_t, std::int64_t> theirs_lib_map;
+  for (const TypeLibraryRecord& rec : theirs.type_libraries) {
+    const auto found = lib_id_by_identity.find(type_library_identity(rec));
+    if (found != lib_id_by_identity.end()) {
+      theirs_lib_map.emplace(rec.id, found->second);
+      continue;
+    }
+    if (static_cast<std::uint64_t>(max_lib_id) >= kMaxStoredInt) {
+      return invalid<AnnotationMergeResult>(
+          "interchange.type_library_id_overflow",
+          "cannot allocate a fresh type library id within storage integer range");
+    }
+    TypeLibraryRecord copy = rec;
+    copy.id = ++max_lib_id;
+    lib_id_by_identity.emplace(type_library_identity(copy), copy.id);
+    theirs_lib_map.emplace(rec.id, copy.id);
+    result.merged.type_libraries.push_back(std::move(copy));
+  }
+
+  // Merge types: start from `ours.types` and structurally deduplicate / remap `theirs.types`.
+  TypeTable merged_types = ours.types;
+  std::map<std::tuple<std::string, std::uint64_t, TypeKind>, std::vector<TypeId>> ours_buckets;
+  std::uint64_t max_id = 0;
+  for (const TypeDefinition& def : ours.types.list()) {
+    ours_buckets[std::make_tuple(def.name, def.size, def.kind)].push_back(def.id);
+    max_id = std::max(max_id, def.id.value());
+  }
+  const std::vector<TypeDefinition> theirs_types = theirs.types.list();
+  for (const TypeDefinition& def : theirs_types) {
+    max_id = std::max(max_id, def.id.value());
+  }
+  std::uint64_t next_fresh_id = max_id;
+
+  CrossTableTypeComparer theirs_vs_ours(theirs.types, ours.types);
+  std::map<TypeId, TypeId> theirs_type_map;
+  std::vector<std::pair<const TypeDefinition*, TypeId>> types_to_add;
+  for (const TypeDefinition& def : theirs_types) {
+    std::optional<TypeId> matched;
+    if (ours.types.find(def.id) != nullptr && theirs_vs_ours.same(def.id, def.id)) {
+      matched = def.id;
+    } else {
+      const auto bucket = ours_buckets.find(std::make_tuple(def.name, def.size, def.kind));
+      if (bucket != ours_buckets.end()) {
+        for (const TypeId candidate : bucket->second) {
+          if (theirs_vs_ours.same(def.id, candidate)) {
+            matched = candidate;
+            break;
+          }
+        }
+      }
+    }
+    if (matched.has_value()) {
+      theirs_type_map.emplace(def.id, *matched);
+      continue;
+    }
+    TypeId target_id = def.id;
+    if (ours.types.find(def.id) != nullptr) {
+      if (next_fresh_id >= kMaxStoredInt) {
+        return invalid<AnnotationMergeResult>(
+            "interchange.type_id_overflow",
+            "cannot allocate a fresh type id within the storage integer range");
+      }
+      target_id = TypeId(++next_fresh_id);
+    }
+    theirs_type_map.emplace(def.id, target_id);
+    types_to_add.emplace_back(&def, target_id);
+  }
+  for (const auto& [source_def, target_id] : types_to_add) {
+    TypeDefinition copy = *source_def;
+    copy.id = target_id;
+    if (copy.target.valid()) {
+      const auto mapped = theirs_type_map.find(copy.target);
+      if (mapped == theirs_type_map.end()) {
+        return invalid<AnnotationMergeResult>("interchange.dangling_type_ref",
+                                              "merged type target could not be remapped");
+      }
+      copy.target = mapped->second;
+    }
+    for (TypeField& field : copy.fields) {
+      if (field.type.valid()) {
+        const auto mapped = theirs_type_map.find(field.type);
+        if (mapped == theirs_type_map.end()) {
+          return invalid<AnnotationMergeResult>("interchange.dangling_type_ref",
+                                                "merged type field could not be remapped");
+        }
+        field.type = mapped->second;
+      }
+    }
+    if (copy.library != 0) {
+      const auto mapped_lib = theirs_lib_map.find(copy.library);
+      copy.library = mapped_lib != theirs_lib_map.end() ? mapped_lib->second : 0;
+    }
+    merged_types.put(std::move(copy));
+  }
+  if (!types_to_add.empty()) {
+    if (auto valid = merged_types.validate(); !valid) {
+      return Result<AnnotationMergeResult>(valid.diagnostic());
+    }
+  }
+  result.merged.types = std::move(merged_types);
+
+  // Annotations.
+  {
+    using Key = std::pair<AnnotationKind, std::uint64_t>;
+    std::map<Key, std::string> bm, om, tm;
+    for (const Annotation& a : base.annotations) {
+      bm.emplace(Key{a.kind, a.address}, a.text);
+    }
+    for (const Annotation& a : ours.annotations) {
+      om.emplace(Key{a.kind, a.address}, a.text);
+    }
+    for (const Annotation& a : theirs.annotations) {
+      tm.emplace(Key{a.kind, a.address}, a.text);
+    }
+    merge_three_way_map(
+        bm, om, tm, [](const std::string& v, bool) { return v; },
+        [](const std::string& x, const std::string& y, int) { return x == y; },
+        [&](const Key& k, const std::string& v, bool) {
+          result.merged.annotations.push_back(Annotation{k.first, k.second, v});
+        },
+        [](const Key& k, std::optional<std::string> bv, std::optional<std::string> ov,
+           std::optional<std::string> tv, std::string reason) {
+          return AnnotationMergeConflict{
+              "annotation",     k.second,      annotation_kind_name(k.first),
+              std::move(bv),    std::move(ov), std::move(tv),
+              std::move(reason)};
+        },
+        result.conflicts);
+  }
+
+  // Local names.
+  {
+    using Key = std::pair<std::uint64_t, std::string>;
+    std::map<Key, std::string> bm, om, tm;
+    for (const LocalName& ln : base.local_names) {
+      bm.emplace(Key{ln.function_address, ln.variable}, ln.name);
+    }
+    for (const LocalName& ln : ours.local_names) {
+      om.emplace(Key{ln.function_address, ln.variable}, ln.name);
+    }
+    for (const LocalName& ln : theirs.local_names) {
+      tm.emplace(Key{ln.function_address, ln.variable}, ln.name);
+    }
+    merge_three_way_map(
+        bm, om, tm, [](const std::string& v, bool) { return v; },
+        [](const std::string& x, const std::string& y, int) { return x == y; },
+        [&](const Key& k, const std::string& v, bool) {
+          result.merged.local_names.push_back(LocalName{k.first, k.second, v});
+        },
+        [](const Key& k, std::optional<std::string> bv, std::optional<std::string> ov,
+           std::optional<std::string> tv, std::string reason) {
+          return AnnotationMergeConflict{"local_name",     k.first,       k.second,
+                                         std::move(bv),    std::move(ov), std::move(tv),
+                                         std::move(reason)};
+        },
+        result.conflicts);
+  }
+
+  // Local types.
+  {
+    using Key = std::pair<std::uint64_t, std::string>;
+    std::map<Key, std::string> bm, om, tm;
+    for (const LocalType& lt : base.local_types) {
+      bm.emplace(Key{lt.function_address, lt.variable}, lt.type);
+    }
+    for (const LocalType& lt : ours.local_types) {
+      om.emplace(Key{lt.function_address, lt.variable}, lt.type);
+    }
+    for (const LocalType& lt : theirs.local_types) {
+      tm.emplace(Key{lt.function_address, lt.variable}, lt.type);
+    }
+    merge_three_way_map(
+        bm, om, tm, [](const std::string& v, bool) { return v; },
+        [](const std::string& x, const std::string& y, int) { return x == y; },
+        [&](const Key& k, const std::string& v, bool) {
+          result.merged.local_types.push_back(LocalType{k.first, k.second, v});
+        },
+        [](const Key& k, std::optional<std::string> bv, std::optional<std::string> ov,
+           std::optional<std::string> tv, std::string reason) {
+          return AnnotationMergeConflict{"local_type",     k.first,       k.second,
+                                         std::move(bv),    std::move(ov), std::move(tv),
+                                         std::move(reason)};
+        },
+        result.conflicts);
+  }
+
+  // Type applications (compared structurally so remapped equivalent types do not conflict).
+  {
+    using Key = std::pair<TypeApplicationKind, std::uint64_t>;
+    std::map<Key, TypeApplication> bm, om, tm;
+    for (const TypeApplication& app : base.type_applications) {
+      bm.emplace(Key{app.kind, app.address}, app);
+    }
+    for (const TypeApplication& app : ours.type_applications) {
+      om.emplace(Key{app.kind, app.address}, app);
+    }
+    for (const TypeApplication& app : theirs.type_applications) {
+      tm.emplace(Key{app.kind, app.address}, app);
+    }
+    CrossTableTypeComparer ours_vs_base(ours.types, base.types);
+    CrossTableTypeComparer theirs_vs_base(theirs.types, base.types);
+    merge_three_way_map(
+        bm, om, tm,
+        [&](const TypeApplication& app, bool from_theirs) {
+          TypeId id = app.type_id;
+          if (from_theirs) {
+            const auto mapped = theirs_type_map.find(id);
+            if (mapped != theirs_type_map.end()) {
+              id = mapped->second;
+            }
+          }
+          return format_type_application_summary(id, app.source);
+        },
+        [&](const TypeApplication& x, const TypeApplication& y, int mode) {
+          if (x.source != y.source) {
+            return false;
+          }
+          if (mode == 0) {
+            return ours_vs_base.same(x.type_id, y.type_id);
+          }
+          if (mode == 2) {
+            return theirs_vs_base.same(x.type_id, y.type_id);
+          }
+          return theirs_vs_ours.same(y.type_id, x.type_id);
+        },
+        [&](const Key&, const TypeApplication& app, bool from_theirs) {
+          TypeApplication kept = app;
+          if (from_theirs) {
+            kept.type_id = theirs_type_map.at(app.type_id);
+          }
+          result.merged.type_applications.push_back(kept);
+        },
+        [](const Key& k, std::optional<std::string> bv, std::optional<std::string> ov,
+           std::optional<std::string> tv, std::string reason) {
+          return AnnotationMergeConflict{
+              "type_application", k.second,      type_application_kind_name(k.first),
+              std::move(bv),      std::move(ov), std::move(tv),
+              std::move(reason)};
+        },
+        result.conflicts);
+  }
+
+  sort_bundle(result.merged);
+  return result;
 }
 
 Result<AnnotationImportReport> import_annotations_json(Project& project, std::int64_t image_id,
