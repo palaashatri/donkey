@@ -151,6 +151,7 @@ add_library(donkey_analysis STATIC
   src/analysis/call_paths.cpp
   src/analysis/cfg.cpp
   src/analysis/coverage.cpp
+  src/analysis/data_refs.cpp
   src/analysis/report_export.cpp
   src/analysis/diff.cpp
   src/analysis/no_return.cpp
