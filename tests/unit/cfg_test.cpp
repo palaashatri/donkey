@@ -453,6 +453,20 @@ std::vector<std::uint64_t> x86_table_targets(const X86Dispatch& dispatch) {
   return result.value().cfg.jump_tables.front().targets;
 }
 
+// On x86, a 32-bit shift masks the count by 31 (not 63): `shl eax, 32` and `shr eax, 32` leave
+// `eax` unchanged instead of shifting all bits out.
+TEST(Cfg, X86TableSliceMasks32BitShiftCountsBy31) {
+  const std::vector<std::uint64_t> expected = {0x1013, 0x1019};
+  // mov eax, edi; shl eax, 32; jmp [rax*8+0x1080]; nop; nop
+  EXPECT_EQ(x86_table_targets(x86_dispatch({0x89, 0xf8, 0xc1, 0xe0, 0x20, 0xff, 0x24, 0xc5, 0x80,
+                                            0x10, 0x00, 0x00, 0x90, 0x90})),
+            expected);
+  // mov eax, edi; shr eax, 32; jmp [rax*8+0x1080]; nop; nop
+  EXPECT_EQ(x86_table_targets(x86_dispatch({0x89, 0xf8, 0xc1, 0xe8, 0x20, 0xff, 0x24, 0xc5, 0x80,
+                                            0x10, 0x00, 0x00, 0x90, 0x90})),
+            expected);
+}
+
 // `lea` ignores a segment override, so `lea rdx, fs:[rip+table]` still gives the table's
 // address, as the unprefixed `lea` does.
 TEST(Cfg, X86SegmentPrefixedLeaStillAddressesTheTable) {
