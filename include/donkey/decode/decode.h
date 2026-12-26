@@ -86,6 +86,12 @@ struct Instruction {
   std::vector<std::uint64_t> data_references;
   /// Structured operands for the lifter. Empty when Capstone gave no detail.
   std::vector<Operand> structured_operands;
+  /// x86 only: where the displacement and the immediate are encoded. A size of 0 means that the
+  /// instruction encodes none; an encoded zero has a size.
+  std::uint8_t disp_offset = 0;
+  std::uint8_t disp_size = 0;
+  std::uint8_t imm_offset = 0;
+  std::uint8_t imm_size = 0;
 };
 
 struct DecodeStream {

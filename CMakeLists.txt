@@ -151,12 +151,15 @@ add_library(donkey_analysis STATIC
   src/analysis/call_paths.cpp
   src/analysis/cfg.cpp
   src/analysis/coverage.cpp
+  src/analysis/data_refs.cpp
   src/analysis/report_export.cpp
   src/analysis/diff.cpp
+  src/analysis/problems.cpp
   src/analysis/no_return.cpp
   src/analysis/signatures.cpp
   src/analysis/signature_gen.cpp
   src/analysis/link_calls.cpp
+  src/analysis/pattern_search.cpp
   src/analysis/search.cpp
   src/analysis/graph_layout.cpp
 )

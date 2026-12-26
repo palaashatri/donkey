@@ -437,6 +437,15 @@ Result<Instruction> Decoder::decode_one(std::span<const std::byte> bytes,
     result.classification = refine_arm_class(*instruction, result.mnemonic, result.classification);
   }
 
+  if ((impl_->architecture == Architecture::X86 || impl_->architecture == Architecture::X86_64) &&
+      instruction->detail != nullptr) {
+    const cs_x86_encoding& encoding = instruction->detail->x86.encoding;
+    result.disp_offset = encoding.disp_offset;
+    result.disp_size = encoding.disp_size;
+    result.imm_offset = encoding.imm_offset;
+    result.imm_size = encoding.imm_size;
+  }
+
   if (result.classification == InstructionClass::Call ||
       result.classification == InstructionClass::Jump ||
       result.classification == InstructionClass::ConditionalJump) {

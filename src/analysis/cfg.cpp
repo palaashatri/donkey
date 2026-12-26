@@ -238,14 +238,15 @@ class TableSlice {
       if (!current) {
         return !writes_selector && writes_only_first_operand(m) && forget_register(dest.reg);
       }
+      const unsigned shift_mask = (dest.size >= 8 || dest.size == 0) ? 63U : 31U;
       if (m == "add") {
         result = *current + *source;
       } else if (m == "sub") {
         result = *current - *source;
       } else if (m == "shl" || m == "sal") {
-        result = *current << (*source & 63U);
+        result = *current << (*source & shift_mask);
       } else if (m == "shr") {
-        result = (*current & width_mask(dest.size)) >> (*source & 63U);
+        result = (*current & width_mask(dest.size)) >> (*source & shift_mask);
       } else if (m == "and") {
         result = *current & *source;
       } else if (m == "or") {
