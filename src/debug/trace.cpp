@@ -231,6 +231,53 @@ bool is_valid_utf8(std::string_view text) noexcept {
   return true;
 }
 
+std::string_view trim_ascii(std::string_view text) noexcept {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+std::string ascii_lower(std::string_view text) {
+  std::string out(text);
+  for (char& c : out) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return out;
+}
+
+bool parse_hex_u64_flexible(std::string_view text, std::uint64_t& out) noexcept {
+  if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+    text.remove_prefix(2);
+  }
+  if (text.empty() || text.size() > 16) {
+    return false;
+  }
+  std::uint64_t value = 0;
+  for (const char c : text) {
+    std::uint64_t digit = 0;
+    if (c >= '0' && c <= '9') {
+      digit = static_cast<std::uint64_t>(c - '0');
+    } else if (c >= 'a' && c <= 'f') {
+      digit = static_cast<std::uint64_t>(c - 'a' + 10);
+    } else if (c >= 'A' && c <= 'F') {
+      digit = static_cast<std::uint64_t>(c - 'A' + 10);
+    } else {
+      return false;
+    }
+    value = (value << 4U) | digit;
+  }
+  out = value;
+  return true;
+}
+
+constexpr std::size_t kMaxReplayReadBytes = 16U * 1024U * 1024U;
+
 }  // namespace
 
 TraceLog::TraceLog(TraceLimits limits) : limits_(limits) {}
@@ -681,6 +728,467 @@ Result<TraceLog> parse_trace_json(std::string_view json, TraceLimits limits,
     log.seek(0);
   }
   return log;
+}
+
+Result<TraceLog> parse_tenet_trace(std::string_view text, TraceLimits limits,
+                                   const std::map<std::uint64_t, std::uint8_t>& initial_memory) {
+  if (text.size() > limits.max_tenet_bytes) {
+    return Diagnostic::make(Status::ResourceLimit, "trace.too_large",
+                            "Tenet trace exceeds configured max_tenet_bytes limit");
+  }
+
+  TraceLog log(limits);
+  std::map<std::uint64_t, std::uint8_t> shadow = initial_memory;
+  std::optional<std::uint64_t> last_pc;
+  std::size_t pos = 0;
+  std::size_t line_no = 0;
+
+  while (pos < text.size()) {
+    const std::size_t newline = text.find('\n', pos);
+    const std::size_t end = (newline == std::string_view::npos) ? text.size() : newline;
+    const std::string_view raw_line = text.substr(pos, end - pos);
+    pos = (newline == std::string_view::npos) ? text.size() : newline + 1;
+    ++line_no;
+
+    if (raw_line.size() > limits.max_tenet_line_bytes) {
+      return Diagnostic::make(
+          Status::ResourceLimit, "trace.line_too_long",
+          "Tenet trace line " + format_u64(line_no) + " exceeds max_tenet_line_bytes");
+    }
+    const std::string_view line = trim_ascii(raw_line);
+    if (line.empty() || line.front() == '#') {
+      continue;
+    }
+
+    std::vector<TraceRegisterDelta> reg_deltas;
+    std::vector<TraceMemoryWrite> mem_writes;
+    std::optional<std::uint64_t> step_pc;
+
+    std::size_t tok_pos = 0;
+    while (tok_pos <= line.size()) {
+      const std::size_t comma = line.find(',', tok_pos);
+      const std::size_t tok_end = (comma == std::string_view::npos) ? line.size() : comma;
+      const std::string_view token = trim_ascii(line.substr(tok_pos, tok_end - tok_pos));
+      if (token.empty()) {
+        return Diagnostic::make(Status::InvalidInput, "trace.invalid_tenet",
+                                "Tenet trace line " + format_u64(line_no) + " has an empty entry");
+      }
+      const std::size_t eq = token.find('=');
+      if (eq == std::string_view::npos || eq == 0 || eq + 1 >= token.size()) {
+        return Diagnostic::make(
+            Status::InvalidInput, "trace.invalid_tenet",
+            "Tenet trace line " + format_u64(line_no) + " entry must be key=value");
+      }
+      const std::string_view key_raw = trim_ascii(token.substr(0, eq));
+      const std::string_view val_raw = trim_ascii(token.substr(eq + 1));
+      const std::string key_low = ascii_lower(key_raw);
+
+      if (key_low == "mr" || key_low == "mw") {
+        const std::size_t colon = val_raw.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= val_raw.size()) {
+          return Diagnostic::make(
+              Status::InvalidInput, "trace.invalid_tenet",
+              "Tenet trace line " + format_u64(line_no) + " memory entry must be addr:hex");
+        }
+        std::uint64_t address = 0;
+        if (!parse_hex_u64_flexible(trim_ascii(val_raw.substr(0, colon)), address)) {
+          return Diagnostic::make(
+              Status::InvalidInput, "trace.invalid_tenet",
+              "Tenet trace line " + format_u64(line_no) + " has invalid memory address");
+        }
+        std::vector<std::uint8_t> bytes;
+        bool exceeded = false;
+        if (!parse_hex_bytes(trim_ascii(val_raw.substr(colon + 1)), limits.max_mem_write_bytes,
+                             bytes, exceeded)) {
+          if (exceeded) {
+            return Diagnostic::make(Status::ResourceLimit, "trace.mem_write_bytes_limit",
+                                    "memory entry exceeded configured max_mem_write_bytes limit");
+          }
+          return Diagnostic::make(
+              Status::InvalidInput, "trace.invalid_tenet",
+              "Tenet trace line " + format_u64(line_no) + " has invalid memory hex bytes");
+        }
+        if (bytes.empty()) {
+          return Diagnostic::make(
+              Status::InvalidInput, "trace.invalid_tenet",
+              "Tenet trace line " + format_u64(line_no) + " memory entry has no bytes");
+        }
+        if (static_cast<std::uint64_t>(bytes.size() - 1) >
+            std::numeric_limits<std::uint64_t>::max() - address) {
+          return Diagnostic::make(Status::InvalidInput, "trace.mem_write_address_overflow",
+                                  "memory entry address range wraps past UINT64_MAX");
+        }
+        if (key_low == "mw") {
+          if (mem_writes.size() >= limits.max_mem_writes_per_step) {
+            return Diagnostic::make(Status::ResourceLimit, "trace.mem_write_limit",
+                                    "trace step exceeded configured max_mem_writes_per_step limit");
+          }
+          std::vector<std::uint8_t> old_bytes;
+          old_bytes.reserve(bytes.size());
+          for (std::size_t b = 0; b < bytes.size(); ++b) {
+            const std::uint64_t byte_addr = address + b;
+            const auto it = shadow.find(byte_addr);
+            old_bytes.push_back(it == shadow.end() ? std::uint8_t{0} : it->second);
+            shadow[byte_addr] = bytes[b];
+          }
+          mem_writes.push_back(TraceMemoryWrite{address, std::move(old_bytes), std::move(bytes)});
+        }
+      } else {
+        bool bad_reg_char = false;
+        for (const char c : key_raw) {
+          const auto uc = static_cast<unsigned char>(c);
+          if (uc <= 0x20U || uc == 0x7fU) {
+            bad_reg_char = true;
+            break;
+          }
+        }
+        if (key_raw.empty() || bad_reg_char || !is_valid_utf8(key_raw)) {
+          return Diagnostic::make(
+              Status::InvalidInput, "trace.invalid_reg_name",
+              "Tenet trace line " + format_u64(line_no) + " has invalid register name");
+        }
+        std::uint64_t value = 0;
+        if (!parse_hex_u64_flexible(val_raw, value)) {
+          return Diagnostic::make(Status::InvalidInput, "trace.invalid_tenet",
+                                  "Tenet trace line " + format_u64(line_no) +
+                                      " has invalid register value for '" + std::string(key_raw) +
+                                      "'");
+        }
+        if (reg_deltas.size() >= limits.max_reg_deltas_per_step) {
+          return Diagnostic::make(Status::ResourceLimit, "trace.reg_delta_limit",
+                                  "trace step exceeded configured max_reg_deltas_per_step limit");
+        }
+        if (key_low == "rip" || key_low == "eip" || key_low == "pc") {
+          step_pc = value;
+        }
+        reg_deltas.push_back(TraceRegisterDelta{std::string(key_raw), value});
+      }
+
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      tok_pos = comma + 1;
+    }
+
+    if (step_pc.has_value()) {
+      last_pc = *step_pc;
+    } else if (!last_pc.has_value()) {
+      return Diagnostic::make(
+          Status::InvalidInput, "trace.invalid_tenet",
+          "Tenet trace line " + format_u64(line_no) + " supplies no initial rip/eip/pc");
+    }
+
+    auto recorded = log.record_step(*last_pc, 0, std::move(reg_deltas), std::move(mem_writes));
+    if (!recorded) {
+      return recorded.diagnostic();
+    }
+  }
+
+  if (!log.empty()) {
+    log.seek(0);
+  }
+  return log;
+}
+
+TraceReplayAdapter::TraceReplayAdapter(TraceLog log,
+                                       std::map<std::uint64_t, std::uint8_t> initial_memory,
+                                       AddressTranslator translator)
+    : log_(std::move(log)), initial_memory_(std::move(initial_memory)), translator_(translator) {
+  if (!log_.empty()) {
+    log_.seek(0);
+    state_ = SessionState::Stopped;
+    update_stop(StopReason::Entrypoint, "trace loaded at step 0");
+  } else {
+    state_ = SessionState::Exited;
+    last_stop_.reason = StopReason::Exited;
+    last_stop_.description = "empty trace";
+  }
+}
+
+void TraceReplayAdapter::update_stop(StopReason reason, std::string description) {
+  last_stop_ = StopInfo{};
+  last_stop_.reason = reason;
+  last_stop_.description = std::move(description);
+  if (const TraceStep* step = log_.current()) {
+    last_stop_.thread_id = step->thread_id;
+    last_stop_.address = step->pc;
+  }
+}
+
+DebugCapabilities TraceReplayAdapter::capabilities() const noexcept {
+  DebugCapabilities caps;
+  caps.can_launch = false;
+  caps.can_attach = false;
+  caps.can_step = true;
+  caps.can_read_memory = true;
+  caps.can_write_memory = false;
+  caps.can_software_breakpoints = true;
+  caps.can_hardware_breakpoints = false;
+  caps.can_hardware_watchpoints = false;
+  return caps;
+}
+
+Result<bool> TraceReplayAdapter::launch(const LaunchConfig&) {
+  return make_error<bool>(Status::Unsupported, "trace.replay_read_only",
+                          "trace replay adapter cannot launch processes");
+}
+
+Result<bool> TraceReplayAdapter::attach(std::uint32_t) {
+  return make_error<bool>(Status::Unsupported, "trace.replay_read_only",
+                          "trace replay adapter cannot attach to processes");
+}
+
+Result<bool> TraceReplayAdapter::detach() {
+  state_ = SessionState::Detached;
+  return true;
+}
+
+Result<bool> TraceReplayAdapter::terminate() {
+  state_ = SessionState::Exited;
+  last_stop_.reason = StopReason::Exited;
+  last_stop_.description = "trace replay terminated";
+  return true;
+}
+
+Result<bool> TraceReplayAdapter::resume() {
+  if (state_ != SessionState::Stopped || log_.empty()) {
+    return make_error<bool>(Status::InvalidInput, "trace.empty_trace",
+                            "no stopped trace step is available to resume");
+  }
+  const std::size_t from = log_.cursor() + 1;
+  std::optional<std::size_t> earliest;
+  Breakpoint* hit_bp = nullptr;
+  for (Breakpoint& bp : breakpoints_) {
+    if (!bp.enabled) {
+      continue;
+    }
+    const auto found = log_.find_next_pc(bp.address, from);
+    if (found.has_value() && (!earliest.has_value() || *found < *earliest)) {
+      earliest = found;
+      hit_bp = &bp;
+    }
+  }
+  if (earliest.has_value() && hit_bp != nullptr) {
+    log_.seek(*earliest);
+    ++hit_bp->hit_count;
+    update_stop(StopReason::Breakpoint, "trace breakpoint hit");
+    return true;
+  }
+  log_.seek(log_.size() - 1);
+  update_stop(StopReason::Exited, "reached end of trace");
+  return true;
+}
+
+Result<bool> TraceReplayAdapter::pause() {
+  if (state_ == SessionState::Stopped) {
+    return true;
+  }
+  return make_error<bool>(Status::InvalidInput, "trace.not_stopped",
+                          "trace replay is not currently stopped");
+}
+
+Result<bool> TraceReplayAdapter::step_into() {
+  if (state_ != SessionState::Stopped || log_.empty()) {
+    return make_error<bool>(Status::InvalidInput, "trace.empty_trace",
+                            "no stopped trace step is available to step");
+  }
+  if (!log_.step_forward()) {
+    return make_error<bool>(Status::InvalidInput, "trace.end_of_trace",
+                            "already at the last recorded step");
+  }
+  update_stop(StopReason::SingleStep, "trace step forward");
+  return true;
+}
+
+Result<bool> TraceReplayAdapter::step_over() {
+  return step_into();
+}
+
+Result<bool> TraceReplayAdapter::step_out() {
+  return make_error<bool>(Status::Unsupported, "trace.step_out_unsupported",
+                          "trace replay does not record call-frame return targets");
+}
+
+Result<bool> TraceReplayAdapter::step_backward() {
+  if (state_ != SessionState::Stopped || log_.empty()) {
+    return make_error<bool>(Status::InvalidInput, "trace.empty_trace",
+                            "no stopped trace step is available to step backward");
+  }
+  if (!log_.step_backward()) {
+    return make_error<bool>(Status::InvalidInput, "trace.start_of_trace",
+                            "already at the first recorded step");
+  }
+  update_stop(log_.cursor() == 0 ? StopReason::Entrypoint : StopReason::SingleStep,
+              "trace step backward");
+  return true;
+}
+
+Result<bool> TraceReplayAdapter::reverse_continue() {
+  if (state_ != SessionState::Stopped || log_.empty()) {
+    return make_error<bool>(Status::InvalidInput, "trace.empty_trace",
+                            "no stopped trace step is available to reverse-continue");
+  }
+  if (log_.cursor() == 0) {
+    update_stop(StopReason::Entrypoint, "reached start of trace");
+    return false;
+  }
+  const std::size_t before = log_.cursor() - 1;
+  std::optional<std::size_t> latest;
+  Breakpoint* hit_bp = nullptr;
+  for (Breakpoint& bp : breakpoints_) {
+    if (!bp.enabled) {
+      continue;
+    }
+    const auto found = log_.find_prev_pc(bp.address, before);
+    if (found.has_value() && (!latest.has_value() || *found > *latest)) {
+      latest = found;
+      hit_bp = &bp;
+    }
+  }
+  if (latest.has_value() && hit_bp != nullptr) {
+    log_.seek(*latest);
+    ++hit_bp->hit_count;
+    update_stop(StopReason::Breakpoint, "trace reverse breakpoint hit");
+    return true;
+  }
+  log_.seek(0);
+  update_stop(StopReason::Entrypoint, "reached start of trace");
+  return false;
+}
+
+Result<bool> TraceReplayAdapter::jump_to(std::size_t index) {
+  if (state_ != SessionState::Stopped || !log_.seek(index)) {
+    return make_error<bool>(Status::InvalidInput, "trace.empty_trace",
+                            "no recorded trace steps to jump within");
+  }
+  update_stop(log_.cursor() == 0 ? StopReason::Entrypoint : StopReason::SingleStep,
+              "trace jumped to step " + format_u64(log_.cursor()));
+  return true;
+}
+
+Result<Breakpoint> TraceReplayAdapter::set_breakpoint(std::uint64_t address) {
+  for (const Breakpoint& bp : breakpoints_) {
+    if (bp.address == address) {
+      return bp;
+    }
+  }
+  Breakpoint bp;
+  bp.id = next_bp_id_++;
+  bp.address = address;
+  bp.enabled = true;
+  breakpoints_.push_back(bp);
+  return bp;
+}
+
+Result<bool> TraceReplayAdapter::remove_breakpoint(std::uint64_t id_or_address) {
+  auto by_id =
+      std::find_if(breakpoints_.begin(), breakpoints_.end(),
+                   [id_or_address](const Breakpoint& bp) { return bp.id == id_or_address; });
+  if (by_id != breakpoints_.end()) {
+    breakpoints_.erase(by_id);
+    return true;
+  }
+  auto by_addr =
+      std::find_if(breakpoints_.begin(), breakpoints_.end(),
+                   [id_or_address](const Breakpoint& bp) { return bp.address == id_or_address; });
+  if (by_addr != breakpoints_.end()) {
+    breakpoints_.erase(by_addr);
+    return true;
+  }
+  return make_error<bool>(Status::InvalidInput, "debug.breakpoint_not_found",
+                          "no trace breakpoint matches the given id or address");
+}
+
+Result<std::vector<std::byte>> TraceReplayAdapter::read_memory(std::uint64_t address,
+                                                               std::size_t size) {
+  if (size == 0) {
+    return std::vector<std::byte>{};
+  }
+  if (size > kMaxReplayReadBytes) {
+    return make_error<std::vector<std::byte>>(Status::ResourceLimit, "trace.read_too_large",
+                                              "trace memory read exceeds 16 MiB cap");
+  }
+  if (static_cast<std::uint64_t>(size - 1) > std::numeric_limits<std::uint64_t>::max() - address) {
+    return make_error<std::vector<std::byte>>(Status::InvalidInput, "trace.read_address_overflow",
+                                              "trace memory read wraps past UINT64_MAX");
+  }
+  const auto mem = log_.empty() ? initial_memory_ : log_.memory_at(log_.cursor(), initial_memory_);
+  std::vector<std::byte> out;
+  out.reserve(size);
+  for (std::size_t i = 0; i < size; ++i) {
+    const auto it = mem.find(address + i);
+    if (it == mem.end()) {
+      return make_error<std::vector<std::byte>>(
+          Status::InvalidInput, "trace.memory_unrecorded",
+          "address " + format_hex(address + i) + " is not recorded at the current trace step");
+    }
+    out.push_back(static_cast<std::byte>(it->second));
+  }
+  return out;
+}
+
+Result<std::size_t> TraceReplayAdapter::write_memory(std::uint64_t, std::span<const std::byte>) {
+  return make_error<std::size_t>(Status::Unsupported, "trace.replay_read_only",
+                                 "trace replay adapter is read-only");
+}
+
+Result<std::vector<RegisterValue>> TraceReplayAdapter::read_registers() {
+  std::vector<RegisterValue> out;
+  if (log_.empty()) {
+    return out;
+  }
+  const auto regs = log_.registers_at(log_.cursor());
+  out.reserve(regs.size());
+  for (const auto& [name, value] : regs) {
+    out.push_back(RegisterValue{name, value, 8});
+  }
+  return out;
+}
+
+Result<bool> TraceReplayAdapter::write_register(const std::string&, std::uint64_t) {
+  return make_error<bool>(Status::Unsupported, "trace.replay_read_only",
+                          "trace replay adapter is read-only");
+}
+
+Result<std::vector<StackFrame>> TraceReplayAdapter::call_stack() {
+  std::vector<StackFrame> frames;
+  if (const TraceStep* step = log_.current()) {
+    StackFrame frame;
+    frame.index = 0;
+    frame.instruction_pointer = step->pc;
+    frame.static_address = translator_.runtime_to_static(step->pc);
+    frames.push_back(std::move(frame));
+  }
+  return frames;
+}
+
+Result<std::vector<DebugThread>> TraceReplayAdapter::threads() {
+  std::vector<DebugThread> out;
+  if (const TraceStep* step = log_.current()) {
+    DebugThread thread;
+    thread.id = step->thread_id;
+    thread.name = "trace-" + format_u64(step->thread_id);
+    thread.is_current = true;
+    thread.stop_reason = last_stop_.reason;
+    out.push_back(std::move(thread));
+  }
+  return out;
+}
+
+Result<std::vector<DebugModule>> TraceReplayAdapter::modules() {
+  return std::vector<DebugModule>{};
+}
+
+Result<StopInfo> TraceReplayAdapter::poll_events() {
+  return last_stop_;
+}
+
+SessionState TraceReplayAdapter::state() const noexcept {
+  return state_;
+}
+
+const AddressTranslator& TraceReplayAdapter::address_translator() const noexcept {
+  return translator_;
 }
 
 }  // namespace donkey::debug
