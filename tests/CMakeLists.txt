@@ -1542,6 +1542,13 @@ add_test(NAME cli.patch_diff
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/patch_diff.cmake)
+# #258 slice 1: `donkey-cli debug remote` usage and port validation.
+add_test(NAME cli.debug_remote_usage_error
+         COMMAND donkey-cli debug remote not-a-host-port)
+set_tests_properties(cli.debug_remote_usage_error PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.debug_remote_bad_port
+         COMMAND donkey-cli debug remote 127.0.0.1:99999)
+set_tests_properties(cli.debug_remote_bad_port PROPERTIES WILL_FAIL TRUE)
 
 # ---------------------------------------------------------------------------
 # Plugin CLI
