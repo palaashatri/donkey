@@ -128,6 +128,7 @@ class Keymap {
   [[nodiscard]] VoidResult rebind(KeyAction action, KeyChord chord);
 
  private:
+  friend Result<Keymap> parse_keymap(std::string_view text);
   std::array<KeyChord, kKeyActionCount> bindings_{};
 };
 

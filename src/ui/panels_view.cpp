@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -58,25 +59,43 @@ ImU32 nav_band_color(NavBandCategory category) noexcept {
 
 void draw_nav_band(const Document& document, UiState& state) {
   struct NavBandCache {
+    std::uint64_t image_load_id = 0;
     const Document* doc = nullptr;
     std::string sha256;
     std::size_t function_count = 0;
     std::size_t string_count = 0;
+    std::size_t section_count = 0;
+    std::uint64_t first_fn_end = 0;
+    std::uint64_t last_fn_end = 0;
     NavBandModel model;
   };
-  static NavBandCache cache;
+  auto cache = std::static_pointer_cast<NavBandCache>(state.nav_band_cache);
+  if (!cache) {
+    cache = std::make_shared<NavBandCache>();
+    state.nav_band_cache = cache;
+  }
   const BinaryImage& image = document.loaded.image;
   const AnalysisResult& analysis = document.analysis;
-  if (cache.doc != &document || cache.sha256 != image.sha256 ||
-      cache.function_count != analysis.functions.size() ||
-      cache.string_count != analysis.strings.size()) {
-    cache.doc = &document;
-    cache.sha256 = image.sha256;
-    cache.function_count = analysis.functions.size();
-    cache.string_count = analysis.strings.size();
-    cache.model = build_nav_band(image, analysis, 256);
+  const std::uint64_t first_end =
+      analysis.functions.empty() ? 0 : analysis.functions.front().end_address;
+  const std::uint64_t last_end =
+      analysis.functions.empty() ? 0 : analysis.functions.back().end_address;
+  if (cache->image_load_id != document.image_load_id || cache->doc != &document ||
+      cache->sha256 != image.sha256 || cache->function_count != analysis.functions.size() ||
+      cache->string_count != analysis.strings.size() ||
+      cache->section_count != image.sections.size() || cache->first_fn_end != first_end ||
+      cache->last_fn_end != last_end) {
+    cache->image_load_id = document.image_load_id;
+    cache->doc = &document;
+    cache->sha256 = image.sha256;
+    cache->function_count = analysis.functions.size();
+    cache->string_count = analysis.strings.size();
+    cache->section_count = image.sections.size();
+    cache->first_fn_end = first_end;
+    cache->last_fn_end = last_end;
+    cache->model = build_nav_band(image, analysis, 256);
   }
-  const NavBandModel& model = cache.model;
+  const NavBandModel& model = cache->model;
   if (model.empty()) {
     return;
   }
@@ -138,8 +157,11 @@ void draw_nav_band(const Document& document, UiState& state) {
       }
       ImGui::EndTooltip();
     }
-    if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+    if (ImGui::IsItemActivated() || ImGui::IsItemDeactivatedAfterEdit() ||
+        (active && ImGui::IsMouseReleased(ImGuiMouseButton_Left))) {
       state.navigate_to(hover_addr, &document);
+    } else if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      state.selected_address = hover_addr;
     }
   }
 

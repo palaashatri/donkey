@@ -556,6 +556,7 @@ struct UiState {
     std::vector<Edge> edges;
   };
   std::shared_ptr<GraphCache> graph_cache;
+  std::shared_ptr<void> nav_band_cache;
   char graph_search[128] = {};
 
   // --- Hex editor / patching -------------------------------------------------
@@ -568,7 +569,7 @@ struct UiState {
   std::shared_ptr<PatchManager> patches;
   std::vector<std::uint8_t> patched_bytes;
   std::uint64_t hex_cursor = ~std::uint64_t{0};  ///< file offset of the edit cursor
-  int hex_inspector_endian = -1;                 ///< -1 = image endian, 0 = Little, 1 = Big
+  int hex_inspector_endian = 0;                  ///< 0 = image endian, 1 = Little, 2 = Big
   char patch_hex[160] = {};
   char patch_export_path[1024] = {};
   std::string patch_message;
@@ -842,7 +843,6 @@ class Workspace {
   bool show_script_console_ = true;
   bool show_symbols_ = false;
   bool show_xref_graph_ = false;
-  bool last_graph_focus_ = false;
   Keymap keymap_ = Keymap::defaults();
   bool show_about_ = false;
   bool goto_popup_ = false;

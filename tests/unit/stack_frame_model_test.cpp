@@ -117,7 +117,7 @@ TEST(StackFrameModel, FramelessRspAndAArch64X29Frames) {
   const StackFrameLayout rsp_layout = build_stack_frame_layout(rsp_fn, Architecture::X86_64);
   EXPECT_EQ(rsp_layout.primary_base, "rsp");
   ASSERT_EQ(rsp_layout.rows.size(), 1u);
-  EXPECT_EQ(rsp_layout.rows[0].kind, StackSlotKind::StackArgument);
+  EXPECT_EQ(rsp_layout.rows[0].kind, StackSlotKind::LocalVariable);
   EXPECT_TRUE(rsp_layout.rows[0].editable);
 
   IrFunction arm_fn;

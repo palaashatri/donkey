@@ -231,11 +231,36 @@ Keymap Keymap::defaults() noexcept {
   return map;
 }
 
+namespace {
+
+constexpr KeyChord kReservedChords[] = {
+    kOpenFileChord,
+    kSaveProjectChord,
+    kQuitChord,
+    KeyChord{KeyCode::G, true, false, false},
+    KeyChord{KeyCode::Escape, false, false, false},
+};
+
+bool is_reserved_chord(const KeyChord& chord) noexcept {
+  for (const KeyChord& reserved : kReservedChords) {
+    if (reserved == chord) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 VoidResult Keymap::rebind(KeyAction action, KeyChord chord) {
   const auto index = static_cast<std::size_t>(action);
   if (index >= kKeyActionCount || chord.key == KeyCode::None) {
     return Diagnostic::make(Status::InvalidInput, "keymap.invalid_chord",
                             "cannot bind invalid action or empty key chord");
+  }
+  if (is_reserved_chord(chord)) {
+    return Diagnostic::make(Status::InvalidInput, "keymap.conflict",
+                            "chord " + format_key_chord(chord) + " is reserved");
   }
   for (std::size_t i = 0; i < kKeyActionCount; ++i) {
     if (i != index && bindings_[i] == chord) {
@@ -261,6 +286,8 @@ std::string serialize_keymap(const Keymap& keymap) {
 
 Result<Keymap> parse_keymap(std::string_view text) {
   Keymap map = Keymap::defaults();
+  std::array<std::size_t, kKeyActionCount> line_for{};
+  std::array<bool, kKeyActionCount> overridden{};
   std::size_t pos = 0;
   std::size_t line_no = 0;
   while (pos <= text.size()) {
@@ -286,17 +313,38 @@ Result<Keymap> parse_keymap(std::string_view text) {
             chord.diagnostic().status, chord.diagnostic().code,
             "line " + std::to_string(line_no) + ": " + chord.diagnostic().message);
       }
-      auto rebound = map.rebind(action, chord.value());
-      if (!rebound) {
-        return Diagnostic::make(
-            rebound.diagnostic().status, rebound.diagnostic().code,
-            "line " + std::to_string(line_no) + ": " + rebound.diagnostic().message);
+      if (is_reserved_chord(chord.value())) {
+        return Diagnostic::make(Status::InvalidInput, "keymap.conflict",
+                                "line " + std::to_string(line_no) + ": chord " +
+                                    format_key_chord(chord.value()) + " is reserved");
       }
+      const auto index = static_cast<std::size_t>(action);
+      if (overridden[index]) {
+        return Diagnostic::make(
+            Status::InvalidInput, "keymap.conflict",
+            "line " + std::to_string(line_no) + ": duplicate binding for " + key_action_id(action));
+      }
+      overridden[index] = true;
+      line_for[index] = line_no;
+      map.bindings_[index] = chord.value();
     }
     if (nl == std::string_view::npos) {
       break;
     }
     pos = nl + 1;
+  }
+  for (std::size_t i = 0; i < kKeyActionCount; ++i) {
+    for (std::size_t j = i + 1; j < kKeyActionCount; ++j) {
+      if (map.bindings_[i] == map.bindings_[j]) {
+        const std::size_t blame = std::max(line_for[i], line_for[j]);
+        return Diagnostic::make(
+            Status::InvalidInput, "keymap.conflict",
+            (blame > 0 ? "line " + std::to_string(blame) + ": " : std::string()) + "chord " +
+                format_key_chord(map.bindings_[i]) + " is bound to both " +
+                key_action_id(static_cast<KeyAction>(i)) + " and " +
+                key_action_id(static_cast<KeyAction>(j)));
+      }
+    }
   }
   return map;
 }

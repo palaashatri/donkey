@@ -133,35 +133,48 @@ void diff(const Document& document, UiState& state) {
   ImGui::SameLine();
   components::search_field("##difffilter", diff_state.filter_text, "Filter functions or addresses");
 
-  std::lock_guard<std::mutex> lock(diff_state.mutex);
-  if (!diff_state.error.empty()) {
+  std::string error;
+  std::string base_sha256;
+  std::string status;
+  DiffSummaryCounts counts;
+  bool running = false;
+  std::vector<DiffViewRow> rows;
+  std::vector<std::size_t> visible;
+  {
+    std::lock_guard<std::mutex> lock(diff_state.mutex);
+    error = diff_state.error;
+    base_sha256 = diff_state.base_sha256;
+    counts = diff_state.counts;
+    running = diff_state.running;
+    status = diff_state.status;
+    rows = diff_state.rows;
+    visible = filter_diff_rows(rows, static_cast<DiffRowFilter>(diff_state.filter_kind),
+                               diff_state.filter_text);
+  }
+  if (!error.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Unsupported"));
-    ImGui::TextWrapped("%s", diff_state.error.c_str());
+    ImGui::TextWrapped("%s", error.c_str());
     ImGui::PopStyleColor();
   }
-  const bool stale =
-      !diff_state.base_sha256.empty() && diff_state.base_sha256 != document.loaded.image.sha256;
+  const bool stale = !base_sha256.empty() && base_sha256 != document.loaded.image.sha256;
   if (stale) {
     components::badge("Stale", components::status_color("Partial"));
     ImGui::SameLine();
     ImGui::TextDisabled("Base binary changed; run Compare again.");
-  } else if (diff_state.counts.partial && !diff_state.rows.empty()) {
+  } else if (counts.partial && !rows.empty()) {
     components::badge("Partial", components::status_color("Partial"));
     ImGui::SameLine();
   }
 
-  const std::vector<std::size_t> visible = filter_diff_rows(
-      diff_state.rows, static_cast<DiffRowFilter>(diff_state.filter_kind), diff_state.filter_text);
-
-  if (diff_state.running) {
-    ImGui::TextDisabled("%s", diff_state.status.c_str());
-  } else if (!diff_state.rows.empty() || !diff_state.status.empty()) {
-    const DiffSummaryCounts& c = diff_state.counts;
+  if (running) {
+    ImGui::TextDisabled("%s", status.c_str());
+  } else if (!rows.empty() || !status.empty()) {
+    const DiffSummaryCounts& c = counts;
     ImGui::TextDisabled(
         "%zu/%zu shown | identical %zu, matched %zu, changed %zu, added %zu, removed %zu, "
         "ambiguous %zu (excluded: %zu stubs, %zu no-extent)",
-        visible.size(), diff_state.rows.size(), c.identical, c.matched, c.changed, c.added,
-        c.removed, c.ambiguous, c.excluded_stubs, c.excluded_no_extent);
+        visible.size(), rows.size(), c.identical, c.matched, c.changed, c.added, c.removed,
+        c.ambiguous, c.excluded_stubs, c.excluded_no_extent);
   } else {
     ImGui::TextDisabled("Enter a second binary path and click Compare.");
   }
@@ -184,7 +197,8 @@ void diff(const Document& document, UiState& state) {
   clipper.Begin(static_cast<int>(visible.size()));
   while (clipper.Step()) {
     for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
-      const DiffViewRow& row = diff_state.rows[visible[static_cast<std::size_t>(i)]];
+      const DiffViewRow& row = rows[visible[static_cast<std::size_t>(i)]];
+      ImGui::PushID(i);
       ImGui::TableNextRow();
       ImGui::TableSetColumnIndex(0);
       if (row.has_old) {
@@ -205,11 +219,23 @@ void diff(const Document& document, UiState& state) {
       ImGui::TableSetColumnIndex(2);
       ImGui::TextUnformatted(row.status.c_str());
       ImGui::TableSetColumnIndex(3);
-      ImGui::TextUnformatted(row.evidence.c_str());
+      if (row.masked_equal || row.extent_estimated) {
+        std::string ev = row.evidence;
+        if (row.masked_equal) {
+          ev += " [masked]";
+        }
+        if (row.extent_estimated) {
+          ev += " [estimated]";
+        }
+        ImGui::TextUnformatted(ev.c_str());
+      } else {
+        ImGui::TextUnformatted(row.evidence.c_str());
+      }
       ImGui::TableSetColumnIndex(4);
       ImGui::TextUnformatted(row.old_name.empty() ? "-" : row.old_name.c_str());
       ImGui::TableSetColumnIndex(5);
       ImGui::TextUnformatted(row.new_name.empty() ? "-" : row.new_name.c_str());
+      ImGui::PopID();
     }
   }
   ImGui::EndTable();

@@ -359,7 +359,7 @@ void Workspace::draw(bool& quit) {
       session_.redo();
     } else if (pressed(KeyAction::Undo, true)) {
       session_.undo();
-    } else if (pressed(KeyAction::ToggleBookmark, true)) {
+    } else if (pressed(KeyAction::ToggleBookmark, false)) {
       if (state_.selected_address != 0) {
         session_.toggle_bookmark(state_.selected_address);
       }
@@ -415,14 +415,14 @@ void Workspace::draw(bool& quit) {
       show_decompiler_ = true;
       focus_window_ = kDecompilerWindow;
     } else if (pressed(KeyAction::ToggleGraph, false) && session_.document()) {
-      if (last_graph_focus_) {
+      ImGuiWindow* nav = ImGui::GetCurrentContext()->NavWindow;
+      const bool in_graph = nav != nullptr && std::strcmp(nav->Name, kGraphWindow) == 0;
+      if (in_graph) {
         show_disassembly_ = true;
         focus_window_ = kDisassemblyWindow;
-        last_graph_focus_ = false;
       } else {
         show_graph_ = true;
         focus_window_ = kGraphWindow;
-        last_graph_focus_ = true;
       }
     }
   }
@@ -1252,14 +1252,15 @@ void Workspace::draw_menu_bar(bool& quit) {
       state_.nav_forward(session_.document().get());
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Go to…", "G", false, session_.document() != nullptr)) {
+    if (ImGui::MenuItem("Go to…", menu_shortcut(keymap_.chord(KeyAction::GoTo)).c_str(), false,
+                        session_.document() != nullptr)) {
       goto_popup_ = true;
     }
-    if (ImGui::MenuItem("Rename…", "N", false,
+    if (ImGui::MenuItem("Rename…", menu_shortcut(keymap_.chord(KeyAction::Rename)).c_str(), false,
                         state_.selected_address != 0 && session_.document() != nullptr)) {
       open_annotation_editor(AnnotationKind::Rename, state_.selected_address);
     }
-    if (ImGui::MenuItem("Comment…", ";", false,
+    if (ImGui::MenuItem("Comment…", menu_shortcut(keymap_.chord(KeyAction::Comment)).c_str(), false,
                         state_.selected_address != 0 && session_.document() != nullptr)) {
       open_annotation_editor(AnnotationKind::Comment, state_.selected_address);
     }
@@ -2164,6 +2165,7 @@ void Workspace::draw_panels() {
       state_.diff_document_owner = document;
       views::diff(*document, state_);
     } else {
+      state_.diff_document_owner.reset();
       ImGui::TextDisabled("No document.");
     }
     ImGui::End();

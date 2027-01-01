@@ -138,9 +138,8 @@ StackFrameLayout build_stack_frame_layout(const IrFunction& function, Architectu
       }
       return StackSlotKind::StackArgument;
     }
-    if (offset >= ptr_s) {
-      return StackSlotKind::StackArgument;
-    }
+    // Without a frame pointer, offsets move with SP adjustments across the function,
+    // so do not classify positive SP offsets as stack arguments.
     return StackSlotKind::LocalVariable;
   };
 

@@ -116,7 +116,16 @@ int handle_inspect(HANDLE out, const std::string& path) {
 
 int handle_execute(HANDLE out, const std::string& path, uint64_t granted_caps,
                    const std::string& input_json) {
-  HMODULE handle = LoadLibraryA(path.c_str());
+  HMODULE handle = nullptr;
+  const int wide_len =
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+  if (wide_len > 0) {
+    std::wstring wide_path(static_cast<std::size_t>(wide_len), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, wide_path.data(),
+                            wide_len) == wide_len) {
+      handle = LoadLibraryW(wide_path.c_str());
+    }
+  }
   if (!handle) {
     return write_error(out, donkey::Status::InvalidInput, "plugin.load_failed",
                        "Failed to load plugin DLL in isolated worker")
@@ -204,10 +213,28 @@ int main() {
   _setmode(_fileno(stdout), _O_BINARY);
 
   HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-  if (in == nullptr || in == INVALID_HANDLE_VALUE || out == nullptr ||
-      out == INVALID_HANDLE_VALUE) {
+  HANDLE raw_out = GetStdHandle(STD_OUTPUT_HANDLE);
+  if (in == nullptr || in == INVALID_HANDLE_VALUE || raw_out == nullptr ||
+      raw_out == INVALID_HANDLE_VALUE) {
     return 2;
+  }
+  // Keep the IPC pipe off stdout so untrusted plugin output cannot corrupt frames.
+  HANDLE out = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), raw_out, GetCurrentProcess(), &out, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
+    return 2;
+  }
+  HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (nul_out != INVALID_HANDLE_VALUE) {
+    SetStdHandle(STD_OUTPUT_HANDLE, nul_out);
+    int nul_fd = _open_osfhandle(reinterpret_cast<intptr_t>(nul_out), _O_WRONLY);
+    if (nul_fd >= 0) {
+      _dup2(nul_fd, _fileno(stdout));
+      _close(nul_fd);
+    } else {
+      CloseHandle(nul_out);
+    }
   }
 
   uint8_t op = 0;

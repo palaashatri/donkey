@@ -5,10 +5,13 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace donkey {
@@ -194,17 +197,40 @@ Result<WorkerRunOutcome> run_worker_process(std::span<const char> request, uint3
                             "Failed to configure Windows Job Object limits");
   }
 
-  STARTUPINFOW si{};
-  si.cb = sizeof(si);
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdInput = in_read.get();
-  si.hStdOutput = out_write.get();
-  si.hStdError = nul_err ? nul_err.get() : nullptr;
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof(si);
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = in_read.get();
+  si.StartupInfo.hStdOutput = out_write.get();
+  si.StartupInfo.hStdError = nul_err ? nul_err.get() : nullptr;
+
+  HANDLE inheritable[3];
+  DWORD inherit_count = 0;
+  inheritable[inherit_count++] = in_read.get();
+  inheritable[inherit_count++] = out_write.get();
+  if (nul_err) {
+    inheritable[inherit_count++] = nul_err.get();
+  }
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<std::byte> attr_buf(attr_size);
+  auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+  if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) ||
+      !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inheritable,
+                                 inherit_count * sizeof(HANDLE), nullptr, nullptr)) {
+    return Diagnostic::make(Status::InternalError, "plugin.spawn_failed",
+                            "Failed to initialize handle list for isolated plugin worker");
+  }
+  si.lpAttributeList = attr_list;
 
   PROCESS_INFORMATION pi{};
   std::wstring cmd = L"\"" + worker_path.value() + L"\"";
-  if (!CreateProcessW(worker_path.value().c_str(), cmd.data(), nullptr, nullptr, TRUE,
-                      CREATE_SUSPENDED | CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+  const BOOL spawned =
+      CreateProcessW(worker_path.value().c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                     CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, nullptr,
+                     nullptr, &si.StartupInfo, &pi);
+  DeleteProcThreadAttributeList(attr_list);
+  if (!spawned) {
     return Diagnostic::make(Status::InternalError, "plugin.spawn_failed",
                             "Failed to spawn isolated plugin worker process");
   }
@@ -230,14 +256,32 @@ Result<WorkerRunOutcome> run_worker_process(std::span<const char> request, uint3
   }
   thread.reset();
 
-  const bool wrote_ok = write_pipe_all(in_write.get(), request);
-  in_write.reset();
-  (void)wrote_ok;
-
   const uint32_t wait_secs = timeout_seconds > 0 ? timeout_seconds : 5U;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(wait_secs);
 
+  // Run the pipe write off-thread so a stalled child cannot block past `deadline`
+  // when `request` exceeds the anonymous pipe buffer.
+  std::atomic<bool> write_done{false};
+  std::thread writer([handle = in_write.get(), &request, &write_done]() {
+    (void)write_pipe_all(handle, request);
+    write_done.store(true, std::memory_order_release);
+  });
+
   WorkerRunOutcome outcome;
+  while (!write_done.load(std::memory_order_acquire)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      outcome.timed_out = true;
+      TerminateJobObject(job.get(), 1);
+      break;
+    }
+    Sleep(2);
+  }
+  writer.join();
+  in_write.reset();
+  if (outcome.timed_out) {
+    WaitForSingleObject(proc.get(), 1000);
+    return outcome;
+  }
   while (true) {
     if (std::chrono::steady_clock::now() >= deadline) {
       outcome.timed_out = true;
@@ -276,11 +320,14 @@ Result<WorkerRunOutcome> run_worker_process(std::span<const char> request, uint3
   }
 
   const auto now = std::chrono::steady_clock::now();
-  const DWORD remaining_ms =
+  const auto raw_remaining =
       now >= deadline
-          ? 0U
-          : static_cast<DWORD>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+          ? 0LL
+          : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+  const DWORD remaining_ms =
+      raw_remaining > static_cast<long long>(std::numeric_limits<DWORD>::max())
+          ? std::numeric_limits<DWORD>::max()
+          : static_cast<DWORD>(raw_remaining);
   const DWORD wait_rc = WaitForSingleObject(proc.get(), remaining_ms);
   if (wait_rc == WAIT_TIMEOUT) {
     TerminateJobObject(job.get(), 1);
@@ -294,7 +341,7 @@ Result<WorkerRunOutcome> run_worker_process(std::span<const char> request, uint3
 }
 
 bool is_crash_exit(DWORD exit_code) noexcept {
-  if (exit_code == 0U || exit_code == 2U || exit_code == kStatusDllNotFound) {
+  if (exit_code == 0U || exit_code == 2U || exit_code == 3U || exit_code == kStatusDllNotFound) {
     return false;
   }
   return true;
@@ -310,7 +357,11 @@ Diagnostic parse_error_frame(std::span<const char> payload) {
     return Diagnostic::make(Status::InternalError, "plugin.ipc_error",
                             "Failed to read error diagnostic from plugin worker");
   }
-  return Diagnostic::make(static_cast<Status>(st_val), code, message);
+  const Status status = (st_val >= static_cast<int32_t>(Status::Success) &&
+                         st_val <= static_cast<int32_t>(Status::InternalError))
+                            ? static_cast<Status>(st_val)
+                            : Status::InternalError;
+  return Diagnostic::make(status, code, message);
 }
 
 }  // namespace
@@ -382,7 +433,8 @@ Result<PluginExecutionResult> PluginHost::execute_isolated(const std::string& li
   append_bytes(req, &granted_capabilities, sizeof(granted_capabilities));
   append_string(req, input_json);
 
-  auto run = run_worker_process(req, timeout_seconds > 0 ? timeout_seconds : 5U, max_memory_bytes);
+  const uint32_t wait_secs = timeout_seconds > 0 ? timeout_seconds : 5U;
+  auto run = run_worker_process(req, wait_secs, max_memory_bytes);
   if (!run) {
     return run.diagnostic();
   }
@@ -391,8 +443,8 @@ Result<PluginExecutionResult> PluginHost::execute_isolated(const std::string& li
     res.timed_out = true;
     res.success = false;
     res.error_code = "plugin.timeout";
-    res.error_message = "Plugin worker exceeded execution timeout (" +
-                        std::to_string(timeout_seconds) + " seconds)";
+    res.error_message =
+        "Plugin worker exceeded execution timeout (" + std::to_string(wait_secs) + " seconds)";
     return res;
   }
   if (run.value().output_limit_exceeded) {
@@ -413,6 +465,9 @@ Result<PluginExecutionResult> PluginHost::execute_isolated(const std::string& li
       res.error_code = "plugin.crashed";
       res.error_message =
           "Plugin worker crashed (exit " + std::to_string(run.value().exit_code) + ")";
+    } else if (run.value().exit_code == 3U) {
+      res.error_code = "plugin.ipc_error";
+      res.error_message = "Plugin worker failed to write its response frame";
     } else {
       res.error_code = "plugin.worker_failed";
       res.error_message = "Plugin worker exited without writing a response";

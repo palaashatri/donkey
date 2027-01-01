@@ -55,6 +55,12 @@ TEST(Keymap, RejectsConflictsUnknownActionsAndBadChords) {
   EXPECT_EQ(parse_keymap("rename = Ctrl+\n").diagnostic().code, "keymap.invalid_chord");
   EXPECT_EQ(parse_keymap("rename = N\nshow_xrefs = N\n").diagnostic().code, "keymap.conflict");
   EXPECT_EQ(parse_keymap("malformed line\n").diagnostic().code, "keymap.parse_error");
+  EXPECT_EQ(parse_keymap("rename = Ctrl+O\n").diagnostic().code, "keymap.conflict");
+  EXPECT_EQ(parse_keymap("rename = Escape\n").diagnostic().code, "keymap.conflict");
+  auto swapped = parse_keymap("rename = C\nmake_code = N\n");
+  ASSERT_TRUE(swapped.has_value()) << swapped.diagnostic().message;
+  EXPECT_EQ(format_key_chord(swapped.value().chord(KeyAction::Rename)), "C");
+  EXPECT_EQ(format_key_chord(swapped.value().chord(KeyAction::MakeCode)), "N");
 }
 
 TEST(Keymap, ShortcutLabelsFollowThePlatform) {

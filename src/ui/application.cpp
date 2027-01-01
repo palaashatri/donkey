@@ -265,6 +265,9 @@ std::size_t draw_fingerprint(const ImDrawData& draw_data) {
   }
   std::size_t hash = 1;
   const auto mix = [&hash](const void* data, std::size_t size) {
+    if (size == 0 || data == nullptr) {
+      return;
+    }
     const std::string_view bytes(static_cast<const char*>(data), size);
     hash ^= std::hash<std::string_view>{}(bytes) + 0x9e3779b9U + (hash << 6U) + (hash >> 2U);
   };
@@ -392,6 +395,7 @@ int run(const AppOptions& options) {
   host.renderer_name = graphics.name;
   host.set_scale_override = [&scale_override](float scale) { scale_override = scale; };
 
+  std::size_t shown_fingerprint = 0;
   auto recreate_graphics = [&]() {
     shutdown_backends(graphics);
     destroy_graphics(window, graphics);
@@ -399,6 +403,7 @@ int run(const AppOptions& options) {
       return false;
     }
     init_backends(window, graphics, vsync);
+    shown_fingerprint = 0;
     ++host.graphics_resets;
     host.renderer_name = graphics.name;
     std::fprintf(stderr, "donkey: graphics recreated (%s)\n", graphics.name.c_str());
@@ -409,7 +414,6 @@ int run(const AppOptions& options) {
   bool quit = false;
   int frames = 0;
   int quiet_frames = 0;
-  std::size_t shown_fingerprint = 0;
   int consecutive_render_failures = 0;
   int exit_code = 0;
 

@@ -409,9 +409,9 @@ void hex(const Document& document, UiState& state) {
     static const char* const kEndians = "Image\0Little\0Big\0";
     ImGui::SetNextItemWidth(110.0f);
     ImGui::Combo("Endian##hexinsp", &state.hex_inspector_endian, kEndians);
-    const Endian effective = state.hex_inspector_endian == 0
+    const Endian effective = state.hex_inspector_endian == 1
                                  ? Endian::Little
-                                 : (state.hex_inspector_endian == 1 ? Endian::Big : image.endian);
+                                 : (state.hex_inspector_endian == 2 ? Endian::Big : image.endian);
     std::uint64_t inspect_offset = offset;
     if (state.hex_cursor < state.patched_bytes.size()) {
       inspect_offset = state.hex_cursor;
