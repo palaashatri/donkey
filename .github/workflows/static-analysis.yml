@@ -1,0 +1,52 @@
+name: static-analysis
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: static-analysis-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cppcheck:
+    name: cppcheck (changed files)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install cppcheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cppcheck
+      - name: Run cppcheck on changed C/C++ files
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags origin "$BASE_REF" || true
+            mapfile -d '' files < <(git diff -z --name-only --diff-filter=ACMR "origin/${BASE_REF}...HEAD" -- \
+              ':(glob)include/**/*.h' ':(glob)src/**/*.h' ':(glob)src/**/*.cpp' \
+              ':(glob)apps/**/*.h' ':(glob)apps/**/*.cpp' ':(glob)fuzz/**/*.cpp')
+          else
+            files=()
+          fi
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No changed C/C++ files to check."
+            exit 0
+          fi
+          echo "Checking ${#files[@]} file(s):"
+          printf '  %s\n' "${files[@]}"
+          # Diff-scoped runs cannot see external callers, so suppress unusedFunction;
+          # passedByValue/returnByReference are noisy stylistic hints.
+          cppcheck --std=c++20 --enable=warning,performance,portability \
+            --inline-suppr \
+            --suppress=missingIncludeSystem \
+            --suppress=unknownMacro \
+            --suppress=unusedFunction \
+            --suppress=passedByValue \
+            --suppress=returnByReference \
+            --error-exitcode=1 \
+            -I include -I src/ir -I src/debug -I src/ui \
+            "${files[@]}"
