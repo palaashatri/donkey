@@ -400,14 +400,20 @@ struct LocalDebugAdapter::Impl {
   }
 
   // Ends the silent step only: a user step pending on another thread stays pending.
-  void finish_silent_step(bool reinsert_breakpoints) {
-    silent_step = false;
-    silent_step_thread = 0;
+  // Returns the address of the first breakpoint that failed to re-arm, or 0 on success.
+  std::uint64_t finish_silent_step(bool reinsert_breakpoints, bool clear_owner = true) {
+    if (clear_owner) {
+      silent_step = false;
+      silent_step_thread = 0;
+    }
+    std::uint64_t failed_rearm = 0;
     if (reinsert_breakpoints && pid != 0) {
       for (auto& candidate : breakpoints) {
         const bool under_user_step = stepping && candidate.info.address == stepping_over;
         if (candidate.info.enabled && !candidate.inserted && !under_user_step) {
-          insert(candidate);
+          if (!insert(candidate) && failed_rearm == 0) {
+            failed_rearm = candidate.info.address;
+          }
         }
       }
     }
@@ -417,6 +423,7 @@ struct LocalDebugAdapter::Impl {
       }
     }
     suspended_for_step.clear();
+    return failed_rearm;
   }
 
   void forget_process() {
@@ -673,13 +680,14 @@ struct LocalDebugAdapter::Impl {
   struct TrapVerdict {
     bool pass = false;
     std::string error;
+    std::vector<std::size_t> holding_indices;
   };
 
   TrapVerdict trap_verdict(std::uint64_t address, const CONTEXT& context, bool have_regs) const {
     TrapVerdict verdict;
     bool any_user = false;
-    bool any_holds = false;
-    for (const SoftwareBreakpoint& candidate : breakpoints) {
+    for (std::size_t i = 0; i < breakpoints.size(); ++i) {
+      const SoftwareBreakpoint& candidate = breakpoints[i];
       if (candidate.info.address != address) {
         continue;
       }
@@ -689,13 +697,13 @@ struct LocalDebugAdapter::Impl {
       any_user = true;
       std::string error;
       if (breakpoint_holds(candidate, context, have_regs, error)) {
-        any_holds = true;
+        verdict.holding_indices.push_back(i);
       }
       if (!error.empty()) {
         verdict.error = error;
       }
     }
-    verdict.pass = any_user && !any_holds;
+    verdict.pass = any_user && verdict.holding_indices.empty();
     return verdict;
   }
 
@@ -708,7 +716,16 @@ struct LocalDebugAdapter::Impl {
       const bool expected_step =
           (code == EXCEPTION_SINGLE_STEP || code == 0x4000001e /* STATUS_WX86_SINGLE_STEP */) &&
           tid == silent_step_thread;
-      finish_silent_step(true);
+      const std::uint64_t failed_rearm = finish_silent_step(true, expected_step);
+      if (failed_rearm != 0) {
+        char where[32];
+        std::snprintf(where, sizeof(where), "0x%llx",
+                      static_cast<unsigned long long>(failed_rearm));
+        return hold(event,
+                    StopInfo{StopReason::Breakpoint, tid, address,
+                             std::string("could not re-arm conditional breakpoint at ") + where, 0},
+                    DBG_CONTINUE);
+      }
       if (expected_step) {
         return false;  // resume silently past the false-condition breakpoint
       }
@@ -787,15 +804,9 @@ struct LocalDebugAdapter::Impl {
         if (have_regs) {
           set_context(context);
         }
-        bool user_hit = false;
-        for (auto& candidate : breakpoints) {
-          if (candidate.info.address == address && !candidate.internal) {
-            std::string ignored;
-            if (breakpoint_holds(candidate, context, have_regs, ignored)) {
-              ++candidate.info.hit_count;
-              user_hit = true;
-            }
-          }
+        const bool user_hit = !verdict.holding_indices.empty();
+        for (const std::size_t idx : verdict.holding_indices) {
+          ++breakpoints[idx].info.hit_count;
         }
         StopReason reason = StopReason::Breakpoint;
         std::string description = "breakpoint hit";

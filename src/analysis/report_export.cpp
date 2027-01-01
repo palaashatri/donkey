@@ -128,8 +128,14 @@ Result<std::string> export_annotated_listing(const BinaryImage& image,
     out += "; Architecture: " + std::string(architecture_name(image.architecture)) + "\n\n";
   }
 
-  if (analysis.partial) {
-    const std::string note = "; partial analysis: instructions or cross-references may be missing";
+  if (analysis.partial || image.partial) {
+    std::string note = "; partial analysis:";
+    if (image.partial) {
+      note += " image metadata is incomplete;";
+    }
+    if (analysis.partial) {
+      note += " instructions or cross-references may be missing;";
+    }
     out += html ? "<div class=\"cmt\">" + escape_html(note) + "</div>\n" : note + "\n";
   }
 

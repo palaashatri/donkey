@@ -4663,7 +4663,9 @@ int command_export(const std::vector<std::string_view>& arguments) {
       out += "  \"format\": " + quote(format) + ",\n";
       out += "  \"out\": " + quote(out_path) + ",\n";
       out += "  \"bytes\": " + std::to_string(rendered.value().size()) + ",\n";
-      out += "  \"partial\": " + std::string(analysis.value().partial ? "true" : "false") + ",\n";
+      out += "  \"partial\": " +
+             std::string((loaded.image.partial || analysis.value().partial) ? "true" : "false") +
+             ",\n";
       out += "  \"instructions\": " + std::to_string(analysis.value().instructions.size()) + "\n";
       out += "}\n";
       std::fwrite(out.data(), 1, out.size(), stdout);
@@ -8254,7 +8256,17 @@ int command_lines(const std::vector<std::string_view>& arguments) {
     line_str_bytes = sliced.value();
   }
 
-  auto tables = parse_dwarf_line_tables(line_bytes.value(), line_str_bytes);
+  std::span<const std::byte> str_bytes;
+  if (const Section* str_section =
+          find_debug_line_section(*target_image, ".debug_str", "__debug_str")) {
+    auto sliced = slice_debug_section(*str_section, target_data, ".debug_str");
+    if (!sliced) {
+      return fail(sliced.diagnostic());
+    }
+    str_bytes = sliced.value();
+  }
+
+  auto tables = parse_dwarf_line_tables(line_bytes.value(), line_str_bytes, {}, str_bytes);
   if (!tables) {
     return fail(tables.diagnostic());
   }
@@ -8451,6 +8463,22 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
     out += "  \"total_blocks\": " + std::to_string(cov1.total_blocks) + ",\n";
     out += "  \"hit_instructions\": " + std::to_string(cov1.hit_instructions) + ",\n";
     out += "  \"total_instructions\": " + std::to_string(cov1.total_instructions) + ",\n";
+    const bool is_partial = loaded.image.partial || analysis.value().partial;
+    out += "  \"partial\": " + std::string(is_partial ? "true" : "false") + ",\n";
+    if (is_partial) {
+      out += "  \"diagnostics\": [";
+      bool first_diag = true;
+      for (const Diagnostic& diag : analysis.value().diagnostics) {
+        if (diag.code == "analysis.instruction_limit" || diag.status == Status::Partial) {
+          if (!first_diag) {
+            out += ", ";
+          }
+          first_diag = false;
+          out += "{\"code\": " + quote(diag.code) + ", \"message\": " + quote(diag.message) + "}";
+        }
+      }
+      out += "],\n";
+    }
     out += "  \"unmatched_modules\": [";
     for (std::size_t i = 0; i < cov1.unmatched_modules.size(); ++i) {
       if (i > 0) {
@@ -8504,6 +8532,9 @@ int command_coverage(const std::vector<std::string_view>& arguments) {
   std::printf("Rebased: %s -> %s\n", hex(cov1.rebased_from).c_str(), hex(cov1.rebased_to).c_str());
   std::printf("Blocks: %zu / %zu, Instructions: %zu / %zu\n", cov1.hit_blocks, cov1.total_blocks,
               cov1.hit_instructions, cov1.total_instructions);
+  if (loaded.image.partial || analysis.value().partial) {
+    std::printf("Partial: yes (analysis or image metadata is incomplete)\n");
+  }
   if (!cov1.unmatched_modules.empty()) {
     std::printf("Unmatched modules: %zu\n", cov1.unmatched_modules.size());
   }

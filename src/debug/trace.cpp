@@ -1137,6 +1137,23 @@ Result<std::size_t> TraceReplayAdapter::write_memory(std::uint64_t, std::span<co
                                  "trace replay adapter is read-only");
 }
 
+std::uint8_t trace_register_width(std::string_view name) noexcept {
+  if (name == "eax" || name == "ebx" || name == "ecx" || name == "edx" || name == "esi" ||
+      name == "edi" || name == "ebp" || name == "esp" || name == "eip" || name == "eflags" ||
+      name == "wsp") {
+    return 4;
+  }
+  if (name.size() >= 2 && name[0] == 'w' &&
+      std::all_of(name.begin() + 1, name.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+    return 4;
+  }
+  if (name.size() >= 3 && name[0] == 'r' && name.back() == 'd' &&
+      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
+    return 4;
+  }
+  return 8;
+}
+
 Result<std::vector<RegisterValue>> TraceReplayAdapter::read_registers() {
   std::vector<RegisterValue> out;
   if (log_.empty()) {
@@ -1145,7 +1162,7 @@ Result<std::vector<RegisterValue>> TraceReplayAdapter::read_registers() {
   const auto regs = log_.registers_at(log_.cursor());
   out.reserve(regs.size());
   for (const auto& [name, value] : regs) {
-    out.push_back(RegisterValue{name, value, 8});
+    out.push_back(RegisterValue{name, value, trace_register_width(name)});
   }
   return out;
 }

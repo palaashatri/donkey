@@ -747,8 +747,11 @@ struct GdbRemoteAdapter::Impl {
         const std::string write_watch = reply.field("watch");
         const std::string read_watch = reply.field("rwatch");
         const std::string access_watch = reply.field("awatch");
-        const std::string swbreak = reply.field("swbreak");
-        const std::string hwbreak = reply.field("hwbreak");
+        const auto has_field = [&](std::string_view name) {
+          return std::any_of(reply.fields.begin(), reply.fields.end(),
+                             [name](const auto& kv) { return kv.first == name; });
+        };
+        const bool is_bp_marker = has_field("swbreak") || has_field("hwbreak");
         if (!write_watch.empty() || !read_watch.empty() || !access_watch.empty()) {
           info.reason = StopReason::Watchpoint;
           const char* kind = !write_watch.empty()  ? "write"
@@ -756,7 +759,7 @@ struct GdbRemoteAdapter::Impl {
                                                    : "access";
           info.description =
               std::string(kind) + " watchpoint hit at 0x" + remote::hex_encode(info.address);
-        } else if (trap && pending_step && swbreak.empty() && hwbreak.empty()) {
+        } else if (trap && pending_step && !is_bp_marker) {
           info.reason = StopReason::SingleStep;
         } else if (trap) {
           info.reason = StopReason::Breakpoint;
@@ -1172,14 +1175,24 @@ Result<bool> GdbRemoteAdapter::step_over() {
   d.apply_stop(parsed.value());
 
   // A conditional breakpoint inside the callee whose condition is false is
-  // stepped past here too, and the wait for the return goes on.
+  // stepped past here too, sharing one deadline across the whole wait.
+  const auto step_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(d.endpoint.timeout_ms);
   while (d.state == SessionState::Stopped && d.stop.reason == StopReason::Breakpoint &&
          !d.breakpoint_conditions.empty()) {
     auto now = read_registers();
     if (now && program_counter(now.value()) == return_address) {
       break;
     }
-    auto filtered = filter_conditional_stop(d.stop, d.endpoint.timeout_ms);
+    const auto left_before_filter = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        step_deadline - std::chrono::steady_clock::now())
+                                        .count();
+    if (left_before_filter <= 0) {
+      disarm();
+      return make_error<bool>(Status::InternalError, "debug.rsp_timeout",
+                              "the target did not stop after stepping over");
+    }
+    auto filtered = filter_conditional_stop(d.stop, static_cast<int>(left_before_filter));
     if (!filtered) {
       disarm();
       return Result<bool>(filtered.diagnostic());
@@ -1193,7 +1206,15 @@ Result<bool> GdbRemoteAdapter::step_over() {
     if (d.state != SessionState::Running) {
       break;
     }
-    auto next = d.receive_stop(d.endpoint.timeout_ms);
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          step_deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left <= 0) {
+      disarm();
+      return make_error<bool>(Status::InternalError, "debug.rsp_timeout",
+                              "the target did not stop after stepping over");
+    }
+    auto next = d.receive_stop(static_cast<int>(left));
     if (!next || next.value().reason == StopReason::None) {
       disarm();
       return next ? make_error<bool>(Status::InternalError, "debug.rsp_timeout",
@@ -1866,8 +1887,8 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info,
       return d.stop;
     }
     for (std::size_t i = 0; i < 8; ++i) {
-      const std::size_t index = d.little_endian ? i : 7 - i;
-      operand |= std::to_integer<std::uint64_t>(bytes.value()[i]) << (8 * index);
+      // Condition API (condition.h) specifies eight-byte little-endian memory words.
+      operand |= std::to_integer<std::uint64_t>(bytes.value()[i]) << (8 * i);
     }
   } else {
     if (!regs) {

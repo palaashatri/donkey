@@ -572,10 +572,45 @@ TEST(PatchAssembler, X86_64RoundTripsThroughCapstone) {
   EXPECT_EQ(decode_roundtrip(decoder, "mov rax, -1", kBase).mnemonic, "mov");
 
   // Memory forms including rsp/r12 SIB, rbp/r13 disp0, and rip-relative LEA.
-  EXPECT_EQ(decode_roundtrip(decoder, "mov rax, [rsp]", kBase).mnemonic, "mov");
-  EXPECT_EQ(decode_roundtrip(decoder, "mov [rbp], r12", kBase).mnemonic, "mov");
-  EXPECT_EQ(decode_roundtrip(decoder, "mov r13, qword ptr [r12 + 0x20]", kBase).mnemonic, "mov");
-  EXPECT_EQ(decode_roundtrip(decoder, "mov dword ptr [r13 - 8], r14d", kBase).mnemonic, "mov");
+  auto load_rsp = decode_roundtrip(decoder, "mov rax, [rsp]", kBase);
+  EXPECT_EQ(load_rsp.mnemonic, "mov");
+  ASSERT_EQ(load_rsp.structured_operands.size(), 2U);
+  EXPECT_EQ(load_rsp.structured_operands[0].kind, OperandKind::Register);
+  EXPECT_EQ(load_rsp.structured_operands[0].reg, "rax");
+  EXPECT_EQ(load_rsp.structured_operands[1].kind, OperandKind::Memory);
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.base, "rsp");
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.displacement, 0);
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.size, 8U);
+
+  auto store_rbp = decode_roundtrip(decoder, "mov [rbp], r12", kBase);
+  EXPECT_EQ(store_rbp.mnemonic, "mov");
+  ASSERT_EQ(store_rbp.structured_operands.size(), 2U);
+  EXPECT_EQ(store_rbp.structured_operands[0].kind, OperandKind::Memory);
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.base, "rbp");
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.displacement, 0);
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.size, 8U);
+  EXPECT_EQ(store_rbp.structured_operands[1].kind, OperandKind::Register);
+  EXPECT_EQ(store_rbp.structured_operands[1].reg, "r12");
+
+  auto load_r12 = decode_roundtrip(decoder, "mov r13, qword ptr [r12 + 0x20]", kBase);
+  EXPECT_EQ(load_r12.mnemonic, "mov");
+  ASSERT_EQ(load_r12.structured_operands.size(), 2U);
+  EXPECT_EQ(load_r12.structured_operands[0].kind, OperandKind::Register);
+  EXPECT_EQ(load_r12.structured_operands[0].reg, "r13");
+  EXPECT_EQ(load_r12.structured_operands[1].kind, OperandKind::Memory);
+  EXPECT_EQ(load_r12.structured_operands[1].memory.base, "r12");
+  EXPECT_EQ(load_r12.structured_operands[1].memory.displacement, 0x20);
+  EXPECT_EQ(load_r12.structured_operands[1].memory.size, 8U);
+
+  auto store_r13 = decode_roundtrip(decoder, "mov dword ptr [r13 - 8], r14d", kBase);
+  EXPECT_EQ(store_r13.mnemonic, "mov");
+  ASSERT_EQ(store_r13.structured_operands.size(), 2U);
+  EXPECT_EQ(store_r13.structured_operands[0].kind, OperandKind::Memory);
+  EXPECT_EQ(store_r13.structured_operands[0].memory.base, "r13");
+  EXPECT_EQ(store_r13.structured_operands[0].memory.displacement, -8);
+  EXPECT_EQ(store_r13.structured_operands[0].memory.size, 4U);
+  EXPECT_EQ(store_r13.structured_operands[1].kind, OperandKind::Register);
+  EXPECT_EQ(store_r13.structured_operands[1].reg, "r14d");
   auto lea = decode_roundtrip(decoder, "lea rdi, [rip + 0x1234]", kBase);
   EXPECT_EQ(lea.mnemonic, "lea");
   ASSERT_EQ(lea.data_references.size(), 1U);

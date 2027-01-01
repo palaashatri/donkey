@@ -2290,6 +2290,34 @@ TEST_F(GdbRemoteTest, StepOverSkipsAFalseConditionalBreakpointInTheCallee) {
   target_.interceptor = nullptr;
 }
 
+TEST_F(GdbRemoteTest, MarkedBreakpointDuringHiddenStepIsReportedWithoutContinuing) {
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    MockReply r;
+    if (packet == "c" || packet == "vCont;c") {
+      continue_count.fetch_add(1);
+      target_.rax = 1U;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    if (packet.rfind("vCont;s", 0) == 0 || packet == "s") {
+      r.payload = "T05thread:1;swbreak:;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(continue_count.load(), 1);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  target_.interceptor = nullptr;
+}
+
 TEST_F(GdbRemoteTest, ConditionalBreakpointEvaluatesMemoryCondition) {
   std::atomic<int> continue_count{0};
   auto write_word = [&](std::uint64_t value) {

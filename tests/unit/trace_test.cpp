@@ -404,6 +404,21 @@ TEST(TraceTenet, FoldsTheCaseOfRegisterNames) {
   EXPECT_EQ(registers.at("rax"), 2U);
 }
 
+TEST(TraceReplayRegisters, Reports32BitRegisterWidths) {
+  auto parsed = parse_tenet_trace("eip=1000,eax=1,rax=2\n");
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  TraceReplayAdapter adapter(std::move(parsed.value()));
+  auto regs = adapter.read_registers();
+  ASSERT_TRUE(regs.has_value());
+  for (const RegisterValue& r : regs.value()) {
+    if (r.name == "eip" || r.name == "eax") {
+      EXPECT_EQ(r.size, 4U) << r.name;
+    } else if (r.name == "rax") {
+      EXPECT_EQ(r.size, 8U);
+    }
+  }
+}
+
 TEST(TraceTenet, ParsesDeltasCommentsAndShadowMemoryAndRejectsBadInputs) {
   const std::string_view input =
       "# Tenet sample trace\r\n"

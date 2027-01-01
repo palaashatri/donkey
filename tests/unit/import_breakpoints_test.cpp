@@ -108,15 +108,19 @@ TEST(ImportBreakpoints, APeImportSlotInAnExecutableSectionTakesNoBreakpoint) {
   for (auto& section : fx.binary.image.sections) {
     section.executable = true;
   }
+  // Remove recognized thunk functions so the fallback symbol/slot paths are exercised directly.
+  fx.analysis.functions.clear();
   const auto matches =
       donkey::debug::resolve_import_breakpoints(fx.binary.image, fx.analysis, "puts");
   ASSERT_TRUE(matches.has_value()) << matches.diagnostic().message;
+  ASSERT_FALSE(matches.value().empty());
   for (const auto& match : matches.value()) {
-    EXPECT_TRUE(!match.executable || fx.analysis.import_slots.count(match.address) == 0);
-    for (const auto& symbol : fx.binary.image.symbols) {
-      EXPECT_TRUE(!match.executable || !symbol.imported || symbol.address != match.address);
-    }
+    EXPECT_FALSE(match.executable);
   }
+  const auto exec_addrs =
+      donkey::debug::resolve_executable_import_addresses(fx.binary.image, fx.analysis, "puts");
+  ASSERT_FALSE(exec_addrs.has_value());
+  EXPECT_EQ(exec_addrs.diagnostic().code, "debug.import_not_executable");
 }
 
 TEST(ImportBreakpoints, RejectsInvalidQueries) {
