@@ -99,7 +99,9 @@ class LocalDebugAdapter : public DebugAdapter {
       std::uint64_t address, std::uint8_t length, WatchKind kind,
       const std::string& condition) override;
 #endif
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) || \
+    (defined(_WIN32) &&                                                      \
+     (defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__)))
   [[nodiscard]] Result<Breakpoint> set_conditional_breakpoint(
       std::uint64_t address, const std::string& condition) override;
 #endif

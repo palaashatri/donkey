@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <utility>
 
 namespace donkey::debug {
@@ -103,6 +104,7 @@ void DebugController::publish(const std::string& message) {
   next.capabilities = capabilities_;
   next.translator = adapter_->address_translator();
   next.breakpoints = breakpoints_;
+  next.breakpoint_report = breakpoint_report_;
   next.message = message;
   if (next.state == SessionState::Stopped) {
     if (auto registers = adapter_->read_registers()) {
@@ -208,6 +210,51 @@ void DebugController::toggle_breakpoint(std::uint64_t static_address) {
                                    bp.diagnostic().message),
              "Breakpoint");
     }
+  });
+}
+
+void DebugController::add_breakpoints(std::function<Result<std::vector<std::uint64_t>>()> resolve) {
+  enqueue([this, resolve = std::move(resolve)]() {
+    const auto resolved = resolve();
+    if (!resolved) {
+      breakpoint_report_ = resolved.diagnostic().code + ": " + resolved.diagnostic().message;
+      return;
+    }
+    const bool live = is_live(adapter_->state());
+    std::size_t added = 0;
+    std::size_t already_set = 0;
+    std::size_t refused = 0;
+    std::string addresses;
+    for (const std::uint64_t address : resolved.value()) {
+      char text[24];
+      std::snprintf(text, sizeof(text), "%s0x%llx", addresses.empty() ? "" : ", ",
+                    static_cast<unsigned long long>(address));
+      addresses += text;
+      const bool listed =
+          std::find(breakpoints_.begin(), breakpoints_.end(), address) != breakpoints_.end();
+      // Setting is idempotent in every adapter, so a listed address is set
+      // again: an earlier refusal is retried rather than reported as set.
+      if (live) {
+        auto bp =
+            adapter_->set_breakpoint(adapter_->address_translator().static_to_runtime(address));
+        if (!bp) {
+          ++refused;
+          report(make_error<bool>(bp.diagnostic().status, bp.diagnostic().code,
+                                  bp.diagnostic().message),
+                 "Breakpoint");
+          continue;
+        }
+      }
+      if (listed) {
+        ++already_set;
+      } else {
+        breakpoints_.push_back(address);
+        ++added;
+      }
+    }
+    breakpoint_report_ = "Added " + std::to_string(added) + " breakpoint(s), " +
+                         std::to_string(already_set) + " already set, " + std::to_string(refused) +
+                         " refused (" + addresses + ").";
   });
 }
 

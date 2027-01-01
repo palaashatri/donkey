@@ -485,6 +485,7 @@ struct FakeTarget {
   std::optional<std::string> next_G_reply;
   std::optional<std::string> next_Z_reply;
   std::optional<std::string> next_z_reply;
+  std::function<std::optional<MockReply>(const std::string&)> interceptor;
   std::string last_g_write_payload;  ///< hex after `G`, as received
   MemoryFault next_memory_fault = MemoryFault::None;
   std::uint64_t rip = 0x1010;
@@ -774,6 +775,11 @@ struct FakeTarget {
   }
 
   MockReply handle(const std::string& packet) {
+    if (interceptor) {
+      if (auto intercepted = interceptor(packet)) {
+        return *intercepted;
+      }
+    }
     MockReply reply;
     if (packet == "\x03") {
       reply.payload = "T02thread:1;";
@@ -2152,6 +2158,239 @@ TEST_F(GdbRemoteTest, StepOutIsUnsupported) {
   auto adapter = connect_adapter();
   ASSERT_NE(adapter, nullptr);
   EXPECT_FALSE(adapter->step_out());
+}
+
+TEST_F(GdbRemoteTest, ConditionalBreakpointSkipsFalseHitsAndStopsWhenTrue) {
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      const int hit = continue_count.fetch_add(1) + 1;
+      target_.rax = hit == 1 ? 1U : 2U;
+      target_.rip = 0x1010U;
+      MockReply r;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  auto bp = adapter->set_conditional_breakpoint(0x1010, "rax == 2");
+  ASSERT_TRUE(bp) << bp.diagnostic().message;
+  EXPECT_EQ(bp.value().condition, "rax == 2");
+  EXPECT_EQ(bp.value().address, 0x1010U);
+
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(event.value().address, 0x1010U);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  EXPECT_EQ(continue_count.load(), 2);
+
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "z0,1010,1"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "vCont;s:1"), 1);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z0,1010,1"), 2);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "vCont;c"), 2);
+
+  ASSERT_TRUE(adapter->remove_breakpoint(bp.value().id));
+  target_.interceptor = nullptr;
+}
+
+// The stop reply's register field is in target byte order: the condition is
+// looked up by the program counter the register read gives, not by that field.
+TEST_F(GdbRemoteTest, ConditionalBreakpointIgnoresByteOrderOfTheExpeditedPc) {
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rax = continue_count.fetch_add(1) == 0 ? 1U : 2U;
+      MockReply r;
+      r.payload = "T05thread:1;10:1010000000000000;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().address, 0x1010U);
+  EXPECT_EQ(continue_count.load(), 2);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, ATimedOutSilentStepStillReArmsTheBreakpoint) {
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    MockReply r;
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rax = 1U;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    if (packet.rfind("vCont;s", 0) == 0) {
+      r.send = false;
+      return r;
+    }
+    if (packet == std::string("\x03", 1)) {
+      r.payload = "T02thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter(2000);
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  const auto start = std::chrono::steady_clock::now();
+  auto waited = adapter->wait_for_event(150);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+  ASSERT_TRUE(waited) << waited.diagnostic().message;
+  EXPECT_EQ(waited.value().reason, StopReason::None);
+  EXPECT_LT(elapsed_ms, 1000);
+  EXPECT_EQ(adapter->state(), SessionState::Running);
+  ASSERT_TRUE(adapter->pause());
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z0,1010,1"), 2);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, StepOverSkipsAFalseConditionalBreakpointInTheCallee) {
+  // call +0x2b at 0x1010: the callee is 0x1040, the return address 0x1015.
+  const std::uint8_t call[] = {0xe8, 0x2b, 0x00, 0x00, 0x00};
+  for (std::size_t i = 0; i < sizeof(call); ++i) {
+    target_.memory[0x10 + i] = static_cast<std::byte>(call[i]);
+  }
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      target_.rip = continue_count.fetch_add(1) == 0 ? 0x1040U : 0x1015U;
+      target_.rax = 1U;
+      MockReply r;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1040, "rax == 2"));
+  auto stepped = adapter->step_over();
+  ASSERT_TRUE(stepped) << stepped.diagnostic().message;
+  EXPECT_EQ(continue_count.load(), 2);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "Z0,1040,1"), 2);
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "z0,1015,1"), 1);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, MarkedBreakpointDuringHiddenStepIsReportedWithoutContinuing) {
+  std::atomic<int> continue_count{0};
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    MockReply r;
+    if (packet == "c" || packet == "vCont;c") {
+      continue_count.fetch_add(1);
+      target_.rax = 1U;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    if (packet.rfind("vCont;s", 0) == 0 || packet == "s") {
+      r.payload = "T05thread:1;swbreak:;";
+      return r;
+    }
+    return std::nullopt;
+  };
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(continue_count.load(), 1);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest, ConditionalBreakpointEvaluatesMemoryCondition) {
+  std::atomic<int> continue_count{0};
+  auto write_word = [&](std::uint64_t value) {
+    for (std::size_t i = 0; i < 8; ++i) {
+      target_.memory[0x20 + i] = static_cast<std::byte>((value >> (8 * i)) & 0xFFU);
+    }
+  };
+  target_.interceptor = [&](const std::string& packet) -> std::optional<MockReply> {
+    if (packet == "c" || packet == "vCont;c") {
+      const int hit = continue_count.fetch_add(1) + 1;
+      write_word(hit == 1 ? 5U : 42U);
+      target_.rip = 0x1010U;
+      MockReply r;
+      r.payload = "T05thread:1;";
+      return r;
+    }
+    return std::nullopt;
+  };
+
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  auto bp = adapter->set_conditional_breakpoint(0x1010, "*0x1020 == 42");
+  ASSERT_TRUE(bp) << bp.diagnostic().message;
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(event.value().address, 0x1010U);
+  EXPECT_EQ(continue_count.load(), 2);
+  const auto packets = server_.packets();
+  EXPECT_EQ(std::count(packets.begin(), packets.end(), "m1020,8"), 2);
+  target_.interceptor = nullptr;
+}
+
+TEST_F(GdbRemoteTest,
+       ConditionalBreakpointRefusesBadConditionUnknownRegisterAndExistingBreakpoint) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+
+  auto bad_cond = adapter->set_conditional_breakpoint(0x1010, "not a condition");
+  ASSERT_FALSE(bad_cond);
+  EXPECT_EQ(bad_cond.diagnostic().status, donkey::Status::InvalidInput);
+
+  auto unknown_reg = adapter->set_conditional_breakpoint(0x1010, "nosuchreg == 1");
+  ASSERT_FALSE(unknown_reg);
+  EXPECT_EQ(unknown_reg.diagnostic().code, "debug.condition_register");
+
+  auto wide_reg = adapter->set_conditional_breakpoint(0x1010, "xmm0 == 1");
+  ASSERT_FALSE(wide_reg);
+  EXPECT_EQ(wide_reg.diagnostic().code, "debug.condition_register");
+
+  auto existing = adapter->set_breakpoint(0x1010);
+  ASSERT_TRUE(existing);
+  auto duplicate = adapter->set_conditional_breakpoint(0x1010, "rax == 1");
+  ASSERT_FALSE(duplicate);
+  EXPECT_EQ(duplicate.diagnostic().code, "debug.breakpoint_exists");
+}
+
+TEST_F(GdbRemoteTest, ConditionalBreakpointStopsWithDiagnosticWhenEvaluationFails) {
+  auto adapter = connect_adapter();
+  ASSERT_NE(adapter, nullptr);
+  // 0xdead is outside FakeTarget's memory map, so read_memory returns E01.
+  auto bp = adapter->set_conditional_breakpoint(0x1010, "*0xdead == 1");
+  ASSERT_TRUE(bp) << bp.diagnostic().message;
+
+  ASSERT_TRUE(adapter->resume());
+  auto event = adapter->wait_for_event(1000);
+  ASSERT_TRUE(event) << event.diagnostic().message;
+  EXPECT_EQ(event.value().reason, StopReason::Breakpoint);
+  EXPECT_EQ(event.value().address, 0x1010U);
+  EXPECT_EQ(adapter->state(), SessionState::Stopped);
+  EXPECT_NE(event.value().description.find("its condition could not be evaluated"),
+            std::string::npos);
 }
 
 // --- the real gdbserver, when the host has one -------------------------------------

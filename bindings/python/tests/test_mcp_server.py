@@ -76,15 +76,15 @@ def test_initialize_ping_notification_and_tools_list():
     assert replies[1] == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
     listed = replies[2]["result"]["tools"]
-    assert len(listed) == 34
+    assert len(listed) == 35
     names = [tool["name"] for tool in listed]
     assert names == sorted(names)
     assert all("." not in name for name in names)
     assert not any(name.startswith(("donkey_debug_", "donkey_ui_")) for name in names)
-    assert "donkey_emulate" not in names
+    assert "donkey_emulate" in names
     read_count = sum(1 for t in listed if t["annotations"]["readOnlyHint"])
     write_count = sum(1 for t in listed if not t["annotations"]["readOnlyHint"])
-    assert (read_count, write_count) == (20, 14)
+    assert (read_count, write_count) == (21, 14)
     for tool in listed:
         assert tool["inputSchema"]["type"] == "object"
         assert tool["inputSchema"]["additionalProperties"] is False
@@ -127,6 +127,27 @@ def test_read_only_tools_end_to_end_and_preserve_honesty_fields():
         ir = _call_tool(server, 11, "donkey_ir", {"address": "0x400100"})["result"]["structuredContent"]
         assert ir["schema"] == "donkey.ir.v1"
         assert "partial" in ir and "notes" in ir and ir["blocks"]
+
+        emu = _call_tool(server, 110, "donkey_emulate", {"address": "0x400100"})["result"]["structuredContent"]
+        preset = _call_tool(
+            server,
+            111,
+            "donkey_emulate",
+            {"address": "0x400100", "args": [1], "registers": {"rax": "0x1"}},
+        )["result"]
+        assert not preset["isError"], preset
+        empty = _call_tool(
+            server,
+            113,
+            "donkey_emulate",
+            {"address": "0x400100", "args": [], "registers": {}},
+        )["result"]
+        assert not empty["isError"], empty
+        refused = _call_tool(
+            server, 112, "donkey_emulate", {"address": "0x400100", "args": [True]}
+        )
+        assert "mcp.invalid_params" in json.dumps(refused)
+        assert "stop" in emu and "steps" in emu and "partial" in emu and "notes" in emu
 
         assert _call_tool(server, 12, "donkey_bytes", {"address": 0x400100, "count": 1})["result"]["structuredContent"]["hex"] == "55"
         assert _call_tool(server, 13, "donkey_search_bytes", {"pattern": "68 65 6c 6c 6f"})["result"]["structuredContent"]["addresses"] == ["0x400180"]

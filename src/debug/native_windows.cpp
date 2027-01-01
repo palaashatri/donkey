@@ -44,12 +44,16 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "debug_internal.h"
+#include "donkey/debug/condition.h"
 #include "donkey/decode/decode.h"
 #include "native_common.h"
 
@@ -208,6 +212,43 @@ void enable_single_step(CONTEXT& context) {
 }
 #endif
 
+bool is_host_register(std::string_view name) {
+  for (const RegisterSlot& slot : kRegisterSlots) {
+    if (name == slot.name) {
+      return true;
+    }
+  }
+#if defined(_M_ARM64) || defined(__aarch64__)
+  return name == "pstate";
+#else
+  return name == "rflags" || name == "cs" || name == "ss";
+#endif
+}
+
+std::optional<std::uint64_t> register_value(const CONTEXT& context, std::string_view name) {
+  for (const RegisterSlot& slot : kRegisterSlots) {
+    if (name == slot.name) {
+      return context.*slot.field;
+    }
+  }
+#if defined(_M_ARM64) || defined(__aarch64__)
+  if (name == "pstate") {
+    return context.Cpsr;
+  }
+#else
+  if (name == "rflags") {
+    return context.EFlags;
+  }
+  if (name == "cs") {
+    return context.SegCs;
+  }
+  if (name == "ss") {
+    return context.SegSs;
+  }
+#endif
+  return std::nullopt;
+}
+
 }  // namespace
 
 struct LocalDebugAdapter::Impl {
@@ -222,6 +263,11 @@ struct LocalDebugAdapter::Impl {
   bool attaching = false;
   bool pause_requested = false;
   bool stepping = false;
+  DWORD stepping_thread = 0;        ///< the thread a user step is pending on
+  std::uint64_t stepping_over = 0;  ///< breakpoint that step has taken out, or 0
+  bool silent_step = false;
+  DWORD silent_step_thread = 0;
+  std::vector<DWORD> suspended_for_step;
   bool symbols_ready = false;
   /// The debug event the target is frozen on, if any.
   bool holding_event = false;
@@ -353,6 +399,33 @@ struct LocalDebugAdapter::Impl {
     }
   }
 
+  // Ends the silent step only: a user step pending on another thread stays pending.
+  // Returns the address of the first breakpoint that failed to re-arm, or 0 on success.
+  std::uint64_t finish_silent_step(bool reinsert_breakpoints, bool clear_owner = true) {
+    if (clear_owner) {
+      silent_step = false;
+      silent_step_thread = 0;
+    }
+    std::uint64_t failed_rearm = 0;
+    if (reinsert_breakpoints && pid != 0) {
+      for (auto& candidate : breakpoints) {
+        const bool under_user_step = stepping && candidate.info.address == stepping_over;
+        if (candidate.info.enabled && !candidate.inserted && !under_user_step) {
+          if (!insert(candidate) && failed_rearm == 0) {
+            failed_rearm = candidate.info.address;
+          }
+        }
+      }
+    }
+    for (const DWORD other_tid : suspended_for_step) {
+      if (const auto it = thread_handles.find(other_tid); it != thread_handles.end()) {
+        ResumeThread(it->second);
+      }
+    }
+    suspended_for_step.clear();
+    return failed_rearm;
+  }
+
   void forget_process() {
     if (symbols_ready && process != nullptr) {
       SymCleanup(process);
@@ -363,10 +436,14 @@ struct LocalDebugAdapter::Impl {
       (void)handle;  // owned by the debug subsystem; closed when debugging ends
     }
     thread_handles.clear();
+    suspended_for_step.clear();
     module_list.clear();
     process = nullptr;
     pid = 0;
     launched = false;
+    stepping = false;
+    silent_step = false;
+    silent_step_thread = 0;
     holding_event = false;
     loader_breakpoint_seen = false;
     breakpoints.erase(std::remove_if(breakpoints.begin(), breakpoints.end(),
@@ -401,6 +478,7 @@ struct LocalDebugAdapter::Impl {
         }
       }
       if (pid != 0) {
+        finish_silent_step(false);
         DebugActiveProcessStop(pid);
         forget_process();
       }
@@ -490,6 +568,11 @@ struct LocalDebugAdapter::Impl {
         return false;
       case EXIT_THREAD_DEBUG_EVENT:
         thread_handles.erase(event.dwThreadId);
+        // The stepped instruction may end its thread, and no single-step
+        // exception follows. Re-arm and resume the threads held for it.
+        if (silent_step && event.dwThreadId == silent_step_thread) {
+          finish_silent_step(true);
+        }
         return false;
       case LOAD_DLL_DEBUG_EVENT: {
         const auto& info = event.u.LoadDll;
@@ -556,12 +639,98 @@ struct LocalDebugAdapter::Impl {
     return true;
   }
 
+  std::optional<std::uint64_t> condition_operand(const BreakCondition& condition,
+                                                 const CONTEXT& context) const {
+    if (!condition.memory) {
+      return register_value(context, condition.register_name);
+    }
+    std::uint64_t word = 0;
+    if (!raw_read(condition.address, &word, sizeof(word))) {
+      return std::nullopt;
+    }
+    return word;
+  }
+
+  bool breakpoint_holds(const SoftwareBreakpoint& candidate, const CONTEXT& context, bool have_regs,
+                        std::string& error) const {
+    if (!candidate.condition) {
+      return true;
+    }
+    if (!have_regs) {
+      error = "its condition could not be evaluated: the registers could not be read";
+      return true;
+    }
+    const std::optional<std::uint64_t> operand = condition_operand(*candidate.condition, context);
+    if (!operand) {
+      if (candidate.condition->memory) {
+        char address_text[32];
+        std::snprintf(address_text, sizeof(address_text), "0x%llx",
+                      static_cast<unsigned long long>(candidate.condition->address));
+        error = std::string("its condition could not be evaluated: the word at ") + address_text +
+                " could not be read";
+      } else {
+        error = "its condition could not be evaluated: no register named `" +
+                candidate.condition->register_name + "`";
+      }
+      return true;
+    }
+    return condition_holds(*candidate.condition, *operand);
+  }
+
+  struct TrapVerdict {
+    bool pass = false;
+    std::string error;
+    std::vector<std::size_t> holding_indices;
+  };
+
+  TrapVerdict trap_verdict(std::uint64_t address, const CONTEXT& context, bool have_regs) const {
+    TrapVerdict verdict;
+    bool any_user = false;
+    for (std::size_t i = 0; i < breakpoints.size(); ++i) {
+      const SoftwareBreakpoint& candidate = breakpoints[i];
+      if (candidate.info.address != address) {
+        continue;
+      }
+      if (candidate.internal) {
+        return verdict;  // an internal breakpoint here is always reported
+      }
+      any_user = true;
+      std::string error;
+      if (breakpoint_holds(candidate, context, have_regs, error)) {
+        verdict.holding_indices.push_back(i);
+      }
+      if (!error.empty()) {
+        verdict.error = error;
+      }
+    }
+    verdict.pass = any_user && verdict.holding_indices.empty();
+    return verdict;
+  }
+
   bool handle_exception(const DEBUG_EVENT& event) {
     const auto& record = event.u.Exception.ExceptionRecord;
     const auto address = reinterpret_cast<std::uint64_t>(record.ExceptionAddress);
     const DWORD code = record.ExceptionCode;
     const DWORD tid = event.dwThreadId;
-    const bool was_stepping = stepping && tid == current_thread;
+    if (silent_step) {
+      const bool expected_step =
+          (code == EXCEPTION_SINGLE_STEP || code == 0x4000001e /* STATUS_WX86_SINGLE_STEP */) &&
+          tid == silent_step_thread;
+      const std::uint64_t failed_rearm = finish_silent_step(true, expected_step);
+      if (failed_rearm != 0) {
+        char where[32];
+        std::snprintf(where, sizeof(where), "0x%llx",
+                      static_cast<unsigned long long>(failed_rearm));
+        return hold(event,
+                    StopInfo{StopReason::Breakpoint, tid, address,
+                             std::string("could not re-arm conditional breakpoint at ") + where, 0},
+                    DBG_CONTINUE);
+      }
+      if (expected_step) {
+        return false;  // resume silently past the false-condition breakpoint
+      }
+    }
+    const bool was_stepping = stepping && tid == stepping_thread;
 
     if (code == EXCEPTION_BREAKPOINT || code == 0x4000001f /* STATUS_WX86_BREAKPOINT */) {
       if (!loader_breakpoint_seen) {
@@ -578,27 +747,75 @@ struct LocalDebugAdapter::Impl {
                     DBG_CONTINUE);
       }
       if (SoftwareBreakpoint* bp = breakpoint_at(address)) {
+        const DWORD previous_thread = current_thread;
         current_thread = tid;
-        CONTEXT context;
-        if (get_context(context)) {
+        CONTEXT context{};
+        const bool have_regs = get_context(context);
+        if (have_regs) {
           // Name the trap instruction: on x64 an int3 has advanced RIP past
           // it, so this rewinds; on ARM64 a BRK leaves PC on it, so this
           // names the same address.
           reg_pc(context) = address;
+        }
+        const TrapVerdict verdict = trap_verdict(address, context, have_regs);
+        if (verdict.pass) {
+          if (!uninsert(*bp)) {
+            // Continuing would run the same trap again, for ever.
+            if (have_regs) {
+              set_context(context);  // the PC names the trap, for a retry
+            }
+            char where[32];
+            std::snprintf(where, sizeof(where), "0x%llx", static_cast<unsigned long long>(address));
+            return hold(
+                event,
+                StopInfo{StopReason::Breakpoint, tid, address,
+                         std::string("a breakpoint's condition is false, but the trap at ") +
+                             where + " could not be removed",
+                         0},
+                DBG_CONTINUE);
+          }
+          if (have_regs) {
+            enable_single_step(context);
+          }
+          if (!have_regs || !set_context(context)) {
+            for (auto& candidate : breakpoints) {
+              if (candidate.info.enabled && !candidate.inserted) {
+                insert(candidate);
+              }
+            }
+            return hold(event,
+                        StopInfo{StopReason::Breakpoint, tid, address,
+                                 "a breakpoint's condition is false, but the target could not "
+                                 "step past it",
+                                 0},
+                        DBG_CONTINUE);
+          }
+          suspended_for_step.clear();
+          for (const auto& [other_tid, other_handle] : thread_handles) {
+            if (other_tid != tid && SuspendThread(other_handle) != static_cast<DWORD>(-1)) {
+              suspended_for_step.push_back(other_tid);
+            }
+          }
+          silent_step = true;
+          silent_step_thread = tid;
+          current_thread = previous_thread;
+          return false;
+        }
+        if (have_regs) {
           set_context(context);
         }
-        bool user_hit = false;
-        for (auto& candidate : breakpoints) {
-          if (candidate.info.address == address && !candidate.internal) {
-            ++candidate.info.hit_count;
-            user_hit = true;
-          }
+        const bool user_hit = !verdict.holding_indices.empty();
+        for (const std::size_t idx : verdict.holding_indices) {
+          ++breakpoints[idx].info.hit_count;
         }
         StopReason reason = StopReason::Breakpoint;
         std::string description = "breakpoint hit";
         if (!user_hit) {
           reason = bp->tag == "entry" ? StopReason::Entrypoint : StopReason::SingleStep;
           description = bp->tag == "entry" ? "stopped at program entry" : "step completed";
+        }
+        if (!verdict.error.empty()) {
+          description += "; " + verdict.error;
         }
         drop_internal_breakpoints();
         return hold(event, StopInfo{reason, tid, address, description, 0}, DBG_CONTINUE);
@@ -619,6 +836,9 @@ struct LocalDebugAdapter::Impl {
     if ((code == EXCEPTION_SINGLE_STEP || code == 0x4000001e /* STATUS_WX86_SINGLE_STEP */) &&
         was_stepping) {
       stepping = false;
+      stepping_thread = 0;
+      stepping_over = 0;
+      current_thread = tid;
       return hold(event, StopInfo{StopReason::SingleStep, tid, address, "single step", 0},
                   DBG_CONTINUE);
     }
@@ -647,6 +867,8 @@ struct LocalDebugAdapter::Impl {
       return false;
     }
     stepping = true;
+    stepping_thread = current_thread;
+    stepping_over = bp != nullptr ? bp->info.address : 0;
     state = SessionState::Running;
     release_event();
     const bool finished = wait(timeout_ms);
@@ -656,6 +878,7 @@ struct LocalDebugAdapter::Impl {
           insert(candidate);
         }
       }
+      stepping_over = 0;
     }
     return finished;
   }
@@ -716,6 +939,7 @@ struct LocalDebugAdapter::Impl {
         return true;
       }
     }
+    finish_silent_step(false);
     for (auto& bp : breakpoints) {
       uninsert(bp);
     }
@@ -1038,6 +1262,40 @@ Result<Breakpoint> LocalDebugAdapter::set_breakpoint(std::uint64_t address) {
   }
   d.breakpoints.push_back(bp);
   return bp.info;
+}
+
+Result<Breakpoint> LocalDebugAdapter::set_conditional_breakpoint(std::uint64_t address,
+                                                                 const std::string& condition) {
+  Impl& d = *impl_;
+  auto parsed = debug::parse_break_condition(condition);
+  if (!parsed) {
+    return Result<Breakpoint>(parsed.diagnostic());
+  }
+  if (!parsed.value().memory && !is_host_register(parsed.value().register_name)) {
+    return make_error<Breakpoint>(
+        Status::InvalidInput, "debug.condition_register",
+        "this host has no register named `" + parsed.value().register_name + "`");
+  }
+  for (const auto& bp : d.breakpoints) {
+    if (!bp.internal && bp.info.address == address) {
+      return make_error<Breakpoint>(Status::InvalidInput, "debug.breakpoint_exists",
+                                    "a breakpoint is already set at that address; remove it "
+                                    "before setting a conditional one");
+    }
+  }
+  auto created = set_breakpoint(address);
+  if (!created) {
+    return created;
+  }
+  for (auto& bp : d.breakpoints) {
+    if (!bp.internal && bp.info.id == created.value().id) {
+      bp.condition = parsed.value();
+      bp.info.condition = condition;
+      return bp.info;
+    }
+  }
+  return make_error<Breakpoint>(Status::InternalError, "debug.breakpoint_lost",
+                                "the new breakpoint was not recorded");
 }
 
 Result<bool> LocalDebugAdapter::remove_breakpoint(std::uint64_t id_or_address) {

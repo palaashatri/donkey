@@ -976,8 +976,10 @@ TEST(DebugController, ReportsFailuresInTheSnapshot) {
 // Conditional breakpoints (G14-T5). A breakpoint whose condition is false is passed over: the
 // target runs on, no hit is counted and nothing is reported. Memory and register operands are both
 // read at the hit, on x86-64 and AArch64.
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-#if defined(__x86_64__)
+#if (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) || \
+    (defined(_WIN32) &&                                                      \
+     (defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64) || defined(__aarch64__)))
+#if defined(__x86_64__) || defined(_M_X64)
 constexpr const char* kStackPointerName = "rsp";
 #else
 constexpr const char* kStackPointerName = "sp";

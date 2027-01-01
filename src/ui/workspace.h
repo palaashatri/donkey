@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "diff_logic.h"
 #include "donkey/analysis/graph_layout.h"
 #include "donkey/core/navigation.h"
 #include "donkey/core/scheduler.h"
@@ -23,9 +24,11 @@
 #include "donkey/patch/patch.h"
 #include "donkey/rpc/rpc.h"
 #include "imgui.h"
+#include "keymap.h"
 #include "rpc_live_session.h"
 #include "script_runner.h"
 #include "session.h"
+#include "stack_frame_model.h"
 #include "theme.h"
 
 namespace donkey::ui {
@@ -71,6 +74,7 @@ struct AsyncDecompileState {
     /// The parameters and frame slots of the lifted function, in key order, so the view can
     /// offer to rename each (G12-T3).
     std::vector<LocalEntry> locals;
+    StackFrameLayout stack_frame;
   };
 
   std::mutex mutex;
@@ -84,6 +88,7 @@ struct AsyncDecompileState {
   std::string ready_text;
   std::vector<PseudocodeLine> ready_lines;
   std::vector<LocalEntry> ready_locals;
+  StackFrameLayout ready_stack_frame;
 
   /// Results for one document, keyed by "address:name|local names" (renames and local names change
   /// the printed text, so they are separate entries).
@@ -169,6 +174,37 @@ struct AsyncSearchState {
   std::vector<SearchRow> rows;   // guarded by mutex
 
   /// Declared last, so it is destroyed first: its workers stop before the members above go.
+  JobScheduler scheduler{1};
+};
+
+/// The Diff window's asynchronous binary comparison (#122 / G28). Runs
+/// `load_binary`, `analyze`, and `diff_images` on its own scheduler thread,
+/// never on the render thread; stale results from superseded requests are dropped.
+struct AsyncDiffState {
+  AsyncDiffState() = default;
+  ~AsyncDiffState() = default;
+
+  AsyncDiffState(const AsyncDiffState&) = delete;
+  AsyncDiffState& operator=(const AsyncDiffState&) = delete;
+
+  void start(std::shared_ptr<const Document> base_doc, std::string other_path);
+  void wait();
+
+  char path_input[1024] = {};
+  int filter_kind = 0;
+  std::string filter_text;
+
+  std::mutex mutex;
+  std::uint64_t generation = 0;
+  bool running = false;
+  std::string base_sha256;
+  std::string other_path_result;
+  std::string error;
+  std::string status;
+  DiffSummaryCounts counts;
+  std::vector<DiffViewRow> rows;
+
+  /// Declared last, destroyed first.
   JobScheduler scheduler{1};
 };
 
@@ -416,6 +452,8 @@ struct UiState {
   /// The Search window's searches, and the document they read (set each frame it is shown).
   std::shared_ptr<AsyncSearchState> search = std::make_shared<AsyncSearchState>();
   std::shared_ptr<const Document> search_document_owner;
+  std::shared_ptr<AsyncDiffState> diff = std::make_shared<AsyncDiffState>();
+  std::shared_ptr<const Document> diff_document_owner;
   const Document* pseudocode_document = nullptr;
   std::uint64_t pseudocode_address = 0;
   std::string pseudocode_function;
@@ -425,6 +463,7 @@ struct UiState {
   std::vector<PseudocodeLine> pseudocode_lines;
   /// The locals of the lifted function, and the row the rename gesture acts on (G12-T3).
   std::vector<LocalEntry> pseudocode_locals;
+  StackFrameLayout pseudocode_stack_frame;
   std::string selected_local;
   bool pseudocode_in_progress = false;
   std::shared_ptr<AsyncDecompileState> async_decompile = std::make_shared<AsyncDecompileState>();
@@ -499,6 +538,8 @@ struct UiState {
   ImVec2 graph_pan{0.0f, 0.0f};
   ImVec2 graph_canvas_size{0.0f, 0.0f};
   bool graph_user_adjusted = false;
+  bool graph_show_minimap = true;
+  bool graph_minimap_dragging = false;
   const Document* graph_document = nullptr;
   std::uint64_t graph_function = 0;
   /// Layout and node-to-node edges of the shown function, rebuilt only when
@@ -515,6 +556,7 @@ struct UiState {
     std::vector<Edge> edges;
   };
   std::shared_ptr<GraphCache> graph_cache;
+  std::shared_ptr<void> nav_band_cache;
   char graph_search[128] = {};
 
   // --- Hex editor / patching -------------------------------------------------
@@ -527,6 +569,7 @@ struct UiState {
   std::shared_ptr<PatchManager> patches;
   std::vector<std::uint8_t> patched_bytes;
   std::uint64_t hex_cursor = ~std::uint64_t{0};  ///< file offset of the edit cursor
+  int hex_inspector_endian = 0;                  ///< 0 = image endian, 1 = Little, 2 = Big
   char patch_hex[160] = {};
   char patch_export_path[1024] = {};
   std::string patch_message;
@@ -568,6 +611,7 @@ struct UiState {
   char debug_arguments[512] = {};
   std::uint64_t debug_followed_revision = 0;  ///< last stop the code views jumped to
   char debug_memory_address[32] = {};
+  char debug_import_name[128] = {};
 
   // --- Script console (G31-T2) ------------------------------------------------
   // The runner lives here so the console view, the UI tests and the
@@ -740,6 +784,8 @@ class Workspace {
   /// Whether the command palette (Ctrl/Cmd+Shift+P) is open. The palette lists commands that the
   /// menus also run, filters them by the words typed, and runs the chosen one (G17-T1).
   [[nodiscard]] bool command_palette_open() const;
+  [[nodiscard]] const Keymap& keymap() const noexcept { return keymap_; }
+  void set_keymap(Keymap keymap) noexcept { keymap_ = std::move(keymap); }
   [[nodiscard]] std::uint64_t resolve_location(const std::string& query) const;
 
  private:
@@ -791,12 +837,14 @@ class Workspace {
   bool show_data_ = true;
   bool show_debugger_ = true;
   bool show_diagnostics_ = true;
-  bool show_classes_ = true;
+  bool show_classes_ = false;
   bool show_types_ = false;
-  bool show_search_ = true;
+  bool show_search_ = false;
+  bool show_diff_ = false;
   bool show_script_console_ = true;
-  bool show_symbols_ = true;
-  bool show_xref_graph_ = true;
+  bool show_symbols_ = false;
+  bool show_xref_graph_ = false;
+  Keymap keymap_ = Keymap::defaults();
   bool show_about_ = false;
   bool goto_popup_ = false;
   /// The command palette: opened by its shortcut, filtered by the text in its field, and closed
@@ -812,6 +860,8 @@ class Workspace {
   /// A window to focus once it is shown: a palette "Show ..." command sets it, and the next frame
   /// focuses the window, after draw_panels has shown it.
   const char* focus_window_ = nullptr;
+  /// Tabs a fresh default layout still has to bring forward, last first.
+  std::vector<const char*> startup_focus_;
   char goto_buffer_[256] = {};
   std::string goto_error_;
   GalleryState gallery_;

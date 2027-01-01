@@ -14,6 +14,14 @@
 namespace donkey::ui {
 namespace {
 
+std::string menu_shortcut(const KeyChord& chord) {
+#if defined(__APPLE__)
+  return shortcut_label(chord, true);
+#else
+  return shortcut_label(chord, false);
+#endif
+}
+
 constexpr const char* kSectionsWindow = "Sections";
 constexpr const char* kFunctionsWindow = "Functions";
 constexpr const char* kDisassemblyWindow = "Disassembly";
@@ -30,6 +38,7 @@ constexpr const char* kDiagnosticsWindow = "Diagnostics";
 constexpr const char* kClassesWindow = "Classes";
 constexpr const char* kTypesWindow = "Types";
 constexpr const char* kSearchWindow = "Search";
+constexpr const char* kDiffWindow = "Diff";
 constexpr const char* kScriptConsoleWindow = "Script Console";
 constexpr const char* kSymbolsWindow = "Symbols";
 constexpr const char* kXrefGraphWindow = "Xref Graph";
@@ -37,6 +46,119 @@ constexpr const char* kCommandPalette = "Command Palette";
 
 ImGuiWindowFlags panel_flags() {
   return ImGuiWindowFlags_NoCollapse;
+}
+
+ImGuiKey to_imgui_key(KeyCode code) noexcept {
+  switch (code) {
+    case KeyCode::A:
+      return ImGuiKey_A;
+    case KeyCode::B:
+      return ImGuiKey_B;
+    case KeyCode::C:
+      return ImGuiKey_C;
+    case KeyCode::D:
+      return ImGuiKey_D;
+    case KeyCode::E:
+      return ImGuiKey_E;
+    case KeyCode::F:
+      return ImGuiKey_F;
+    case KeyCode::G:
+      return ImGuiKey_G;
+    case KeyCode::H:
+      return ImGuiKey_H;
+    case KeyCode::I:
+      return ImGuiKey_I;
+    case KeyCode::J:
+      return ImGuiKey_J;
+    case KeyCode::K:
+      return ImGuiKey_K;
+    case KeyCode::L:
+      return ImGuiKey_L;
+    case KeyCode::M:
+      return ImGuiKey_M;
+    case KeyCode::N:
+      return ImGuiKey_N;
+    case KeyCode::O:
+      return ImGuiKey_O;
+    case KeyCode::P:
+      return ImGuiKey_P;
+    case KeyCode::Q:
+      return ImGuiKey_Q;
+    case KeyCode::R:
+      return ImGuiKey_R;
+    case KeyCode::S:
+      return ImGuiKey_S;
+    case KeyCode::T:
+      return ImGuiKey_T;
+    case KeyCode::U:
+      return ImGuiKey_U;
+    case KeyCode::V:
+      return ImGuiKey_V;
+    case KeyCode::W:
+      return ImGuiKey_W;
+    case KeyCode::X:
+      return ImGuiKey_X;
+    case KeyCode::Y:
+      return ImGuiKey_Y;
+    case KeyCode::Z:
+      return ImGuiKey_Z;
+    case KeyCode::F1:
+      return ImGuiKey_F1;
+    case KeyCode::F2:
+      return ImGuiKey_F2;
+    case KeyCode::F3:
+      return ImGuiKey_F3;
+    case KeyCode::F4:
+      return ImGuiKey_F4;
+    case KeyCode::F5:
+      return ImGuiKey_F5;
+    case KeyCode::F6:
+      return ImGuiKey_F6;
+    case KeyCode::F7:
+      return ImGuiKey_F7;
+    case KeyCode::F8:
+      return ImGuiKey_F8;
+    case KeyCode::F9:
+      return ImGuiKey_F9;
+    case KeyCode::F10:
+      return ImGuiKey_F10;
+    case KeyCode::F11:
+      return ImGuiKey_F11;
+    case KeyCode::F12:
+      return ImGuiKey_F12;
+    case KeyCode::Semicolon:
+      return ImGuiKey_Semicolon;
+    case KeyCode::Space:
+      return ImGuiKey_Space;
+    case KeyCode::Escape:
+      return ImGuiKey_Escape;
+    case KeyCode::Tab:
+      return ImGuiKey_Tab;
+    case KeyCode::Left:
+      return ImGuiKey_LeftArrow;
+    case KeyCode::Right:
+      return ImGuiKey_RightArrow;
+    case KeyCode::Up:
+      return ImGuiKey_UpArrow;
+    case KeyCode::Down:
+      return ImGuiKey_DownArrow;
+    case KeyCode::None:
+      return ImGuiKey_None;
+  }
+  return ImGuiKey_None;
+}
+
+bool chord_pressed(const KeyChord& chord, bool allow_repeat = false) {
+  const ImGuiKey key = to_imgui_key(chord.key);
+  if (key == ImGuiKey_None) {
+    return false;
+  }
+  const ImGuiIO& io = ImGui::GetIO();
+  const bool shortcut = (io.KeyMods & ImGuiMod_Shortcut) != 0;
+  if (shortcut != chord.shortcut || io.KeyAlt != chord.alt || io.KeyShift != chord.shift) {
+    return false;
+  }
+  return ImGui::IsKeyPressed(key, allow_repeat);
 }
 
 /// The code view a UI script names ("disassembly", "hex", "decompiler", "graph").
@@ -222,58 +344,86 @@ void Workspace::draw(bool& quit) {
     const bool cmd_or_ctrl = (ImGui::GetIO().KeyMods & ImGuiMod_Shortcut) != 0;
     const bool alt = ImGui::GetIO().KeyAlt;
     const bool shift = ImGui::GetIO().KeyShift;
+    const auto pressed = [&](KeyAction action, bool repeat = false) {
+      return chord_pressed(keymap_.chord(action), repeat);
+    };
 
-    if (cmd_or_ctrl && ImGui::IsKeyPressed(ImGuiKey_Z)) {
-      if (shift) {
-        session_.redo();
-      } else {
-        session_.undo();
-      }
-    } else if (cmd_or_ctrl && ImGui::IsKeyPressed(ImGuiKey_B)) {
+    if (chord_pressed(kOpenFileChord, false) && open_file_handler_ != nullptr) {
+      open_file_handler_();
+    } else if (chord_pressed(kSaveProjectChord, false) && session_.has_project() &&
+               !session_.busy()) {
+      session_.save_project(session_.project_path());
+    } else if (chord_pressed(kQuitChord, false)) {
+      quit = true;
+    } else if (pressed(KeyAction::Redo, true)) {
+      session_.redo();
+    } else if (pressed(KeyAction::Undo, true)) {
+      session_.undo();
+    } else if (pressed(KeyAction::ToggleBookmark, false)) {
       if (state_.selected_address != 0) {
         session_.toggle_bookmark(state_.selected_address);
       }
-    } else if (cmd_or_ctrl && shift && ImGui::IsKeyPressed(ImGuiKey_P, false)) {
+    } else if (pressed(KeyAction::CommandPalette, false)) {
       // Ctrl/Cmd+Shift+P: the command palette (G17-T1).
       palette_request_ = true;
-    } else if (alt && ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) {
+    } else if (pressed(KeyAction::NavigateBack, true)) {
       state_.nav_back(session_.document().get());
-    } else if (alt && ImGui::IsKeyPressed(ImGuiKey_RightArrow)) {
+    } else if (pressed(KeyAction::NavigateForward, true)) {
       state_.nav_forward(session_.document().get());
-    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape) && session_.busy()) {
-      session_.cancel();
-    } else if (!alt && ImGui::IsKeyPressed(ImGuiKey_G, false) && session_.document()) {
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+      if (session_.busy()) {
+        session_.cancel();
+      } else if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && session_.document()) {
+        state_.nav_back(session_.document().get());
+      }
+    } else if ((pressed(KeyAction::GoTo, false) ||
+                (cmd_or_ctrl && !alt && !shift && ImGui::IsKeyPressed(ImGuiKey_G, false))) &&
+               session_.document()) {
       // G / Ctrl+G: go to an address or name (keyboard-only navigation).
       goto_popup_ = true;
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_N, false) &&
-               state_.selected_address != 0 && session_.document()) {
+    } else if (pressed(KeyAction::Rename, false) && state_.selected_address != 0 &&
+               session_.document()) {
       open_annotation_editor(AnnotationKind::Rename, state_.selected_address);
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_Semicolon, false) &&
-               state_.selected_address != 0 && session_.document()) {
+    } else if (pressed(KeyAction::Comment, false) && state_.selected_address != 0 &&
+               session_.document()) {
       open_annotation_editor(AnnotationKind::Comment, state_.selected_address);
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_C, false) &&
-               state_.selected_address != 0 && session_.document()) {
+    } else if (pressed(KeyAction::MakeCode, false) && state_.selected_address != 0 &&
+               session_.document()) {
       session_.set_annotation(AnnotationKind::CodeStart, state_.selected_address, "code");
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_D, false) &&
-               state_.selected_address != 0 && session_.document()) {
-      // D makes one byte of data. Shift+D opens the data editor, for an array ("<size>:<count>")
-      // or a string ("string:<bytes>") (G12-T2).
-      if (ImGui::GetIO().KeyShift) {
-        open_annotation_editor(AnnotationKind::DataRange, state_.selected_address);
-      } else {
-        session_.set_annotation(AnnotationKind::DataRange, state_.selected_address, "1:1");
-      }
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_A, false) &&
-               state_.selected_address != 0 && session_.document()) {
-      // A defines the NUL-terminated string at the address as data (G12-T2).
+    } else if (pressed(KeyAction::EditDataRange, false) && state_.selected_address != 0 &&
+               session_.document()) {
+      open_annotation_editor(AnnotationKind::DataRange, state_.selected_address);
+    } else if (pressed(KeyAction::MakeData, false) && state_.selected_address != 0 &&
+               session_.document()) {
+      session_.set_annotation(AnnotationKind::DataRange, state_.selected_address, "1:1");
+    } else if (pressed(KeyAction::DefineString, false) && state_.selected_address != 0 &&
+               session_.document()) {
       session_.define_string(state_.selected_address);
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_W, false) &&
-               state_.selected_address != 0 && session_.document()) {
-      // W defines the NUL-terminated UTF-16LE string at the address as data (G12-T2).
+    } else if (pressed(KeyAction::DefineString16, false) && state_.selected_address != 0 &&
+               session_.document()) {
       session_.define_string16(state_.selected_address);
-    } else if (!cmd_or_ctrl && !alt && ImGui::IsKeyPressed(ImGuiKey_U, false) &&
-               state_.selected_address != 0 && session_.document()) {
+    } else if (pressed(KeyAction::Undefine, false) && state_.selected_address != 0 &&
+               session_.document()) {
       session_.undefine(state_.selected_address);
+    } else if (pressed(KeyAction::ShowXrefs, false) && session_.document()) {
+      show_xrefs_ = true;
+      focus_window_ = kXrefsWindow;
+    } else if (pressed(KeyAction::ShowTypes, false) && session_.document()) {
+      show_types_ = true;
+      focus_window_ = kTypesWindow;
+    } else if (pressed(KeyAction::ShowDecompiler, false) && session_.document()) {
+      show_decompiler_ = true;
+      focus_window_ = kDecompilerWindow;
+    } else if (pressed(KeyAction::ToggleGraph, false) && session_.document()) {
+      ImGuiWindow* nav = ImGui::GetCurrentContext()->NavWindow;
+      const bool in_graph = nav != nullptr && std::strcmp(nav->Name, kGraphWindow) == 0;
+      if (in_graph) {
+        show_disassembly_ = true;
+        focus_window_ = kDisassemblyWindow;
+      } else {
+        show_graph_ = true;
+        focus_window_ = kGraphWindow;
+      }
     }
   }
 
@@ -644,6 +794,11 @@ void Workspace::draw(bool& quit) {
   draw_command_palette();
   // A window a palette command showed is focused now, after draw_panels has shown it (the command
   // ran at the end of the previous frame). Then the command the palette chose runs.
+  if (focus_window_ == nullptr && !startup_focus_.empty() &&
+      ImGui::FindWindowByName(startup_focus_.back()) != nullptr) {
+    focus_window_ = startup_focus_.back();
+    startup_focus_.pop_back();
+  }
   if (focus_window_ != nullptr) {
     ImGui::SetWindowFocus(focus_window_);
     focus_window_ = nullptr;
@@ -876,18 +1031,21 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
                                  }});
   const bool bookmarked =
       state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
-  entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B",
-                                 selected,
+  entries.push_back(PaletteEntry{bookmarked ? "Remove Bookmark" : "Toggle Bookmark",
+                                 menu_shortcut(keymap_.chord(KeyAction::ToggleBookmark)), selected,
                                  [this] { session_.toggle_bookmark(state_.selected_address); }});
-  entries.push_back(PaletteEntry{"Back", "Alt+Left", state_.can_nav_back(),
+  entries.push_back(PaletteEntry{"Back", menu_shortcut(keymap_.chord(KeyAction::NavigateBack)),
+                                 state_.can_nav_back(),
                                  [this] { state_.nav_back(session_.document().get()); }});
-  entries.push_back(PaletteEntry{"Forward", "Alt+Right", state_.can_nav_forward(),
-                                 [this] { state_.nav_forward(session_.document().get()); }});
-  entries.push_back(
-      PaletteEntry{"Undo", "Cmd+Z", session_.can_undo(), [this] { session_.undo(); }});
-  entries.push_back(
-      PaletteEntry{"Redo", "Cmd+Shift+Z", session_.can_redo(), [this] { session_.redo(); }});
-  entries.push_back(PaletteEntry{"Save Project", "Cmd+S", session_.has_project() && idle,
+  entries.push_back(PaletteEntry{
+      "Forward", menu_shortcut(keymap_.chord(KeyAction::NavigateForward)), state_.can_nav_forward(),
+      [this] { state_.nav_forward(session_.document().get()); }});
+  entries.push_back(PaletteEntry{"Undo", menu_shortcut(keymap_.chord(KeyAction::Undo)),
+                                 session_.can_undo(), [this] { session_.undo(); }});
+  entries.push_back(PaletteEntry{"Redo", menu_shortcut(keymap_.chord(KeyAction::Redo)),
+                                 session_.can_redo(), [this] { session_.redo(); }});
+  entries.push_back(PaletteEntry{"Save Project", menu_shortcut(kSaveProjectChord),
+                                 session_.has_project() && idle,
                                  [this] { session_.save_project(session_.project_path()); }});
   entries.push_back(PaletteEntry{"Reload", "", !session_.path().empty() && idle,
                                  [this] { session_.open(session_.path()); }});
@@ -918,6 +1076,7 @@ std::vector<Workspace::PaletteEntry> Workspace::palette_entries() {
   show(kClassesWindow, &show_classes_);
   show(kTypesWindow, &show_types_);
   show(kSearchWindow, &show_search_);
+  show(kDiffWindow, &show_diff_);
   show(kScriptConsoleWindow, &show_script_console_);
   show(kSymbolsWindow, &show_symbols_);
   show(kXrefGraphWindow, &show_xref_graph_);
@@ -1014,7 +1173,8 @@ void Workspace::draw_menu_bar(bool& quit) {
     return;
   }
   if (ImGui::BeginMenu("File")) {
-    if (ImGui::MenuItem("Open File…", "Cmd+O", false, open_file_handler_ != nullptr)) {
+    if (ImGui::MenuItem("Open File…", menu_shortcut(kOpenFileChord).c_str(), false,
+                        open_file_handler_ != nullptr)) {
       open_file_handler_();
     }
     if (ImGui::MenuItem("Open path…")) {
@@ -1024,7 +1184,7 @@ void Workspace::draw_menu_bar(bool& quit) {
       open_project_popup_ = true;
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Save Project", "Cmd+S", false,
+    if (ImGui::MenuItem("Save Project", menu_shortcut(kSaveProjectChord).c_str(), false,
                         session_.has_project() && !session_.busy())) {
       session_.save_project(session_.project_path());
     }
@@ -1054,22 +1214,25 @@ void Workspace::draw_menu_bar(bool& quit) {
       session_.open(session_.path());
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Quit", "Cmd+Q")) {
+    if (ImGui::MenuItem("Quit", menu_shortcut(kQuitChord).c_str())) {
       quit = true;
     }
     ImGui::EndMenu();
   }
   if (ImGui::BeginMenu("Edit")) {
-    if (ImGui::MenuItem("Undo", "Cmd+Z", false, session_.can_undo())) {
+    if (ImGui::MenuItem("Undo", menu_shortcut(keymap_.chord(KeyAction::Undo)).c_str(), false,
+                        session_.can_undo())) {
       session_.undo();
     }
-    if (ImGui::MenuItem("Redo", "Cmd+Shift+Z", false, session_.can_redo())) {
+    if (ImGui::MenuItem("Redo", menu_shortcut(keymap_.chord(KeyAction::Redo)).c_str(), false,
+                        session_.can_redo())) {
       session_.redo();
     }
     ImGui::Separator();
     const bool bookmarked =
         state_.annotations != nullptr && state_.annotations->has_bookmark(state_.selected_address);
-    if (ImGui::MenuItem(bookmarked ? "Remove Bookmark" : "Toggle Bookmark", "Cmd+B", false,
+    if (ImGui::MenuItem(bookmarked ? "Remove Bookmark" : "Toggle Bookmark",
+                        menu_shortcut(keymap_.chord(KeyAction::ToggleBookmark)).c_str(), false,
                         state_.selected_address != 0)) {
       session_.toggle_bookmark(state_.selected_address);
     }
@@ -1089,14 +1252,15 @@ void Workspace::draw_menu_bar(bool& quit) {
       state_.nav_forward(session_.document().get());
     }
     ImGui::Separator();
-    if (ImGui::MenuItem("Go to…", "G", false, session_.document() != nullptr)) {
+    if (ImGui::MenuItem("Go to…", menu_shortcut(keymap_.chord(KeyAction::GoTo)).c_str(), false,
+                        session_.document() != nullptr)) {
       goto_popup_ = true;
     }
-    if (ImGui::MenuItem("Rename…", "N", false,
+    if (ImGui::MenuItem("Rename…", menu_shortcut(keymap_.chord(KeyAction::Rename)).c_str(), false,
                         state_.selected_address != 0 && session_.document() != nullptr)) {
       open_annotation_editor(AnnotationKind::Rename, state_.selected_address);
     }
-    if (ImGui::MenuItem("Comment…", ";", false,
+    if (ImGui::MenuItem("Comment…", menu_shortcut(keymap_.chord(KeyAction::Comment)).c_str(), false,
                         state_.selected_address != 0 && session_.document() != nullptr)) {
       open_annotation_editor(AnnotationKind::Comment, state_.selected_address);
     }
@@ -1138,6 +1302,7 @@ void Workspace::draw_menu_bar(bool& quit) {
     ImGui::MenuItem(kClassesWindow, nullptr, &show_classes_);
     ImGui::MenuItem(kTypesWindow, nullptr, &show_types_);
     ImGui::MenuItem(kSearchWindow, nullptr, &show_search_);
+    ImGui::MenuItem(kDiffWindow, nullptr, &show_diff_);
     ImGui::MenuItem(kScriptConsoleWindow, nullptr, &show_script_console_);
     ImGui::MenuItem(kSymbolsWindow, nullptr, &show_symbols_);
     ImGui::MenuItem(kXrefGraphWindow, nullptr, &show_xref_graph_);
@@ -1780,12 +1945,9 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
   ImGui::DockBuilderSetNodeSize(root, ImGui::GetMainViewport()->WorkSize);
 
   ImGuiID center = root;
-  ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.24f, nullptr, &center);
-  ImGuiID right = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.28f, nullptr, &center);
-  ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.28f, nullptr, &center);
-  ImGuiID decompiler = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.55f, nullptr, &center);
-  ImGuiID left_bottom = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.48f, nullptr, &left);
-  ImGuiID right_bottom = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.55f, nullptr, &right);
+  ImGuiID left = ImGui::DockBuilderSplitNode(center, ImGuiDir_Left, 0.18f, nullptr, &center);
+  ImGuiID bottom = ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.15f, nullptr, &center);
+  ImGuiID decompiler = ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.5f, nullptr, &center);
 
   ImGui::DockBuilderDockWindow(kDisassemblyWindow, center);
   ImGui::DockBuilderDockWindow(kGraphWindow, center);
@@ -1797,10 +1959,18 @@ void Workspace::build_default_layout(ImGuiID dockspace_id) {
   ImGui::DockBuilderDockWindow(kDataWindow, bottom);
   ImGui::DockBuilderDockWindow(kDebuggerWindow, bottom);
   ImGui::DockBuilderDockWindow(kScriptConsoleWindow, bottom);
+  ImGui::DockBuilderDockWindow(kSearchWindow, bottom);
+  ImGui::DockBuilderDockWindow(kFunctionsWindow, left);
   ImGui::DockBuilderDockWindow(kSectionsWindow, left);
-  ImGui::DockBuilderDockWindow(kFunctionsWindow, left_bottom);
-  ImGui::DockBuilderDockWindow(kOverviewWindow, right);
-  ImGui::DockBuilderDockWindow(kDiagnosticsWindow, right_bottom);
+  ImGui::DockBuilderDockWindow(kOverviewWindow, left);
+  ImGui::DockBuilderDockWindow(kDiagnosticsWindow, left);
+  ImGui::DockBuilderDockWindow(kTypesWindow, left);
+  ImGui::DockBuilderDockWindow(kClassesWindow, left);
+  ImGui::DockBuilderDockWindow(kSymbolsWindow, left);
+  ImGui::DockBuilderDockWindow(kXrefGraphWindow, center);
+  ImGui::DockBuilderDockWindow(kDiffWindow, center);
+  // The tab each group opens on, brought forward one per frame once the windows exist.
+  startup_focus_ = {kDisassemblyWindow, kXrefsWindow, kFunctionsWindow};
   ImGui::DockBuilderFinish(root);
 }
 
@@ -1946,7 +2116,7 @@ void Workspace::draw_panels() {
   if (show_debugger_) {
     ImGui::Begin(kDebuggerWindow, &show_debugger_, panel_flags());
     if (document) {
-      views::debugger(*document, state_);
+      views::debugger(document, state_);
     } else {
       ImGui::TextDisabled("No document.");
     }
@@ -1985,6 +2155,17 @@ void Workspace::draw_panels() {
       state_.search_document_owner = document;
       views::search(*document, state_);
     } else {
+      ImGui::TextDisabled("No document.");
+    }
+    ImGui::End();
+  }
+  if (show_diff_) {
+    ImGui::Begin(kDiffWindow, &show_diff_, panel_flags());
+    if (document) {
+      state_.diff_document_owner = document;
+      views::diff(*document, state_);
+    } else {
+      state_.diff_document_owner.reset();
       ImGui::TextDisabled("No document.");
     }
     ImGui::End();

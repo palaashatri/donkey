@@ -1,7 +1,7 @@
 # `donkey-cli serve`: JSON-RPC protocol (`donkey.rpc.v1`)
 
-Status: **implemented** for the G11-T1 method set plus the G31-T1 coverage methods and the
-G31-T3 `ir` method below (32 methods in all), and, in the desktop app, the G31-T2 live-only
+Status: **implemented** for the G11-T1 method set plus the G31-T1 coverage methods, the
+G31-T3 `ir` method, and the `emulate` method below (35 CLI methods in all), and, in the desktop app, the G31-T2 live-only
 methods. Every `serve` method in
 the table below works and is tested (`cli.serve_session`, `cli.serve_project`, and the Python
 client's `python.rpc_client`); the write methods run only when the server is started with a
@@ -79,6 +79,7 @@ write addresses as hexadecimal strings.
 | `callgraph` | `limit` | `edge_count`, `edges` (caller, callee, site), `unresolved` and `orphan_sites` |
 | `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (why the result is Partial, if it is), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names, then project local types after the names (G12-T3), as in `donkey-cli decompile --project` |
 | `ir` | `address` (required, the start of a function) | The verified IR as `donkey.ir.v1` JSON (see *Verified IR JSON* below). Shares the `decompile` lift, so debug names, a project rename and local names apply the same way; a Partial function still yields its IR with `partial` and `notes` verbatim. `rpc.unknown_function` when no function starts at the address; a verifier failure is `rpc.analysis_failed` and emits nothing |
+| `emulate` | `address` (required), `args` (optional array, up to 16), `registers` (optional object, up to 32 presets), `max_steps` (1 to 1000000, default 100000), `writable_image` (optional boolean, default false), `heap_size` (0 to 16777216, default 0) | Read-only bounded emulation of the verified IR over a copy of the loaded image bytes (never executes native code or modifies the file/project). Returns `address`, `name`, `stop`, `code`, `message`, `steps`, `return_value` (hex string or null), `registers`, `memory_writes`, `memory_writes_truncated`, `partial`, and `notes`. Invalid presets return `rpc.invalid_params`; a verifier failure is `rpc.analysis_failed` |
 | `annotations.list` | none; needs `--project` | `count` and `annotations` (kind, address, text) the project holds for the open binary |
 | `local_types.list` | none; needs `--project` | `count` and `local_types` (function, variable, type) the project holds for the open binary; `type` is the stored declaration template (see `local_type`) |
 | `rename` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
@@ -390,9 +391,9 @@ PYTHONPATH=bindings/python python3 -m donkey.mcp_server [--cli <donkey-cli>] [--
 
 (Or run from `bindings/python` without `PYTHONPATH`; on Windows use `python`.)
 
-- Exposes all 34 `donkey-cli serve` methods as snake-case MCP tools (20 read-only, 14 write-gated;
-  `donkey_open`, `donkey_decompile`, `donkey_ir`, `donkey_search_bytes`, etc.). Live-only `ui.*`
-  and `debug.*` methods are intentionally excluded, as is `emulate` (no `serve` method yet).
+- Exposes all 35 `donkey-cli serve` methods as snake-case MCP tools (21 read-only, 14 write-gated;
+  `donkey_open`, `donkey_decompile`, `donkey_ir`, `donkey_emulate`, `donkey_search_bytes`, etc.). Live-only `ui.*`
+  and `debug.*` methods are intentionally excluded.
 - Read-only by default: `--allow-write` requires an existing `--project <database>` (exit 2
   otherwise), and every mutating tool refuses with `rpc.write_disabled` (`isError: true`) when
   writes are disabled. Both the adapter and `donkey-cli serve` enforce this gate.

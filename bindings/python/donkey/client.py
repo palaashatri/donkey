@@ -6,7 +6,7 @@ import json
 import os
 import shutil
 import subprocess
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 PROTOCOL = "donkey.rpc.v1"
 
@@ -161,6 +161,26 @@ class Client:
 
     def ir(self, address: Address) -> dict[str, Any]:
         return self.call("ir", address=_address(address))
+
+    def emulate(
+        self,
+        address: Address,
+        *,
+        args: Optional[Sequence[Address]] = None,
+        registers: Optional[dict[str, Address]] = None,
+        max_steps: Optional[int] = None,
+        writable_image: Optional[bool] = None,
+        heap_size: Optional[int] = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = _optional(
+            max_steps=max_steps, writable_image=writable_image, heap_size=heap_size
+        )
+        params["address"] = _address(address)
+        if args is not None:
+            params["args"] = [_address(a) for a in args]
+        if registers is not None:
+            params["registers"] = {k: _address(v) for k, v in registers.items()}
+        return self.call("emulate", **params)
 
     def analyze(self) -> dict[str, Any]:
         return self.call("analyze")

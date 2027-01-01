@@ -122,6 +122,10 @@ struct IrRegisterValue {
   std::uint8_t width = 8;
 };
 
+/// The width in bytes a preset of register `name` writes on `architecture`:
+/// the sub-register spellings keep their own width, every other name is 8.
+[[nodiscard]] std::uint8_t ir_preset_width(const std::string& name, Architecture architecture);
+
 /// What an import hook (G27-T2) is told about one unresolved call, valid only
 /// for the duration of the hook call. `target` is the called address, or the
 /// GOT/IAT slot address for a call through a slot; `name` is that target's

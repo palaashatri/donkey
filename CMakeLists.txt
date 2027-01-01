@@ -252,6 +252,7 @@ add_library(donkey_debug STATIC
   src/debug/emulate_start.cpp
   src/debug/gdb_remote.cpp
   src/debug/gdb_remote_protocol.cpp
+  src/debug/import_breakpoints.cpp
   src/debug/mock_adapter.cpp
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp
@@ -292,6 +293,7 @@ target_compile_features(donkey_patch PUBLIC cxx_std_20)
 donkey_apply_warnings(donkey_patch)
 
 add_library(donkey_plugin STATIC
+  src/plugin/extensions.cpp
   src/plugin/plugin.cpp
   src/plugin/isolated_host.cpp
 )
@@ -329,10 +331,16 @@ donkey_apply_warnings(donkey_rpc)
 # holds the live RPC backend and the script runner's scheduling core
 # (G31-T2), which are likewise ImGui-free.
 add_library(donkey_session STATIC
+  src/ui/graph_minimap.cpp
+  src/ui/keymap.cpp
+  src/ui/hex_inspector.cpp
+  src/ui/diff_logic.cpp
   src/ui/names.cpp
+  src/ui/nav_band.cpp
   src/ui/rpc_live_session.cpp
   src/ui/script_runner.cpp
   src/ui/session.cpp
+  src/ui/stack_frame_model.cpp
 )
 add_library(donkey::session ALIAS donkey_session)
 target_include_directories(donkey_session
@@ -347,6 +355,13 @@ donkey_apply_warnings(donkey_session)
 # ---------------------------------------------------------------------------
 # Executables
 # ---------------------------------------------------------------------------
+
+if(WIN32)
+  add_executable(donkey-plugin-worker apps/donkey-plugin-worker/main.cpp)
+  target_link_libraries(donkey-plugin-worker PRIVATE donkey::plugin)
+  target_compile_features(donkey-plugin-worker PRIVATE cxx_std_20)
+  donkey_apply_warnings(donkey-plugin-worker)
+endif()
 
 add_subdirectory(apps/donkey-cli)
 
@@ -374,6 +389,7 @@ if(DONKEY_BUILD_UI)
     src/ui/components.cpp
     src/ui/debugger_view.cpp
     src/ui/decompiler_view.cpp
+    src/ui/diff_view.cpp
     src/ui/disasm_view.cpp
     src/ui/gallery_view.cpp
     src/ui/graph_view.cpp
@@ -469,6 +485,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_rsp PRIVATE cxx_std_20)
   target_compile_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_tenet fuzz/fuzz_tenet.cpp)
+  target_link_libraries(fuzz_tenet PRIVATE donkey::debug)
+  target_compile_features(fuzz_tenet PRIVATE cxx_std_20)
+  target_compile_options(fuzz_tenet PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_tenet PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_json fuzz/fuzz_json.cpp)
   target_link_libraries(fuzz_json PRIVATE donkey::foundation)
   target_compile_features(fuzz_json PRIVATE cxx_std_20)

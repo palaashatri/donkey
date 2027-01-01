@@ -76,6 +76,18 @@ TEST(ReportExport, FormatsSortedPatchDiffTextAndJson) {
   EXPECT_NE(json.find("\"replacement\": \"eb 05\""), std::string::npos);
 }
 
+TEST(ReportExport, SaysWhenTheAnalysisIsPartial) {
+  BinaryImage image;
+  AnalysisResult analysis;
+  auto complete = export_annotated_listing(image, analysis, {});
+  ASSERT_TRUE(complete.has_value());
+  EXPECT_EQ(complete.value().find("partial analysis"), std::string::npos);
+  analysis.partial = true;
+  auto partial = export_annotated_listing(image, analysis, {});
+  ASSERT_TRUE(partial.has_value());
+  EXPECT_NE(partial.value().find("; partial analysis"), std::string::npos);
+}
+
 TEST(ReportExport, AnnotatesDataRowsAndSharedAddressesOnce) {
   BinaryImage image;
   image.architecture = Architecture::X86_64;

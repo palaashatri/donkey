@@ -31,14 +31,17 @@
 #endif
 
 #include "donkey/analysis/analysis.h"
+#include "donkey/analysis/coverage.h"
 #include "donkey/analysis/diff.h"
 #include "donkey/analysis/link_calls.h"
+#include "donkey/analysis/report_export.h"
 #include "donkey/analysis/signature_gen.h"
 #include "donkey/analysis/signatures.h"
 #include "donkey/binary/archive.h"
 #include "donkey/binary/core.h"
 #include "donkey/binary/debug_info.h"
 #include "donkey/binary/demangle.h"
+#include "donkey/binary/dwarf_line.h"
 #include "donkey/binary/dyld_cache.h"
 #include "donkey/binary/firmware.h"
 #include "donkey/binary/gobuildinfo.h"
@@ -54,6 +57,7 @@
 #include "donkey/debug/condition.h"
 #include "donkey/debug/debug.h"
 #include "donkey/debug/emulate_start.h"
+#include "donkey/debug/gdb_remote.h"
 #include "donkey/decode/decode.h"
 #include "donkey/ir/debug_names.h"
 #include "donkey/ir/eval.h"
@@ -1225,6 +1229,9 @@ struct EmulateOptions {
   std::vector<std::pair<std::string, std::uint64_t>> registers;
   std::vector<std::pair<std::uint64_t, std::vector<std::uint8_t>>> maps;
   std::vector<EmulateImportReturn> import_returns;
+  std::optional<std::uint64_t> start_address;
+  std::optional<IrFlagBits> initial_flags;
+  std::optional<std::uint64_t> canary;
   bool writable_image = false;
   std::size_t max_steps = 1'000'000;
   std::size_t stack_size = 64 * 1024;
@@ -1277,59 +1284,6 @@ std::string bytes_hex(const std::vector<std::uint8_t>& bytes) {
     out.push_back(kDigits[byte & 0xFU]);
   }
   return out;
-}
-
-/// The width in bytes a `--register NAME=VALUE` preset writes, from the name
-/// on this architecture: the sub-register spellings keep their own width.
-std::uint8_t emulate_preset_width(const std::string& name, Architecture architecture) {
-  const auto all_digits = [](const std::string& text, std::size_t begin) {
-    return text.size() > begin &&
-           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
-                       [](char c) { return c >= '0' && c <= '9'; });
-  };
-  if (architecture == Architecture::AArch64) {
-    if (name == "wsp") {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
-      return 4;
-    }
-    return 8;
-  }
-  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
-                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
-  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
-  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
-                                              "esi", "edi", "ebp", "esp"};
-  if (kOne.count(name) != 0) {
-    return 1;
-  }
-  if (kTwo.count(name) != 0) {
-    return 2;
-  }
-  if (kFour.count(name) != 0) {
-    return 4;
-  }
-  // r8d..r15d, r8w..r15w and r8b..r15b: a digit run and one width suffix. The
-  // digit run is checked by the evaluator, which refuses names that are no
-  // register at all.
-  if (name.size() >= 3 && name[0] == 'r' &&
-      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
-    switch (name.back()) {
-      case 'd':
-        return 4;
-      case 'w':
-        return 2;
-      case 'b':
-        return 1;
-      default:
-        break;
-    }
-  }
-  return 8;
 }
 
 /// The calling convention the lifter derives for this image (G27-T1): AArch64
@@ -1422,13 +1376,17 @@ void print_usage(std::FILE* out) {
       "  donkey-cli callgraph <binary> [--json] [--max-instructions N] [--function A]...\n"
       "  donkey-cli core <file> [--json]\n"
       "  donkey-cli debuginfo <binary> [--json] [--max-items N] [--debug-file PATH]\n"
+      "  donkey-cli lines <binary> [--address A] [--debug-file PATH] [--max-items N] [--json]\n"
       "  donkey-cli cfg <binary> [--json] [--function A] [--max-instructions N]\n"
       "  donkey-cli decompile <binary> [--json] [--function A] [--max-instructions N] "
       "[--max-functions N] [--project DB] [--no-pseudocode]\n"
       "  donkey-cli export c <binary> --out PATH [--project DB] [--split] [--skip-stubs] "
       "[--max-instructions N] [--max-functions N] [--json]\n"
+      "  donkey-cli export asm|html <binary> --out PATH [--project DB] [--no-bytes] [--no-xrefs] "
+      "[--max-instructions N] [--json]\n"
       "  donkey-cli emulate <binary> --function A [--arg N]... [--register NAME=VALUE]... "
-      "[--map ADDRESS=HEX]... [--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
+      "[--map ADDRESS=HEX]... [--start ADDRESS] [--flags SPEC] [--canary VALUE] "
+      "[--max-steps N] [--stack-size N] [--writable-image] [--heap-size N]\n"
       "      [--import-return NAME_OR_ADDRESS=VALUE]... [--max-instructions N] [--json]\n"
       "  donkey-cli xrefs <binary> [--json] [--address A]\n"
       "  donkey-cli sig make <object.o|archive.a|library.so|library.lib> --lib NAME --version V "
@@ -1444,6 +1402,8 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project carry <database> <old-image-id> <new-image-id> [--apply] [--json]\n"
       "  donkey-cli project string <database> <image-id> <address> [--json]\n"
       "  donkey-cli analyze <binary> [--json] [--max-instructions N]\n"
+      "  donkey-cli coverage <binary> <trace.drcov> [--diff <trace2.drcov>] [--image-name NAME] "
+      "[--max-instructions N] [--json]\n"
       "  donkey-cli project save <database> <binary> [--json]\n"
       "  donkey-cli project info <database> [--json]\n"
       "  donkey-cli project rename <database> <image-id> <address> <text>|--clear\n"
@@ -1467,9 +1427,13 @@ void print_usage(std::FILE* out) {
       "  donkey-cli debug launch <binary> [--arg A]... [--break SYMBOL|ADDR]... [--break-if "
       "SYMBOL|ADDR CONDITION]... [--watch "
       "SYMBOL|ADDR[:LEN][:rw]]... [--watch-if SYMBOL|ADDR[:LEN][:rw] CONDITION]... [--run]"
-      " [--emulate-at-stop] [--mock] [--json]\n"
+      " [--emulate-at-stop] [--emulate-capture ADDRESS:SIZE]... [--emulate-writable-image]"
+      " [--emulate-heap-size N] [--mock] [--json]\n"
+      "  donkey-cli debug remote <host:port> [--binary PATH] [--timeout-ms N] [--json]\n"
       "  donkey-cli patch apply <binary> --offset <hex> --replacement <hex> [--original "
       "<hex>] --output <out> [--force] [--json]\n"
+      "  donkey-cli patch diff <original> <patched> [--format text|json] [--max-diffs N] "
+      "[--json]\n"
       "  donkey-cli plugin info <plugin-lib> [--json]\n"
       "  donkey-cli plugin run <plugin-lib> [--input <json>] [--isolate] [--caps "
       "<mask|name>] [--json]\n"
@@ -2927,6 +2891,140 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
         spec.name = std::string(key);
       }
       request.import_returns.push_back(std::move(spec));
+    } else if (argument == "--start") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--start needs an address");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --start address");
+      }
+      if (request.start_address.has_value()) {
+        return usage_error("--start is given twice");
+      }
+      request.start_address = parsed;
+    } else if (argument == "--flags") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--flags needs a flag specification");
+      }
+      if (request.initial_flags.has_value()) {
+        return usage_error("--flags is given twice");
+      }
+      IrFlagBits parsed_flags;
+      const auto parse_flag_spec = [&](std::string_view spec, IrFlagBits& out) -> bool {
+        if (spec.empty()) {
+          return false;
+        }
+        bool saw_whole = false;
+        bool saw_bit = false;
+        std::set<std::string> seen;
+        std::size_t pos = 0;
+        while (pos <= spec.size()) {
+          const std::size_t comma = spec.find(',', pos);
+          const std::string_view token =
+              comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+          if (token.empty()) {
+            return false;
+          }
+          const std::size_t eq = token.find('=');
+          if (eq == std::string_view::npos || eq == 0 || eq + 1 == token.size()) {
+            return false;
+          }
+          std::string key(token.substr(0, eq));
+          for (char& ch : key) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          }
+          const std::string_view val_text = token.substr(eq + 1);
+          if (!seen.insert(key).second) {
+            return false;
+          }
+          std::uint64_t parsed = 0;
+          if (!parse_u64(val_text, parsed)) {
+            return false;
+          }
+          if (key == "rflags" || key == "nzcv" || key == "pstate") {
+            if (saw_bit || saw_whole) {
+              return false;
+            }
+            saw_whole = true;
+            if (key == "rflags") {
+              out.cf = (parsed & 0x1ULL) != 0;
+              out.pf = (parsed & 0x4ULL) != 0;
+              out.zf = (parsed & 0x40ULL) != 0;
+              out.sf = (parsed & 0x80ULL) != 0;
+              out.of = (parsed & 0x800ULL) != 0;
+              out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                                   (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+            } else if (key == "nzcv") {
+              if (parsed > 0xFU) {
+                return false;
+              }
+              out.nzcv = static_cast<std::uint8_t>(parsed);
+              out.sf = (out.nzcv & 8U) != 0;
+              out.zf = (out.nzcv & 4U) != 0;
+              out.cf = (out.nzcv & 2U) != 0;
+              out.of = (out.nzcv & 1U) != 0;
+              out.pf = false;
+            } else {
+              out.nzcv = static_cast<std::uint8_t>((parsed >> 28U) & 0xFU);
+              out.sf = (out.nzcv & 8U) != 0;
+              out.zf = (out.nzcv & 4U) != 0;
+              out.cf = (out.nzcv & 2U) != 0;
+              out.of = (out.nzcv & 1U) != 0;
+              out.pf = false;
+            }
+          } else if (key == "cf" || key == "zf" || key == "sf" || key == "of" || key == "pf") {
+            if (saw_whole || parsed > 1ULL) {
+              return false;
+            }
+            saw_bit = true;
+            const bool bit = parsed != 0;
+            if (key == "cf") {
+              out.cf = bit;
+            } else if (key == "zf") {
+              out.zf = bit;
+            } else if (key == "sf") {
+              out.sf = bit;
+            } else if (key == "of") {
+              out.of = bit;
+            } else {
+              out.pf = bit;
+            }
+          } else {
+            return false;
+          }
+          if (comma == std::string_view::npos) {
+            break;
+          }
+          pos = comma + 1;
+        }
+        if (saw_bit) {
+          out.nzcv = static_cast<std::uint8_t>((out.sf ? 8U : 0U) | (out.zf ? 4U : 0U) |
+                                               (out.cf ? 2U : 0U) | (out.of ? 1U : 0U));
+        }
+        return saw_whole || saw_bit;
+      };
+      if (!parse_flag_spec(value, parsed_flags)) {
+        return usage_error(
+            "invalid --flags value (expected rflags=V, pstate=V, nzcv=0..15, or "
+            "cf/zf/sf/of/pf=0|1)");
+      }
+      request.initial_flags = parsed_flags;
+    } else if (argument == "--canary") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--canary needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed)) {
+        return usage_error("invalid --canary value");
+      }
+      if (request.canary.has_value()) {
+        return usage_error("--canary is given twice");
+      }
+      request.canary = parsed;
     } else if (argument == "--max-instructions") {
       std::string_view value;
       if (!take_value(arguments, i, value)) {
@@ -3102,6 +3200,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   emulate_options.eval.stack_size = request.stack_size;
   emulate_options.eval.stack_top = stack_top;
   emulate_options.eval.heap_size = request.heap_size;
+  emulate_options.eval.thread_canary = request.canary;
+  emulate_options.start_source_address = request.start_address;
+  emulate_options.initial_flags = request.initial_flags;
   emulate_options.eval.callees = callees.get();
   // The CLI's import hook (G27-T2): `--import-return` answers a call the
   // library models and the callee IR did not, by name or by called/slot
@@ -3123,7 +3224,7 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
   }
   for (const auto& [name, value] : request.registers) {
     emulate_options.initial_registers.push_back(
-        IrRegisterValue{name, value, emulate_preset_width(name, loaded.image.architecture)});
+        IrRegisterValue{name, value, ir_preset_width(name, loaded.image.architecture)});
   }
   auto outcome = emulate_ir(lifted.value(), std::span(request.arguments), memory, emulate_options);
   if (!outcome) {
@@ -3172,6 +3273,13 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
     out += "],\n";
     out += std::string("  \"memory_writes_truncated\": ") +
            (result.memory_writes_truncated ? "true" : "false") + ",\n";
+    const auto boolean = [](bool value) { return value ? "true" : "false"; };
+    out += "  \"flags\": {\"cf\": " + std::string(boolean(result.flags.cf)) +
+           ", \"zf\": " + std::string(boolean(result.flags.zf)) +
+           ", \"sf\": " + std::string(boolean(result.flags.sf)) +
+           ", \"of\": " + std::string(boolean(result.flags.of)) +
+           ", \"pf\": " + std::string(boolean(result.flags.pf)) +
+           ", \"nzcv\": " + std::to_string(result.flags.nzcv) + "},\n";
     out += "  \"inputs\": {\"arguments\": [";
     for (std::size_t i = 0; i < request.arguments.size(); ++i) {
       out += i == 0 ? "" : ", ";
@@ -3198,7 +3306,10 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       out += i == 0 ? "" : ", ";
       out += quote((spec.by_address ? hex(spec.address) : spec.name) + "=" + hex(spec.value));
     }
-    out += "]}\n";
+    out += "], \"start_address\": " +
+           (request.start_address ? quote(hex(*request.start_address)) : std::string("null")) +
+           ", \"canary\": " + (request.canary ? quote(hex(*request.canary)) : std::string("null")) +
+           "}\n";
     out += "}\n";
     std::fwrite(out.data(), 1, out.size(), stdout);
   } else {
@@ -3217,6 +3328,9 @@ int command_emulate(const std::vector<std::string_view>& arguments) {
       std::printf(" (block %zu, statement %zu)\n", result.block, result.statement);
     }
     std::printf("Steps:     %zu of %zu\n", result.steps, request.max_steps);
+    std::printf("Flags:     cf=%u zf=%u sf=%u of=%u pf=%u nzcv=0x%x\n", result.flags.cf ? 1U : 0U,
+                result.flags.zf ? 1U : 0U, result.flags.sf ? 1U : 0U, result.flags.of ? 1U : 0U,
+                result.flags.pf ? 1U : 0U, static_cast<unsigned>(result.flags.nzcv));
     if (request.writable_image) {
       std::printf("Writable:  image copy (the file is unchanged)\n");
     }
@@ -4409,11 +4523,162 @@ static bool write_file_atomic(const std::string& destination, const std::string&
 
 int command_export(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("export needs a format subcommand (c)");
+    return usage_error("export needs a format subcommand (c, asm or html)");
   }
   const std::string_view format = arguments[0];
+  if (format == "asm" || format == "html") {
+    AnalysisRequest request;
+    std::string out_path;
+    bool include_bytes = true;
+    bool include_xrefs = true;
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+      const std::string_view argument = arguments[i];
+      const char* flag_error = nullptr;
+      if (argument == "--json") {
+        request.json = true;
+      } else if (argument == "--no-bytes") {
+        include_bytes = false;
+      } else if (argument == "--no-xrefs") {
+        include_xrefs = false;
+      } else if (argument == "--out") {
+        std::string_view value;
+        if (!take_value(arguments, i, value) || value.empty()) {
+          return usage_error("--out needs a path");
+        }
+        out_path = std::string(value);
+      } else if (argument == "--project") {
+        std::string_view value;
+        if (!take_value(arguments, i, value)) {
+          return usage_error("--project needs a database path");
+        }
+        request.project_path = std::string(value);
+      } else if (argument == "--max-instructions") {
+        std::string_view value;
+        std::uint64_t parsed = 0;
+        if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+          return usage_error("invalid --max-instructions value");
+        }
+        request.max_instructions = static_cast<std::size_t>(parsed);
+      } else if (try_parse_load_flag(arguments, i, request.load_options, flag_error)) {
+        if (flag_error != nullptr) {
+          return report_flag_error(flag_error);
+        }
+      } else if (!argument.empty() && argument.front() == '-') {
+        return usage_error("unknown option for export asm|html");
+      } else if (request.path.empty()) {
+        request.path = std::string(argument);
+      } else {
+        return usage_error("export asm|html accepts exactly one file");
+      }
+    }
+    if (request.path.empty()) {
+      return usage_error("export asm|html needs a binary path");
+    }
+    if (out_path.empty()) {
+      return usage_error("export asm|html needs --out <path>");
+    }
+    auto same_or_alias = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+      std::error_code ec;
+      const bool both_exist = std::filesystem::exists(a, ec) && std::filesystem::exists(b, ec);
+      if (both_exist && std::filesystem::equivalent(a, b, ec) && !ec) {
+        return true;
+      }
+      std::error_code wc_ec;
+      const auto ca = std::filesystem::weakly_canonical(a, wc_ec);
+      const auto cb = std::filesystem::weakly_canonical(b, wc_ec);
+      return !wc_ec && ca == cb;
+    };
+    const std::filesystem::path out_fs{out_path};
+    if (same_or_alias(out_fs, std::filesystem::path{request.path})) {
+      return usage_error("--out must not overwrite the input binary");
+    }
+    if (!request.project_path.empty()) {
+      for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        if (same_or_alias(out_fs, std::filesystem::path{request.project_path + suffix})) {
+          return usage_error("--out must not overwrite the project database or its sidecar files");
+        }
+      }
+    }
+
+    LoadedBinary loaded;
+    if (!load(request.path, loaded, request.load_options)) {
+      return kExitFailure;
+    }
+    AnalysisOptions options = analysis_options();
+    options.max_instructions = request.max_instructions;
+    auto analysis = analyze(loaded.image, loaded.data, options);
+    if (!analysis) {
+      return fail(analysis.diagnostic());
+    }
+
+    ListingExportOptions list_opts;
+    list_opts.format = (format == "html") ? ListingFormat::Html : ListingFormat::Text;
+    list_opts.include_bytes = include_bytes;
+    list_opts.include_xrefs = include_xrefs;
+    list_opts.max_instructions = request.max_instructions;
+    if (!request.project_path.empty()) {
+      auto project = Project::open(request.project_path);
+      if (!project) {
+        return fail(project.diagnostic());
+      }
+      auto images = project.value().images();
+      if (!images) {
+        return fail(images.diagnostic());
+      }
+      std::optional<std::int64_t> image_id;
+      for (const ProjectImage& img : images.value()) {
+        if (img.sha256 == loaded.image.sha256) {
+          image_id = img.id;
+          break;
+        }
+      }
+      if (!image_id.has_value()) {
+        return fail(Diagnostic::make(Status::InvalidInput, "project.image_not_found",
+                                     "binary SHA-256 is not present in the specified project"));
+      }
+      auto anns = project.value().annotations(*image_id);
+      if (!anns) {
+        return fail(anns.diagnostic());
+      }
+      for (const Annotation& ann : anns.value()) {
+        if (ann.kind == AnnotationKind::Rename) {
+          list_opts.renames[ann.address] = ann.text;
+        } else if (ann.kind == AnnotationKind::Comment) {
+          list_opts.comments[ann.address] = ann.text;
+        }
+      }
+    }
+
+    auto rendered = export_annotated_listing(loaded.image, analysis.value(), list_opts);
+    if (!rendered) {
+      return fail(rendered.diagnostic());
+    }
+    std::string write_err;
+    if (!write_file_atomic(out_path, rendered.value(), write_err)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "cli.export_write", write_err));
+    }
+    if (request.json) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"format\": " + quote(format) + ",\n";
+      out += "  \"out\": " + quote(out_path) + ",\n";
+      out += "  \"bytes\": " + std::to_string(rendered.value().size()) + ",\n";
+      out += "  \"partial\": " +
+             std::string((loaded.image.partial || analysis.value().partial) ? "true" : "false") +
+             ",\n";
+      out += "  \"instructions\": " + std::to_string(analysis.value().instructions.size()) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("exported %s listing to %s (%zu bytes)\n", format == "html" ? "HTML" : "ASM",
+                  out_path.c_str(), rendered.value().size());
+    }
+    return kExitOk;
+  }
   if (format != "c") {
-    return usage_error("unsupported export format (expected c)");
+    return usage_error("unsupported export format (expected c, asm or html)");
   }
 
   AnalysisRequest request;
@@ -6667,7 +6932,14 @@ std::string json_emulation(const DebugEmulationReport& report) {
   }
   out += "], \"stack_base\": " +
          std::string(report.capture.has_stack ? quote(hex(report.capture.stack_base)) : "null") +
-         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size());
+         ", \"stack_size\": " + std::to_string(report.capture.stack_bytes.size()) +
+         ", \"extra_memory\": [";
+  for (std::size_t i = 0; i < report.capture.extra_memory.size(); ++i) {
+    out += i == 0 ? "" : ", ";
+    out += "{\"address\": " + quote(hex(report.capture.extra_memory[i].address)) +
+           ", \"size\": " + std::to_string(report.capture.extra_memory[i].bytes.size()) + "}";
+  }
+  out += "]";
   out += ", \"stop\": ";
   if (returned) {
     out += "null";
@@ -6804,19 +7076,223 @@ bool resolve_breakpoint(const BinaryImage* image, std::string_view spec, std::ui
 
 }  // namespace
 
+namespace {
+
+bool parse_host_port(std::string_view spec, std::string& host, std::uint16_t& port) {
+  std::string_view host_part;
+  std::string_view port_part;
+  if (!spec.empty() && spec.front() == '[') {
+    const std::size_t close = spec.find(']');
+    if (close == std::string_view::npos || close == 1 || close + 2 >= spec.size() ||
+        spec[close + 1] != ':') {
+      return false;
+    }
+    host_part = spec.substr(1, close - 1);
+    port_part = spec.substr(close + 2);
+  } else {
+    const std::size_t colon = spec.rfind(':');
+    if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size()) {
+      return false;
+    }
+    host_part = spec.substr(0, colon);
+    if (host_part.find(':') != std::string_view::npos) {
+      return false;
+    }
+    port_part = spec.substr(colon + 1);
+  }
+  if (host_part.empty() || port_part.empty()) {
+    return false;
+  }
+  std::uint64_t parsed = 0;
+  for (char ch : port_part) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    parsed = parsed * 10 + static_cast<std::uint64_t>(ch - '0');
+    if (parsed > 65535) {
+      return false;
+    }
+  }
+  if (parsed == 0) {
+    return false;
+  }
+  host = std::string(host_part);
+  port = static_cast<std::uint16_t>(parsed);
+  return true;
+}
+
+int command_debug_remote(const std::vector<std::string_view>& arguments) {
+  constexpr std::uint64_t kMaxTimeoutMs = 60'000;
+
+  std::string endpoint_spec;
+  std::string binary_path;
+  int timeout_ms = 5000;
+  bool json = false;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    if (arg == "--json") {
+      json = true;
+    } else if (arg == "--binary") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--binary needs a path");
+      }
+      binary_path = std::string(val);
+    } else if (arg == "--timeout-ms") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0 ||
+          parsed > kMaxTimeoutMs) {
+        return usage_error("--timeout-ms must be between 1 and 60000");
+      }
+      timeout_ms = static_cast<int>(parsed);
+    } else if (!arg.empty() && arg.front() == '-') {
+      return usage_error("unknown option for debug remote");
+    } else if (endpoint_spec.empty()) {
+      endpoint_spec = std::string(arg);
+    } else {
+      return usage_error("debug remote accepts exactly one <host:port>");
+    }
+  }
+
+  if (endpoint_spec.empty()) {
+    return usage_error("debug remote needs a <host:port> endpoint");
+  }
+  debug::GdbRemoteEndpoint endpoint;
+  if (!parse_host_port(endpoint_spec, endpoint.host, endpoint.port)) {
+    return usage_error("invalid <host:port> endpoint (expected host:port with port 1..65535)");
+  }
+  endpoint.timeout_ms = timeout_ms;
+
+  std::optional<BinaryImage> static_image;
+  if (!binary_path.empty()) {
+    auto loaded = load_binary_file(binary_path);
+    if (!loaded) {
+      return fail(loaded.diagnostic());
+    }
+    static_image = std::move(loaded.value());
+  }
+
+  auto adapter = debug::create_gdb_remote_adapter(endpoint);
+  auto conn = adapter->connect(endpoint);
+  if (!conn) {
+    return fail(conn.diagnostic());
+  }
+
+  const debug::SessionState state = adapter->state();
+  auto regs_res = adapter->read_registers();
+  auto threads_res = adapter->threads();
+  auto frames_res = adapter->call_stack();
+  // An unconfirmed release is a failure: the server may still hold the target.
+  if (auto detached = adapter->detach(); !detached) {
+    return fail(detached.diagnostic());
+  }
+
+  const std::string host_port_display =
+      endpoint.host.find(':') != std::string::npos
+          ? ("[" + endpoint.host + "]:" + std::to_string(endpoint.port))
+          : (endpoint.host + ":" + std::to_string(endpoint.port));
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"endpoint\": " + quote(host_port_display) + ",\n";
+    out += "  \"state\": " + quote(debug::session_state_name(state)) + ",\n";
+    if (static_image.has_value()) {
+      out += "  \"binary\": " + quote(binary_path) + ",\n";
+    }
+    out += "  \"registers\": [";
+    if (regs_res) {
+      const auto& regs = regs_res.value();
+      for (std::size_t i = 0; i < regs.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"name\": " + quote(regs[i].name) + ", \"value\": " + quote(hex(regs[i].value)) +
+               ", \"size\": " + std::to_string(regs[i].size) + "}";
+      }
+    }
+    out += "],\n  \"threads\": [";
+    if (threads_res) {
+      const auto& threads = threads_res.value();
+      for (std::size_t i = 0; i < threads.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"id\": " + std::to_string(threads[i].id) +
+               ", \"name\": " + quote(threads[i].name) +
+               ", \"current\": " + (threads[i].is_current ? "true" : "false") +
+               ", \"stop_reason\": " + quote(debug::stop_reason_name(threads[i].stop_reason)) + "}";
+      }
+    }
+    out += "],\n  \"frames\": [";
+    if (frames_res) {
+      const auto& frames = frames_res.value();
+      for (std::size_t i = 0; i < frames.size(); ++i) {
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"index\": " + std::to_string(frames[i].index) +
+               ", \"pc\": " + quote(hex(frames[i].instruction_pointer)) +
+               ", \"sp\": " + quote(hex(frames[i].stack_pointer)) +
+               ", \"function\": " + quote(frames[i].function_name) + "}";
+      }
+    }
+    out += "]\n}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return kExitOk;
+  }
+
+  std::printf("Connected to %s (state: %s)\n", host_port_display.c_str(),
+              debug::session_state_name(state));
+  if (regs_res) {
+    std::printf("Registers: %zu\n", regs_res.value().size());
+    for (const auto& r : regs_res.value()) {
+      std::printf("  %-8s = %s\n", r.name.c_str(), hex(r.value).c_str());
+    }
+  } else {
+    std::printf("Registers unavailable [%s]: %s\n", regs_res.diagnostic().code.c_str(),
+                regs_res.diagnostic().message.c_str());
+  }
+  if (threads_res) {
+    std::printf("Threads: %zu\n", threads_res.value().size());
+    for (const auto& t : threads_res.value()) {
+      std::printf("  %" PRIu64 " %s%s (%s)\n", t.id, t.name.c_str(), t.is_current ? " *" : "",
+                  debug::stop_reason_name(t.stop_reason));
+    }
+  }
+  if (frames_res) {
+    std::printf("Frames: %zu\n", frames_res.value().size());
+    for (const auto& f : frames_res.value()) {
+      std::printf("  #%u %s %s\n", f.index, hex(f.instruction_pointer).c_str(),
+                  f.function_name.c_str());
+    }
+  }
+  return kExitOk;
+}
+
+}  // namespace
+
 int command_debug(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("debug needs a subcommand: launch");
+    return usage_error("debug needs a subcommand: launch, remote");
   }
   const std::string_view subcommand = arguments[0];
+  if (subcommand == "remote") {
+    return command_debug_remote(
+        std::vector<std::string_view>(arguments.begin() + 1, arguments.end()));
+  }
   if (subcommand != "launch") {
-    return usage_error("unknown debug subcommand; supported: launch");
+    return usage_error("unknown debug subcommand; supported: launch, remote");
   }
 
   bool json = false;
   bool mock = false;
   bool run = false;
   bool emulate_at_stop = false;
+  bool emulate_writable_image = false;
+  std::size_t emulate_heap_size = 0;
+  std::vector<debug::StopMemoryCaptureRequest> emulate_captures;
   std::string binary_path;
   std::vector<std::string> args;
   std::vector<std::string> break_specs;
@@ -6834,6 +7310,34 @@ int command_debug(const std::vector<std::string_view>& arguments) {
       run = true;
     } else if (arg == "--emulate-at-stop") {
       emulate_at_stop = true;
+    } else if (arg == "--emulate-writable-image") {
+      emulate_writable_image = true;
+    } else if (arg == "--emulate-heap-size") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--emulate-heap-size needs a value");
+      }
+      std::uint64_t parsed = 0;
+      if (!parse_u64(value, parsed) || parsed > kMaxEmulateHeap) {
+        return usage_error("invalid --emulate-heap-size value (expected 0 to 67108864)");
+      }
+      emulate_heap_size = static_cast<std::size_t>(parsed);
+    } else if (arg == "--emulate-capture") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--emulate-capture needs ADDRESS:SIZE");
+      }
+      const std::size_t colon = value.find(':');
+      std::uint64_t addr = 0;
+      std::uint64_t size = 0;
+      if (colon == std::string_view::npos || colon == 0 || colon + 1 == value.size() ||
+          !parse_u64(value.substr(0, colon), addr) || !parse_u64(value.substr(colon + 1), size) ||
+          size == 0 || size > debug::kMaxStopExtraCaptureBytes ||
+          size > std::numeric_limits<std::uint64_t>::max() - addr) {
+        return usage_error("invalid --emulate-capture value (expected ADDRESS:SIZE within 16 MiB)");
+      }
+      emulate_captures.push_back(
+          debug::StopMemoryCaptureRequest{addr, static_cast<std::size_t>(size)});
     } else if (arg == "--break-if") {
       std::string_view spec;
       std::string_view condition;
@@ -6871,6 +7375,12 @@ int command_debug(const std::vector<std::string_view>& arguments) {
 
   if (binary_path.empty()) {
     return usage_error("debug launch needs a binary file path");
+  }
+  if (!emulate_at_stop &&
+      (emulate_writable_image || emulate_heap_size != 0 || !emulate_captures.empty())) {
+    return usage_error(
+        "--emulate-capture, --emulate-writable-image and --emulate-heap-size require "
+        "--emulate-at-stop");
   }
 
   auto adapter = debug::create_debug_adapter(mock);
@@ -7062,6 +7572,9 @@ int command_debug(const std::vector<std::string_view>& arguments) {
     debug::EmulateFromStopOptions options;
     options.convention = emulate_convention(emulate_loaded->image);
     options.callees = callees.get();
+    options.writable_image = emulate_writable_image;
+    options.heap_size = emulate_heap_size;
+    options.extra_memory_captures = emulate_captures;
     auto ran = debug::emulate_from_stop(*adapter, emulate_loaded->image, emulate_loaded->data,
                                         lifted.value(), options);
     emulation.decided = true;
@@ -7295,14 +7808,141 @@ static bool parse_hex_bytes(std::string_view text, std::vector<uint8_t>& out) {
   return true;
 }
 
+int command_patch_diff(const std::vector<std::string_view>& arguments) {
+  constexpr std::uint64_t kMaxDiffFileBytes = 64ULL * 1024ULL * 1024ULL;
+  constexpr std::size_t kMaxDiffLimit = 65'536;
+
+  std::string orig_path;
+  std::string patched_path;
+  PatchDiffFormat format = PatchDiffFormat::Text;
+  std::size_t max_diffs = 4096;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    if (arg == "--json") {
+      format = PatchDiffFormat::Json;
+    } else if (arg == "--format") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--format needs text or json");
+      }
+      if (val == "text") {
+        format = PatchDiffFormat::Text;
+      } else if (val == "json") {
+        format = PatchDiffFormat::Json;
+      } else {
+        return usage_error("--format must be text or json");
+      }
+    } else if (arg == "--max-diffs") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0 ||
+          parsed > kMaxDiffLimit) {
+        return usage_error("--max-diffs must be between 1 and 65536");
+      }
+      max_diffs = static_cast<std::size_t>(parsed);
+    } else if (arg.starts_with("-")) {
+      return usage_error("unknown option for patch diff");
+    } else if (orig_path.empty()) {
+      orig_path = std::string(arg);
+    } else if (patched_path.empty()) {
+      patched_path = std::string(arg);
+    } else {
+      return usage_error("patch diff accepts exactly two files");
+    }
+  }
+
+  if (orig_path.empty() || patched_path.empty()) {
+    return usage_error("patch diff needs <original> and <patched> file paths");
+  }
+
+  auto read_bounded = [&](const std::string& path, std::vector<std::byte>& out) -> Result<bool> {
+    std::error_code ec;
+    const std::uint64_t size = std::filesystem::file_size(path, ec);
+    if (ec) {
+      return Diagnostic::make(Status::InvalidInput, "patch.diff_open_failed",
+                              "failed to inspect file '" + path + "': " + ec.message());
+    }
+    if (size > kMaxDiffFileBytes) {
+      return Diagnostic::make(Status::ResourceLimit, "patch.diff_too_large",
+                              "file '" + path + "' exceeds 64 MiB diff limit");
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      return Diagnostic::make(Status::InvalidInput, "patch.diff_open_failed",
+                              "failed to open file '" + path + "'");
+    }
+    out.resize(static_cast<std::size_t>(size));
+    if (size > 0) {
+      in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+      if (static_cast<std::uint64_t>(in.gcount()) != size) {
+        return Diagnostic::make(Status::InvalidInput, "patch.diff_read_failed",
+                                "short read from file '" + path + "'");
+      }
+    }
+    return true;
+  };
+
+  std::vector<std::byte> orig_bytes;
+  auto r1 = read_bounded(orig_path, orig_bytes);
+  if (!r1) {
+    return fail(r1.diagnostic());
+  }
+  std::vector<std::byte> patched_bytes;
+  auto r2 = read_bounded(patched_path, patched_bytes);
+  if (!r2) {
+    return fail(r2.diagnostic());
+  }
+  if (orig_bytes.size() != patched_bytes.size()) {
+    return fail(Diagnostic::make(Status::InvalidInput, "patch.diff_size_mismatch",
+                                 "file sizes differ (original " +
+                                     std::to_string(orig_bytes.size()) + " bytes, patched " +
+                                     std::to_string(patched_bytes.size()) + " bytes)"));
+  }
+
+  std::vector<PatchDiffEntry> entries;
+  const std::size_t n = orig_bytes.size();
+  std::size_t pos = 0;
+  while (pos < n) {
+    if (orig_bytes[pos] == patched_bytes[pos]) {
+      ++pos;
+      continue;
+    }
+    if (entries.size() >= max_diffs) {
+      return fail(Diagnostic::make(Status::ResourceLimit, "patch.diff_too_many_hunks",
+                                   "patch diff exceeded --max-diffs limit"));
+    }
+    const std::size_t start = pos;
+    while (pos < n && orig_bytes[pos] != patched_bytes[pos]) {
+      ++pos;
+    }
+    PatchDiffEntry entry;
+    entry.address = static_cast<std::uint64_t>(start);
+    entry.file_offset = static_cast<std::uint64_t>(start);
+    entry.original_bytes.assign(orig_bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                orig_bytes.begin() + static_cast<std::ptrdiff_t>(pos));
+    entry.replacement_bytes.assign(patched_bytes.begin() + static_cast<std::ptrdiff_t>(start),
+                                   patched_bytes.begin() + static_cast<std::ptrdiff_t>(pos));
+    entries.push_back(std::move(entry));
+  }
+
+  const std::string rendered = format_patch_diff(entries, format);
+  std::fwrite(rendered.data(), 1, rendered.size(), stdout);
+  return kExitOk;
+}
+
 int command_patch(const std::vector<std::string_view>& arguments) {
   if (arguments.empty()) {
-    return usage_error("patch needs a subcommand ('apply')");
+    return usage_error("patch needs a subcommand ('apply' or 'diff')");
   }
 
   const std::string_view subcommand = arguments[0];
+  if (subcommand == "diff") {
+    return command_patch_diff(
+        std::vector<std::string_view>(arguments.begin() + 1, arguments.end()));
+  }
   if (subcommand != "apply") {
-    return usage_error("unknown patch subcommand (expected 'apply')");
+    return usage_error("unknown patch subcommand (expected 'apply' or 'diff')");
   }
 
   std::string source_path;
@@ -7574,6 +8214,479 @@ int command_plugin(const std::vector<std::string_view>& arguments) {
   }
 
   std::printf("%s\n", res.output_json.c_str());
+  return kExitOk;
+}
+
+namespace {
+
+Result<std::string> read_bounded_text_file(const std::string& path, std::size_t max_bytes,
+                                           std::string_view code_prefix) {
+  std::error_code ec;
+  const std::uint64_t size = std::filesystem::file_size(path, ec);
+  if (ec) {
+    return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".open_failed",
+                            "failed to inspect '" + path + "': " + ec.message());
+  }
+  if (size > max_bytes) {
+    return Diagnostic::make(Status::ResourceLimit, std::string(code_prefix) + ".too_large",
+                            "file '" + path + "' exceeds size limit");
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".open_failed",
+                            "failed to open '" + path + "'");
+  }
+  std::string out(static_cast<std::size_t>(size), '\0');
+  if (size > 0) {
+    in.read(out.data(), static_cast<std::streamsize>(size));
+    if (static_cast<std::uint64_t>(in.gcount()) != size) {
+      return Diagnostic::make(Status::InvalidInput, std::string(code_prefix) + ".read_failed",
+                              "short read from '" + path + "'");
+    }
+  }
+  return out;
+}
+
+void print_u64_hex_array(std::string& out, const std::vector<std::uint64_t>& vals) {
+  out += "[";
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += quote(hex(vals[i]));
+  }
+  out += "]";
+}
+
+const Section* find_debug_line_section(const BinaryImage& image, std::string_view elf_name,
+                                       std::string_view macho_name) {
+  for (const Section& section : image.sections) {
+    if (section.name == elf_name || section.name == macho_name) {
+      return &section;
+    }
+    const std::size_t comma = section.name.find(',');
+    if (comma != std::string::npos &&
+        std::string_view(section.name).substr(comma + 1) == macho_name) {
+      return &section;
+    }
+  }
+  return nullptr;
+}
+
+Result<std::span<const std::byte>> slice_debug_section(const Section& section,
+                                                       std::span<const std::byte> data,
+                                                       std::string_view label) {
+  if (section.compressed) {
+    return Diagnostic::make(Status::Unsupported, "dwarf_line.compressed_section",
+                            "compressed " + std::string(label) + " section is not supported");
+  }
+  if (!section.has_file_data || section.file_offset > data.size() ||
+      section.file_size > data.size() - section.file_offset) {
+    return Diagnostic::make(Status::InvalidInput, "dwarf_line.section_bounds",
+                            std::string(label) + " section lies outside file bounds");
+  }
+  return data.subspan(static_cast<std::size_t>(section.file_offset),
+                      static_cast<std::size_t>(section.file_size));
+}
+
+void print_line_entry_json(const DwarfLineEntry& entry) {
+  std::printf("{\"address\":%s,\"line\":%" PRId64 ",\"column\":%" PRIu64
+              ",\"directory\":%s,\"file\":%s,\"is_stmt\":%s,\"end_sequence\":%s}",
+              quote(hex(entry.address)).c_str(), entry.line, entry.column,
+              quote(entry.directory).c_str(), quote(entry.file_name).c_str(),
+              entry.is_stmt ? "true" : "false", entry.end_sequence ? "true" : "false");
+}
+
+}  // namespace
+
+int command_lines(const std::vector<std::string_view>& arguments) {
+  std::string path;
+  std::string debug_file;
+  std::optional<std::uint64_t> query_address;
+  bool json = false;
+  std::size_t max_items = 1000;
+  LoadOptions load_options;
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view argument = arguments[i];
+    const char* flag_error = nullptr;
+    if (argument == "--json") {
+      json = true;
+    } else if (argument == "--address") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed)) {
+        return usage_error("--address needs a valid integer or hex address");
+      }
+      query_address = parsed;
+    } else if (argument == "--max-items") {
+      std::string_view value;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, value) || !parse_u64(value, parsed) || parsed == 0) {
+        return usage_error("--max-items needs a positive value");
+      }
+      max_items = static_cast<std::size_t>(parsed);
+    } else if (argument == "--debug-file") {
+      std::string_view value;
+      if (!take_value(arguments, i, value)) {
+        return usage_error("--debug-file needs a path");
+      }
+      debug_file = std::string(value);
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!argument.empty() && argument.front() == '-') {
+      return usage_error("unknown option for lines");
+    } else if (path.empty()) {
+      path = std::string(argument);
+    } else {
+      return usage_error("lines accepts exactly one file");
+    }
+  }
+  if (path.empty()) {
+    return usage_error("lines needs a file path");
+  }
+  LoadedBinary loaded;
+  if (!load(path, loaded, load_options)) {
+    return kExitFailure;
+  }
+
+  const BinaryImage* target_image = &loaded.image;
+  std::span<const std::byte> target_data = loaded.data;
+  std::optional<LoadedBinary> separate;
+  std::string separate_path;
+  if (!debug_file.empty()) {
+    auto checked = check_separate_debug_file(loaded.image, loaded.data, debug_file);
+    if (!checked) {
+      return fail(checked.diagnostic());
+    }
+    auto opened = donkey::load_binary(checked.value());
+    if (!opened) {
+      return fail(opened.diagnostic());
+    }
+    separate_path = checked.value();
+    separate = std::move(opened.value());
+    target_image = &separate->image;
+    target_data = separate->data;
+  } else if (find_debug_line_section(*target_image, ".debug_line", "__debug_line") == nullptr) {
+    if (auto found = find_separate_debug_file(loaded.image, loaded.data, path)) {
+      if (auto opened = donkey::load_binary(found.value())) {
+        separate_path = found.value();
+        separate = std::move(opened.value());
+        target_image = &separate->image;
+        target_data = separate->data;
+      }
+    }
+  }
+
+  const Section* line_section =
+      find_debug_line_section(*target_image, ".debug_line", "__debug_line");
+  if (line_section == nullptr) {
+    return fail(Diagnostic::make(Status::Unsupported, "dwarf_line.not_present",
+                                 "no .debug_line section present"));
+  }
+  auto line_bytes = slice_debug_section(*line_section, target_data, ".debug_line");
+  if (!line_bytes) {
+    return fail(line_bytes.diagnostic());
+  }
+  std::span<const std::byte> line_str_bytes;
+  if (const Section* line_str_section =
+          find_debug_line_section(*target_image, ".debug_line_str", "__debug_line_str")) {
+    auto sliced = slice_debug_section(*line_str_section, target_data, ".debug_line_str");
+    if (!sliced) {
+      return fail(sliced.diagnostic());
+    }
+    line_str_bytes = sliced.value();
+  }
+
+  std::span<const std::byte> str_bytes;
+  if (const Section* str_section =
+          find_debug_line_section(*target_image, ".debug_str", "__debug_str")) {
+    auto sliced = slice_debug_section(*str_section, target_data, ".debug_str");
+    if (!sliced) {
+      return fail(sliced.diagnostic());
+    }
+    str_bytes = sliced.value();
+  }
+
+  auto tables = parse_dwarf_line_tables(line_bytes.value(), line_str_bytes, {}, str_bytes);
+  if (!tables) {
+    return fail(tables.diagnostic());
+  }
+
+  if (query_address.has_value()) {
+    const DwarfLineEntry* match = find_dwarf_line(tables.value(), *query_address);
+    if (match == nullptr) {
+      if (json) {
+        std::printf("{\"address\":%s,\"found\":false}\n", quote(hex(*query_address)).c_str());
+      } else {
+        std::fprintf(stderr, "no source line covers %s\n", hex(*query_address).c_str());
+      }
+      return kExitFailure;
+    }
+    if (json) {
+      std::printf("{\"address\":%s,\"found\":true,\"entry\":", quote(hex(*query_address)).c_str());
+      print_line_entry_json(*match);
+      std::printf("}\n");
+    } else {
+      const std::string full =
+          match->directory.empty() ? match->file_name : (match->directory + "/" + match->file_name);
+      std::printf("%s -> %s:%" PRId64 ":%" PRIu64 "\n", hex(*query_address).c_str(), full.c_str(),
+                  match->line, match->column);
+    }
+    return kExitOk;
+  }
+
+  std::size_t total = 0;
+  for (const DwarfLineTable& table : tables.value()) {
+    total += table.entries.size();
+  }
+  const std::size_t emit_limit = std::min(total, max_items);
+  const bool truncated = total > max_items;
+
+  if (json) {
+    std::printf("{\"tables\":%zu,\"total_entries\":%zu,\"truncated\":%s", tables.value().size(),
+                total, truncated ? "true" : "false");
+    if (!separate_path.empty()) {
+      std::printf(",\"separate_debug_file\":%s", quote(separate_path).c_str());
+    }
+    std::printf(",\"entries\":[");
+    std::size_t emitted = 0;
+    for (const DwarfLineTable& table : tables.value()) {
+      for (const DwarfLineEntry& entry : table.entries) {
+        if (emitted >= emit_limit) {
+          break;
+        }
+        if (emitted > 0) {
+          std::printf(",");
+        }
+        print_line_entry_json(entry);
+        ++emitted;
+      }
+      if (emitted >= emit_limit) {
+        break;
+      }
+    }
+    std::printf("]}\n");
+  } else {
+    if (!separate_path.empty()) {
+      std::printf("separate debug file: %s\n", separate_path.c_str());
+    }
+    std::printf("%zu line tables, %zu entries%s\n", tables.value().size(), total,
+                truncated ? " (truncated)" : "");
+    std::size_t emitted = 0;
+    for (const DwarfLineTable& table : tables.value()) {
+      for (const DwarfLineEntry& entry : table.entries) {
+        if (emitted >= emit_limit) {
+          break;
+        }
+        const std::string full =
+            entry.directory.empty() ? entry.file_name : (entry.directory + "/" + entry.file_name);
+        std::printf("  %s  %s:%" PRId64 ":%" PRIu64 "%s\n", hex(entry.address).c_str(),
+                    full.c_str(), entry.line, entry.column, entry.end_sequence ? " [end]" : "");
+        ++emitted;
+      }
+      if (emitted >= emit_limit) {
+        break;
+      }
+    }
+  }
+  return kExitOk;
+}
+
+int command_coverage(const std::vector<std::string_view>& arguments) {
+  std::string binary_path;
+  std::string trace_path;
+  std::string diff_path;
+  std::string image_name;
+  std::size_t max_instructions = 1'000'000;
+  bool json = false;
+  LoadOptions load_options;
+
+  for (std::size_t i = 0; i < arguments.size(); ++i) {
+    const std::string_view arg = arguments[i];
+    const char* flag_error = nullptr;
+    if (arg == "--json") {
+      json = true;
+    } else if (arg == "--diff") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--diff needs a trace file path");
+      }
+      diff_path = std::string(val);
+    } else if (arg == "--image-name") {
+      std::string_view val;
+      if (!take_value(arguments, i, val)) {
+        return usage_error("--image-name needs a value");
+      }
+      image_name = std::string(val);
+    } else if (arg == "--max-instructions") {
+      std::string_view val;
+      std::uint64_t parsed = 0;
+      if (!take_value(arguments, i, val) || !parse_u64(val, parsed) || parsed == 0) {
+        return usage_error("--max-instructions needs a positive value");
+      }
+      max_instructions = static_cast<std::size_t>(parsed);
+    } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
+      if (flag_error != nullptr) {
+        return report_flag_error(flag_error);
+      }
+    } else if (!arg.empty() && arg.front() == '-') {
+      return usage_error("unknown option for coverage");
+    } else if (binary_path.empty()) {
+      binary_path = std::string(arg);
+    } else if (trace_path.empty()) {
+      trace_path = std::string(arg);
+    } else {
+      return usage_error("coverage accepts <binary> <trace.drcov>");
+    }
+  }
+
+  if (binary_path.empty() || trace_path.empty()) {
+    return usage_error("coverage needs <binary> and <trace.drcov>");
+  }
+
+  const DrcovLimits limits;
+  auto bytes1 = read_bounded_text_file(trace_path, limits.max_bytes, "drcov");
+  if (!bytes1) {
+    return fail(bytes1.diagnostic());
+  }
+  auto trace1 = parse_drcov(bytes1.value(), limits);
+  if (!trace1) {
+    return fail(trace1.diagnostic());
+  }
+
+  std::optional<DrcovTrace> trace2;
+  if (!diff_path.empty()) {
+    auto bytes2 = read_bounded_text_file(diff_path, limits.max_bytes, "drcov");
+    if (!bytes2) {
+      return fail(bytes2.diagnostic());
+    }
+    auto parsed2 = parse_drcov(bytes2.value(), limits);
+    if (!parsed2) {
+      return fail(parsed2.diagnostic());
+    }
+    trace2 = std::move(parsed2.value());
+  }
+
+  LoadedBinary loaded;
+  if (!load(binary_path, loaded, load_options)) {
+    return kExitFailure;
+  }
+  AnalysisOptions options = analysis_options();
+  options.max_instructions = max_instructions;
+  auto analysis = analyze(loaded.image, loaded.data, options);
+  if (!analysis) {
+    return fail(analysis.diagnostic());
+  }
+
+  CoverageMatchOptions match_opts;
+  match_opts.image_name = image_name;
+  const ImageCoverage cov1 =
+      map_drcov_to_analysis(trace1.value(), loaded.image, analysis.value(), match_opts);
+  std::optional<CoverageDiff> diff;
+  bool diff_matched = false;
+  std::string diff_matched_by;
+  if (trace2.has_value()) {
+    const ImageCoverage cov2 =
+        map_drcov_to_analysis(*trace2, loaded.image, analysis.value(), match_opts);
+    diff_matched = cov2.matched;
+    diff_matched_by = cov2.matched_by;
+    diff = diff_coverage(cov1, cov2);
+  }
+
+  if (json) {
+    std::string out;
+    out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+    out += "  \"matched\": " + std::string(cov1.matched ? "true" : "false") + ",\n";
+    out += "  \"matched_by\": " + quote(cov1.matched_by) + ",\n";
+    out += "  \"rebased_from\": " + quote(hex(cov1.rebased_from)) + ",\n";
+    out += "  \"rebased_to\": " + quote(hex(cov1.rebased_to)) + ",\n";
+    out += "  \"hit_blocks\": " + std::to_string(cov1.hit_blocks) + ",\n";
+    out += "  \"total_blocks\": " + std::to_string(cov1.total_blocks) + ",\n";
+    out += "  \"hit_instructions\": " + std::to_string(cov1.hit_instructions) + ",\n";
+    out += "  \"total_instructions\": " + std::to_string(cov1.total_instructions) + ",\n";
+    const bool is_partial = loaded.image.partial || analysis.value().partial;
+    out += "  \"partial\": " + std::string(is_partial ? "true" : "false") + ",\n";
+    if (is_partial) {
+      out += "  \"diagnostics\": [";
+      bool first_diag = true;
+      for (const Diagnostic& diag : analysis.value().diagnostics) {
+        if (diag.code == "analysis.instruction_limit" || diag.status == Status::Partial) {
+          if (!first_diag) {
+            out += ", ";
+          }
+          first_diag = false;
+          out += "{\"code\": " + quote(diag.code) + ", \"message\": " + quote(diag.message) + "}";
+        }
+      }
+      out += "],\n";
+    }
+    out += "  \"unmatched_modules\": [";
+    for (std::size_t i = 0; i < cov1.unmatched_modules.size(); ++i) {
+      if (i > 0) {
+        out += ", ";
+      }
+      out += quote(cov1.unmatched_modules[i].path);
+    }
+    out += "],\n  \"functions\": [";
+    for (std::size_t i = 0; i < cov1.functions.size(); ++i) {
+      const auto& fn = cov1.functions[i];
+      if (i > 0) {
+        out += ", ";
+      }
+      out += "{\"address\": " + quote(hex(fn.address)) + ", \"name\": " + quote(fn.name) +
+             ", \"hit_blocks\": " + std::to_string(fn.hit_blocks) +
+             ", \"total_blocks\": " + std::to_string(fn.total_blocks) +
+             ", \"hit_instructions\": " + std::to_string(fn.hit_instructions) +
+             ", \"total_instructions\": " + std::to_string(fn.total_instructions) + "}";
+    }
+    out += "]";
+    if (diff.has_value()) {
+      out += ",\n  \"diff\": {\n";
+      out += "    \"matched\": " + std::string(diff_matched ? "true" : "false") + ",\n";
+      out += "    \"matched_by\": " + quote(diff_matched_by) + ",\n";
+      out += "    \"blocks_only_in_a\": ";
+      print_u64_hex_array(out, diff->blocks_only_in_a);
+      out += ",\n    \"blocks_only_in_b\": ";
+      print_u64_hex_array(out, diff->blocks_only_in_b);
+      out += ",\n    \"blocks_in_both\": ";
+      print_u64_hex_array(out, diff->blocks_in_both);
+      out += ",\n    \"changed_functions\": [";
+      for (std::size_t i = 0; i < diff->changed_functions.size(); ++i) {
+        const auto& cf = diff->changed_functions[i];
+        if (i > 0) {
+          out += ", ";
+        }
+        out += "{\"address\": " + quote(hex(cf.address)) + ", \"name\": " + quote(cf.name) +
+               ", \"hit_blocks_a\": " + std::to_string(cf.hit_blocks_a) +
+               ", \"hit_blocks_b\": " + std::to_string(cf.hit_blocks_b) +
+               ", \"hit_instructions_a\": " + std::to_string(cf.hit_instructions_a) +
+               ", \"hit_instructions_b\": " + std::to_string(cf.hit_instructions_b) + "}";
+      }
+      out += "]\n  }";
+    }
+    out += "\n}\n";
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    return kExitOk;
+  }
+
+  std::printf("Matched: %s (%s)\n", cov1.matched ? "yes" : "no", cov1.matched_by.c_str());
+  std::printf("Rebased: %s -> %s\n", hex(cov1.rebased_from).c_str(), hex(cov1.rebased_to).c_str());
+  std::printf("Blocks: %zu / %zu, Instructions: %zu / %zu\n", cov1.hit_blocks, cov1.total_blocks,
+              cov1.hit_instructions, cov1.total_instructions);
+  if (loaded.image.partial || analysis.value().partial) {
+    std::printf("Partial: yes (analysis or image metadata is incomplete)\n");
+  }
+  if (!cov1.unmatched_modules.empty()) {
+    std::printf("Unmatched modules: %zu\n", cov1.unmatched_modules.size());
+  }
+  if (diff.has_value()) {
+    std::printf("Diff matched: %s (%s)\n", diff_matched ? "yes" : "no", diff_matched_by.c_str());
+    std::printf("Diff: only_a=%zu only_b=%zu both=%zu changed_functions=%zu\n",
+                diff->blocks_only_in_a.size(), diff->blocks_only_in_b.size(),
+                diff->blocks_in_both.size(), diff->changed_functions.size());
+  }
   return kExitOk;
 }
 

@@ -167,45 +167,6 @@ std::string_view trimmed_text(std::string_view text) {
   return text;
 }
 
-/// The width a `name=value` register preset writes, from the name on this
-/// architecture (the CLI's `emulate_preset_width`): sub-register spellings
-/// keep their own width, everything else writes the whole register.
-std::uint8_t emulate_preset_width(const std::string& name, Architecture architecture) {
-  const auto all_digits = [](const std::string& text, std::size_t begin) {
-    return text.size() > begin &&
-           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
-                       [](char c) { return c >= '0' && c <= '9'; });
-  };
-  if (architecture == Architecture::AArch64) {
-    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
-      return 4;
-    }
-    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
-      return 4;
-    }
-    return 8;
-  }
-  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
-                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
-  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
-  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
-                                              "esi", "edi", "ebp", "esp"};
-  if (kOne.count(name) != 0) {
-    return 1;
-  }
-  if (kTwo.count(name) != 0) {
-    return 2;
-  }
-  if (kFour.count(name) != 0) {
-    return 4;
-  }
-  if (name.size() >= 3 && name[0] == 'r' && name.back() == 'd' &&
-      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
-    return 4;
-  }
-  return 8;
-}
-
 /// The calling convention the lifter derives for this image (the CLI's
 /// `emulate_convention`): AArch64 is AAPCS64, a PE x86-64 image Win64, x86-32
 /// cdecl, everything else SysV64.
@@ -456,8 +417,8 @@ EmulateOutput run_emulation(const Document& document, const EmulateRequest& requ
         return out;
       }
       const std::string name(trimmed_text(line.substr(0, equal)));
-      presets.push_back(IrRegisterValue{
-          name, value, emulate_preset_width(name, document.loaded.image.architecture)});
+      presets.push_back(
+          IrRegisterValue{name, value, ir_preset_width(name, document.loaded.image.architecture)});
     }
   }
 
@@ -685,6 +646,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
     }
   }
   out.locals = locals_of(lifted.value());
+  out.stack_frame = build_stack_frame_layout(lifted.value(), document.loaded.image.architecture);
   PseudocodeOptions pseudo_options;
   pseudo_options.string_literals = literals;
   auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
@@ -779,6 +741,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
       ready_text = hit->second.text;
       ready_lines = hit->second.lines;
       ready_locals = hit->second.locals;
+      ready_stack_frame = hit->second.stack_frame;
       ready_address = request.function.address;
       ready_name = key;
       ready = true;
@@ -806,6 +769,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
           ready_text = std::move(out.text);
           ready_lines = std::move(out.lines);
           ready_locals = std::move(out.locals);
+          ready_stack_frame = std::move(out.stack_frame);
           ready_address = request.function.address;
           ready_name = key;
           ready = true;
@@ -985,6 +949,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
       state.pseudocode_text = std::move(state.async_decompile->ready_text);
       state.pseudocode_lines = std::move(state.async_decompile->ready_lines);
       state.pseudocode_locals = std::move(state.async_decompile->ready_locals);
+      state.pseudocode_stack_frame = std::move(state.async_decompile->ready_stack_frame);
       if (state.selected_local.empty() && !state.pseudocode_locals.empty()) {
         state.selected_local = state.pseudocode_locals.front().variable;
       }
@@ -1007,6 +972,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
   // function keeps the list while its new text lifts.
   if (state.pseudocode_document != &document || state.pseudocode_address != function.address) {
     state.pseudocode_locals.clear();
+    state.pseudocode_stack_frame = {};
     state.selected_local.clear();
   }
   state.pseudocode_document = &document;
@@ -1105,7 +1071,7 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
   }
 
   ImGui::Separator();
-  if (!ImGui::CollapsingHeader("Emulate", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (!ImGui::CollapsingHeader("Emulate")) {
     return;
   }
   ImGui::TextDisabled(
@@ -1285,7 +1251,28 @@ void decompiler(const Document& document, UiState& state) {
     }
   }
 
-  components::heading("Pseudocode");
+  // The pseudocode keeps the symbol as the engine names it (a C identifier); the readable name is
+  // the first item of the header row, with the raw symbol as its tooltip (G10-T4).
+  const std::string header_name = shown_function_name(state, *function);
+  ImGui::TextUnformatted(header_name.c_str());
+  if (ImGui::IsItemHovered() && header_name != function->name) {
+    ImGui::SetTooltip("%s", function->name.c_str());
+  }
+  if (ImGui::BeginPopupContextItem("##functionmenu")) {
+    const std::string* rename =
+        state.annotations != nullptr ? state.annotations->rename_at(function->address) : nullptr;
+    if (ImGui::MenuItem("Rename function…")) {
+      state.request_annotation(AnnotationKind::Rename, function->address,
+                               rename != nullptr ? *rename : function->name);
+    }
+    if (ImGui::MenuItem("Comment…")) {
+      const std::string* comment =
+          state.annotations != nullptr ? state.annotations->comment_at(function->address) : nullptr;
+      state.request_annotation(AnnotationKind::Comment, function->address,
+                               comment != nullptr ? *comment : std::string());
+    }
+    ImGui::EndPopup();
+  }
   ImGui::SameLine();
   ImGui::TextDisabled("%s", components::format_address(function->address).c_str());
   ImGui::SameLine();
@@ -1312,36 +1299,12 @@ void decompiler(const Document& document, UiState& state) {
     }
   }
 
-  // The pseudocode keeps the symbol as the engine names it (a C identifier); the readable name is
-  // the header, with the raw symbol as its tooltip (G10-T4).
-  const std::string header_name = shown_function_name(state, *function);
-  ImGui::TextUnformatted(header_name.c_str());
-  if (ImGui::IsItemHovered() && header_name != function->name) {
-    ImGui::SetTooltip("%s", function->name.c_str());
-  }
-  if (ImGui::BeginPopupContextItem("##functionmenu")) {
-    const std::string* rename =
-        state.annotations != nullptr ? state.annotations->rename_at(function->address) : nullptr;
-    if (ImGui::MenuItem("Rename function…")) {
-      state.request_annotation(AnnotationKind::Rename, function->address,
-                               rename != nullptr ? *rename : function->name);
-    }
-    if (ImGui::MenuItem("Comment…")) {
-      const std::string* comment =
-          state.annotations != nullptr ? state.annotations->comment_at(function->address) : nullptr;
-      state.request_annotation(AnnotationKind::Comment, function->address,
-                               comment != nullptr ? *comment : std::string());
-    }
-    ImGui::EndPopup();
-  }
-
   // The locals of the lift (G12-T3): a parameter ("arg:<index>"), a frame slot
   // ("frame:<base>:<offset>") or a register ("reg:<register>"). A row is renamed by its context
   // menu, a double click or F2, and
   // typed from its context menu or the palette; the Type column shows the declaration the
   // pseudocode prints for a typed local.
-  if (!state.pseudocode_locals.empty() &&
-      ImGui::CollapsingHeader("Locals", ImGuiTreeNodeFlags_DefaultOpen)) {
+  if (!state.pseudocode_locals.empty() && ImGui::CollapsingHeader("Locals")) {
     const ImGuiTableFlags local_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
                                         ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
     if (ImGui::BeginTable("##locals", 3, local_flags, ImVec2(0.0f, 110.0f))) {
@@ -1414,6 +1377,100 @@ void decompiler(const Document& document, UiState& state) {
         "F2 renames the selected local; a row menu or the palette types it. "
         "Name and type are display only.");
   }
+  const auto prefill_local_type_snippet = [&](const std::string& variable) {
+    std::string snippet;
+    if (state.annotations != nullptr) {
+      if (const std::string* stored =
+              state.annotations->local_type_at(function->address, variable)) {
+        snippet = *stored;
+        const std::string declarator(kLocalTypeDeclarator);
+        if (const std::size_t at = snippet.find(declarator); at != std::string::npos) {
+          snippet.replace(at, declarator.size(), "");
+        }
+        while (!snippet.empty() && snippet.back() == ' ') {
+          snippet.pop_back();
+        }
+      }
+    }
+    return snippet;
+  };
+  if (!state.pseudocode_stack_frame.rows.empty() &&
+      ImGui::CollapsingHeader("Stack Frame", ImGuiTreeNodeFlags_None)) {
+    const StackFrameLayout& frame = state.pseudocode_stack_frame;
+    ImGui::TextDisabled("base: %s | %zu local(s) (%llu B), %zu stack arg(s)",
+                        frame.primary_base.c_str(), frame.local_count,
+                        static_cast<unsigned long long>(frame.local_area_bytes), frame.arg_count);
+    const ImGuiTableFlags frame_flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                                        ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_ScrollY;
+    if (ImGui::BeginTable("##stackframe", 5, frame_flags, ImVec2(0.0f, 130.0f))) {
+      ImGui::TableSetupScrollFreeze(0, 1);
+      ImGui::TableSetupColumn("Offset", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+      ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 48.0f);
+      ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+      ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthStretch, 1.2f);
+      ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+      ImGui::TableHeadersRow();
+      for (std::size_t idx = 0; idx < frame.rows.size(); ++idx) {
+        const StackFrameRow& row = frame.rows[idx];
+        const std::string offset_text = row.base_reg + format_signed_hex_offset(row.offset);
+        ImGui::TableNextRow();
+        ImGui::PushID(static_cast<int>(idx));
+        ImGui::TableSetColumnIndex(0);
+        if (row.editable) {
+          if (ImGui::Selectable(
+                  offset_text.c_str(), row.variable_key == state.selected_local,
+                  ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowDoubleClick)) {
+            state.selected_local = row.variable_key;
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+              state.request_local_rename(function->address, row.variable_key, row.name);
+            }
+          }
+          if (ImGui::BeginPopupContextItem("##framemenu")) {
+            if (ImGui::MenuItem("Rename…", "F2")) {
+              state.selected_local = row.variable_key;
+              state.request_local_rename(function->address, row.variable_key, row.name);
+            }
+            if (ImGui::MenuItem("Remove name", nullptr, false, !row.name.empty())) {
+              state.selected_local = row.variable_key;
+              state.request_local_rename(function->address, row.variable_key, "");
+            }
+            if (ImGui::MenuItem("Type…")) {
+              state.selected_local = row.variable_key;
+              state.request_local_type(function->address, row.variable_key,
+                                       prefill_local_type_snippet(row.variable_key));
+            }
+            if (ImGui::MenuItem("Remove type", nullptr, false, !row.type.empty())) {
+              state.selected_local = row.variable_key;
+              state.request_local_type(function->address, row.variable_key, "");
+            }
+            ImGui::EndPopup();
+          }
+        } else {
+          ImGui::TextDisabled("%s", offset_text.c_str());
+        }
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextDisabled("%llu", static_cast<unsigned long long>(row.size));
+        ImGui::TableSetColumnIndex(2);
+        if (row.editable) {
+          ImGui::TextUnformatted(row.name.empty() ? "<slot>" : row.name.c_str());
+        } else {
+          ImGui::TextDisabled("%s", row.name.c_str());
+        }
+        ImGui::TableSetColumnIndex(3);
+        if (row.type.empty()) {
+          ImGui::TextDisabled("—");
+        } else if (row.editable) {
+          ImGui::TextUnformatted(row.type.c_str());
+        } else {
+          ImGui::TextDisabled("%s", row.type.c_str());
+        }
+        ImGui::TableSetColumnIndex(4);
+        ImGui::TextDisabled("%s", stack_slot_kind_name(row.kind));
+        ImGui::PopID();
+      }
+      ImGui::EndTable();
+    }
+  }
   ImGui::Separator();
   // The line the shared selection points at, if the pseudocode has one.
   std::size_t selected_line = static_cast<std::size_t>(-1);
@@ -1426,7 +1483,9 @@ void decompiler(const Document& document, UiState& state) {
   }
   // The pseudocode child leaves room for the Emulate panel under it (G27-T3).
   const float available = ImGui::GetContentRegionAvail().y;
-  const float pseudocode_height = std::max(80.0f, available * 0.55f);
+  const bool emulate_open = ImGui::GetStateStorage()->GetBool(ImGui::GetID("Emulate"));
+  const float pseudocode_height = std::max(
+      80.0f, emulate_open ? available * 0.55f : available - ImGui::GetFrameHeightWithSpacing());
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, pseudocode_height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
   if (state.pseudocode_in_progress) {

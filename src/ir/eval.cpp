@@ -15,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -3514,6 +3515,57 @@ const char* ir_emulation_stop_name(IrEmulationStop stop) noexcept {
       return "other";
   }
   return "other";
+}
+
+std::uint8_t ir_preset_width(const std::string& name, Architecture architecture) {
+  const auto all_digits = [](const std::string& text, std::size_t begin) {
+    return text.size() > begin &&
+           std::all_of(text.begin() + static_cast<std::ptrdiff_t>(begin), text.end(),
+                       [](char c) { return c >= '0' && c <= '9'; });
+  };
+  if (architecture == Architecture::AArch64) {
+    if (name == "wsp") {
+      return 4;
+    }
+    if (name.size() >= 2 && name[0] == 'w' && all_digits(name, 1)) {
+      return 4;
+    }
+    if (name.size() >= 2 && name[0] == 's' && all_digits(name, 1)) {
+      return 4;
+    }
+    return 8;
+  }
+  static const std::set<std::string> kOne = {"al", "ah", "bl",  "bh",  "cl",  "ch",
+                                             "dl", "dh", "sil", "dil", "bpl", "spl"};
+  static const std::set<std::string> kTwo = {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"};
+  static const std::set<std::string> kFour = {"eax", "ebx", "ecx", "edx",
+                                              "esi", "edi", "ebp", "esp"};
+  if (kOne.count(name) != 0) {
+    return 1;
+  }
+  if (kTwo.count(name) != 0) {
+    return 2;
+  }
+  if (kFour.count(name) != 0) {
+    return 4;
+  }
+  // r8d..r15d, r8w..r15w and r8b..r15b: a digit run and one width suffix. The
+  // digit run is checked by the evaluator, which refuses names that are no
+  // register at all.
+  if (name.size() >= 3 && name[0] == 'r' &&
+      std::all_of(name.begin() + 1, name.end() - 1, [](char c) { return c >= '0' && c <= '9'; })) {
+    switch (name.back()) {
+      case 'd':
+        return 4;
+      case 'w':
+        return 2;
+      case 'b':
+        return 1;
+      default:
+        break;
+    }
+  }
+  return 8;
 }
 
 }  // namespace donkey
