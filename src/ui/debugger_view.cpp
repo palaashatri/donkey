@@ -9,6 +9,7 @@
 
 #include "components.h"
 #include "donkey/debug/controller.h"
+#include "donkey/debug/import_breakpoints.h"
 #include "imgui.h"
 #include "names.h"
 #include "views.h"
@@ -137,9 +138,27 @@ void draw_controls(const Document& document, UiState& state, const DebugSnapshot
   }
 }
 
-void draw_breakpoints(const Document& document, UiState& state, const DebugSnapshot& snap) {
+void draw_breakpoints(const std::shared_ptr<const Document>& document_snapshot, UiState& state,
+                      const DebugSnapshot& snap) {
+  const Document& document = *document_snapshot;
   if (ImGui::Button("Toggle breakpoint at selection") && state.selected_address != 0) {
     controller(state).toggle_breakpoint(state.selected_address);
+  }
+  ImGui::SetNextItemWidth(220.0f);
+  const bool import_enter = ImGui::InputTextWithHint(
+      "##bp_import", "import name (e.g. puts or kernel32!CreateFileW)", state.debug_import_name,
+      sizeof(state.debug_import_name), ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  if (ImGui::Button("Break on import") || import_enter) {
+    // The scan over imports and functions runs on the controller's thread.
+    controller(state).add_breakpoints(
+        [snapshot = document_snapshot, query = std::string(state.debug_import_name)] {
+          return debug::resolve_executable_import_addresses(snapshot->loaded.image,
+                                                            snapshot->analysis, query);
+        });
+  }
+  if (!snap.breakpoint_report.empty()) {
+    ImGui::TextDisabled("%s", snap.breakpoint_report.c_str());
   }
   if (snap.breakpoints.empty()) {
     ImGui::TextDisabled("No breakpoints. Select an instruction and toggle one.");
@@ -161,7 +180,16 @@ void draw_breakpoints(const Document& document, UiState& state, const DebugSnaps
       }
       ImGui::TableSetColumnIndex(1);
       const Symbol* symbol = document.loaded.image.symbol_at(address);
-      ImGui::TextDisabled("%s", symbol != nullptr ? symbol->name.c_str() : "");
+      std::string display_symbol = symbol != nullptr ? symbol->name : std::string();
+      if (display_symbol.empty()) {
+        for (const Function& fn : document.analysis.functions) {
+          if (fn.address == address && !fn.name.empty()) {
+            display_symbol = fn.name;
+            break;
+          }
+        }
+      }
+      ImGui::TextDisabled("%s", display_symbol.c_str());
       ImGui::TableSetColumnIndex(2);
       if (ImGui::SmallButton("Remove")) {
         controller(state).toggle_breakpoint(address);
@@ -286,7 +314,8 @@ void draw_emulate_from_stop(UiState& state, const DebugSnapshot& snap) {
 
 }  // namespace
 
-void debugger(const Document& document, UiState& state) {
+void debugger(const std::shared_ptr<const Document>& document_snapshot, UiState& state) {
+  const Document& document = *document_snapshot;
   // Reading the snapshot is a copy under a short lock; nothing here waits for
   // the target.
   const DebugSnapshot snap = controller(state).snapshot();
@@ -354,7 +383,7 @@ void debugger(const Document& document, UiState& state) {
   ImGui::Separator();
   draw_emulate_from_stop(state, snap);
   ImGui::Separator();
-  draw_breakpoints(document, state, snap);
+  draw_breakpoints(document_snapshot, state, snap);
   ImGui::Separator();
 
   if (ImGui::BeginTabBar("##debug_tabs")) {

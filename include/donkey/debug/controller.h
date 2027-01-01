@@ -35,6 +35,8 @@ struct DebugSnapshot {
   std::vector<DebugModule> modules;
   /// Breakpoints the user asked for, in static image addresses.
   std::vector<std::uint64_t> breakpoints;
+  /// Outcome of the last `add_breakpoints` request, empty before the first.
+  std::string breakpoint_report;
   /// Result of the last memory read request.
   std::uint64_t memory_address = 0;
   std::vector<std::byte> memory;
@@ -68,6 +70,9 @@ class DebugController {
   /// Breakpoints are kept in static addresses and translated through the
   /// live ASLR base whenever a target is running; they survive relaunch.
   void toggle_breakpoint(std::uint64_t static_address);
+  /// Run `resolve` on the worker and set every address it yields. Unlike a
+  /// toggle, asking again never removes a breakpoint.
+  void add_breakpoints(std::function<Result<std::vector<std::uint64_t>>()> resolve);
   void read_memory(std::uint64_t runtime_address, std::size_t size);
 
   [[nodiscard]] DebugSnapshot snapshot() const;
@@ -89,6 +94,7 @@ class DebugController {
   DebugCapabilities capabilities_;
   std::unique_ptr<DebugAdapter> adapter_;   // created and used only on worker_
   std::vector<std::uint64_t> breakpoints_;  // worker-owned copy
+  std::string breakpoint_report_;           // worker-owned
 
   mutable std::mutex mutex_;
   std::condition_variable wake_;

@@ -30,7 +30,7 @@ CTest runs the same tests as `python.rpc_client` when Python and pytest are avai
 
 ## Optional MCP stdio server adapter (#259, G37)
 
-`bindings/python/donkey/mcp_server.py` wraps `donkey-cli serve`'s 34 JSON-RPC methods as a
+`bindings/python/donkey/mcp_server.py` wraps `donkey-cli serve`'s 35 JSON-RPC methods as a
 dependency-free (stdlib Python 3 only) Model Context Protocol (MCP) stdio server:
 
 ```bash
@@ -60,8 +60,7 @@ Security boundaries:
 - Read-only by default: all 14 mutating tools require both `--project <database>` and
   `--allow-write` (enforced by the adapter and again by `donkey-cli serve`).
 - Uses `Client` (`subprocess.Popen` without `shell=True`), never runs raw SQL, never executes
-  opened binaries, and does not expose live-only `ui.*` or `debug.*` methods (or `emulate`, which
-  has no `donkey-cli serve` method yet).
+  opened binaries, and does not expose live-only `ui.*` or `debug.*` methods.
 - Bounds input lines to 16 MiB, JSON nesting depth to 64, and serialized tool results to 16 MiB;
   rejects duplicate JSON keys, `NaN`/`Infinity`, invalid UTF-8, and JSON-RPC batch arrays.
 - Preserves Donkey's `status`, `partial`, `notes`, `diagnostics`, `truncated`, `schema`, and

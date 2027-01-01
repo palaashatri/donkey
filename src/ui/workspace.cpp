@@ -1946,7 +1946,7 @@ void Workspace::draw_panels() {
   if (show_debugger_) {
     ImGui::Begin(kDebuggerWindow, &show_debugger_, panel_flags());
     if (document) {
-      views::debugger(*document, state_);
+      views::debugger(document, state_);
     } else {
       ImGui::TextDisabled("No document.");
     }

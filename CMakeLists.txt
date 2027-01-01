@@ -247,6 +247,7 @@ add_library(donkey_debug STATIC
   src/debug/emulate_start.cpp
   src/debug/gdb_remote.cpp
   src/debug/gdb_remote_protocol.cpp
+  src/debug/import_breakpoints.cpp
   src/debug/mock_adapter.cpp
   src/debug/native_linux.cpp
   src/debug/native_unsupported.cpp
@@ -464,6 +465,11 @@ if(DONKEY_BUILD_FUZZERS)
   target_compile_features(fuzz_rsp PRIVATE cxx_std_20)
   target_compile_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
   target_link_options(fuzz_rsp PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  add_executable(fuzz_tenet fuzz/fuzz_tenet.cpp)
+  target_link_libraries(fuzz_tenet PRIVATE donkey::debug)
+  target_compile_features(fuzz_tenet PRIVATE cxx_std_20)
+  target_compile_options(fuzz_tenet PRIVATE ${DONKEY_FUZZ_SANITIZE})
+  target_link_options(fuzz_tenet PRIVATE ${DONKEY_FUZZ_SANITIZE})
   add_executable(fuzz_json fuzz/fuzz_json.cpp)
   target_link_libraries(fuzz_json PRIVATE donkey::foundation)
   target_compile_features(fuzz_json PRIVATE cxx_std_20)

@@ -213,6 +213,7 @@ add_executable(donkey_unit_tests
   unit/vtable_calls_test.cpp
   unit/link_test.cpp
   unit/link_calls_test.cpp
+  unit/import_breakpoints_test.cpp
   unit/import_names_test.cpp
   unit/no_return_test.cpp
   unit/libc_models_test.cpp
@@ -492,6 +493,14 @@ add_test(NAME cli.debuginfo_debug_file_mismatch
          COMMAND donkey-cli debuginfo ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dsym/dbg
                  --debug-file ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
 set_tests_properties(cli.debuginfo_debug_file_mismatch PROPERTIES WILL_FAIL TRUE)
+# #267 slice 2: DWARF line table CLI lookup via `donkey-cli lines`.
+add_test(NAME cli.lines_reports_absence
+         COMMAND donkey-cli lines ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64)
+set_tests_properties(cli.lines_reports_absence PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.lines_dsym_json
+         COMMAND donkey-cli lines ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dsym/dbg --json --max-items 5)
+set_tests_properties(cli.lines_dsym_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"tables\":[1-9][0-9]*,\"total_entries\":[1-9][0-9]*")
 # G15-T3: a Windows minidump is recognised by its signature and summarised: the architecture, the
 # exception and the threads it records.
 add_test(NAME cli.core_minidump
@@ -1551,6 +1560,19 @@ add_test(NAME cli.patch_refuses_overwrite_without_force
          COMMAND donkey-cli patch apply ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64
                  --offset 0 --replacement deadbeef --output ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-macho-arm64)
 set_tests_properties(cli.patch_refuses_overwrite_without_force PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.patch_diff
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/patch_diff.cmake)
+# #258 slice 1: `donkey-cli debug remote` usage and port validation.
+add_test(NAME cli.debug_remote_usage_error
+         COMMAND donkey-cli debug remote not-a-host-port)
+set_tests_properties(cli.debug_remote_usage_error PROPERTIES WILL_FAIL TRUE)
+add_test(NAME cli.debug_remote_bad_port
+         COMMAND donkey-cli debug remote 127.0.0.1:99999)
+set_tests_properties(cli.debug_remote_bad_port PROPERTIES WILL_FAIL TRUE)
 
 # ---------------------------------------------------------------------------
 # Plugin CLI
@@ -1854,6 +1876,18 @@ add_test(NAME cli.export_c
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -DBINARY=$<TARGET_FILE:donkey_diff_v1>
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/export_c.cmake)
+add_test(NAME cli.coverage
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/coverage.cmake)
+add_test(NAME cli.export_listing
+         COMMAND ${CMAKE_COMMAND}
+                 -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
+                 -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
+                 -DBINARY=$<TARGET_FILE:donkey_diff_v1>
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/export_listing.cmake)
 
 # Open annotation interchange (`donkey.annotations.v1`, #257 Slice 1).
 add_test(NAME cli.project_annotations_roundtrip

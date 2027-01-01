@@ -7,6 +7,7 @@
 #include <fstream>
 
 #include "donkey/core/sha256.h"
+#include "donkey/decode/decode.h"
 #include "test_io.h"
 
 namespace donkey {
@@ -437,6 +438,447 @@ TEST(PatchTest, ExportFromDirectoryReturnsReadError) {
   auto exp = manager.export_patched_binary(fs::temp_directory_path().string(), dst.string(), false);
   ASSERT_FALSE(exp.has_value());
   EXPECT_EQ(exp.diagnostic().code, "patch.source_read_failed");
+}
+
+namespace {
+
+Instruction decode_roundtrip(const Decoder& decoder, std::string_view text, uint64_t address) {
+  AssembleOptions opts;
+  opts.architecture = decoder.architecture();
+  opts.address = address;
+  auto assembled = assemble_instruction(text, opts);
+  EXPECT_TRUE(assembled.has_value())
+      << text << ": " << assembled.diagnostic().code << " " << assembled.diagnostic().message;
+  if (!assembled.has_value()) return {};
+  EXPECT_EQ(assembled.value().nop_padding_bytes, 0U) << text;
+  EXPECT_EQ(assembled.value().instruction_bytes, assembled.value().bytes.size()) << text;
+  const auto bytes = std::as_bytes(std::span<const uint8_t>(assembled.value().bytes));
+  auto decoded = decoder.decode_one(bytes, address);
+  EXPECT_TRUE(decoded.has_value()) << text << ": " << decoded.diagnostic().message;
+  if (!decoded.has_value()) return {};
+  EXPECT_EQ(decoded.value().length, assembled.value().bytes.size()) << text;
+  return decoded.value();
+}
+
+}  // namespace
+
+TEST(PatchAssembler, X86_64RoundTripsThroughCapstone) {
+  auto decoder_res = Decoder::create(Architecture::X86_64, Endian::Little);
+  ASSERT_TRUE(decoder_res.has_value());
+  const Decoder& decoder = decoder_res.value();
+  constexpr uint64_t kBase = 0x401000ULL;
+
+  EXPECT_EQ(decode_roundtrip(decoder, "nop", kBase).mnemonic, "nop");
+  EXPECT_EQ(decode_roundtrip(decoder, "ret", kBase).mnemonic, "ret");
+  EXPECT_EQ(decode_roundtrip(decoder, "ret 0x10", kBase).mnemonic, "ret");
+  EXPECT_EQ(decode_roundtrip(decoder, "int3", kBase).mnemonic, "int3");
+  EXPECT_EQ(decode_roundtrip(decoder, "ud2", kBase).mnemonic, "ud2");
+  EXPECT_EQ(decode_roundtrip(decoder, "leave", kBase).mnemonic, "leave");
+  EXPECT_EQ(decode_roundtrip(decoder, "hlt", kBase).mnemonic, "hlt");
+  EXPECT_EQ(decode_roundtrip(decoder, "cdq", kBase).mnemonic, "cdq");
+  EXPECT_EQ(decode_roundtrip(decoder, "cqo", kBase).mnemonic, "cqo");
+  EXPECT_EQ(decode_roundtrip(decoder, "cld", kBase).mnemonic, "cld");
+  EXPECT_EQ(decode_roundtrip(decoder, "std", kBase).mnemonic, "std");
+  EXPECT_EQ(decode_roundtrip(decoder, "clc", kBase).mnemonic, "clc");
+  EXPECT_EQ(decode_roundtrip(decoder, "stc", kBase).mnemonic, "stc");
+  EXPECT_EQ(decode_roundtrip(decoder, "syscall", kBase).mnemonic, "syscall");
+  EXPECT_EQ(decode_roundtrip(decoder, "endbr64", kBase).mnemonic, "endbr64");
+
+  // Relative branches and calls (short and near).
+  auto jmp_short = decode_roundtrip(decoder, "jmp 0x401012", kBase);
+  EXPECT_EQ(jmp_short.mnemonic, "jmp");
+  EXPECT_EQ(jmp_short.length, 2U);
+  EXPECT_EQ(jmp_short.direct_target, 0x401012ULL);
+
+  auto jmp_near = decode_roundtrip(decoder, "jmp 0x405000", kBase);
+  EXPECT_EQ(jmp_near.mnemonic, "jmp");
+  EXPECT_EQ(jmp_near.length, 5U);
+  EXPECT_EQ(jmp_near.direct_target, 0x405000ULL);
+
+  auto call_near = decode_roundtrip(decoder, "call 0x402000", kBase);
+  EXPECT_EQ(call_near.mnemonic, "call");
+  EXPECT_EQ(call_near.length, 5U);
+  EXPECT_EQ(call_near.direct_target, 0x402000ULL);
+
+  for (const char* jcc : {"je", "jne", "jl", "jg", "jae", "jb"}) {
+    auto s = decode_roundtrip(decoder, std::string(jcc) + " 0x401020", kBase);
+    EXPECT_EQ(s.mnemonic, jcc);
+    EXPECT_EQ(s.length, 2U);
+    EXPECT_EQ(s.direct_target, 0x401020ULL);
+
+    auto n = decode_roundtrip(decoder, std::string(jcc) + " 0x404000", kBase);
+    EXPECT_EQ(n.mnemonic, jcc);
+    EXPECT_EQ(n.length, 6U);
+    EXPECT_EQ(n.direct_target, 0x404000ULL);
+  }
+
+  // Indirect control flow.
+  EXPECT_EQ(decode_roundtrip(decoder, "jmp r11", kBase).mnemonic, "jmp");
+  EXPECT_EQ(decode_roundtrip(decoder, "call rax", kBase).mnemonic, "call");
+
+  // Stack ops.
+  EXPECT_EQ(decode_roundtrip(decoder, "push rbp", kBase).mnemonic, "push");
+  EXPECT_EQ(decode_roundtrip(decoder, "pop r15", kBase).mnemonic, "pop");
+  EXPECT_EQ(decode_roundtrip(decoder, "push 0x10", kBase).mnemonic, "push");
+  EXPECT_EQ(decode_roundtrip(decoder, "push 0x123456", kBase).mnemonic, "push");
+
+  // Unary & binary ALU (32-bit and 64-bit, including extended registers).
+  struct OpCheck {
+    const char* text;
+    const char* mnemonic;
+    const char* op0;
+    const char* op1 = nullptr;
+    bool op1_imm = false;
+    std::int64_t imm = 0;
+  };
+  const OpCheck x64_checks[] = {
+      {"inc eax", "inc", "eax"},
+      {"dec r12", "dec", "r12"},
+      {"not r8d", "not", "r8d"},
+      {"neg r15", "neg", "r15"},
+      {"mov rax, rbx", "mov", "rax", "rbx"},
+      {"mov r12d, r13d", "mov", "r12d", "r13d"},
+      {"xor eax, eax", "xor", "eax", "eax"},
+      {"add r8, r9", "add", "r8", "r9"},
+      {"sub r10d, ecx", "sub", "r10d", "ecx"},
+      {"and rsi, rdi", "and", "rsi", "rdi"},
+      {"or rdx, r14", "or", "rdx", "r14"},
+      {"cmp r11, r12", "cmp", "r11", "r12"},
+      {"test rdi, rdi", "test", "rdi", "rdi"},
+      {"add rsp, 0x28", "add", "rsp", nullptr, true, 0x28},
+      {"sub r15, 0x1000", "sub", "r15", nullptr, true, 0x1000},
+      {"and eax, 0xff", "and", "eax", nullptr, true, 0xff},
+      {"or r9d, 0x100", "or", "r9d", nullptr, true, 0x100},
+      {"xor rcx, 0x55", "xor", "rcx", nullptr, true, 0x55},
+      {"cmp rdx, 0x1234", "cmp", "rdx", nullptr, true, 0x1234},
+      {"mov eax, 0xdeadbeef", "mov", "eax", nullptr, true, 0xdeadbeefLL},
+      {"mov rax, 0x1234", "mov", "rax", nullptr, true, 0x1234},
+      {"mov r12, 0x1122334455667788", "movabs", "r12", nullptr, true, 0x1122334455667788LL},
+  };
+  for (const OpCheck& check : x64_checks) {
+    auto ins = decode_roundtrip(decoder, check.text, kBase);
+    EXPECT_EQ(ins.mnemonic, check.mnemonic) << check.text;
+    ASSERT_GE(ins.structured_operands.size(), check.op1 || check.op1_imm ? 2U : 1U) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].kind, OperandKind::Register) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].reg, check.op0) << check.text;
+    if (check.op1 != nullptr) {
+      EXPECT_EQ(ins.structured_operands[1].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[1].reg, check.op1) << check.text;
+    } else if (check.op1_imm) {
+      EXPECT_EQ(ins.structured_operands[1].kind, OperandKind::Immediate) << check.text;
+      EXPECT_EQ(ins.structured_operands[1].immediate, check.imm) << check.text;
+    }
+  }
+  EXPECT_EQ(decode_roundtrip(decoder, "mov rax, -1", kBase).mnemonic, "mov");
+
+  // Memory forms including rsp/r12 SIB, rbp/r13 disp0, and rip-relative LEA.
+  auto load_rsp = decode_roundtrip(decoder, "mov rax, [rsp]", kBase);
+  EXPECT_EQ(load_rsp.mnemonic, "mov");
+  ASSERT_EQ(load_rsp.structured_operands.size(), 2U);
+  EXPECT_EQ(load_rsp.structured_operands[0].kind, OperandKind::Register);
+  EXPECT_EQ(load_rsp.structured_operands[0].reg, "rax");
+  EXPECT_EQ(load_rsp.structured_operands[1].kind, OperandKind::Memory);
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.base, "rsp");
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.displacement, 0);
+  EXPECT_EQ(load_rsp.structured_operands[1].memory.size, 8U);
+
+  auto store_rbp = decode_roundtrip(decoder, "mov [rbp], r12", kBase);
+  EXPECT_EQ(store_rbp.mnemonic, "mov");
+  ASSERT_EQ(store_rbp.structured_operands.size(), 2U);
+  EXPECT_EQ(store_rbp.structured_operands[0].kind, OperandKind::Memory);
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.base, "rbp");
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.displacement, 0);
+  EXPECT_EQ(store_rbp.structured_operands[0].memory.size, 8U);
+  EXPECT_EQ(store_rbp.structured_operands[1].kind, OperandKind::Register);
+  EXPECT_EQ(store_rbp.structured_operands[1].reg, "r12");
+
+  auto load_r12 = decode_roundtrip(decoder, "mov r13, qword ptr [r12 + 0x20]", kBase);
+  EXPECT_EQ(load_r12.mnemonic, "mov");
+  ASSERT_EQ(load_r12.structured_operands.size(), 2U);
+  EXPECT_EQ(load_r12.structured_operands[0].kind, OperandKind::Register);
+  EXPECT_EQ(load_r12.structured_operands[0].reg, "r13");
+  EXPECT_EQ(load_r12.structured_operands[1].kind, OperandKind::Memory);
+  EXPECT_EQ(load_r12.structured_operands[1].memory.base, "r12");
+  EXPECT_EQ(load_r12.structured_operands[1].memory.displacement, 0x20);
+  EXPECT_EQ(load_r12.structured_operands[1].memory.size, 8U);
+
+  auto store_r13 = decode_roundtrip(decoder, "mov dword ptr [r13 - 8], r14d", kBase);
+  EXPECT_EQ(store_r13.mnemonic, "mov");
+  ASSERT_EQ(store_r13.structured_operands.size(), 2U);
+  EXPECT_EQ(store_r13.structured_operands[0].kind, OperandKind::Memory);
+  EXPECT_EQ(store_r13.structured_operands[0].memory.base, "r13");
+  EXPECT_EQ(store_r13.structured_operands[0].memory.displacement, -8);
+  EXPECT_EQ(store_r13.structured_operands[0].memory.size, 4U);
+  EXPECT_EQ(store_r13.structured_operands[1].kind, OperandKind::Register);
+  EXPECT_EQ(store_r13.structured_operands[1].reg, "r14d");
+  auto lea = decode_roundtrip(decoder, "lea rdi, [rip + 0x1234]", kBase);
+  EXPECT_EQ(lea.mnemonic, "lea");
+  ASSERT_EQ(lea.data_references.size(), 1U);
+  EXPECT_EQ(lea.data_references[0], kBase + lea.length + 0x1234ULL);
+}
+
+TEST(PatchAssembler, X86_32RoundTripsThroughCapstone) {
+  auto decoder_res = Decoder::create(Architecture::X86, Endian::Little);
+  ASSERT_TRUE(decoder_res.has_value());
+  const Decoder& decoder = decoder_res.value();
+  constexpr uint64_t kBase = 0x08048000ULL;
+
+  EXPECT_EQ(decode_roundtrip(decoder, "nop", kBase).mnemonic, "nop");
+  EXPECT_EQ(decode_roundtrip(decoder, "ret", kBase).mnemonic, "ret");
+  EXPECT_EQ(decode_roundtrip(decoder, "endbr32", kBase).mnemonic, "endbr32");
+  EXPECT_EQ(decode_roundtrip(decoder, "push ebp", kBase).mnemonic, "push");
+  EXPECT_EQ(decode_roundtrip(decoder, "pop ebx", kBase).mnemonic, "pop");
+  EXPECT_EQ(decode_roundtrip(decoder, "mov eax, 0x12345678", kBase).mnemonic, "mov");
+  EXPECT_EQ(decode_roundtrip(decoder, "xor eax, eax", kBase).mnemonic, "xor");
+  EXPECT_EQ(decode_roundtrip(decoder, "add esp, 0x10", kBase).mnemonic, "add");
+  EXPECT_EQ(decode_roundtrip(decoder, "mov ecx, dword ptr [ebp - 4]", kBase).mnemonic, "mov");
+  EXPECT_EQ(decode_roundtrip(decoder, "mov [esp + 8], edx", kBase).mnemonic, "mov");
+  EXPECT_EQ(decode_roundtrip(decoder, "jmp 0x08048020", kBase).direct_target, 0x08048020ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "jmp 0x08049000", kBase).direct_target, 0x08049000ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "call 0x08048500", kBase).direct_target, 0x08048500ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "jne 0x08048010", kBase).direct_target, 0x08048010ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "jne 0x0804a000", kBase).direct_target, 0x0804a000ULL);
+
+  AssembleOptions opts{.architecture = Architecture::X86, .address = kBase};
+  for (const char* rejected : {"mov rax, rbx", "mov r8d, eax", "lea eax, [rip + 4]", "cqo",
+                               "syscall", "endbr64", "mov rax, qword ptr [esp]"}) {
+    auto res = assemble_instruction(rejected, opts);
+    EXPECT_FALSE(res.has_value()) << rejected;
+  }
+}
+
+TEST(PatchAssembler, AArch64RoundTripsThroughCapstone) {
+  auto decoder_res = Decoder::create(Architecture::AArch64, Endian::Little);
+  ASSERT_TRUE(decoder_res.has_value());
+  const Decoder& decoder = decoder_res.value();
+  constexpr uint64_t kBase = 0x400000ULL;
+
+  EXPECT_EQ(decode_roundtrip(decoder, "nop", kBase).mnemonic, "nop");
+  EXPECT_EQ(decode_roundtrip(decoder, "bti", kBase).mnemonic, "bti");
+  EXPECT_EQ(decode_roundtrip(decoder, "ret", kBase).mnemonic, "ret");
+  EXPECT_EQ(decode_roundtrip(decoder, "ret x1", kBase).mnemonic, "ret");
+  EXPECT_EQ(decode_roundtrip(decoder, "br x8", kBase).mnemonic, "br");
+  EXPECT_EQ(decode_roundtrip(decoder, "blr x30", kBase).mnemonic, "blr");
+  EXPECT_EQ(decode_roundtrip(decoder, "brk #0x12", kBase).mnemonic, "brk");
+  EXPECT_EQ(decode_roundtrip(decoder, "svc #0", kBase).mnemonic, "svc");
+  EXPECT_EQ(decode_roundtrip(decoder, "udf #0x42", kBase).mnemonic, "udf");
+
+  EXPECT_EQ(decode_roundtrip(decoder, "b 0x400100", kBase).direct_target, 0x400100ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "bl 0x3ff000", kBase).direct_target, 0x3ff000ULL);
+  for (const char* cond : {"eq", "ne", "lt", "ge", "hi", "ls"}) {
+    auto ins = decode_roundtrip(decoder, std::string("b.") + cond + " 0x400040", kBase);
+    EXPECT_EQ(ins.mnemonic, std::string("b.") + cond);
+    EXPECT_EQ(ins.direct_target, 0x400040ULL);
+  }
+  EXPECT_EQ(decode_roundtrip(decoder, "cbz x0, 0x400080", kBase).direct_target, 0x400080ULL);
+  EXPECT_EQ(decode_roundtrip(decoder, "cbnz w1, 0x3fffc0", kBase).direct_target, 0x3fffc0ULL);
+  auto adr = decode_roundtrip(decoder, "adr x2, 0x400123", kBase);
+  EXPECT_EQ(adr.mnemonic, "adr");
+  ASSERT_EQ(adr.structured_operands.size(), 2U);
+  EXPECT_EQ(adr.structured_operands[0].reg, "x2");
+  EXPECT_EQ(adr.structured_operands[1].kind, OperandKind::Immediate);
+  EXPECT_EQ(adr.structured_operands[1].immediate, 0x400123LL);
+  auto adr_neg = decode_roundtrip(decoder, "adr x3, 0x3ffffc", kBase);
+  EXPECT_EQ(adr_neg.mnemonic, "adr");
+  ASSERT_EQ(adr_neg.structured_operands.size(), 2U);
+  EXPECT_EQ(adr_neg.structured_operands[1].immediate, 0x3ffffcLL);
+
+  struct A64Check {
+    const char* text;
+    const char* mnemonic;
+    const char* op0;
+    const char* op1 = nullptr;
+    const char* op2 = nullptr;
+    bool has_imm = false;
+    std::int64_t imm = 0;
+    bool has_mem = false;
+    const char* mem_base = nullptr;
+    std::int64_t mem_disp = 0;
+  };
+  const A64Check a64_checks[] = {
+      {"mov x0, x1", "mov", "x0", "x1"},
+      {"mov sp, x29", "mov", "sp", "fp"},
+      {"mov x29, sp", "mov", "fp", "sp"},
+      {"mov x0, #0x1234", "mov", "x0", nullptr, nullptr, true, 0x1234},
+      {"mov w1, #-1", "mov", "w1", nullptr, nullptr, true, -1},
+      {"movz x3, #0xabcd, lsl #16", "mov", "x3", nullptr, nullptr, true, 0xabcd0000LL},
+      {"movk x3, #0x1234, lsl #32", "movk", "x3", nullptr, nullptr, true, 0x1234},
+      {"movn x4, #0x55, lsl #48", "mov", "x4", nullptr, nullptr, true,
+       ~static_cast<std::int64_t>(0x55ULL << 48)},
+      {"movz w5, #0x22, lsl #16", "mov", "w5", nullptr, nullptr, true, 0x220000LL},
+      {"add x0, x1, x2", "add", "x0", "x1", "x2"},
+      {"adds w0, w1, w2", "adds", "w0", "w1", "w2"},
+      {"sub x3, x4, x5", "sub", "x3", "x4", "x5"},
+      {"subs w3, w4, w5", "subs", "w3", "w4", "w5"},
+      {"sub sp, sp, #0x20", "sub", "sp", "sp", nullptr, true, 0x20},
+      {"add x0, x1, #1, lsl #12", "add", "x0", "x1", nullptr, true, 1},
+      {"cmp x0, x1", "cmp", "x0", "x1"},
+      {"cmp sp, #0x10", "cmp", "sp", nullptr, nullptr, true, 0x10},
+      {"cmn w0, #4", "cmn", "w0", nullptr, nullptr, true, 4},
+      {"cmn w0, w1", "cmn", "w0", "w1"},
+      {"and x0, x1, x2", "and", "x0", "x1", "x2"},
+      {"orr w3, w4, w5", "orr", "w3", "w4", "w5"},
+      {"eor x6, x7, x8", "eor", "x6", "x7", "x8"},
+      {"ldr x0, [sp]", "ldr", "x0", nullptr, nullptr, false, 0, true, "sp", 0},
+      {"str x1, [sp, #0x10]", "str", "x1", nullptr, nullptr, false, 0, true, "sp", 0x10},
+      {"ldr w2, [x0, #0x20]", "ldr", "w2", nullptr, nullptr, false, 0, true, "x0", 0x20},
+      {"str w3, [x4]", "str", "w3", nullptr, nullptr, false, 0, true, "x4", 0},
+  };
+  for (const A64Check& check : a64_checks) {
+    auto ins = decode_roundtrip(decoder, check.text, kBase);
+    EXPECT_EQ(ins.length, 4U) << check.text;
+    EXPECT_EQ(ins.mnemonic, check.mnemonic) << check.text;
+    ASSERT_GE(ins.structured_operands.size(), 2U) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].kind, OperandKind::Register) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].reg, check.op0) << check.text;
+    std::size_t next = 1;
+    if (check.op1 != nullptr) {
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].reg, check.op1) << check.text;
+      ++next;
+    }
+    if (check.op2 != nullptr) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].reg, check.op2) << check.text;
+    } else if (check.has_imm) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Immediate) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].immediate, check.imm) << check.text;
+    } else if (check.has_mem) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Memory) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].memory.base, check.mem_base) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].memory.displacement, check.mem_disp) << check.text;
+    }
+  }
+}
+
+TEST(PatchAssembler, MultiInstructionNopPaddingAndStageAssemblyPatch) {
+  // x86-64 multi-instruction sequence with PC advancement and NOP padding.
+  {
+    auto decoder_res = Decoder::create(Architecture::X86_64, Endian::Little);
+    ASSERT_TRUE(decoder_res.has_value());
+    AssembleOptions opts{
+        .architecture = Architecture::X86_64,
+        .address = 0x1000,
+        .pad_with_nops = true,
+        .target_size = 16,
+    };
+    auto res = assemble_instructions("mov eax, 1; call 0x2000\nret // done", opts);
+    ASSERT_TRUE(res.has_value()) << res.diagnostic().code << " " << res.diagnostic().message;
+    EXPECT_EQ(res.value().instruction_bytes, 11U);
+    EXPECT_EQ(res.value().nop_padding_bytes, 5U);
+    EXPECT_EQ(res.value().bytes.size(), 16U);
+
+    auto stream =
+        decoder_res.value().decode(std::as_bytes(std::span(res.value().bytes)), 0x1000, 32);
+    ASSERT_TRUE(stream.has_value());
+    EXPECT_EQ(stream.value().invalid_bytes, 0U);
+    ASSERT_EQ(stream.value().instructions.size(), 8U);  // 3 instructions + 5 nops
+    EXPECT_EQ(stream.value().instructions[1].mnemonic, "call");
+    EXPECT_EQ(stream.value().instructions[1].direct_target, 0x2000ULL);
+    EXPECT_EQ(stream.value().instructions[2].mnemonic, "ret");
+    EXPECT_EQ(stream.value().instructions[3].mnemonic, "nop");
+  }
+
+  // AArch64 NOP padding and PatchManager::stage_assembly_patch apply/revert round-trip.
+  {
+    auto decoder_res = Decoder::create(Architecture::AArch64, Endian::Little);
+    ASSERT_TRUE(decoder_res.has_value());
+    std::vector<uint8_t> image = {
+        0x1F, 0x20, 0x03, 0xD5,  // nop
+        0x1F, 0x20, 0x03, 0xD5,  // nop
+        0x1F, 0x20, 0x03, 0xD5,  // nop
+    };
+    const std::vector<uint8_t> original_copy = image;
+    PatchManager manager;
+    AssembleOptions opts{
+        .architecture = Architecture::AArch64,
+        .address = 0x400000,
+        .pad_with_nops = true,
+        .target_size = 0,  // defaults to original.size() (12 bytes)
+    };
+    auto staged = manager.stage_assembly_patch(0, image, "mov x0, #7\nret", opts, "stub return");
+    ASSERT_TRUE(staged.has_value()) << staged.diagnostic().message;
+    ASSERT_TRUE(manager.apply_patch(staged.value(), image).has_value());
+
+    auto stream = decoder_res.value().decode(std::as_bytes(std::span(image)), 0x400000, 16);
+    ASSERT_TRUE(stream.has_value());
+    EXPECT_EQ(stream.value().invalid_bytes, 0U);
+    ASSERT_EQ(stream.value().instructions.size(), 3U);
+    EXPECT_EQ(stream.value().instructions[0].mnemonic, "mov");
+    EXPECT_EQ(stream.value().instructions[1].mnemonic, "ret");
+    EXPECT_EQ(stream.value().instructions[2].mnemonic, "nop");
+
+    ASSERT_TRUE(manager.revert_patch(staged.value(), image).has_value());
+    EXPECT_EQ(image, original_copy);
+  }
+}
+
+TEST(PatchAssembler, RejectsInvalidUnsupportedAndOutOfRangeInputs) {
+  AssembleOptions x64{.architecture = Architecture::X86_64, .address = 0x1000};
+  AssembleOptions a64{.architecture = Architecture::AArch64, .address = 0x400000};
+
+  EXPECT_EQ(assemble_instruction("   // only comment", x64).diagnostic().code,
+            "patch.assemble_empty");
+  EXPECT_EQ(assemble_instructions(std::string(4097, ' '), x64).diagnostic().code,
+            "patch.assemble_limit");
+  std::string too_many;
+  for (int i = 0; i < 129; ++i) too_many += "nop;";
+  EXPECT_EQ(assemble_instructions(too_many, x64).diagnostic().code, "patch.assemble_limit");
+
+  for (Architecture arch :
+       {Architecture::Unknown, Architecture::Arm, Architecture::Mips32, Architecture::Mips64,
+        Architecture::RiscV64, Architecture::Ppc32, Architecture::Ppc64}) {
+    AssembleOptions opts{.architecture = arch, .address = 0x1000};
+    EXPECT_EQ(assemble_instruction("nop", opts).diagnostic().code,
+              "patch.assemble_arch_unsupported");
+  }
+  EXPECT_EQ(assemble_instruction("cpuid", x64).diagnostic().code, "patch.assemble_unsupported");
+  EXPECT_EQ(assemble_instruction("add rax, eax", x64).diagnostic().code, "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("mov rax, dword ptr [rsp]", x64).diagnostic().code,
+            "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("mov rax, [rsp + -8]", x64).diagnostic().code,
+            "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("jmp 0x200000000", x64).diagnostic().code, "patch.assemble_range");
+  EXPECT_EQ(assemble_instruction("add rax, 0x100000000", x64).diagnostic().code,
+            "patch.assemble_range");
+  AssembleOptions huge_pad{.architecture = Architecture::X86_64,
+                           .address = 0x1000,
+                           .pad_with_nops = true,
+                           .target_size = 4097};
+  EXPECT_EQ(assemble_instruction("nop", huge_pad).diagnostic().code, "patch.assemble_limit");
+
+  // AArch64 alignment and sp/zr misuse checks.
+  AssembleOptions unaligned_a64{.architecture = Architecture::AArch64, .address = 0x400002};
+  EXPECT_EQ(assemble_instruction("nop", unaligned_a64).diagnostic().code, "patch.assemble_invalid");
+  AssembleOptions bad_pad{.architecture = Architecture::AArch64,
+                          .address = 0x400000,
+                          .pad_with_nops = true,
+                          .target_size = 6};
+  EXPECT_EQ(assemble_instruction("nop", bad_pad).diagnostic().code, "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("b.nv 0x400040", a64).diagnostic().code,
+            "patch.assemble_unsupported");
+  EXPECT_EQ(assemble_instruction("ldr x0, [sp, #4]", a64).diagnostic().code,
+            "patch.assemble_range");
+  EXPECT_EQ(assemble_instruction("orr sp, x0, x1", a64).diagnostic().code,
+            "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("add x0, xzr, #1", a64).diagnostic().code,
+            "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("cmp sp, x0", a64).diagnostic().code, "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("b 0x400002", a64).diagnostic().code, "patch.assemble_invalid");
+  EXPECT_EQ(assemble_instruction("mov x0, #0x123456", a64).diagnostic().code,
+            "patch.assemble_range");
+
+  // stage_assembly_patch refuses when assembled bytes exceed original.size().
+  PatchManager manager;
+  const uint8_t one_byte[] = {0x90};
+  AssembleOptions pad_x64{
+      .architecture = Architecture::X86_64, .address = 0x1000, .pad_with_nops = true};
+  auto too_big = manager.stage_assembly_patch(0, one_byte, "mov rax, 0x12345678", pad_x64);
+  EXPECT_FALSE(too_big.has_value());
+  EXPECT_EQ(too_big.diagnostic().code, "patch.assemble_range");
 }
 
 }  // namespace
