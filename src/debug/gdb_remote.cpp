@@ -747,6 +747,8 @@ struct GdbRemoteAdapter::Impl {
         const std::string write_watch = reply.field("watch");
         const std::string read_watch = reply.field("rwatch");
         const std::string access_watch = reply.field("awatch");
+        const std::string swbreak = reply.field("swbreak");
+        const std::string hwbreak = reply.field("hwbreak");
         if (!write_watch.empty() || !read_watch.empty() || !access_watch.empty()) {
           info.reason = StopReason::Watchpoint;
           const char* kind = !write_watch.empty()  ? "write"
@@ -754,7 +756,7 @@ struct GdbRemoteAdapter::Impl {
                                                    : "access";
           info.description =
               std::string(kind) + " watchpoint hit at 0x" + remote::hex_encode(info.address);
-        } else if (trap && pending_step) {
+        } else if (trap && pending_step && swbreak.empty() && hwbreak.empty()) {
           info.reason = StopReason::SingleStep;
         } else if (trap) {
           info.reason = StopReason::Breakpoint;
@@ -1177,10 +1179,16 @@ Result<bool> GdbRemoteAdapter::step_over() {
     if (now && program_counter(now.value()) == return_address) {
       break;
     }
-    auto filtered = filter_conditional_stop(d.stop);
+    auto filtered = filter_conditional_stop(d.stop, d.endpoint.timeout_ms);
     if (!filtered) {
       disarm();
       return Result<bool>(filtered.diagnostic());
+    }
+    if (d.silent_step_address) {
+      disarm();
+      return make_error<bool>(Status::InternalError, "debug.rsp_timeout",
+                              "the target did not stop after stepping past a conditional "
+                              "breakpoint");
     }
     if (d.state != SessionState::Running) {
       break;
@@ -1817,7 +1825,8 @@ Result<std::vector<DebugModule>> GdbRemoteAdapter::modules() {
   return out;
 }
 
-Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info) {
+Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info,
+                                                           int step_timeout_ms) {
   Impl& d = *impl_;
   if (d.breakpoint_conditions.empty()) {
     return info;
@@ -1836,8 +1845,9 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   }
   if (bp_address == 0) {
     d.stop.description +=
-        read_all ? std::string(" (its condition could not be evaluated: the program counter "
-                               "register is unavailable)")
+        read_all ? std::string(
+                       " (its condition could not be evaluated: the program counter "
+                       "register is unavailable)")
                  : " (its condition could not be evaluated: " + read_all.diagnostic().message + ")";
     return d.stop;
   }
@@ -1906,8 +1916,6 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
     return d.stop;
   }
 
-  d.pending_step = true;
-  d.silent_step_address = bp_address;
   std::string step_packet;
   if (d.vcont && d.current_thread != 0) {
     step_packet = "vCont;s:" + remote::hex_encode(d.current_thread);
@@ -1916,18 +1924,22 @@ Result<StopInfo> GdbRemoteAdapter::filter_conditional_stop(const StopInfo& info)
   } else {
     step_packet = "s";
   }
-  auto step_reply = d.client->request_stop(step_packet, d.endpoint.timeout_ms);
-  if (!step_reply) {
-    d.state = SessionState::Running;  // the step was sent; its stop may still arrive
-    return Result<StopInfo>(step_reply.diagnostic());
+  auto sent = d.client->send(step_packet);
+  if (!sent) {
+    d.invalidate_connection();
+    return Result<StopInfo>(sent.diagnostic());
   }
-  auto parsed_step = remote::parse_stop_reply(step_reply.value());
-  if (!parsed_step) {
+  d.pending_step = true;
+  d.silent_step_address = bp_address;
+  d.state = SessionState::Running;
+  auto step_event = d.receive_stop(step_timeout_ms);
+  if (!step_event) {
     d.pending_step = false;
-    d.state = SessionState::Error;
-    return Result<StopInfo>(parsed_step.diagnostic());
+    return step_event;
   }
-  d.apply_stop(parsed_step.value());
+  if (step_event.value().reason == StopReason::None) {
+    return StopInfo{};  // still running; silent_step_address stays armed for the delayed stop
+  }
   return finish_silent_step(true);
 }
 
@@ -1980,7 +1992,7 @@ Result<StopInfo> GdbRemoteAdapter::poll_events() {
   if (event.value().reason != StopReason::Breakpoint) {
     return event;
   }
-  return filter_conditional_stop(event.value());
+  return filter_conditional_stop(event.value(), 0);
 }
 
 Result<StopInfo> GdbRemoteAdapter::wait_for_event(int timeout_ms) {
@@ -2006,7 +2018,11 @@ Result<StopInfo> GdbRemoteAdapter::wait_for_event(int timeout_ms) {
         return event;
       }
     } else if (event.value().reason == StopReason::Breakpoint) {
-      event = filter_conditional_stop(event.value());
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 deadline - std::chrono::steady_clock::now())
+                                 .count();
+      event =
+          filter_conditional_stop(event.value(), remaining > 0 ? static_cast<int>(remaining) : 0);
       if (!event) {
         return event;
       }

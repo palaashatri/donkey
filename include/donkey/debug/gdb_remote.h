@@ -95,7 +95,7 @@ class GdbRemoteAdapter : public DebugAdapter {
   [[nodiscard]] const AddressTranslator& address_translator() const noexcept override;
 
  private:
-  [[nodiscard]] Result<StopInfo> filter_conditional_stop(const StopInfo& info);
+  [[nodiscard]] Result<StopInfo> filter_conditional_stop(const StopInfo& info, int step_timeout_ms);
   /// Re-arm the breakpoint a silent step disarmed, once its stop is in; with
   /// `resume_after`, a completed step continues the target.
   [[nodiscard]] Result<StopInfo> finish_silent_step(bool resume_after);

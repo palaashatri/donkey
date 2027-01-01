@@ -417,8 +417,8 @@ EmulateOutput run_emulation(const Document& document, const EmulateRequest& requ
         return out;
       }
       const std::string name(trimmed_text(line.substr(0, equal)));
-      presets.push_back(IrRegisterValue{
-          name, value, ir_preset_width(name, document.loaded.image.architecture)});
+      presets.push_back(
+          IrRegisterValue{name, value, ir_preset_width(name, document.loaded.image.architecture)});
     }
   }
 

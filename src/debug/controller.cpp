@@ -1,8 +1,8 @@
 #include "donkey/debug/controller.h"
 
-#include <cstdio>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <utility>
 
 namespace donkey::debug {
@@ -213,8 +213,7 @@ void DebugController::toggle_breakpoint(std::uint64_t static_address) {
   });
 }
 
-void DebugController::add_breakpoints(
-    std::function<Result<std::vector<std::uint64_t>>()> resolve) {
+void DebugController::add_breakpoints(std::function<Result<std::vector<std::uint64_t>>()> resolve) {
   enqueue([this, resolve = std::move(resolve)]() {
     const auto resolved = resolve();
     if (!resolved) {

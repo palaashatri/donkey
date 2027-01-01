@@ -136,6 +136,13 @@ def test_read_only_tools_end_to_end_and_preserve_honesty_fields():
             {"address": "0x400100", "args": [1], "registers": {"rax": "0x1"}},
         )["result"]
         assert not preset["isError"], preset
+        empty = _call_tool(
+            server,
+            113,
+            "donkey_emulate",
+            {"address": "0x400100", "args": [], "registers": {}},
+        )["result"]
+        assert not empty["isError"], empty
         refused = _call_tool(
             server, 112, "donkey_emulate", {"address": "0x400100", "args": [True]}
         )

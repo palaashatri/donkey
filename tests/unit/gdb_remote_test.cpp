@@ -2241,11 +2241,18 @@ TEST_F(GdbRemoteTest, ATimedOutSilentStepStillReArmsTheBreakpoint) {
     }
     return std::nullopt;
   };
-  auto adapter = connect_adapter(200);
+  auto adapter = connect_adapter(2000);
   ASSERT_NE(adapter, nullptr);
   ASSERT_TRUE(adapter->set_conditional_breakpoint(0x1010, "rax == 2"));
   ASSERT_TRUE(adapter->resume());
-  EXPECT_FALSE(adapter->wait_for_event(1000));
+  const auto start = std::chrono::steady_clock::now();
+  auto waited = adapter->wait_for_event(150);
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+  ASSERT_TRUE(waited) << waited.diagnostic().message;
+  EXPECT_EQ(waited.value().reason, StopReason::None);
+  EXPECT_LT(elapsed_ms, 1000);
   EXPECT_EQ(adapter->state(), SessionState::Running);
   ASSERT_TRUE(adapter->pause());
   const auto packets = server_.packets();

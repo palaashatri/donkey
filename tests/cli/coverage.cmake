@@ -58,9 +58,10 @@ endif()
 string(JSON hit GET "${out}" hit_blocks)
 string(JSON only_a LENGTH "${out}" diff blocks_only_in_a)
 string(JSON only_b LENGTH "${out}" diff blocks_only_in_b)
+string(JSON in_both LENGTH "${out}" diff blocks_in_both)
 string(JSON second GET "${out}" diff matched)
-if(hit EQUAL 0 OR only_a EQUAL 0 OR only_b EQUAL 0 OR NOT second)
-  message(FATAL_ERROR "the two traces cover different code blocks:\n${out}")
+if(NOT hit EQUAL 1 OR NOT only_a EQUAL 0 OR NOT only_b EQUAL 1 OR NOT in_both EQUAL 1 OR NOT second)
+  message(FATAL_ERROR "unexpected coverage diff results:\n${out}")
 endif()
 
 execute_process(COMMAND "${DONKEY_CLI}" coverage "${BINARY}" "${BAD}"

@@ -7,7 +7,6 @@
 
 #include "registers.h"
 
-#include <set>
 #include <algorithm>
 #include <bit>
 #include <cfenv>
@@ -16,6 +15,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <utility>
 

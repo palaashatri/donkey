@@ -263,8 +263,8 @@ struct LocalDebugAdapter::Impl {
   bool attaching = false;
   bool pause_requested = false;
   bool stepping = false;
-  DWORD stepping_thread = 0;            ///< the thread a user step is pending on
-  std::uint64_t stepping_over = 0;      ///< breakpoint that step has taken out, or 0
+  DWORD stepping_thread = 0;        ///< the thread a user step is pending on
+  std::uint64_t stepping_over = 0;  ///< breakpoint that step has taken out, or 0
   bool silent_step = false;
   DWORD silent_step_thread = 0;
   std::vector<DWORD> suspended_for_step;
@@ -730,6 +730,7 @@ struct LocalDebugAdapter::Impl {
                     DBG_CONTINUE);
       }
       if (SoftwareBreakpoint* bp = breakpoint_at(address)) {
+        const DWORD previous_thread = current_thread;
         current_thread = tid;
         CONTEXT context{};
         const bool have_regs = get_context(context);
@@ -748,12 +749,13 @@ struct LocalDebugAdapter::Impl {
             }
             char where[32];
             std::snprintf(where, sizeof(where), "0x%llx", static_cast<unsigned long long>(address));
-            return hold(event,
-                        StopInfo{StopReason::Breakpoint, tid, address,
-                                 std::string("a breakpoint's condition is false, but the trap at ") +
-                                     where + " could not be removed",
-                                 0},
-                        DBG_CONTINUE);
+            return hold(
+                event,
+                StopInfo{StopReason::Breakpoint, tid, address,
+                         std::string("a breakpoint's condition is false, but the trap at ") +
+                             where + " could not be removed",
+                         0},
+                DBG_CONTINUE);
           }
           if (have_regs) {
             enable_single_step(context);
@@ -779,6 +781,7 @@ struct LocalDebugAdapter::Impl {
           }
           silent_step = true;
           silent_step_thread = tid;
+          current_thread = previous_thread;
           return false;
         }
         if (have_regs) {
@@ -822,6 +825,8 @@ struct LocalDebugAdapter::Impl {
     if ((code == EXCEPTION_SINGLE_STEP || code == 0x4000001e /* STATUS_WX86_SINGLE_STEP */) &&
         was_stepping) {
       stepping = false;
+      stepping_thread = 0;
+      stepping_over = 0;
       current_thread = tid;
       return hold(event, StopInfo{StopReason::SingleStep, tid, address, "single step", 0},
                   DBG_CONTINUE);
@@ -862,6 +867,7 @@ struct LocalDebugAdapter::Impl {
           insert(candidate);
         }
       }
+      stepping_over = 0;
     }
     return finished;
   }

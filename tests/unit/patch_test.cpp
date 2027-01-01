@@ -523,21 +523,52 @@ TEST(PatchAssembler, X86_64RoundTripsThroughCapstone) {
   EXPECT_EQ(decode_roundtrip(decoder, "push 0x123456", kBase).mnemonic, "push");
 
   // Unary & binary ALU (32-bit and 64-bit, including extended registers).
-  for (const char* text : {"inc eax",         "dec r12",
-                           "not r8d",         "neg r15",
-                           "mov rax, rbx",    "mov r12d, r13d",
-                           "xor eax, eax",    "add r8, r9",
-                           "sub r10d, ecx",   "and rsi, rdi",
-                           "or rdx, r14",     "cmp r11, r12",
-                           "test rdi, rdi",   "add rsp, 0x28",
-                           "sub r15, 0x1000", "and eax, 0xff",
-                           "or r9d, 0x100",   "xor rcx, 0x55",
-                           "cmp rdx, 0x1234", "mov eax, 0xdeadbeef",
-                           "mov rax, 0x1234", "mov r12, 0x1122334455667788"}) {
-    auto ins = decode_roundtrip(decoder, text, kBase);
-    EXPECT_FALSE(ins.mnemonic.empty()) << text;
+  struct OpCheck {
+    const char* text;
+    const char* mnemonic;
+    const char* op0;
+    const char* op1 = nullptr;
+    bool op1_imm = false;
+    std::int64_t imm = 0;
+  };
+  const OpCheck x64_checks[] = {
+      {"inc eax", "inc", "eax"},
+      {"dec r12", "dec", "r12"},
+      {"not r8d", "not", "r8d"},
+      {"neg r15", "neg", "r15"},
+      {"mov rax, rbx", "mov", "rax", "rbx"},
+      {"mov r12d, r13d", "mov", "r12d", "r13d"},
+      {"xor eax, eax", "xor", "eax", "eax"},
+      {"add r8, r9", "add", "r8", "r9"},
+      {"sub r10d, ecx", "sub", "r10d", "ecx"},
+      {"and rsi, rdi", "and", "rsi", "rdi"},
+      {"or rdx, r14", "or", "rdx", "r14"},
+      {"cmp r11, r12", "cmp", "r11", "r12"},
+      {"test rdi, rdi", "test", "rdi", "rdi"},
+      {"add rsp, 0x28", "add", "rsp", nullptr, true, 0x28},
+      {"sub r15, 0x1000", "sub", "r15", nullptr, true, 0x1000},
+      {"and eax, 0xff", "and", "eax", nullptr, true, 0xff},
+      {"or r9d, 0x100", "or", "r9d", nullptr, true, 0x100},
+      {"xor rcx, 0x55", "xor", "rcx", nullptr, true, 0x55},
+      {"cmp rdx, 0x1234", "cmp", "rdx", nullptr, true, 0x1234},
+      {"mov eax, 0xdeadbeef", "mov", "eax", nullptr, true, 0xdeadbeefLL},
+      {"mov rax, 0x1234", "mov", "rax", nullptr, true, 0x1234},
+      {"mov r12, 0x1122334455667788", "movabs", "r12", nullptr, true, 0x1122334455667788LL},
+  };
+  for (const OpCheck& check : x64_checks) {
+    auto ins = decode_roundtrip(decoder, check.text, kBase);
+    EXPECT_EQ(ins.mnemonic, check.mnemonic) << check.text;
+    ASSERT_GE(ins.structured_operands.size(), check.op1 || check.op1_imm ? 2U : 1U) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].kind, OperandKind::Register) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].reg, check.op0) << check.text;
+    if (check.op1 != nullptr) {
+      EXPECT_EQ(ins.structured_operands[1].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[1].reg, check.op1) << check.text;
+    } else if (check.op1_imm) {
+      EXPECT_EQ(ins.structured_operands[1].kind, OperandKind::Immediate) << check.text;
+      EXPECT_EQ(ins.structured_operands[1].immediate, check.imm) << check.text;
+    }
   }
-  EXPECT_EQ(decode_roundtrip(decoder, "mov r12, 0x1122334455667788", kBase).mnemonic, "movabs");
   EXPECT_EQ(decode_roundtrip(decoder, "mov rax, -1", kBase).mnemonic, "mov");
 
   // Memory forms including rsp/r12 SIB, rbp/r13 disp0, and rip-relative LEA.
@@ -617,35 +648,74 @@ TEST(PatchAssembler, AArch64RoundTripsThroughCapstone) {
   ASSERT_EQ(adr_neg.structured_operands.size(), 2U);
   EXPECT_EQ(adr_neg.structured_operands[1].immediate, 0x3ffffcLL);
 
-  for (const char* text : {"mov x0, x1",
-                           "mov sp, x29",
-                           "mov x29, sp",
-                           "mov x0, #0x1234",
-                           "mov w1, #-1",
-                           "movz x3, #0xabcd, lsl #16",
-                           "movk x3, #0x1234, lsl #32",
-                           "movn x4, #0x55, lsl #48",
-                           "movz w5, #0x22, lsl #16",
-                           "add x0, x1, x2",
-                           "adds w0, w1, w2",
-                           "sub x3, x4, x5",
-                           "subs w3, w4, w5",
-                           "sub sp, sp, #0x20",
-                           "add x0, x1, #1, lsl #12",
-                           "cmp x0, x1",
-                           "cmp sp, #0x10",
-                           "cmn w0, #4",
-                           "cmn w0, w1",
-                           "and x0, x1, x2",
-                           "orr w3, w4, w5",
-                           "eor x6, x7, x8",
-                           "ldr x0, [sp]",
-                           "str x1, [sp, #0x10]",
-                           "ldr w2, [x0, #0x20]",
-                           "str w3, [x4]"}) {
-    auto ins = decode_roundtrip(decoder, text, kBase);
-    EXPECT_EQ(ins.length, 4U) << text;
-    EXPECT_FALSE(ins.mnemonic.empty()) << text;
+  struct A64Check {
+    const char* text;
+    const char* mnemonic;
+    const char* op0;
+    const char* op1 = nullptr;
+    const char* op2 = nullptr;
+    bool has_imm = false;
+    std::int64_t imm = 0;
+    bool has_mem = false;
+    const char* mem_base = nullptr;
+    std::int64_t mem_disp = 0;
+  };
+  const A64Check a64_checks[] = {
+      {"mov x0, x1", "mov", "x0", "x1"},
+      {"mov sp, x29", "mov", "sp", "fp"},
+      {"mov x29, sp", "mov", "fp", "sp"},
+      {"mov x0, #0x1234", "mov", "x0", nullptr, nullptr, true, 0x1234},
+      {"mov w1, #-1", "mov", "w1", nullptr, nullptr, true, -1},
+      {"movz x3, #0xabcd, lsl #16", "mov", "x3", nullptr, nullptr, true, 0xabcd0000LL},
+      {"movk x3, #0x1234, lsl #32", "movk", "x3", nullptr, nullptr, true, 0x1234},
+      {"movn x4, #0x55, lsl #48", "mov", "x4", nullptr, nullptr, true,
+       ~static_cast<std::int64_t>(0x55ULL << 48)},
+      {"movz w5, #0x22, lsl #16", "mov", "w5", nullptr, nullptr, true, 0x220000LL},
+      {"add x0, x1, x2", "add", "x0", "x1", "x2"},
+      {"adds w0, w1, w2", "adds", "w0", "w1", "w2"},
+      {"sub x3, x4, x5", "sub", "x3", "x4", "x5"},
+      {"subs w3, w4, w5", "subs", "w3", "w4", "w5"},
+      {"sub sp, sp, #0x20", "sub", "sp", "sp", nullptr, true, 0x20},
+      {"add x0, x1, #1, lsl #12", "add", "x0", "x1", nullptr, true, 1},
+      {"cmp x0, x1", "cmp", "x0", "x1"},
+      {"cmp sp, #0x10", "cmp", "sp", nullptr, nullptr, true, 0x10},
+      {"cmn w0, #4", "cmn", "w0", nullptr, nullptr, true, 4},
+      {"cmn w0, w1", "cmn", "w0", "w1"},
+      {"and x0, x1, x2", "and", "x0", "x1", "x2"},
+      {"orr w3, w4, w5", "orr", "w3", "w4", "w5"},
+      {"eor x6, x7, x8", "eor", "x6", "x7", "x8"},
+      {"ldr x0, [sp]", "ldr", "x0", nullptr, nullptr, false, 0, true, "sp", 0},
+      {"str x1, [sp, #0x10]", "str", "x1", nullptr, nullptr, false, 0, true, "sp", 0x10},
+      {"ldr w2, [x0, #0x20]", "ldr", "w2", nullptr, nullptr, false, 0, true, "x0", 0x20},
+      {"str w3, [x4]", "str", "w3", nullptr, nullptr, false, 0, true, "x4", 0},
+  };
+  for (const A64Check& check : a64_checks) {
+    auto ins = decode_roundtrip(decoder, check.text, kBase);
+    EXPECT_EQ(ins.length, 4U) << check.text;
+    EXPECT_EQ(ins.mnemonic, check.mnemonic) << check.text;
+    ASSERT_GE(ins.structured_operands.size(), 2U) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].kind, OperandKind::Register) << check.text;
+    EXPECT_EQ(ins.structured_operands[0].reg, check.op0) << check.text;
+    std::size_t next = 1;
+    if (check.op1 != nullptr) {
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].reg, check.op1) << check.text;
+      ++next;
+    }
+    if (check.op2 != nullptr) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Register) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].reg, check.op2) << check.text;
+    } else if (check.has_imm) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Immediate) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].immediate, check.imm) << check.text;
+    } else if (check.has_mem) {
+      ASSERT_GT(ins.structured_operands.size(), next) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].kind, OperandKind::Memory) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].memory.base, check.mem_base) << check.text;
+      EXPECT_EQ(ins.structured_operands[next].memory.displacement, check.mem_disp) << check.text;
+    }
   }
 }
 
