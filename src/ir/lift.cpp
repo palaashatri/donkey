@@ -848,6 +848,15 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "punpckhwd",
       "punpckhdq",
       "punpckhqdq",
+      // Legacy SSE/SSE2 word shuffles, two-operand FP shuffles and FP unpacks (#102).
+      "pshuflw",
+      "pshufhw",
+      "shufps",
+      "shufpd",
+      "unpcklps",
+      "unpckhps",
+      "unpcklpd",
+      "unpckhpd",
       // VEX-encoded packed forms (G08-T3 stage 4): the three-operand
       // 256-bit and 128-bit forms of the packed arithmetic and moves
       // above, and vzeroupper. Every other VEX form stays Unsupported.
@@ -860,6 +869,10 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vdivps",
       "vdivpd",
       "vpshufd",
+      "vpshuflw",
+      "vpshufhw",
+      "vshufps",
+      "vshufpd",
       "vpunpcklbw",
       "vpunpcklwd",
       "vpunpckldq",
@@ -868,6 +881,24 @@ bool is_scalar_sse(const std::string& mnemonic) {
       "vpunpckhwd",
       "vpunpckhdq",
       "vpunpckhqdq",
+      "vunpcklps",
+      "vunpckhps",
+      "vunpcklpd",
+      "vunpckhpd",
+      "vandps",
+      "vandpd",
+      "vorps",
+      "vorpd",
+      "vxorps",
+      "vxorpd",
+      "vandnps",
+      "vandnpd",
+      "vpbroadcastb",
+      "vpbroadcastw",
+      "vpbroadcastd",
+      "vpbroadcastq",
+      "vbroadcastss",
+      "vbroadcastsd",
       "vpaddb",
       "vpaddw",
       "vpaddd",
@@ -2772,8 +2803,11 @@ struct Lifter {
     // takes a third operand (its 8-bit lane order immediate), and vzeroupper
     // takes none.
     const bool vex = !m.empty() && m.front() == 'v';
+    const bool legacy_three_op =
+        m == "pshufd" || m == "pshuflw" || m == "pshufhw" || m == "shufps" || m == "shufpd";
+    const bool vex_four_op = vex && (m == "vshufps" || m == "vshufpd");
     if (ops.size() != 2 && !(m == "vzeroupper" && ops.empty()) && !(vex && ops.size() == 3) &&
-        !(m == "pshufd" && ops.size() == 3)) {
+        !(legacy_three_op && ops.size() == 3) && !(vex_four_op && ops.size() == 4)) {
       return false;
     }
 
@@ -3004,6 +3038,8 @@ struct Lifter {
             {"vpunpckldq", IrOp::PackedUnpackLow, 4},  {"vpunpcklqdq", IrOp::PackedUnpackLow, 8},
             {"vpunpckhbw", IrOp::PackedUnpackHigh, 1}, {"vpunpckhwd", IrOp::PackedUnpackHigh, 2},
             {"vpunpckhdq", IrOp::PackedUnpackHigh, 4}, {"vpunpckhqdq", IrOp::PackedUnpackHigh, 8},
+            {"vunpcklps", IrOp::PackedUnpackLow, 4},   {"vunpckhps", IrOp::PackedUnpackHigh, 4},
+            {"vunpcklpd", IrOp::PackedUnpackLow, 8},   {"vunpckhpd", IrOp::PackedUnpackHigh, 8},
         };
         for (const VexUnpackForm& form : kVexUnpack) {
           if (m == form.mnemonic) {
@@ -3093,24 +3129,112 @@ struct Lifter {
           return true;
         }
       }
-      // The VEX integer logicals: dest = src1 OP src2 on the whole value, one
-      // wide statement at width 16 or 32. The bitwise rule is its own per-bit
-      // rule at every width; the wide And/Or/Xor cases of the interpreter
-      // apply it quarter by quarter.
-      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn") {
+      // VEX word shuffles (vpshuflw/vpshufhw), two-operand FP shuffles
+      // (vshufps/vshufpd) and scalar broadcasts (vpbroadcast*, vbroadcastss/sd).
+      if (m == "vpshuflw" || m == "vpshufhw") {
+        if (ops.size() != 3 || !is_vector_register(ops[0]) ||
+            (!is_vector_register(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+            ops[2].kind != OperandKind::Immediate) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[1]) && vector_width(ops[1]) != width) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[1], width);
+        if (!source) {
+          return false;
+        }
+        const IrOperand order =
+            IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+        const IrOp op =
+            m == "vpshuflw" ? IrOp::PackedShuffleLowWords : IrOp::PackedShuffleHighWords;
+        IrStatement statement = statement_of(op, IrOperand::register_ref(ops[0].reg, width),
+                                             *source, order, width, instruction);
+        statement.lane_width = 2;
+        push(block, std::move(statement));
+        return true;
+      }
+      if (m == "vshufps" || m == "vshufpd") {
+        if (ops.size() != 4 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
+            vector_width(ops[1]) != vector_width(ops[0]) ||
+            (!is_vector_register(ops[2]) && ops[2].kind != OperandKind::Memory) ||
+            ops[3].kind != OperandKind::Immediate) {
+          return false;
+        }
+        const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+          return false;
+        }
+        const auto source = sse_source(block, instruction, ops[2], width);
+        if (!source) {
+          return false;
+        }
+        IrStatement statement =
+            statement_of(IrOp::PackedShuffleTwo, IrOperand::register_ref(ops[0].reg, width),
+                         IrOperand::register_ref(ops[1].reg, width), *source, width, instruction);
+        statement.c =
+            IrOperand::constant_value(static_cast<std::uint64_t>(ops[3].immediate) & 0xffU, 1);
+        statement.lane_width = m == "vshufps" ? 4 : 8;
+        push(block, std::move(statement));
+        return true;
+      }
+      {
+        struct VexBroadcastForm {
+          const char* mnemonic;
+          std::uint8_t lane_width;
+          bool ymm_only;
+        };
+        static const VexBroadcastForm kVexBroadcast[] = {
+            {"vpbroadcastb", 1, false}, {"vpbroadcastw", 2, false}, {"vpbroadcastd", 4, false},
+            {"vpbroadcastq", 8, false}, {"vbroadcastss", 4, false}, {"vbroadcastsd", 8, true},
+        };
+        for (const VexBroadcastForm& form : kVexBroadcast) {
+          if (m == form.mnemonic) {
+            if (ops.size() != 2 || !is_vector_register(ops[0]) ||
+                (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory)) {
+              return false;
+            }
+            const std::uint8_t width = vector_width(ops[0]);
+            if (form.ymm_only && width != 32) {
+              return false;
+            }
+            const auto source = sse_source(block, instruction, ops[1], form.lane_width);
+            if (!source) {
+              return false;
+            }
+            IrStatement statement =
+                statement_of(IrOp::PackedBroadcast, IrOperand::register_ref(ops[0].reg, width),
+                             *source, IrOperand::none(), width, instruction);
+            statement.lane_width = form.lane_width;
+            push(block, std::move(statement));
+            return true;
+          }
+        }
+      }
+      // The VEX integer and FP bitwise logicals: dest = src1 OP src2 on the
+      // whole value, one wide statement at width 16 or 32. The bitwise rule
+      // is its own per-bit rule at every width; the wide And/Or/Xor/AndNot
+      // cases of the interpreter apply it quarter by quarter.
+      if (m == "vpand" || m == "vpor" || m == "vpxor" || m == "vpandn" || m == "vandps" ||
+          m == "vandpd" || m == "vorps" || m == "vorpd" || m == "vxorps" || m == "vxorpd" ||
+          m == "vandnps" || m == "vandnpd") {
         if (ops.size() != 3 || !is_vector_register(ops[0]) || !is_vector_register(ops[1]) ||
             vector_width(ops[1]) != vector_width(ops[0])) {
           return false;
         }
         const std::uint8_t width = vector_width(ops[0]);
+        if (is_vector_register(ops[2]) && vector_width(ops[2]) != width) {
+          return false;
+        }
         const auto source = sse_source(block, instruction, ops[2], width);
         if (!source) {
           return false;
         }
-        const IrOp op = m == "vpand"   ? IrOp::And
-                        : m == "vpor"  ? IrOp::Or
-                        : m == "vpxor" ? IrOp::Xor
-                                       : IrOp::AndNot;
+        const IrOp op = (m == "vpand" || m == "vandps" || m == "vandpd")   ? IrOp::And
+                        : (m == "vpor" || m == "vorps" || m == "vorpd")    ? IrOp::Or
+                        : (m == "vpxor" || m == "vxorps" || m == "vxorpd") ? IrOp::Xor
+                                                                           : IrOp::AndNot;
         push(block,
              statement_of(op, IrOperand::register_ref(ops[0].reg, width),
                           IrOperand::register_ref(ops[1].reg, width), *source, width, instruction));
@@ -3406,6 +3530,46 @@ struct Lifter {
       push(block, std::move(statement));
       return true;
     }
+    if (m == "pshuflw" || m == "pshufhw") {
+      if (ops.size() != 3 || !is_xmm(ops[0]) ||
+          (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+          ops[2].kind != OperandKind::Immediate) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand order =
+          IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+      const IrOp op = m == "pshuflw" ? IrOp::PackedShuffleLowWords : IrOp::PackedShuffleHighWords;
+      IrStatement statement = statement_of(op, IrOperand::register_ref(ops[0].reg, 16), *source,
+                                           order, 16, instruction);
+      statement.lane_width = 2;
+      statement.preserve_upper_lane = true;
+      push(block, std::move(statement));
+      return true;
+    }
+    if (m == "shufps" || m == "shufpd") {
+      if (ops.size() != 3 || !is_xmm(ops[0]) ||
+          (!is_xmm(ops[1]) && ops[1].kind != OperandKind::Memory) ||
+          ops[2].kind != OperandKind::Immediate) {
+        return false;
+      }
+      const auto source = sse_source(block, instruction, ops[1], 16);
+      if (!source) {
+        return false;
+      }
+      const IrOperand destination = IrOperand::register_ref(ops[0].reg, 16);
+      IrStatement statement =
+          statement_of(IrOp::PackedShuffleTwo, destination, destination, *source, 16, instruction);
+      statement.c =
+          IrOperand::constant_value(static_cast<std::uint64_t>(ops[2].immediate) & 0xffU, 1);
+      statement.lane_width = m == "shufps" ? 4 : 8;
+      statement.preserve_upper_lane = true;
+      push(block, std::move(statement));
+      return true;
+    }
     struct PackedUnpackForm {
       const char* mnemonic;
       IrOp op;
@@ -3416,6 +3580,8 @@ struct Lifter {
         {"punpckldq", IrOp::PackedUnpackLow, 4},  {"punpcklqdq", IrOp::PackedUnpackLow, 8},
         {"punpckhbw", IrOp::PackedUnpackHigh, 1}, {"punpckhwd", IrOp::PackedUnpackHigh, 2},
         {"punpckhdq", IrOp::PackedUnpackHigh, 4}, {"punpckhqdq", IrOp::PackedUnpackHigh, 8},
+        {"unpcklps", IrOp::PackedUnpackLow, 4},   {"unpckhps", IrOp::PackedUnpackHigh, 4},
+        {"unpcklpd", IrOp::PackedUnpackLow, 8},   {"unpckhpd", IrOp::PackedUnpackHigh, 8},
     };
     for (const PackedUnpackForm& form : kPackedUnpack) {
       if (m == form.mnemonic) {
@@ -4503,6 +4669,248 @@ void mark_mixed_parameters(IrFunction& function) {
   }
 }
 
+namespace {
+
+constexpr std::size_t kNoStatement = static_cast<std::size_t>(-1);
+
+bool consumes_flags(const IrStatement& statement) {
+  return (statement.op == IrOp::CondBranch || statement.op == IrOp::CondAssign) &&
+         statement.condition != IrCondition::None;
+}
+
+/// Sets the flags, or changes them in a way that hides an earlier compare.
+bool replaces_flags(const IrStatement& statement) {
+  switch (statement.op) {
+    case IrOp::Compare:
+    case IrOp::Test:
+    case IrOp::CondCompare:
+    case IrOp::CondCompareAdd:
+    case IrOp::AddCarryFlags:
+    case IrOp::FCompare:
+    case IrOp::Call:
+    case IrOp::Unsupported:
+      return true;
+    case IrOp::AddCarry:
+    case IrOp::SubBorrow:
+      return statement.writes_flags;
+    default:
+      return false;
+  }
+}
+
+std::size_t last_flags_writer(const IrBlock& block, std::size_t end) {
+  for (std::size_t i = end; i-- > 0;) {
+    if (replaces_flags(block.statements[i])) {
+      return i;
+    }
+  }
+  return kNoStatement;
+}
+
+bool is_integer_compare(const IrStatement& statement) {
+  return statement.op == IrOp::Compare || statement.op == IrOp::Test;
+}
+
+/// Whether `later` may change the value `operand` had.
+bool may_change(const IrStatement& later, const IrOperand& operand) {
+  if (operand.kind != IrOperandKind::Register && operand.kind != IrOperandKind::Memory) {
+    return false;
+  }
+  if (operand.kind == IrOperandKind::Memory && later.op == IrOp::Store) {
+    return true;
+  }
+  std::vector<std::string> written = later.call_writes;
+  if (later.op != IrOp::Switch && later.dest.kind == IrOperandKind::Register) {
+    written.push_back(later.dest.reg);
+  }
+  for (const std::string& name : written) {
+    const std::string family = register_family(name);
+    if ((!operand.reg.empty() && register_family(operand.reg) == family) ||
+        (!operand.index.empty() && register_family(operand.index) == family)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool changed_between(const IrBlock& block, std::size_t first, std::size_t end,
+                     const IrOperand& operand) {
+  for (std::size_t i = first; i < end; ++i) {
+    if (may_change(block.statements[i], operand)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// A branch or conditional write prints the operands of the compare before it (#400). This
+/// makes that hold: a compare is repeated in a block whose only predecessor set the flags, an
+/// operand that changes before it is read is first saved in a temporary, and a condition that
+/// still has no C form makes the function Partial.
+void keep_condition_operands(IrFunction& function, Architecture architecture) {
+  const std::size_t count = function.blocks.size();
+  std::vector<std::vector<std::size_t>> predecessors(count);
+  for (std::size_t b = 0; b < count; ++b) {
+    const IrBlock& block = function.blocks[b];
+    bool falls_through = true;
+    for (const IrStatement& statement : block.statements) {
+      const auto edge = [&](std::size_t to) {
+        if (to < count) {
+          predecessors[to].push_back(b);
+        }
+      };
+      if (statement.op == IrOp::CondBranch && statement.b.kind == IrOperandKind::Block) {
+        edge(statement.b.block);
+      } else if (statement.op == IrOp::Branch && statement.a.kind == IrOperandKind::Block) {
+        edge(statement.a.block);
+        falls_through = false;
+      } else if (statement.op == IrOp::Switch) {
+        if (statement.a.kind == IrOperandKind::Block) {
+          edge(statement.a.block);
+        }
+        for (const IrSwitchCase& c : statement.switch_cases) {
+          edge(c.target_block);
+        }
+        falls_through = false;
+      } else if (statement.op == IrOp::Return) {
+        falls_through = false;
+      }
+    }
+    if (falls_through && b + 1 < count) {
+      predecessors[b + 1].push_back(b);
+    }
+  }
+
+  // Carry compares into successors. Each pass extends a chain by one block.
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t b = 1; b < count; ++b) {
+      IrBlock& block = function.blocks[b];
+      std::vector<std::size_t> from = predecessors[b];
+      std::sort(from.begin(), from.end());
+      from.erase(std::unique(from.begin(), from.end()), from.end());
+      if (from.size() != 1 || from.front() == b) {
+        continue;
+      }
+      const auto consumer =
+          std::find_if(block.statements.begin(), block.statements.end(), consumes_flags);
+      if (consumer == block.statements.end() ||
+          last_flags_writer(block, static_cast<std::size_t>(consumer - block.statements.begin())) !=
+              kNoStatement) {
+        continue;
+      }
+      const IrBlock& pred = function.blocks[from.front()];
+      const std::size_t at = last_flags_writer(pred, pred.statements.size());
+      if (at == kNoStatement || !is_integer_compare(pred.statements[at]) ||
+          changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].a) ||
+          changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].b)) {
+        continue;
+      }
+      IrStatement copy = pred.statements[at];
+      copy.text = "carried";    // the printer shows the compare once, where the code has it
+      copy.source_address = 0;  // synthesized: no instruction of this block
+      block.statements.insert(block.statements.begin(), std::move(copy));
+      changed = true;
+    }
+  }
+
+  std::uint32_t next_temporary = 0;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& statement : block.statements) {
+      if (statement.dest.kind == IrOperandKind::Register &&
+          statement.dest.reg.rfind("var_", 0) == 0) {
+        next_temporary = std::max(
+            next_temporary, static_cast<std::uint32_t>(
+                                std::strtoul(statement.dest.reg.c_str() + 4, nullptr, 10) + 1));
+      }
+    }
+  }
+
+  bool unprintable = false;
+  for (IrBlock& block : function.blocks) {
+    for (std::size_t i = 0; i < block.statements.size(); ++i) {
+      if (!consumes_flags(block.statements[i])) {
+        continue;
+      }
+      const std::size_t at = last_flags_writer(block, i);
+      IrCondition condition = block.statements[i].condition;
+      if (at == kNoStatement) {
+        unprintable = true;
+        continue;
+      }
+      // Flags from ccmp, adds, adcs and floating compares still print as flags (#400).
+      if (!is_integer_compare(block.statements[at])) {
+        continue;
+      }
+      if (condition == IrCondition::Parity || condition == IrCondition::NoParity) {
+        unprintable = true;
+        continue;
+      }
+      const bool aarch64 = architecture == Architecture::AArch64;
+      if (block.statements[at].op == IrOp::Test) {
+        // A logical test clears carry and overflow, so some conditions are constants that the
+        // printed `(a & b) op 0` cannot say.
+        std::optional<bool> value;
+        if (condition == IrCondition::Carry || condition == IrCondition::Overflow) {
+          value = false;
+        } else if (condition == IrCondition::NoCarry || condition == IrCondition::NoOverflow) {
+          value = true;
+        } else if (aarch64 && (condition == IrCondition::UnsignedLess ||
+                               condition == IrCondition::UnsignedLessEqual)) {
+          value = true;
+        } else if (aarch64 && (condition == IrCondition::UnsignedGreater ||
+                               condition == IrCondition::UnsignedGreaterEqual)) {
+          value = false;
+        }
+        if (value.has_value()) {
+          block.statements[i].text = *value ? "always" : "never";
+          continue;
+        }
+      } else if (condition == IrCondition::Carry || condition == IrCondition::NoCarry) {
+        // The carry of a subtraction is x86's borrow and AArch64's not-borrow.
+        const bool below = (condition == IrCondition::Carry) != aarch64;
+        block.statements[i].condition =
+            below ? IrCondition::UnsignedLess : IrCondition::UnsignedGreaterEqual;
+      }
+      std::string saved_register;  // the register operand `a` was saved from, and into where
+      IrOperand saved;
+      for (const bool first : {true, false}) {
+        const std::size_t compare = last_flags_writer(block, i);
+        const IrOperand operand = first ? block.statements[compare].a : block.statements[compare].b;
+        if (!changed_between(block, compare + 1, i, operand)) {
+          continue;
+        }
+        if (!first && operand.kind == IrOperandKind::Register && operand.reg == saved_register &&
+            operand.width == saved.width) {
+          block.statements[compare].b = saved;  // `test eax, eax` saves one value
+          continue;
+        }
+        IrStatement save;
+        save.op = operand.kind == IrOperandKind::Memory ? IrOp::Load : IrOp::Assign;
+        save.width = operand.width;
+        save.a = operand;
+        save.dest =
+            IrOperand::register_ref("var_" + std::to_string(next_temporary++), operand.width);
+        save.source_address = block.statements[compare].source_address;
+        (first ? block.statements[compare].a : block.statements[compare].b) = save.dest;
+        if (first && operand.kind == IrOperandKind::Register) {
+          saved_register = operand.reg;
+          saved = save.dest;
+        }
+        block.statements.insert(block.statements.begin() + static_cast<std::ptrdiff_t>(compare),
+                                std::move(save));
+        ++i;
+      }
+    }
+  }
+  if (unprintable) {
+    function.partial = true;
+    function.notes.push_back("a condition reads flags that have no C form; it prints as flags");
+  }
+}
+
+}  // namespace
+
 void finish_lifted_function(IrFunction& function, Architecture architecture, BinaryFormat format) {
   mark_mixed_parameters(function);
   if (architecture == Architecture::X86_64 || architecture == Architecture::AArch64) {
@@ -4511,6 +4919,7 @@ void finish_lifted_function(IrFunction& function, Architecture architecture, Bin
   if (architecture == Architecture::X86_64) {
     check_sign_only_results(function);
   }
+  keep_condition_operands(function, architecture);
 }
 
 }  // namespace internal
@@ -6036,6 +6445,7 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
         if (const auto slot = analysis.import_slots.find(target.constant);
             slot != analysis.import_slots.end() && is_c_identifier(slot->second)) {
           function.call_names.emplace(target.constant, slot->second);
+          function.import_call_targets.insert(target.constant);
         }
       }
     }
@@ -6048,6 +6458,9 @@ void name_call_targets(const AnalysisResult& analysis, const Function& lifted_fu
     if (direct_targets.contains(callee.address)) {
       if (std::string name = function_call_name(callee); !name.empty()) {
         function.call_names.emplace(callee.address, std::move(name));
+        if (!callee.import_name.empty()) {
+          function.import_call_targets.insert(callee.address);
+        }
       }
     }
   }

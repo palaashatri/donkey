@@ -139,6 +139,9 @@ struct IrImportHookContext {
 
   std::uint64_t target = 0;
   std::string name;
+  /// The target is an import (`IrFunction::import_call_targets`), not a function of the image
+  /// that only shares its name.
+  bool imported = false;
   std::vector<std::uint64_t> arguments;
   std::vector<IrRegisterValue> registers;
   IrEvalMemory& memory;

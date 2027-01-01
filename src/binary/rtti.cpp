@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -234,7 +235,13 @@ class Reader {
     }
     if (typeinfo.size == kTypeinfoSingleSize) {
       cls.kind = RttiKind::Single;
-      return read_base_pointer(base_address + 16, cls);
+      const auto base_addr = read_base_pointer(base_address + 16);
+      if (!base_addr) {
+        return false;
+      }
+      cls.bases.push_back(*base_addr);
+      cls.base_details.push_back(RttiBaseDetail{*base_addr, 0, std::nullopt, false, true});
+      return true;
     }
     cls.kind = RttiKind::Multiple;
     if (typeinfo.size < kTypeinfoMultipleHeader) {
@@ -248,29 +255,54 @@ class Reader {
            "the base count of a typeinfo object is unreadable", typeinfo.address);
       return false;
     }
-    if (typeinfo.size < kTypeinfoMultipleHeader + count.value() * kTypeinfoBaseEntrySize) {
+    const std::uint64_t max_entries =
+        (typeinfo.size - kTypeinfoMultipleHeader) / kTypeinfoBaseEntrySize;
+    if (count.value() > max_entries) {
       note(info_, Status::Partial, "rtti.typeinfo_size",
            "a typeinfo object is shorter than its base count", typeinfo.address);
       return false;
     }
+    std::set<std::uint64_t> virtual_seen;  // keeps the duplicate check from being quadratic
     for (std::uint32_t i = 0; i < count.value(); ++i) {
-      if (!read_base_pointer(base_address + kTypeinfoMultipleHeader + i * kTypeinfoBaseEntrySize,
-                             cls)) {
+      const std::uint64_t entry_addr =
+          base_address + kTypeinfoMultipleHeader + i * kTypeinfoBaseEntrySize;
+      const auto base_addr = read_base_pointer(entry_addr);
+      if (!base_addr) {
         return false;
       }
+      const auto raw_flags = memory_.file_u64(entry_addr + kPointerSize);
+      if (!raw_flags) {
+        note(info_, Status::Partial, "rtti.typeinfo_unreadable",
+             "the base offset_flags of a typeinfo object is unreadable", entry_addr + kPointerSize);
+        return false;
+      }
+      // Itanium C++ ABI §2.9.5: bit 0 is __virtual_mask, bit 1 is __public_mask,
+      // and the remaining upper bits hold a signed byte offset.
+      const bool is_virtual = (raw_flags.value() & 1ULL) != 0;
+      const bool is_public = (raw_flags.value() & 2ULL) != 0;
+      const auto signed_flags = static_cast<std::int64_t>(raw_flags.value());
+      const std::int64_t offset = signed_flags >> 8;
+      if (is_virtual) {
+        if (virtual_seen.insert(*base_addr).second) {
+          cls.virtual_bases.push_back(*base_addr);
+        }
+      } else {
+        cls.bases.push_back(*base_addr);
+      }
+      cls.base_details.push_back(
+          RttiBaseDetail{*base_addr, offset, std::nullopt, is_virtual, is_public});
     }
     return true;
   }
 
-  bool read_base_pointer(std::uint64_t place, RttiClass& cls) {
+  std::optional<std::uint64_t> read_base_pointer(std::uint64_t place) {
     const Resolved base = memory_.resolve(place);
     if (base.kind != Resolved::Kind::Value || base.value == 0) {
       note(info_, Status::Partial, "rtti.base_unresolved",
            "a base class of a typeinfo object is not a local address", place);
-      return false;
+      return std::nullopt;
     }
-    cls.bases.push_back(base.value);
-    return true;
+    return base.value;
   }
 
   std::optional<std::uint32_t> read_u32(std::uint64_t address) const {
@@ -310,14 +342,46 @@ class Reader {
       }
       words.push_back(word);
     }
-    if (words[1].kind != Resolved::Kind::Value || words[1].value != cls.typeinfo_address) {
-      note(info_, Status::Partial, "rtti.vtable_typeinfo",
-           "a vtable does not point at its class's typeinfo", vtable.address);
+    std::size_t start = 1;
+    if (cls.virtual_bases.empty()) {
+      if (words[1].kind != Resolved::Kind::Value || words[1].value != cls.typeinfo_address) {
+        note(info_, Status::Partial, "rtti.vtable_typeinfo",
+             "a vtable does not point at its class's typeinfo", vtable.address);
+      }
+    } else {
+      // Classes with virtual bases carry vbase-offset entries before the primary group's
+      // (offset_to_top, typeinfo) header.
+      bool found = false;
+      for (std::size_t s = 1; s < words.size(); ++s) {
+        if (words[s].kind == Resolved::Kind::Value && words[s].value == cls.typeinfo_address) {
+          start = s;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        note(info_, Status::Partial, "rtti.vtable_typeinfo",
+             "a vtable does not point at its class's typeinfo", vtable.address);
+        return;
+      }
+      const auto ptr_size = static_cast<std::int64_t>(kPointerSize);
+      for (RttiBaseDetail& detail : cls.base_details) {
+        if (!detail.is_virtual || detail.offset >= 0 || (detail.offset % ptr_size) != 0) {
+          continue;
+        }
+        const std::int64_t slot_idx =
+            static_cast<std::int64_t>(start + 1) + (detail.offset / ptr_size);
+        if (slot_idx >= 0 && static_cast<std::size_t>(slot_idx) + 1 < start &&
+            words[static_cast<std::size_t>(slot_idx)].kind == Resolved::Kind::Value) {
+          detail.resolved_vbase_offset =
+              static_cast<std::int64_t>(words[static_cast<std::size_t>(slot_idx)].value);
+        }
+      }
     }
     RttiVtableGroup group;
-    group.address = vtable.address + kVtableHeaderSize;
-    group.offset_to_top = static_cast<std::int64_t>(words[0].value);
-    std::size_t i = 2;
+    group.address = vtable.address + (start + 1) * kPointerSize;
+    group.offset_to_top = static_cast<std::int64_t>(words[start - 1].value);
+    std::size_t i = start + 1;
     while (i < words.size()) {
       const bool next_group = i + 1 < words.size() && words[i + 1].kind == Resolved::Kind::Value &&
                               words[i + 1].value == cls.typeinfo_address;
@@ -408,6 +472,20 @@ Result<RttiInfo> read_itanium_rtti(const BinaryImage& image, std::span<const std
   Reader reader(image, data, options, info);
   reader.run();
   return info;
+}
+
+std::vector<std::uint64_t> rtti_direct_bases(const RttiClass& cls) {
+  if (cls.base_details.empty()) {
+    return cls.direct_bases.empty() ? cls.bases : cls.direct_bases;
+  }
+  std::vector<std::uint64_t> out;
+  std::set<std::uint64_t> seen;
+  for (const RttiBaseDetail& base : cls.base_details) {
+    if (seen.insert(base.typeinfo_address).second) {
+      out.push_back(base.typeinfo_address);
+    }
+  }
+  return out;
 }
 
 const RttiClass* find_rtti_class(const RttiInfo& info, std::uint64_t typeinfo_address) noexcept {

@@ -65,13 +65,19 @@ bool exec_sql(sqlite3* db, const char* sql, std::string& error_out) {
   return true;
 }
 
-std::string read_text_column(sqlite3_stmt* stmt, int col) {
+bool read_text_column_checked(sqlite3_stmt* stmt, int col, std::string& out) {
+  if (sqlite3_column_type(stmt, col) != SQLITE_TEXT) {
+    return false;
+  }
   const unsigned char* text = sqlite3_column_text(stmt, col);
   const int bytes = sqlite3_column_bytes(stmt, col);
-  if (text == nullptr || bytes <= 0) {
-    return {};
+  if (bytes < 0 || (bytes > 0 && text == nullptr)) {
+    return false;
   }
-  return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+  out.assign(reinterpret_cast<const char*>(
+                 text == nullptr ? reinterpret_cast<const unsigned char*>("") : text),
+             static_cast<std::size_t>(bytes));
+  return true;
 }
 
 bool read_u64_nonneg_checked(sqlite3_stmt* stmt, int col, std::uint64_t& out) noexcept {
@@ -166,32 +172,7 @@ Result<bool> initialize_schema(sqlite3* db) {
   }
   sqlite3_busy_timeout(db, kBusyTimeoutMs);
 
-  auto ver_stmt = prepare(db, "PRAGMA user_version;");
-  if (!ver_stmt.has_value()) {
-    return ver_stmt.diagnostic();
-  }
-  int version = 0;
-  const int step_rc = sqlite3_step(ver_stmt.value().get());
-  if (step_rc != SQLITE_ROW) {
-    return sqlite_error(Status::InvalidInput, "bsim.open_failed", db,
-                        "failed to read BSim schema version");
-  }
-  version = sqlite3_column_int(ver_stmt.value().get(), 0);
-  ver_stmt.value().reset();
-
-  if (version > BsimIndex::kSchemaVersion) {
-    return Diagnostic::make(Status::Unsupported, "bsim.unsupported_schema",
-                            "BSim index schema version " + std::to_string(version) +
-                                " is newer than supported version " +
-                                std::to_string(BsimIndex::kSchemaVersion));
-  }
-  if (version < 0) {
-    return Diagnostic::make(Status::InvalidInput, "bsim.unsupported_schema",
-                            "BSim index schema version is negative");
-  }
-
   static constexpr const char* kSchemaSql =
-      "BEGIN IMMEDIATE;"
       "CREATE TABLE IF NOT EXISTS bsim_binaries ("
       "  id TEXT PRIMARY KEY,"
       "  sha256 TEXT NOT NULL,"
@@ -218,17 +199,52 @@ Result<bool> initialize_schema(sqlite3* db) {
       "  PRIMARY KEY (binary_id, entry)"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_bsim_exact_hash ON bsim_functions(exact_hash);"
-      "PRAGMA user_version = 1;"
-      "COMMIT;";
+      "PRAGMA user_version = 1;";
+
+  if (!exec_sql(db, "BEGIN IMMEDIATE;", err)) {
+    return Diagnostic::make(Status::InvalidInput, "bsim.open_failed",
+                            "failed to begin BSim schema transaction: " + err);
+  }
+  auto rollback_init = [&]() {
+    std::string ignore_err;
+    exec_sql(db, "ROLLBACK;", ignore_err);
+  };
+  auto ver_stmt = prepare(db, "PRAGMA user_version;");
+  if (!ver_stmt.has_value()) {
+    rollback_init();
+    return ver_stmt.diagnostic();
+  }
+  int version = 0;
+  if (sqlite3_step(ver_stmt.value().get()) != SQLITE_ROW) {
+    Diagnostic diag = sqlite_error(Status::InvalidInput, "bsim.open_failed", db,
+                                   "failed to read BSim schema version");
+    rollback_init();
+    return diag;
+  }
+  version = sqlite3_column_int(ver_stmt.value().get(), 0);
+  ver_stmt.value().reset();
+
+  if (version > BsimIndex::kSchemaVersion) {
+    rollback_init();
+    return Diagnostic::make(Status::Unsupported, "bsim.unsupported_schema",
+                            "BSim index schema version " + std::to_string(version) +
+                                " is newer than supported version " +
+                                std::to_string(BsimIndex::kSchemaVersion));
+  }
+  if (version < 0) {
+    rollback_init();
+    return Diagnostic::make(Status::InvalidInput, "bsim.unsupported_schema",
+                            "BSim index schema version is negative");
+  }
 
   if (version == 0) {
-    if (!exec_sql(db, kSchemaSql, err)) {
-      std::string ignore_err;
-      exec_sql(db, "ROLLBACK;", ignore_err);
+    if (!exec_sql(db, kSchemaSql, err) || !exec_sql(db, "COMMIT;", err)) {
+      rollback_init();
       return Diagnostic::make(Status::InvalidInput, "bsim.open_failed",
                               "failed to initialize BSim schema: " + err);
     }
   } else {
+    rollback_init();
     // Verify required tables and columns exist for an already-versioned database.
     auto check = prepare(db,
                          "SELECT b.id, b.sha256, b.arch, b.label, b.function_count,"
@@ -365,8 +381,13 @@ Result<bool> BsimIndex::ingest_binary(const BsimBinaryMeta& meta,
     rollback();
     return del_stmt.diagnostic();
   }
-  sqlite3_bind_text(del_stmt.value().get(), 1, meta.binary_id.data(),
-                    static_cast<int>(meta.binary_id.size()), SQLITE_TRANSIENT);
+  if (sqlite3_bind_text(del_stmt.value().get(), 1, meta.binary_id.data(),
+                        static_cast<int>(meta.binary_id.size()), SQLITE_TRANSIENT) != SQLITE_OK) {
+    Diagnostic diag =
+        sqlite_error(Status::InternalError, "bsim.bind_failed", db_, "failed to bind binary id");
+    rollback();
+    return diag;
+  }
   if (sqlite3_step(del_stmt.value().get()) != SQLITE_DONE) {
     Diagnostic diag = sqlite_error(Status::InternalError, "bsim.delete_failed", db_,
                                    "failed to replace existing BSim binary row");
@@ -381,15 +402,21 @@ Result<bool> BsimIndex::ingest_binary(const BsimBinaryMeta& meta,
     rollback();
     return bin_stmt.diagnostic();
   }
-  sqlite3_bind_text(bin_stmt.value().get(), 1, meta.binary_id.data(),
-                    static_cast<int>(meta.binary_id.size()), SQLITE_TRANSIENT);
-  sqlite3_bind_text(bin_stmt.value().get(), 2, meta.sha256.data(),
-                    static_cast<int>(meta.sha256.size()), SQLITE_TRANSIENT);
-  sqlite3_bind_text(bin_stmt.value().get(), 3, meta.arch.data(), static_cast<int>(meta.arch.size()),
-                    SQLITE_TRANSIENT);
-  sqlite3_bind_text(bin_stmt.value().get(), 4, meta.label.data(),
-                    static_cast<int>(meta.label.size()), SQLITE_TRANSIENT);
-  sqlite3_bind_int64(bin_stmt.value().get(), 5, static_cast<sqlite3_int64>(functions.size()));
+  if (sqlite3_bind_text(bin_stmt.value().get(), 1, meta.binary_id.data(),
+                        static_cast<int>(meta.binary_id.size()), SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_text(bin_stmt.value().get(), 2, meta.sha256.data(),
+                        static_cast<int>(meta.sha256.size()), SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_text(bin_stmt.value().get(), 3, meta.arch.data(),
+                        static_cast<int>(meta.arch.size()), SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_text(bin_stmt.value().get(), 4, meta.label.data(),
+                        static_cast<int>(meta.label.size()), SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_int64(bin_stmt.value().get(), 5, static_cast<sqlite3_int64>(functions.size())) !=
+          SQLITE_OK) {
+    Diagnostic diag = sqlite_error(Status::InternalError, "bsim.bind_failed", db_,
+                                   "failed to bind BSim binary row");
+    rollback();
+    return diag;
+  }
   if (sqlite3_step(bin_stmt.value().get()) != SQLITE_DONE) {
     Diagnostic diag = sqlite_error(Status::InternalError, "bsim.insert_failed", db_,
                                    "failed to insert BSim binary row");
@@ -415,23 +442,31 @@ Result<bool> BsimIndex::ingest_binary(const BsimBinaryMeta& meta,
     sqlite3_clear_bindings(s);
 
     const std::vector<std::uint8_t> hist = encode_histogram(fp);
-    sqlite3_bind_text(s, 1, meta.binary_id.data(), static_cast<int>(meta.binary_id.size()),
-                      SQLITE_TRANSIENT);
-    sqlite3_bind_int64(s, 2, static_cast<sqlite3_int64>(fp.entry));
-    sqlite3_bind_text(s, 3, fp.name.data(), static_cast<int>(fp.name.size()), SQLITE_TRANSIENT);
-    sqlite3_bind_int64(s, 4, static_cast<sqlite3_int64>(fp.block_count));
-    sqlite3_bind_int64(s, 5, static_cast<sqlite3_int64>(fp.statement_count));
-    sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(fp.call_count));
-    sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(fp.branch_count));
-    sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(fp.cond_branch_count));
-    sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(fp.switch_count));
-    sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(fp.load_count));
-    sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(fp.store_count));
-    sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(fp.return_count));
-    sqlite3_bind_int64(s, 13, static_cast<sqlite3_int64>(fp.parameter_count));
-    sqlite3_bind_int64(s, 14, static_cast<sqlite3_int64>(fp.exact_hash));
-    sqlite3_bind_blob(s, 15, hist.empty() ? "" : reinterpret_cast<const void*>(hist.data()),
-                      static_cast<int>(hist.size()), SQLITE_TRANSIENT);
+    const bool bound =
+        sqlite3_bind_text(s, 1, meta.binary_id.data(), static_cast<int>(meta.binary_id.size()),
+                          SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 2, static_cast<sqlite3_int64>(fp.entry)) == SQLITE_OK &&
+        sqlite3_bind_text(s, 3, fp.name.data(), static_cast<int>(fp.name.size()),
+                          SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 4, static_cast<sqlite3_int64>(fp.block_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 5, static_cast<sqlite3_int64>(fp.statement_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 6, static_cast<sqlite3_int64>(fp.call_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 7, static_cast<sqlite3_int64>(fp.branch_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 8, static_cast<sqlite3_int64>(fp.cond_branch_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 9, static_cast<sqlite3_int64>(fp.switch_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 10, static_cast<sqlite3_int64>(fp.load_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 11, static_cast<sqlite3_int64>(fp.store_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 12, static_cast<sqlite3_int64>(fp.return_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 13, static_cast<sqlite3_int64>(fp.parameter_count)) == SQLITE_OK &&
+        sqlite3_bind_int64(s, 14, static_cast<sqlite3_int64>(fp.exact_hash)) == SQLITE_OK &&
+        sqlite3_bind_blob(s, 15, hist.empty() ? "" : reinterpret_cast<const void*>(hist.data()),
+                          static_cast<int>(hist.size()), SQLITE_TRANSIENT) == SQLITE_OK;
+    if (!bound) {
+      Diagnostic diag = sqlite_error(Status::InternalError, "bsim.bind_failed", db_,
+                                     "failed to bind BSim function row");
+      rollback();
+      return diag;
+    }
 
     const int rc = sqlite3_step(s);
     if (rc != SQLITE_DONE) {
@@ -464,8 +499,11 @@ Result<bool> BsimIndex::remove_binary(std::string_view binary_id) {
   if (!stmt.has_value()) {
     return stmt.diagnostic();
   }
-  sqlite3_bind_text(stmt.value().get(), 1, binary_id.data(), static_cast<int>(binary_id.size()),
-                    SQLITE_TRANSIENT);
+  if (sqlite3_bind_text(stmt.value().get(), 1, binary_id.data(), static_cast<int>(binary_id.size()),
+                        SQLITE_TRANSIENT) != SQLITE_OK) {
+    return sqlite_error(Status::InternalError, "bsim.bind_failed", db_,
+                        "failed to bind binary id for removal");
+  }
   if (sqlite3_step(stmt.value().get()) != SQLITE_DONE) {
     return sqlite_error(Status::InternalError, "bsim.delete_failed", db_,
                         "failed to remove binary from BSim index");
@@ -495,14 +533,13 @@ Result<BsimOverview> BsimIndex::overview() const {
                           "failed to read BSim overview");
     }
     BsimBinaryMeta meta;
-    meta.binary_id = read_text_column(s, 0);
-    meta.sha256 = read_text_column(s, 1);
-    meta.arch = read_text_column(s, 2);
-    meta.label = read_text_column(s, 3);
-    if (!read_u64_nonneg_checked(s, 4, meta.function_count) ||
+    if (!read_text_column_checked(s, 0, meta.binary_id) ||
+        !read_text_column_checked(s, 1, meta.sha256) ||
+        !read_text_column_checked(s, 2, meta.arch) || !read_text_column_checked(s, 3, meta.label) ||
+        !read_u64_nonneg_checked(s, 4, meta.function_count) ||
         meta.function_count > std::numeric_limits<std::uint64_t>::max() - out.function_count) {
       return Diagnostic::make(Status::InvalidInput, "bsim.corrupt_row",
-                              "corrupt or overflowing function_count in bsim_binaries");
+                              "corrupt row in bsim_binaries");
     }
     out.function_count += meta.function_count;
     out.binaries.push_back(std::move(meta));
@@ -554,20 +591,24 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
     arch_param = next_param++;
     sql += " AND b.arch = ?" + std::to_string(arch_param);
   }
-  sql += " ORDER BY f.binary_id ASC, f.entry ASC;";
+  sql += " ORDER BY f.binary_id ASC, (f.entry < 0) ASC, f.entry ASC;";
 
   auto stmt = prepare(db_, sql.c_str());
   if (!stmt.has_value()) {
     return stmt.diagnostic();
   }
   sqlite3_stmt* s = stmt.value().get();
-  if (exclude_param != 0) {
-    sqlite3_bind_text(s, exclude_param, options.exclude_binary_id.data(),
-                      static_cast<int>(options.exclude_binary_id.size()), SQLITE_TRANSIENT);
+  if (exclude_param != 0 && sqlite3_bind_text(s, exclude_param, options.exclude_binary_id.data(),
+                                              static_cast<int>(options.exclude_binary_id.size()),
+                                              SQLITE_TRANSIENT) != SQLITE_OK) {
+    return sqlite_error(Status::InternalError, "bsim.bind_failed", db_,
+                        "failed to bind exclude_binary_id");
   }
-  if (arch_param != 0) {
-    sqlite3_bind_text(s, arch_param, options.arch_filter.data(),
-                      static_cast<int>(options.arch_filter.size()), SQLITE_TRANSIENT);
+  if (arch_param != 0 && sqlite3_bind_text(s, arch_param, options.arch_filter.data(),
+                                           static_cast<int>(options.arch_filter.size()),
+                                           SQLITE_TRANSIENT) != SQLITE_OK) {
+    return sqlite_error(Status::InternalError, "bsim.bind_failed", db_,
+                        "failed to bind arch_filter");
   }
 
   while (true) {
@@ -586,13 +627,16 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
     ++result.scanned_rows;
 
     IrFunctionFingerprint candidate;
-    std::string binary_id = read_text_column(s, 0);
-    std::string label = read_text_column(s, 1);
-    std::string sha256 = read_text_column(s, 2);
-    std::string arch = read_text_column(s, 3);
+    std::string binary_id;
+    std::string label;
+    std::string sha256;
+    std::string arch;
+    bool text_ok = read_text_column_checked(s, 0, binary_id) &&
+                   read_text_column_checked(s, 1, label) &&
+                   read_text_column_checked(s, 2, sha256) && read_text_column_checked(s, 3, arch);
     const bool entry_ok = read_u64_bits_checked(s, 4, candidate.entry);
-    candidate.name = read_text_column(s, 5);
-    bool counts_ok = entry_ok && read_u32_checked(s, 6, candidate.block_count) &&
+    text_ok = text_ok && read_text_column_checked(s, 5, candidate.name);
+    bool counts_ok = text_ok && entry_ok && read_u32_checked(s, 6, candidate.block_count) &&
                      read_u32_checked(s, 7, candidate.statement_count) &&
                      read_u32_checked(s, 8, candidate.call_count) &&
                      read_u32_checked(s, 9, candidate.branch_count) &&
@@ -621,7 +665,9 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
     }
     const bool exact_match = (query_fp.exact_hash == candidate.exact_hash &&
                               query_fp.statement_count == candidate.statement_count &&
-                              query_fp.block_count == candidate.block_count);
+                              query_fp.block_count == candidate.block_count &&
+                              query_fp.parameter_count == candidate.parameter_count &&
+                              query_fp.op_histogram == candidate.op_histogram);
 
     BsimMatch match;
     match.binary_id = std::move(binary_id);

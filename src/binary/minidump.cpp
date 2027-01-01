@@ -306,6 +306,22 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
     }
     return stream;
   };
+  const auto stream_u32 = [&](const Stream& stream,
+                              std::uint64_t offset) -> std::optional<std::uint32_t> {
+    if (stream.size < 4 || offset > stream.size - 4) {
+      return std::nullopt;
+    }
+    const auto value = reader.u32(stream.rva + offset, Endian::Little);
+    return value ? std::optional<std::uint32_t>(value.value()) : std::nullopt;
+  };
+  const auto stream_u64 = [&](const Stream& stream,
+                              std::uint64_t offset) -> std::optional<std::uint64_t> {
+    if (stream.size < 8 || offset > stream.size - 8) {
+      return std::nullopt;
+    }
+    const auto value = reader.u64(stream.rva + offset, Endian::Little);
+    return value ? std::optional<std::uint64_t>(value.value()) : std::nullopt;
+  };
 
   if (const auto system = usable(kSystemInfoStream); system && system->size >= 24) {
     const auto architecture = reader.u16(system->rva, Endian::Little);
@@ -321,7 +337,7 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
   }
 
   if (const auto threads = usable(kThreadListStream)) {
-    const auto count = reader.u32(threads->rva, Endian::Little);
+    const auto count = stream_u32(*threads, 0);
     if (!count) {
       note(info, Status::Partial, "minidump.thread_list", "the thread list is truncated",
            threads->rva);
@@ -330,14 +346,15 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
         note(info, Status::ResourceLimit, "minidump.thread_limit", "more threads than the limit",
              threads->rva);
       }
+      const std::uint64_t avail = (threads->size - 4) / kThreadSize;
       const std::uint64_t kept = std::min<std::uint64_t>(count.value(), limits.max_threads);
       for (std::uint64_t i = 0; i < kept; ++i) {
-        const std::uint64_t at = threads->rva + 4 + i * kThreadSize;
-        if (!checked::in_range(at, kThreadSize, file.size())) {
-          note(info, Status::Partial, "minidump.thread_list", "a thread record runs past the file",
-               at);
+        if (i >= avail) {
+          note(info, Status::Partial, "minidump.thread_list",
+               "a thread record runs past the stream", threads->rva + 4 + i * kThreadSize);
           break;
         }
+        const std::uint64_t at = threads->rva + 4 + i * kThreadSize;
         MinidumpThread thread;
         const auto id = reader.u32(at, Endian::Little);
         const auto stack_start = reader.u64(at + 24, Endian::Little);
@@ -371,7 +388,7 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
   }
 
   if (const auto modules = usable(kModuleListStream)) {
-    const auto count = reader.u32(modules->rva, Endian::Little);
+    const auto count = stream_u32(*modules, 0);
     if (!count) {
       note(info, Status::Partial, "minidump.module_list", "the module list is truncated",
            modules->rva);
@@ -380,16 +397,21 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
         note(info, Status::ResourceLimit, "minidump.module_limit", "more modules than the limit",
              modules->rva);
       }
+      const std::uint64_t avail = (modules->size - 4) / kModuleSize;
       const std::uint64_t kept = std::min<std::uint64_t>(count.value(), limits.max_modules);
       for (std::uint64_t i = 0; i < kept; ++i) {
+        if (i >= avail) {
+          note(info, Status::Partial, "minidump.module_list",
+               "a module record runs past the stream", modules->rva + 4 + i * kModuleSize);
+          break;
+        }
         const std::uint64_t at = modules->rva + 4 + i * kModuleSize;
         const auto base = reader.u64(at, Endian::Little);
         const auto size = reader.u32(at + 8, Endian::Little);
         const auto checksum = reader.u32(at + 12, Endian::Little);
         const auto timestamp = reader.u32(at + 16, Endian::Little);
         const auto name_rva = reader.u32(at + 20, Endian::Little);
-        if (!checked::in_range(at, kModuleSize, file.size()) || !base || !size || !checksum ||
-            !timestamp || !name_rva) {
+        if (!base || !size || !checksum || !timestamp || !name_rva) {
           note(info, Status::Partial, "minidump.module_list", "a module record runs past the file",
                at);
           break;
@@ -427,14 +449,26 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
     return true;
   };
   if (const auto memory64 = usable(kMemory64ListStream)) {
-    const auto count = reader.u64(memory64->rva, Endian::Little);
-    const auto base = reader.u64(memory64->rva + 8, Endian::Little);
+    const auto count = stream_u64(*memory64, 0);
+    const auto base = stream_u64(*memory64, 8);
     if (!count || !base) {
       note(info, Status::Partial, "minidump.memory64", "the 64-bit memory list is truncated",
            memory64->rva);
     } else {
+      if (count.value() > limits.max_memory_ranges) {
+        note(info, Status::ResourceLimit, "minidump.memory_limit",
+             "more memory ranges than the limit", memory64->rva);
+      }
+      const std::uint64_t avail = (memory64->size - 16) / kMemoryDescriptorSize;
+      const std::uint64_t kept = std::min<std::uint64_t>(count.value(), limits.max_memory_ranges);
       std::uint64_t offset = base.value();
-      for (std::uint64_t i = 0; i < count.value(); ++i) {
+      for (std::uint64_t i = 0; i < kept; ++i) {
+        if (i >= avail) {
+          note(info, Status::Partial, "minidump.memory64",
+               "a memory descriptor runs past the stream",
+               memory64->rva + 16 + i * kMemoryDescriptorSize);
+          break;
+        }
         const std::uint64_t at = memory64->rva + 16 + i * kMemoryDescriptorSize;
         const auto start = reader.u64(at, Endian::Little);
         const auto size = reader.u64(at + 8, Endian::Little);
@@ -454,12 +488,24 @@ Result<MinidumpInfo> read_minidump(std::span<const std::byte> file, const Minidu
       }
     }
   } else if (const auto memory = usable(kMemoryListStream)) {
-    const auto count = reader.u32(memory->rva, Endian::Little);
+    const auto count = stream_u32(*memory, 0);
     if (!count) {
       note(info, Status::Partial, "minidump.memory_list", "the memory list is truncated",
            memory->rva);
     } else {
-      for (std::uint64_t i = 0; i < count.value(); ++i) {
+      if (count.value() > limits.max_memory_ranges) {
+        note(info, Status::ResourceLimit, "minidump.memory_limit",
+             "more memory ranges than the limit", memory->rva);
+      }
+      const std::uint64_t avail = (memory->size - 4) / kMemoryDescriptorSize;
+      const std::uint64_t kept = std::min<std::uint64_t>(count.value(), limits.max_memory_ranges);
+      for (std::uint64_t i = 0; i < kept; ++i) {
+        if (i >= avail) {
+          note(info, Status::Partial, "minidump.memory_list",
+               "a memory descriptor runs past the stream",
+               memory->rva + 4 + i * kMemoryDescriptorSize);
+          break;
+        }
         const std::uint64_t at = memory->rva + 4 + i * kMemoryDescriptorSize;
         const auto start = reader.u64(at, Endian::Little);
         const auto range = location(reader, at + 8);

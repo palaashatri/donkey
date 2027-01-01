@@ -6545,9 +6545,16 @@ int command_project(const std::vector<std::string_view>& arguments) {
     }
     opts.base_address = target_image.image_base;
     if (!base_override.empty()) {
+      std::string_view hex_text = base_override;
+      if (hex_text.size() > 2 && hex_text[0] == '0' && (hex_text[1] == 'x' || hex_text[1] == 'X')) {
+        hex_text.remove_prefix(2);
+      }
       std::uint64_t parsed_base = 0;
-      if (!parse_u64(base_override, parsed_base)) {
-        return usage_error("invalid --base address");
+      const auto res =
+          std::from_chars(hex_text.data(), hex_text.data() + hex_text.size(), parsed_base, 16);
+      if (hex_text.empty() || res.ec != std::errc{} ||
+          res.ptr != hex_text.data() + hex_text.size()) {
+        return usage_error("invalid --base hex address");
       }
       opts.base_address = parsed_base;
     }

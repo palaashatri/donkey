@@ -11,7 +11,8 @@ namespace {
 
 constexpr int kMaxTypedefHops = 64;
 
-Result<bool> resolve_bitfield_signedness(const TypeTable& table, TypeId id) {
+Result<std::pair<bool, std::uint64_t>> resolve_bitfield_signedness(const TypeTable& table,
+                                                                   TypeId id) {
   for (int hop = 0; hop <= kMaxTypedefHops; ++hop) {
     const TypeDefinition* def = table.find(id);
     if (def == nullptr) {
@@ -19,7 +20,7 @@ Result<bool> resolve_bitfield_signedness(const TypeTable& table, TypeId id) {
                               "bitfield references an unknown type id");
     }
     if (def->kind == TypeKind::Integer || def->kind == TypeKind::Enum) {
-      return def->is_signed;
+      return std::pair<bool, std::uint64_t>{def->is_signed, def->size};
     }
     if (def->kind == TypeKind::Typedef) {
       id = def->target;
@@ -48,9 +49,19 @@ Result<BitfieldValue> extract_bitfield(std::span<const std::byte> bytes, const T
     return Diagnostic::make(Status::InvalidInput, "bitfields.invalid_offset",
                             "bitfield bit_offset must be in 0..7");
   }
-  auto is_signed = resolve_bitfield_signedness(table, field.type);
-  if (!is_signed) {
-    return is_signed.diagnostic();
+  auto resolved = resolve_bitfield_signedness(table, field.type);
+  if (!resolved) {
+    return resolved.diagnostic();
+  }
+  const bool is_signed = resolved.value().first;
+  const std::uint64_t container_bytes = resolved.value().second;
+  if (container_bytes > 0) {
+    std::uint64_t container_bits = 0;
+    if (checked::mul_overflow(container_bytes, std::uint64_t{8}, container_bits) ||
+        static_cast<std::uint64_t>(field.bit_offset) + field.bit_size > container_bits) {
+      return Diagnostic::make(Status::InvalidInput, "bitfields.out_of_bounds",
+                              "bitfield extends past its declared container type");
+    }
   }
 
   const std::uint64_t span_bytes =
@@ -78,7 +89,7 @@ Result<BitfieldValue> extract_bitfield(std::span<const std::byte> bytes, const T
   }
 
   std::int64_t signed_val = static_cast<std::int64_t>(raw);
-  if (is_signed.value() && field.bit_size < 64) {
+  if (is_signed && field.bit_size < 64) {
     const std::uint64_t sign_mask = std::uint64_t{1} << (field.bit_size - 1U);
     if ((raw & sign_mask) != 0) {
       const std::uint64_t ext = raw | (~std::uint64_t{0} << field.bit_size);
@@ -91,7 +102,7 @@ Result<BitfieldValue> extract_bitfield(std::span<const std::byte> bytes, const T
   out.byte_offset = field.offset;
   out.bit_offset = field.bit_offset;
   out.bit_size = field.bit_size;
-  out.is_signed = is_signed.value();
+  out.is_signed = is_signed;
   out.raw_unsigned = raw;
   out.signed_value = signed_val;
   return out;

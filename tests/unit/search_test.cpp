@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -155,4 +156,47 @@ TEST(Search, ABadRegularExpressionIsRefusedWithItsReason) {
   auto empty = donkey::search_text(instructions, "");
   ASSERT_FALSE(empty.has_value());
   EXPECT_EQ(empty.diagnostic().code, "search.regex");
+}
+
+TEST(Search, SupportsNibbleWildcardsInBytePatterns) {
+  const std::vector<std::byte> file = {
+      std::byte{0x48}, std::byte{0x8b}, std::byte{0x04}, std::byte{0x24},
+      std::byte{0x49}, std::byte{0x0b}, std::byte{0xf4}, std::byte{0x2f},
+      std::byte{0x58}, std::byte{0x8b}, std::byte{0x04}, std::byte{0x24},
+  };
+  auto hits = donkey::search_bytes(image_of(file.size()), file, "4? ?b ?4 2?");
+  ASSERT_TRUE(hits.has_value()) << hits.diagnostic().message;
+  EXPECT_EQ(hits.value().addresses, (std::vector<std::uint64_t>{kBase, kBase + 4}));
+
+  for (const char* bad : {"?? ??", "?"}) {
+    auto refused = donkey::search_bytes(image_of(file.size()), file, bad);
+    ASSERT_FALSE(refused.has_value()) << bad;
+    EXPECT_EQ(refused.diagnostic().code, "search.pattern") << bad;
+  }
+}
+
+TEST(Search, HandlesOverflowingSectionFileSizeAndAddressSafely) {
+  const std::vector<std::byte> file = {
+      std::byte{0x90}, std::byte{0x90}, std::byte{0x90}, std::byte{0x90},
+      std::byte{0xaa}, std::byte{0xbb}, std::byte{0xcc}, std::byte{0xdd},
+  };
+  BinaryImage img_size = image_of(file.size());
+  img_size.sections.at(0).file_offset = 4;
+  img_size.sections.at(0).file_size = std::numeric_limits<std::uint64_t>::max();
+  auto hits_size = donkey::search_bytes(img_size, file, "bb cc");
+  ASSERT_TRUE(hits_size.has_value()) << hits_size.diagnostic().message;
+  EXPECT_EQ(hits_size.value().addresses, (std::vector<std::uint64_t>{kBase + 1}));
+
+  const std::vector<std::byte> wrap_file = {
+      std::byte{0xef},
+      std::byte{0x90},
+      std::byte{0xef},
+      std::byte{0x90},
+  };
+  BinaryImage img_addr = image_of(wrap_file.size());
+  img_addr.sections.at(0).address = std::numeric_limits<std::uint64_t>::max() - 1;
+  auto hits_addr = donkey::search_bytes(img_addr, wrap_file, "ef");
+  ASSERT_TRUE(hits_addr.has_value()) << hits_addr.diagnostic().message;
+  EXPECT_EQ(hits_addr.value().addresses,
+            (std::vector<std::uint64_t>{std::numeric_limits<std::uint64_t>::max() - 1}));
 }

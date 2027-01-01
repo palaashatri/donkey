@@ -72,7 +72,21 @@ bool is_name_char(char ch) {
          ch == '_' || ch == '-' || ch == ':' || ch == '.';
 }
 
+bool has_invalid_xml_char(std::string_view text) noexcept {
+  for (char ch : text) {
+    const auto b = static_cast<unsigned char>(ch);
+    if (b < 0x20U && ch != '\t' && ch != '\n' && ch != '\r') {
+      return true;
+    }
+  }
+  return false;
+}
+
 Result<std::string> xml_unescape(std::string_view raw) {
+  if (has_invalid_xml_char(raw)) {
+    return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_char",
+                            "invalid XML 1.0 control character");
+  }
   std::string out;
   out.reserve(raw.size());
   for (std::size_t i = 0; i < raw.size(); ++i) {
@@ -109,7 +123,8 @@ Result<std::string> xml_unescape(std::string_view raw) {
                                 "empty numeric XML character reference");
       }
       const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), cp, base);
-      if (r.ec != std::errc{} || r.ptr != digits.data() + digits.size() || cp == 0 || cp > 0x7FU) {
+      if (r.ec != std::errc{} || r.ptr != digits.data() + digits.size() || cp == 0 || cp > 0x7FU ||
+          (cp < 0x20U && cp != '\t' && cp != '\n' && cp != '\r')) {
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
                                 "unsupported or invalid numeric XML character reference");
       }
@@ -135,13 +150,17 @@ std::string export_ghidra_xml(const AnnotationBundle& bundle) {
   std::vector<const Annotation*> renames;
   std::vector<const Annotation*> comments;
   std::vector<const Annotation*> bookmarks;
+  std::map<std::uint64_t, std::string> rename_by_addr;
   for (const Annotation& ann : bundle.annotations) {
     switch (ann.kind) {
       case AnnotationKind::FunctionStart:
-        functions.push_back(&ann);
+        if (ann.text != "remove") {
+          functions.push_back(&ann);
+        }
         break;
       case AnnotationKind::Rename:
         renames.push_back(&ann);
+        rename_by_addr.try_emplace(ann.address, ann.text);
         break;
       case AnnotationKind::Comment:
         comments.push_back(&ann);
@@ -171,8 +190,11 @@ std::string export_ghidra_xml(const AnnotationBundle& bundle) {
 
   out += "  <FUNCTIONS>\n";
   for (const Annotation* fn : functions) {
+    const auto rename = rename_by_addr.find(fn->address);
+    const std::string_view fn_name =
+        rename != rename_by_addr.end() ? std::string_view{rename->second} : std::string_view{};
     out += "    <FUNCTION ENTRY_POINT=\"" + hex_u64(fn->address) + "\" NAME=\"" +
-           xml_escape(fn->text) + "\"/>\n";
+           xml_escape(fn_name) + "\"/>\n";
   }
   out += "  </FUNCTIONS>\n";
 
@@ -214,6 +236,8 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
     std::string text;
   };
   std::vector<Frame> stack;
+  std::vector<std::pair<std::uint64_t, std::string>> pending_fn_renames;
+  std::map<std::uint64_t, bool> seen_rename_addrs;
   bool saw_root = false;
   std::size_t element_count = 0;
   std::size_t pos = 0;
@@ -256,10 +280,13 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
                                 "invalid FUNCTION ENTRY_POINT attribute");
       }
-      auto r = add_annotation(AnnotationKind::FunctionStart, addr,
-                              std::string(find_attr(frame.attrs, "NAME")));
+      auto r = add_annotation(AnnotationKind::FunctionStart, addr, "define");
       if (!r) {
         return r.diagnostic();
+      }
+      const std::string_view fn_name = find_attr(frame.attrs, "NAME");
+      if (!fn_name.empty()) {
+        pending_fn_renames.emplace_back(addr, std::string(fn_name));
       }
     } else if (frame.tag == "SYMBOL" && parent == "SYMBOL_TABLE") {
       std::uint64_t addr = 0;
@@ -267,6 +294,7 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_address",
                                 "invalid SYMBOL ADDRESS attribute");
       }
+      seen_rename_addrs[addr] = true;
       auto r =
           add_annotation(AnnotationKind::Rename, addr, std::string(find_attr(frame.attrs, "NAME")));
       if (!r) {
@@ -304,14 +332,30 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.unclosed_tag",
                                 "unclosed XML element at end of document");
       }
+      for (std::size_t i = pos; i < xml.size(); ++i) {
+        if (!is_ws(xml[i])) {
+          return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_root",
+                                  "unexpected text outside <PROGRAM> root element");
+        }
+      }
       break;
     }
-    if (lt > pos && !stack.empty()) {
-      auto unescaped = xml_unescape(xml.substr(pos, lt - pos));
-      if (!unescaped) {
-        return unescaped.diagnostic();
+    if (lt > pos) {
+      const std::string_view text_span = xml.substr(pos, lt - pos);
+      if (!stack.empty()) {
+        auto unescaped = xml_unescape(text_span);
+        if (!unescaped) {
+          return unescaped.diagnostic();
+        }
+        stack.back().text += unescaped.value();
+      } else {
+        for (char ch : text_span) {
+          if (!is_ws(ch)) {
+            return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_root",
+                                    "unexpected text outside <PROGRAM> root element");
+          }
+        }
       }
-      stack.back().text += unescaped.value();
     }
     pos = lt;
 
@@ -336,7 +380,7 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
     if (xml.substr(pos).starts_with("<!DOCTYPE") || xml.substr(pos).starts_with("<!ENTITY") ||
         xml.substr(pos).starts_with("<!")) {
       return Diagnostic::make(Status::InvalidInput, "ghidra_xml.dtd_forbidden",
-                              "DOCTYPE and ENTITY declarations are forbidden");
+                              "CDATA, DOCTYPE, and ENTITY declarations are forbidden");
     }
     if (xml.substr(pos).starts_with("</")) {
       pos += 2;
@@ -389,8 +433,11 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
     }
 
     bool self_closing = false;
+    bool need_attr_ws = false;
     while (true) {
+      const std::size_t ws_start = pos;
       skip_ws();
+      const bool had_ws = pos > ws_start;
       if (pos >= xml.size()) {
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.unclosed_tag",
                                 "unterminated XML start tag");
@@ -404,6 +451,10 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
         self_closing = true;
         break;
       }
+      if (need_attr_ws && !had_ws) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "expected whitespace between XML attributes");
+      }
       const std::size_t attr_start = pos;
       while (pos < xml.size() && is_name_char(xml[pos])) {
         ++pos;
@@ -413,6 +464,10 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
                                 "malformed XML attribute name");
       }
       const std::string attr_name(xml.substr(attr_start, pos - attr_start));
+      if (frame.attrs.count(attr_name) != 0) {
+        return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
+                                "duplicate XML attribute '" + attr_name + "'");
+      }
       skip_ws();
       if (pos >= xml.size() || xml[pos] != '=') {
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_attribute",
@@ -436,6 +491,7 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
       }
       frame.attrs[attr_name] = std::move(val.value());
       pos = val_end + 1;
+      need_attr_ws = true;
     }
 
     if (self_closing) {
@@ -451,6 +507,14 @@ Result<AnnotationBundle> parse_ghidra_xml(std::string_view xml, const GhidraXmlL
   if (!saw_root || !stack.empty()) {
     return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_root",
                             "missing or unclosed <PROGRAM> root element");
+  }
+  for (auto& [addr, name] : pending_fn_renames) {
+    if (seen_rename_addrs.emplace(addr, true).second) {
+      auto r = add_annotation(AnnotationKind::Rename, addr, std::move(name));
+      if (!r) {
+        return r.diagnostic();
+      }
+    }
   }
   return bundle;
 }

@@ -1,10 +1,13 @@
 #include "lift_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
+#include <cstdio>
 #include <initializer_list>
 #include <iterator>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -176,6 +179,94 @@ struct Lifter {
   void mark_partial(std::string text) {
     out.notes.push_back(std::move(text));
     out.partial = true;
+  }
+
+  void mark_partial_once(const std::string& text) {
+    if (std::find(out.notes.begin(), out.notes.end(), text) == out.notes.end()) {
+      out.notes.push_back(text);
+    }
+    out.partial = true;
+  }
+
+  static constexpr std::array<const char*, 8> kAapcs64Arguments = {"x0", "x1", "x2", "x3",
+                                                                   "x4", "x5", "x6", "x7"};
+
+  static std::string hex_address(std::uint64_t value) {
+    char buffer[24];
+    std::snprintf(buffer, sizeof(buffer), "0x%llx", static_cast<unsigned long long>(value));
+    return std::string(buffer);
+  }
+
+  const CallPrototype* library_prototype(const Instruction& instruction) const {
+    if (image.architecture != Architecture::AArch64 || !instruction.direct_target.has_value() ||
+        !options.call_prototypes || options.call_prototypes->empty()) {
+      return nullptr;
+    }
+    const auto found = options.call_prototypes->find(instruction.direct_target.value());
+    if (found == options.call_prototypes->end() || found->second.source.empty() ||
+        found->second.parameter_widths.size() > kAapcs64Arguments.size()) {
+      return nullptr;
+    }
+    for (const std::uint8_t width : found->second.parameter_widths) {
+      if (width == 0 || width > 8) {
+        return nullptr;
+      }
+    }
+    return found->second.return_width > 8 ? nullptr : &found->second;
+  }
+
+  void apply_library_prototype(const IrBlock& block, IrStatement& statement,
+                               const CallPrototype& prototype) {
+    for (std::size_t index = 0; index < prototype.parameter_widths.size(); ++index) {
+      statement.call_arguments.push_back(
+          IrOperand::register_ref(kAapcs64Arguments[index], prototype.parameter_widths[index]));
+    }
+    if (prototype.return_width > 0) {
+      statement.dest = IrOperand::register_ref("x0", 8);
+    }
+    statement.signature_source = prototype.source;
+    if (prototype.variadic) {
+      mark_partial_once("a variadic call shows its fixed arguments only");
+      return;
+    }
+    std::set<std::string> extra;
+    for (std::size_t index = prototype.parameter_widths.size(); index < kAapcs64Arguments.size();
+         ++index) {
+      extra.insert(kAapcs64Arguments[index]);
+    }
+    std::set<std::string> read_later;
+    std::set<std::string> written_later;
+    for (std::size_t at = block.statements.size(); at-- > 0;) {
+      const IrStatement& earlier = block.statements[at];
+      if (earlier.op == IrOp::Call) {
+        break;
+      }
+      if (earlier.dest.kind == IrOperandKind::Register && !earlier.dest.reg.empty()) {
+        const std::string family = internal::register_family(earlier.dest.reg);
+        if (extra.contains(family) && !read_later.contains(family) &&
+            !written_later.contains(family)) {
+          note("possible argument mismatch: " + family + " is written at " +
+               hex_address(earlier.source_address) + " and not read before the call at " +
+               hex_address(statement.source_address) + ", whose prototype has " +
+               std::to_string(prototype.parameter_widths.size()) + " parameter(s)");
+        }
+        written_later.insert(family);
+      }
+      const auto add_read = [&](const IrOperand& operand) {
+        if (operand.kind == IrOperandKind::Register && !operand.reg.empty()) {
+          read_later.insert(internal::register_family(operand.reg));
+        } else if (operand.kind == IrOperandKind::Memory) {
+          if (!operand.reg.empty()) read_later.insert(internal::register_family(operand.reg));
+          if (!operand.index.empty()) read_later.insert(internal::register_family(operand.index));
+        }
+      };
+      if (earlier.dest.kind == IrOperandKind::Memory) {
+        add_read(earlier.dest);
+      }
+      add_read(earlier.a);
+      add_read(earlier.b);
+      add_read(earlier.c);
+    }
   }
 
   /// A rounded result depends on FPCR's rounding mode, which the caller may set, and this lifter
@@ -2199,6 +2290,14 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
             lifter.note(
                 "a jump to a known function is lifted as a call with its inferred arguments and "
                 "result, followed by a return");
+          } else if (const CallPrototype* lib_proto =
+                         function.import_name.empty() && function.stub_target.empty()
+                             ? lifter.library_prototype(instruction)
+                             : nullptr) {
+            lifter.apply_library_prototype(out_block, call, *lib_proto);
+            lifter.push(out_block, std::move(call));
+            lifter.mark_partial_once(
+                "a call to an imported function is not executed, so its caller is not verified");
           } else {
             // An import stub's own jump through its slot is the import, not a call of the program.
             if (function.import_name.empty() && function.stub_target.empty()) {
@@ -2261,6 +2360,13 @@ Result<IrFunction> lift_aarch64(const BinaryImage& image, const AnalysisResult& 
         // callee's arguments in x0-x7, its result in x0, and the clobber check after the passes.
         if (resolve_known_call(image, analysis, options, instruction, statement, &lifter.out)) {
           lifter.push(out_block, std::move(statement));
+          continue;
+        }
+        if (const CallPrototype* lib_proto = lifter.library_prototype(instruction)) {
+          lifter.apply_library_prototype(out_block, statement, *lib_proto);
+          lifter.push(out_block, std::move(statement));
+          lifter.mark_partial_once(
+              "a call to an imported function is not executed, so its caller is not verified");
           continue;
         }
         lifter.out.unresolved_calls.push_back(

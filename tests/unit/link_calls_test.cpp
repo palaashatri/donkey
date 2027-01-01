@@ -596,3 +596,274 @@ TEST(LinkCalls, ADuplicateImportNameWithNoDllToTellItApartStaysUnbound) {
   EXPECT_EQ(resolved.value().front().provider, donkey::kUnboundImport);
   EXPECT_EQ(resolved.value().front().to, 0U);
 }
+
+namespace {
+
+void lc_append_u32(std::vector<std::byte>& buf, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i) {
+    buf.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFU));
+  }
+}
+
+void lc_append_u64(std::vector<std::byte>& buf, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i) {
+    buf.push_back(static_cast<std::byte>((v >> (8 * i)) & 0xFFU));
+  }
+}
+
+void lc_append_fixed(std::vector<std::byte>& buf, const std::string& text, std::size_t width) {
+  for (std::size_t i = 0; i < width; ++i) {
+    buf.push_back(static_cast<std::byte>(i < text.size() ? text[i] : '\0'));
+  }
+}
+
+void lc_append_dylib(std::vector<std::byte>& cmds, std::uint32_t lc, const std::string& name) {
+  const std::size_t raw = 24U + name.size() + 1U;
+  const std::uint32_t padded = static_cast<std::uint32_t>((raw + 7U) & ~std::size_t{7U});
+  lc_append_u32(cmds, lc);
+  lc_append_u32(cmds, padded);
+  lc_append_u32(cmds, 24U);
+  lc_append_u32(cmds, 0U);
+  lc_append_u32(cmds, 0x00010000U);
+  lc_append_u32(cmds, 0x00010000U);
+  for (const char ch : name) {
+    cmds.push_back(static_cast<std::byte>(ch));
+  }
+  cmds.push_back(std::byte{0});
+  while ((cmds.size() % 8U) != 0U) {
+    cmds.push_back(std::byte{0});
+  }
+}
+
+struct MachoFixture {
+  std::vector<std::byte> bytes;
+  donkey::BinaryImage image;
+};
+
+struct MachoSymSpec {
+  std::string name;
+  bool defined = false;
+  std::uint64_t addr = 0;
+};
+
+// Builds a valid 64-bit little-endian Mach-O executable or dylib with __text + __stubs.
+MachoFixture build_macho_with_stubs(const std::string& path, bool is_arm64, bool is_dylib,
+                                    const std::string& install_name,
+                                    const std::vector<std::string>& needed,
+                                    const std::vector<std::byte>& text_code,
+                                    std::uint32_t stub_stride,
+                                    const std::vector<MachoSymSpec>& syms,
+                                    const std::vector<std::uint32_t>& indirect_syms) {
+  constexpr std::uint64_t kTextBase = 0x100000000ULL;
+  constexpr std::uint32_t kTextOff = 0x400U;
+  const std::uint32_t text_size =
+      static_cast<std::uint32_t>(std::max<std::size_t>(text_code.size(), 16U));
+  const std::uint32_t stubs_off = (kTextOff + text_size + 15U) & ~15U;
+  const std::uint32_t stubs_size = static_cast<std::uint32_t>(indirect_syms.size()) * stub_stride;
+  const std::uint32_t seg_file_end = (stubs_off + stubs_size + 15U) & ~15U;
+
+  std::vector<std::byte> strtab{std::byte{0}};
+  std::vector<std::byte> symtab;
+  for (const MachoSymSpec& spec : syms) {
+    const std::uint32_t strx = static_cast<std::uint32_t>(strtab.size());
+    for (const char ch : spec.name) {
+      strtab.push_back(static_cast<std::byte>(ch));
+    }
+    strtab.push_back(std::byte{0});
+    lc_append_u32(symtab, strx);
+    symtab.push_back(static_cast<std::byte>(spec.defined ? 0x0FU : 0x01U));
+    symtab.push_back(static_cast<std::byte>(spec.defined ? 1U : 0U));
+    symtab.push_back(std::byte{0});
+    symtab.push_back(std::byte{0});
+    lc_append_u64(symtab, spec.addr);
+  }
+  std::vector<std::byte> indtab;
+  for (const std::uint32_t idx : indirect_syms) {
+    lc_append_u32(indtab, idx);
+  }
+
+  const std::uint32_t symoff = seg_file_end;
+  const std::uint32_t indoff = symoff + static_cast<std::uint32_t>(symtab.size());
+  const std::uint32_t stroff = indoff + static_cast<std::uint32_t>(indtab.size());
+
+  std::vector<std::byte> cmds;
+  std::uint32_t ncmds = 0;
+  if (!install_name.empty()) {
+    lc_append_dylib(cmds, 0x0DU, install_name);
+    ++ncmds;
+  }
+  for (const std::string& dep : needed) {
+    lc_append_dylib(cmds, 0x0CU, dep);
+    ++ncmds;
+  }
+
+  const std::uint32_t nsects = stubs_size > 0U ? 2U : 1U;
+  lc_append_u32(cmds, 0x19U);  // LC_SEGMENT_64
+  lc_append_u32(cmds, 72U + nsects * 80U);
+  lc_append_fixed(cmds, "__TEXT", 16U);
+  lc_append_u64(cmds, kTextBase);
+  lc_append_u64(cmds, 0x2000U);
+  lc_append_u64(cmds, 0U);
+  lc_append_u64(cmds, seg_file_end);
+  lc_append_u32(cmds, 5U);
+  lc_append_u32(cmds, 5U);
+  lc_append_u32(cmds, nsects);
+  lc_append_u32(cmds, 0U);
+
+  lc_append_fixed(cmds, "__text", 16U);
+  lc_append_fixed(cmds, "__TEXT", 16U);
+  lc_append_u64(cmds, kTextBase + kTextOff);
+  lc_append_u64(cmds, text_size);
+  lc_append_u32(cmds, kTextOff);
+  lc_append_u32(cmds, 4U);
+  lc_append_u32(cmds, 0U);
+  lc_append_u32(cmds, 0U);
+  lc_append_u32(cmds, 0x80000400U);
+  lc_append_u32(cmds, 0U);
+  lc_append_u32(cmds, 0U);
+  lc_append_u32(cmds, 0U);
+
+  if (stubs_size > 0U) {
+    lc_append_fixed(cmds, "__stubs", 16U);
+    lc_append_fixed(cmds, "__TEXT", 16U);
+    lc_append_u64(cmds, kTextBase + stubs_off);
+    lc_append_u64(cmds, stubs_size);
+    lc_append_u32(cmds, stubs_off);
+    lc_append_u32(cmds, 2U);
+    lc_append_u32(cmds, 0U);
+    lc_append_u32(cmds, 0U);
+    lc_append_u32(cmds, 0x80000408U);  // S_SYMBOL_STUBS | pure/some instructions
+    lc_append_u32(cmds, 0U);           // reserved1 = indirect index 0
+    lc_append_u32(cmds, stub_stride);  // reserved2 = stub stride
+    lc_append_u32(cmds, 0U);
+  }
+  ++ncmds;
+
+  if (!is_dylib) {
+    lc_append_u32(cmds, 0x80000028U);  // LC_MAIN
+    lc_append_u32(cmds, 24U);
+    lc_append_u64(cmds, kTextOff);
+    lc_append_u64(cmds, 0U);
+    ++ncmds;
+  }
+
+  lc_append_u32(cmds, 0x02U);  // LC_SYMTAB
+  lc_append_u32(cmds, 24U);
+  lc_append_u32(cmds, symoff);
+  lc_append_u32(cmds, static_cast<std::uint32_t>(syms.size()));
+  lc_append_u32(cmds, stroff);
+  lc_append_u32(cmds, static_cast<std::uint32_t>(strtab.size()));
+  ++ncmds;
+
+  lc_append_u32(cmds, 0x0BU);  // LC_DYSYMTAB
+  lc_append_u32(cmds, 80U);
+  for (int i = 0; i < 12; ++i) {
+    lc_append_u32(cmds, 0U);
+  }
+  lc_append_u32(cmds, indoff);
+  lc_append_u32(cmds, static_cast<std::uint32_t>(indirect_syms.size()));
+  for (int i = 0; i < 4; ++i) {
+    lc_append_u32(cmds, 0U);
+  }
+  ++ncmds;
+
+  MachoFixture out;
+  lc_append_u32(out.bytes, 0xFEEDFACFU);
+  lc_append_u32(out.bytes, is_arm64 ? 0x0100000CU : 0x01000007U);
+  lc_append_u32(out.bytes, is_arm64 ? 0U : 3U);
+  lc_append_u32(out.bytes, is_dylib ? 6U : 2U);
+  lc_append_u32(out.bytes, ncmds);
+  lc_append_u32(out.bytes, static_cast<std::uint32_t>(cmds.size()));
+  lc_append_u32(out.bytes, 0x85U);
+  lc_append_u32(out.bytes, 0U);
+  out.bytes.insert(out.bytes.end(), cmds.begin(), cmds.end());
+  out.bytes.resize(kTextOff, std::byte{0});
+  out.bytes.insert(out.bytes.end(), text_code.begin(), text_code.end());
+  out.bytes.resize(seg_file_end, is_arm64 ? std::byte{0x00} : std::byte{0x90});
+  out.bytes.insert(out.bytes.end(), symtab.begin(), symtab.end());
+  out.bytes.insert(out.bytes.end(), indtab.begin(), indtab.end());
+  out.bytes.insert(out.bytes.end(), strtab.begin(), strtab.end());
+
+  auto parsed = donkey::parse_binary(out.bytes, path);
+  EXPECT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  if (parsed.has_value()) {
+    out.image = std::move(parsed.value());
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST(MachoStubs, NamesEachUndefinedStubAndSkipsDefinedOrLocalEntries) {
+  const std::vector<MachoSymSpec> syms{
+      {"_provided_fn", false, 0},
+      {"_own_fn", true, 0x100000400ULL},
+      {"_missing_fn", false, 0},
+  };
+  const std::vector<std::uint32_t> ind{0U, 1U, 0x80000000U, 2U};
+
+  const MachoFixture x64 =
+      build_macho_with_stubs("x64_app", false, false, "", {}, {std::byte{0xc3}}, 6U, syms, ind);
+  const auto x64_stubs = donkey::macho_stub_imports(x64.image, x64.bytes);
+  ASSERT_EQ(x64_stubs.size(), 2U);
+  EXPECT_EQ(x64_stubs.at(0x100000410ULL), "_provided_fn");
+  EXPECT_EQ(x64_stubs.at(0x100000410ULL + 18U), "_missing_fn");
+
+  const MachoFixture arm64 = build_macho_with_stubs(
+      "arm64_app", true, false, "", {},
+      {std::byte{0xc0}, std::byte{0x03}, std::byte{0x5f}, std::byte{0xd6}}, 12U, syms, ind);
+  const auto arm64_stubs = donkey::macho_stub_imports(arm64.image, arm64.bytes);
+  ASSERT_EQ(arm64_stubs.size(), 2U);
+  EXPECT_EQ(arm64_stubs.at(0x100000410ULL), "_provided_fn");
+  EXPECT_EQ(arm64_stubs.at(0x100000410ULL + 36U), "_missing_fn");
+}
+
+TEST(LinkCalls, AMachoCallThroughAStubIsBoundToTheDylibExportItsImporterLoads) {
+  const std::vector<std::byte> consumer_code{
+      std::byte{0xe8}, std::byte{0x0b}, std::byte{0x00}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0xe8}, std::byte{0x0c}, std::byte{0x00},
+      std::byte{0x00}, std::byte{0x00}, std::byte{0xc3},
+  };
+  const MachoFixture consumer = build_macho_with_stubs(
+      "consumer", false, false, "", {"@rpath/libprovider.dylib"}, consumer_code, 6U,
+      {{"_provided_fn", false, 0}, {"_missing_fn", false, 0}}, {0U, 1U});
+  const MachoFixture other =
+      build_macho_with_stubs("libother.dylib", false, true, "@rpath/libother.dylib", {},
+                             {std::byte{0xc3}}, 6U, {{"_provided_fn", true, 0x100000400ULL}}, {});
+  const MachoFixture provider =
+      build_macho_with_stubs("libprovider.dylib", false, true, "@rpath/libprovider.dylib", {},
+                             {std::byte{0xc3}}, 6U, {{"_provided_fn", true, 0x100000400ULL}}, {});
+
+  const std::vector<donkey::LinkInput> inputs{
+      {&consumer.image, consumer.bytes},
+      {&other.image, other.bytes},
+      {&provider.image, provider.bytes},
+  };
+  const donkey::LinkResult linked = donkey::resolve_imports(inputs);
+  auto consumer_analysis = donkey::analyze(consumer.image, consumer.bytes);
+  auto other_analysis = donkey::analyze(other.image, other.bytes);
+  auto provider_analysis = donkey::analyze(provider.image, provider.bytes);
+  ASSERT_TRUE(consumer_analysis.has_value() && other_analysis.has_value() &&
+              provider_analysis.has_value());
+  const std::vector<donkey::AnalysisResult> analyses{
+      consumer_analysis.value(), other_analysis.value(), provider_analysis.value()};
+
+  auto resolved = donkey::resolve_import_calls(inputs, linked, analyses);
+  ASSERT_TRUE(resolved.has_value()) << resolved.diagnostic().message;
+
+  const donkey::ImportCall* bound = call_named(resolved.value(), "_provided_fn");
+  ASSERT_NE(bound, nullptr);
+  EXPECT_EQ(bound->importer, 0U);
+  EXPECT_EQ(bound->from, 0x100000400ULL);
+  EXPECT_EQ(bound->kind, donkey::XrefKind::Call);
+  EXPECT_EQ(bound->stub, 0x100000410ULL);
+  EXPECT_EQ(bound->provider, 2U);
+  EXPECT_EQ(bound->to, 0x100000400ULL);
+
+  const donkey::ImportCall* missing = call_named(resolved.value(), "_missing_fn");
+  ASSERT_NE(missing, nullptr);
+  EXPECT_EQ(missing->from, 0x100000405ULL);
+  EXPECT_EQ(missing->stub, 0x100000416ULL);
+  EXPECT_EQ(missing->provider, donkey::kUnboundImport);
+  EXPECT_EQ(missing->to, 0U);
+}

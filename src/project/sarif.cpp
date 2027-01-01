@@ -1,9 +1,9 @@
 #include "donkey/project/sarif.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <set>
-#include <sstream>
 
 #include "donkey/core/json.h"
 
@@ -28,19 +28,20 @@ std::optional<std::uint64_t> parse_optional_u64(const JsonValue* value) {
   if (value == nullptr) {
     return std::nullopt;
   }
-  if (value->is_number() && value->number >= 0.0) {
-    return static_cast<std::uint64_t>(value->number);
-  }
-  if (value->is_string() && !value->text.empty()) {
-    std::uint64_t parsed = 0;
-    unsigned long long tmp = 0;
-    char trailing = '\0';
-    if (std::sscanf(value->text.c_str(), "0x%llx%c", &tmp, &trailing) == 1) {
-      parsed = static_cast<std::uint64_t>(tmp);
-      return parsed;
+  if ((value->is_number() || value->is_string()) && !value->text.empty()) {
+    std::string_view text = value->text;
+    int base = 10;
+    if (value->is_string() && text.size() > 2 && text[0] == '0' &&
+        (text[1] == 'x' || text[1] == 'X')) {
+      base = 16;
+      text.remove_prefix(2);
     }
-    if (std::sscanf(value->text.c_str(), "%llu%c", &tmp, &trailing) == 1) {
-      parsed = static_cast<std::uint64_t>(tmp);
+    if (text.empty()) {
+      return std::nullopt;
+    }
+    std::uint64_t parsed = 0;
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), parsed, base);
+    if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
       return parsed;
     }
   }
@@ -114,104 +115,114 @@ Result<std::string> export_sarif(const SarifDocument& document, const SarifLimit
     return a->message < b->message;
   });
 
-  std::ostringstream out;
-  out << "{\n";
-  out << "  \"$schema\": " << json_quote_utf8(kSarifSchema) << ",\n";
-  out << "  \"version\": " << json_quote_utf8(kSarifVersion) << ",\n";
-  out << "  \"runs\": [\n";
-  out << "    {\n";
-  out << "      \"tool\": {\n";
-  out << "        \"driver\": {\n";
-  out << "          \"name\": "
-      << json_quote_utf8(document.tool_name.empty() ? "donkey" : document.tool_name);
+  std::string out;
+  const auto check_size = [&]() -> bool { return out.size() <= limits.max_bytes; };
+  auto too_large = []() {
+    return Diagnostic::make(Status::ResourceLimit, "sarif.too_large",
+                            "Serialized SARIF output exceeds configured byte limit");
+  };
+  out += "{\n";
+  out += "  \"$schema\": " + json_quote_utf8(kSarifSchema) + ",\n";
+  out += "  \"version\": " + json_quote_utf8(kSarifVersion) + ",\n";
+  out += "  \"runs\": [\n";
+  out += "    {\n";
+  out += "      \"tool\": {\n";
+  out += "        \"driver\": {\n";
+  out += "          \"name\": " +
+         json_quote_utf8(document.tool_name.empty() ? "donkey" : document.tool_name);
   if (!document.tool_version.empty()) {
-    out << ",\n          \"version\": " << json_quote_utf8(document.tool_version);
+    out += ",\n          \"version\": " + json_quote_utf8(document.tool_version);
   }
   if (!rule_ids.empty()) {
-    out << ",\n          \"rules\": [\n";
+    out += ",\n          \"rules\": [\n";
     bool first_rule = true;
     for (const std::string& id : rule_ids) {
       if (!first_rule) {
-        out << ",\n";
+        out += ",\n";
       }
       first_rule = false;
-      out << "            { \"id\": " << json_quote_utf8(id) << " }";
+      out += "            { \"id\": " + json_quote_utf8(id) + " }";
+      if (!check_size()) {
+        return too_large();
+      }
     }
-    out << "\n          ]";
+    out += "\n          ]";
   }
-  out << "\n        }\n";
-  out << "      },\n";
+  out += "\n        }\n";
+  out += "      },\n";
 
   if (!document.artifact_uri.empty() || !document.image_sha256.empty()) {
-    out << "      \"artifacts\": [\n";
-    out << "        {\n";
-    out << "          \"location\": { \"uri\": " << json_quote_utf8(document.artifact_uri) << " }";
+    out += "      \"artifacts\": [\n";
+    out += "        {\n";
+    out += "          \"location\": { \"uri\": " + json_quote_utf8(document.artifact_uri) + " }";
     if (!document.image_sha256.empty()) {
-      out << ",\n          \"hashes\": { \"sha-256\": " << json_quote_utf8(document.image_sha256)
-          << " }";
+      out += ",\n          \"hashes\": { \"sha-256\": " + json_quote_utf8(document.image_sha256) +
+             " }";
     }
-    out << "\n        }\n";
-    out << "      ],\n";
+    out += "\n        }\n";
+    out += "      ],\n";
   }
 
-  out << "      \"results\": [";
+  out += "      \"results\": [";
   if (!ordered.empty()) {
-    out << "\n";
+    out += "\n";
   }
   for (std::size_t i = 0; i < ordered.size(); ++i) {
     const SarifResult& r = *ordered[i];
     if (i > 0) {
-      out << ",\n";
+      out += ",\n";
     }
-    out << "        {\n";
-    out << "          \"ruleId\": " << json_quote_utf8(r.rule_id) << ",\n";
-    out << "          \"level\": " << json_quote_utf8(r.level) << ",\n";
-    out << "          \"message\": { \"text\": " << json_quote_utf8(r.message) << " }";
+    out += "        {\n";
+    out += "          \"ruleId\": " + json_quote_utf8(r.rule_id) + ",\n";
+    out += "          \"level\": " + json_quote_utf8(r.level) + ",\n";
+    out += "          \"message\": { \"text\": " + json_quote_utf8(r.message) + " }";
 
     const std::string uri = r.artifact_uri.empty() ? document.artifact_uri : r.artifact_uri;
     if (!uri.empty() || r.file_offset.has_value() || r.address.has_value()) {
-      out << ",\n          \"locations\": [\n";
-      out << "            {\n";
-      out << "              \"physicalLocation\": {\n";
+      out += ",\n          \"locations\": [\n";
+      out += "            {\n";
+      out += "              \"physicalLocation\": {\n";
       bool need_comma = false;
       if (!uri.empty()) {
-        out << "                \"artifactLocation\": { \"uri\": " << json_quote_utf8(uri) << " }";
+        out += "                \"artifactLocation\": { \"uri\": " + json_quote_utf8(uri) + " }";
         need_comma = true;
       }
       if (r.file_offset.has_value()) {
         if (need_comma) {
-          out << ",\n";
+          out += ",\n";
         }
-        out << "                \"region\": { \"byteOffset\": " << *r.file_offset << " }";
+        out += "                \"region\": { \"byteOffset\": " + std::to_string(*r.file_offset) +
+               " }";
         need_comma = true;
       }
       if (r.address.has_value()) {
         if (need_comma) {
-          out << ",\n";
+          out += ",\n";
         }
-        out << "                \"address\": { \"absoluteAddress\": " << *r.address
-            << ", \"name\": " << json_quote_utf8(format_hex(*r.address)) << " }";
+        out += "                \"address\": { \"absoluteAddress\": " + std::to_string(*r.address) +
+               ", \"name\": " + json_quote_utf8(format_hex(*r.address)) + " }";
       }
-      out << "\n              }\n";
-      out << "            }\n";
-      out << "          ]";
+      out += "\n              }\n";
+      out += "            }\n";
+      out += "          ]";
     }
-    out << "\n        }";
+    out += "\n        }";
+    if (!check_size()) {
+      return too_large();
+    }
   }
   if (!ordered.empty()) {
-    out << "\n      ";
+    out += "\n      ";
   }
-  out << "]\n";
-  out << "    }\n";
-  out << "  ]\n";
-  out << "}\n";
+  out += "]\n";
+  out += "    }\n";
+  out += "  ]\n";
+  out += "}\n";
 
-  std::string text = out.str();
-  if (text.size() > limits.max_bytes) {
-    return Diagnostic::make(Status::ResourceLimit, "sarif.too_large",
-                            "Serialized SARIF output exceeds configured byte limit");
+  if (!check_size()) {
+    return too_large();
   }
-  return text;
+  return out;
 }
 
 Result<SarifDocument> import_sarif(std::string_view json_text, const SarifLimits& limits) {

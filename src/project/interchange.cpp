@@ -1716,9 +1716,18 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
                          "unsupported annotation schema '" + bundle.schema + "' (expected '" +
                              std::string(kAnnotationInterchangeSchema) + "')");
   }
+  if (bundle.project_schema_version < 1 || bundle.project_schema_version > kProjectSchemaVersion) {
+    return invalid<void>(
+        "interchange.unsupported_schema",
+        "project_schema_version must be between 1 and " + format_i64(kProjectSchemaVersion));
+  }
   if (!is_lower_hex_sha256(bundle.image.sha256)) {
     return invalid<void>("interchange.invalid_image",
                          "bundle image sha256 is not a 64-character lowercase hex digest");
+  }
+  if (bundle.image.image_base > kMaxStoredInt || bundle.image.entry_point > kMaxStoredInt) {
+    return invalid<void>("interchange.invalid_image",
+                         "bundle image base and entry point must fit in non-negative int64");
   }
   if (auto valid = bundle.types.validate(); !valid) {
     return Result<void>(valid.diagnostic());
@@ -1726,12 +1735,20 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
 
   std::set<std::int64_t> seen_lib_ids;
   for (const TypeLibraryRecord& rec : bundle.type_libraries) {
-    if (rec.id <= 0) {
-      return invalid<void>("interchange.invalid_type_library", "type library id must be positive");
+    if (rec.id <= 0 || rec.added_types > kMaxStoredInt || rec.collisions > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_type_library",
+                           "type library id/counts are out of range");
     }
     if (!rec.body_sha256.empty() && !is_lower_hex_sha256(rec.body_sha256)) {
       return invalid<void>("interchange.invalid_type_library",
                            "type library body_sha256 must be empty or 64 lowercase hex digits");
+    }
+    for (const std::string& prov : rec.provides) {
+      if (prov.empty() || prov.size() > kMaxMetadataBytes || contains_nul(prov) ||
+          prov.find('\n') != std::string::npos) {
+        return invalid<void>("interchange.invalid_type_library",
+                             "type library provides entry is invalid");
+      }
     }
     if (!seen_lib_ids.insert(rec.id).second) {
       return invalid<void>("interchange.duplicate_type_library",
@@ -1739,6 +1756,25 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
     }
   }
   for (const TypeDefinition& def : bundle.types.list()) {
+    if (def.id.value() > kMaxStoredInt || def.size > kMaxStoredInt || def.count > kMaxStoredInt ||
+        def.alignment > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_type",
+                           "type numeric fields must fit in non-negative int64");
+    }
+    if (def.name.size() > kMaxTypeNameBytes || contains_nul(def.name)) {
+      return invalid<void>("interchange.invalid_type", "type name is invalid");
+    }
+    for (const TypeField& field : def.fields) {
+      if (field.offset > kMaxStoredInt || field.name.size() > kMaxTypeNameBytes ||
+          contains_nul(field.name)) {
+        return invalid<void>("interchange.invalid_type", "type field is invalid");
+      }
+    }
+    for (const TypeEnumerator& en : def.enumerators) {
+      if (en.name.size() > kMaxTypeNameBytes || contains_nul(en.name)) {
+        return invalid<void>("interchange.invalid_type", "type enumerator name is invalid");
+      }
+    }
     if (def.library != 0 && seen_lib_ids.find(def.library) == seen_lib_ids.end()) {
       return invalid<void>("interchange.dangling_type_library_ref",
                            "type refers to missing type library id " + format_i64(def.library));
@@ -1747,8 +1783,13 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
 
   std::set<std::pair<AnnotationKind, std::uint64_t>> seen_annotations;
   for (const Annotation& ann : bundle.annotations) {
-    if (ann.text.empty()) {
-      return invalid<void>("interchange.invalid_annotation", "annotation text must not be empty");
+    if (ann.address > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_annotation",
+                           "annotation address must fit in non-negative int64");
+    }
+    if (ann.text.empty() || ann.text.size() > kMaxAnnotationLength || contains_nul(ann.text)) {
+      return invalid<void>("interchange.invalid_annotation",
+                           "annotation text must be non-empty, within limit, and contain no NUL");
     }
     if (ann.kind == AnnotationKind::FunctionStart && ann.text != "define" && ann.text != "remove") {
       return invalid<void>("interchange.invalid_annotation",
@@ -1776,6 +1817,10 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
 
   std::set<std::pair<std::uint64_t, std::string>> seen_local_names;
   for (const LocalName& ln : bundle.local_names) {
+    if (ln.function_address > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_local_name",
+                           "local name function_address must fit in non-negative int64");
+    }
     if (!local_variable_key_valid(ln.variable)) {
       return invalid<void>("interchange.invalid_local_name",
                            "invalid local variable key '" + ln.variable + "'");
@@ -1793,6 +1838,10 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
 
   std::set<std::pair<std::uint64_t, std::string>> seen_local_types;
   for (const LocalType& lt : bundle.local_types) {
+    if (lt.function_address > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_local_type",
+                           "local type function_address must fit in non-negative int64");
+    }
     if (!local_variable_key_valid(lt.variable)) {
       return invalid<void>("interchange.invalid_local_type",
                            "invalid local variable key '" + lt.variable + "'");
@@ -1813,6 +1862,10 @@ Result<void> validate_bundle_entries(const AnnotationBundle& bundle) {
 
   std::set<std::pair<TypeApplicationKind, std::uint64_t>> seen_apps;
   for (const TypeApplication& app : bundle.type_applications) {
+    if (app.address > kMaxStoredInt) {
+      return invalid<void>("interchange.invalid_type_application",
+                           "type application address must fit in non-negative int64");
+    }
     if (!app.type_id.valid() || bundle.types.find(app.type_id) == nullptr) {
       return invalid<void>(
           "interchange.dangling_type_ref",

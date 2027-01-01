@@ -183,5 +183,56 @@ TEST(CallPaths, LargeGraphSetupRespectsCancellationAndCompletesWhenActive) {
   EXPECT_EQ(reach_cancelled.diagnostic().code, "call_paths.cancelled");
 }
 
+TEST(CallPaths, ReachingCallersRespectsDepthExclusionsCyclesAndLimits) {
+  const CallGraph g = make_diamond_graph();
+
+  CallPathOptions depth0;
+  depth0.max_depth = 0;
+  const auto r0 = find_reaching_callers(g, 0x5000, depth0);
+  ASSERT_TRUE(r0.has_value());
+  EXPECT_EQ(r0.value(), (std::vector<std::uint64_t>{0x5000}));
+
+  CallPathOptions depth1;
+  depth1.max_depth = 1;
+  const auto r1 = find_reaching_callers(g, 0x5000, depth1);
+  ASSERT_TRUE(r1.has_value());
+  EXPECT_EQ(r1.value(), (std::vector<std::uint64_t>{0x4000, 0x5000}));
+
+  CallPathOptions full;
+  full.max_depth = 10;
+  const auto r_full = find_reaching_callers(g, 0x5000, full);
+  ASSERT_TRUE(r_full.has_value());
+  EXPECT_EQ(r_full.value(), (std::vector<std::uint64_t>{0x1000, 0x2000, 0x3000, 0x4000, 0x5000}));
+
+  CallPathOptions mid_excl = full;
+  mid_excl.excluded_functions.insert(0x2000);
+  const auto r_mid = find_reaching_callers(g, 0x5000, mid_excl);
+  ASSERT_TRUE(r_mid.has_value());
+  EXPECT_EQ(r_mid.value(), (std::vector<std::uint64_t>{0x1000, 0x3000, 0x4000, 0x5000}));
+
+  CallPathOptions target_excl = full;
+  target_excl.excluded_functions.insert(0x5000);
+  const auto r_target = find_reaching_callers(g, 0x5000, target_excl);
+  ASSERT_TRUE(r_target.has_value());
+  EXPECT_TRUE(r_target.value().empty());
+
+  CallPathOptions limited;
+  limited.max_depth = 10;
+  limited.max_expansions = 1;
+  const auto r_lim = find_reaching_callers(g, 0x5000, limited);
+  ASSERT_FALSE(r_lim.has_value());
+  EXPECT_EQ(r_lim.status(), Status::ResourceLimit);
+  EXPECT_EQ(r_lim.diagnostic().code, "call_paths.expansion_limit");
+
+  CancellationToken token;
+  token.cancel();
+  CallPathOptions cancelled;
+  cancelled.cancellation_token = token;
+  const auto r_cancel = find_reaching_callers(g, 0x5000, cancelled);
+  ASSERT_FALSE(r_cancel.has_value());
+  EXPECT_EQ(r_cancel.status(), Status::Cancelled);
+  EXPECT_EQ(r_cancel.diagnostic().code, "call_paths.cancelled");
+}
+
 }  // namespace
 }  // namespace donkey

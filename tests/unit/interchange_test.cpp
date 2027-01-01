@@ -619,6 +619,7 @@ TEST(Interchange, DirectImportRejectsMalformedBundles) {
 
   AnnotationBundle base;
   base.schema = std::string(donkey::kAnnotationInterchangeSchema);
+  base.project_schema_version = donkey::kProjectSchemaVersion;
   base.image.sha256 = kShaA;
   base.types = make_sample_types();
 

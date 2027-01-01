@@ -271,3 +271,45 @@ TEST(StackDelta, LeaveRestoresTheStackFromTheFramePointer) {
   EXPECT_FALSE(deltas.frame_pointer[0][6].has_value());
   EXPECT_TRUE(deltas.complete);
 }
+
+TEST(StackDelta, SignedOverflowBecomesUnknownWithoutUndefinedBehavior) {
+  // sub rsp, 0x7fffffffffffffff; sub rsp, 2; call 0x2000; ret
+  IrFunction function;
+  function.blocks.resize(1);
+  auto& statements = function.blocks[0].statements;
+  statements.push_back(make_statement(IrOp::Sub, stack_register(), stack_register(),
+                                      IrOperand::constant_value(0x7fffffffffffffffULL, 8), 0x1000));
+  statements.push_back(make_statement(IrOp::Sub, stack_register(), stack_register(),
+                                      IrOperand::constant_value(2, 8), 0x1001));
+  statements.push_back(make_statement(IrOp::Call, IrOperand{}, IrOperand::constant_value(0x2000, 8),
+                                      IrOperand{}, 0x1002));
+  statements.push_back(return_statement(0x1003));
+
+  const StackDeltas deltas = donkey::stack_deltas(function, Architecture::X86_64);
+  EXPECT_FALSE(deltas.complete);
+  EXPECT_EQ(deltas.before_instruction(0x1001), std::optional<std::int64_t>(-0x7fffffffffffffffLL));
+  EXPECT_FALSE(deltas.after_instruction(0x1001).has_value());
+  EXPECT_FALSE(deltas.callee_entry(0x1002).has_value());
+}
+
+TEST(StackDelta, NegativeAddImmediateStillTracksAndCalleeEntryChecksUnderflow) {
+  // add rsp, -16; sub rsp, 0x7ffffffffffffff0 (hits INT64_MIN); call 0x2000 (callee_entry would
+  // underflow INT64_MIN - 8 -> unknown); ret
+  IrFunction function;
+  function.blocks.resize(1);
+  auto& statements = function.blocks[0].statements;
+  statements.push_back(make_statement(IrOp::Add, stack_register(), stack_register(),
+                                      IrOperand::constant_value(0xfffffffffffffff0ULL, 8), 0x1000));
+  statements.push_back(make_statement(IrOp::Sub, stack_register(), stack_register(),
+                                      IrOperand::constant_value(0x7ffffffffffffff0ULL, 8), 0x1001));
+  statements.push_back(make_statement(IrOp::Call, IrOperand{}, IrOperand::constant_value(0x2000, 8),
+                                      IrOperand{}, 0x1002));
+  statements.push_back(return_statement(0x1003));
+
+  const StackDeltas deltas = donkey::stack_deltas(function, Architecture::X86_64);
+  EXPECT_TRUE(deltas.complete);
+  EXPECT_EQ(deltas.after_instruction(0x1000), std::optional<std::int64_t>(-16));
+  EXPECT_EQ(deltas.before_instruction(0x1002),
+            std::optional<std::int64_t>(-0x7fffffffffffffffLL - 1LL));
+  EXPECT_FALSE(deltas.callee_entry(0x1002).has_value());
+}

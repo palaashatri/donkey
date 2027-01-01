@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -132,8 +134,17 @@ bool may_overlap(const IrOperand& written, const SlotKey& slot) {
   }
   const auto start_written = static_cast<std::int64_t>(written.constant);
   const auto start_slot = static_cast<std::int64_t>(slot.offset);
-  return start_written < start_slot + static_cast<std::int64_t>(slot.width) &&
-         start_slot < start_written + static_cast<std::int64_t>(written.width);
+  constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+  if (start_written > kMax - static_cast<std::int64_t>(written.width) ||
+      start_slot > kMax - static_cast<std::int64_t>(slot.width)) {
+    return true;
+  }
+  if (start_written >= start_slot) {
+    return static_cast<std::uint64_t>(start_written) - static_cast<std::uint64_t>(start_slot) <
+           static_cast<std::uint64_t>(slot.width);
+  }
+  return static_cast<std::uint64_t>(start_slot) - static_cast<std::uint64_t>(start_written) <
+         static_cast<std::uint64_t>(written.width);
 }
 
 /// The member a memory operand accesses through `fact`, or null when the operand is no plain

@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 #include <sqlite3.h>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +15,24 @@
 
 namespace donkey {
 namespace {
+
+struct ScopedTempFile {
+  std::filesystem::path path;
+  explicit ScopedTempFile(const char* tag) {
+    static std::atomic<std::uint64_t> counter{0};
+    const auto stamp = static_cast<unsigned long long>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    path = std::filesystem::temp_directory_path() /
+           ("donkey_bsim_" + std::string(tag) + "_" + std::to_string(stamp) + "_" +
+            std::to_string(counter.fetch_add(1)) + ".sqlite");
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+  ~ScopedTempFile() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+};
 
 IrStatement make_stmt(IrOp op, std::uint8_t width = 8, IrCondition cond = IrCondition::None) {
   IrStatement s;
@@ -116,9 +136,8 @@ TEST(BsimIndex, IngestQueryOverviewAndFilters) {
 }
 
 TEST(BsimIndex, PersistsToFileAndRejectsNewerSchema) {
-  const auto temp_path =
-      std::filesystem::temp_directory_path() / "donkey_bsim_index_persist_test.sqlite";
-  std::filesystem::remove(temp_path);
+  ScopedTempFile scoped("persist");
+  const auto& temp_path = scoped.path;
 
   IrFunctionFingerprint fp =
       fingerprint_ir_function(make_simple_add(0x8000000000001000ULL, "hi_addr", "rdi", "rsi"));
@@ -223,9 +242,8 @@ TEST(BsimIndex, ValidatesQueryOptionsAndReportsScanTruncation) {
 }
 
 TEST(BsimIndex, RejectsCorruptHistogramBlob) {
-  const auto temp_path =
-      std::filesystem::temp_directory_path() / "donkey_bsim_index_corrupt_test.sqlite";
-  std::filesystem::remove(temp_path);
+  ScopedTempFile scoped("corrupt");
+  const auto& temp_path = scoped.path;
 
   const auto fp = fingerprint_ir_function(make_simple_add(0x100, "f1", "rdi", "rsi"));
   {
@@ -330,9 +348,8 @@ TEST(BsimIndex, ValidatesPathsNonSqliteFilesCorruptSchemaAndCorruptRows) {
   EXPECT_FALSE(empty_path.has_value());
   EXPECT_EQ(empty_path.diagnostic().code, "bsim.invalid_path");
 
-  const auto garbage_path =
-      std::filesystem::temp_directory_path() / "donkey_bsim_index_garbage.sqlite";
-  std::filesystem::remove(garbage_path);
+  ScopedTempFile scoped_garbage("garbage");
+  const auto& garbage_path = scoped_garbage.path;
   {
     std::FILE* f = std::fopen(garbage_path.string().c_str(), "wb");
     ASSERT_NE(f, nullptr);
@@ -345,9 +362,8 @@ TEST(BsimIndex, ValidatesPathsNonSqliteFilesCorruptSchemaAndCorruptRows) {
   EXPECT_EQ(garbage.diagnostic().code, "bsim.open_failed");
   std::filesystem::remove(garbage_path);
 
-  const auto bad_schema_path =
-      std::filesystem::temp_directory_path() / "donkey_bsim_index_bad_schema.sqlite";
-  std::filesystem::remove(bad_schema_path);
+  ScopedTempFile scoped_bad_schema("bad_schema");
+  const auto& bad_schema_path = scoped_bad_schema.path;
   {
     sqlite3* raw = nullptr;
     ASSERT_EQ(sqlite3_open(bad_schema_path.string().c_str(), &raw), SQLITE_OK);
@@ -362,9 +378,8 @@ TEST(BsimIndex, ValidatesPathsNonSqliteFilesCorruptSchemaAndCorruptRows) {
   EXPECT_EQ(bad_schema.diagnostic().code, "bsim.corrupt_schema");
   std::filesystem::remove(bad_schema_path);
 
-  const auto corrupt_rows_path =
-      std::filesystem::temp_directory_path() / "donkey_bsim_index_bad_rows.sqlite";
-  std::filesystem::remove(corrupt_rows_path);
+  ScopedTempFile scoped_corrupt_rows("bad_rows");
+  const auto& corrupt_rows_path = scoped_corrupt_rows.path;
   const auto fp = fingerprint_ir_function(make_simple_add(0x100, "f1", "rdi", "rsi"));
   {
     auto opened = BsimIndex::open(corrupt_rows_path.string());

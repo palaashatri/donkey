@@ -265,3 +265,212 @@ TEST(Coverage, HandlesUnixV2CommaPathBadFieldsOutOfSpanAndOverlappingRanges) {
   const donkey::ImageCoverage cov = donkey::map_drcov_to_analysis(ov.value(), image, analysis);
   EXPECT_EQ(cov.hit_instructions, 1U);
 }
+
+TEST(Coverage, ParsesAndMapsMultiSegmentV4AndV5Drcov) {
+  // ELF-style v4 module split into two segments sharing containing_id 0.
+  const std::string v4 =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 4, count 2\n"
+      "Columns: id, containing_id, start, end, entry, offset, checksum, timestamp, path\n"
+      "0, 0, 0x0000550000, 0x0000551000, 0x0000550100, 0x0, 0x11223344, 0x0, /tmp/target.bin\n"
+      "1, 0, 0x0000551000, 0x0000553000, 0x0000550100, 0x1000, 0x11223344, 0x0, /tmp/target.bin\n"
+      "BB Table: 2 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x00000100,   8\n"
+      "module[  1]: 0x00001200,   4\n";
+  auto parsed = donkey::parse_drcov(v4);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().modules.size(), 2U);
+  EXPECT_EQ(parsed.value().modules.at(0).segment_offset, 0x0ULL);
+  EXPECT_EQ(parsed.value().modules.at(1).segment_offset, 0x1000ULL);
+
+  donkey::BinaryImage image;
+  image.path = "target.bin";
+  image.image_base = 0x400000ULL;
+
+  donkey::AnalysisResult analysis;
+  donkey::Function fn;
+  fn.id = donkey::FunctionId{1};
+  fn.address = 0x400100ULL;
+  fn.name = "main";
+  analysis.functions.push_back(fn);
+
+  donkey::Instruction i0;
+  i0.address = 0x400100ULL;
+  i0.length = 4;
+  donkey::Instruction i1;
+  i1.address = 0x401200ULL;
+  i1.length = 4;
+  analysis.instructions = {i0, i1};
+
+  donkey::BasicBlock b0;
+  b0.function = fn.id;
+  b0.address = 0x400100ULL;
+  b0.end_address = 0x400108ULL;
+  b0.first_instruction = 0;
+  b0.instruction_count = 1;
+  donkey::BasicBlock b1;
+  b1.function = fn.id;
+  b1.address = 0x401200ULL;
+  b1.end_address = 0x401204ULL;
+  b1.first_instruction = 1;
+  b1.instruction_count = 1;
+  analysis.cfg.blocks = {b0, b1};
+
+  const donkey::ImageCoverage cov = donkey::map_drcov_to_analysis(parsed.value(), image, analysis);
+  EXPECT_TRUE(cov.matched);
+  EXPECT_EQ(cov.rebased_from, 0x0000550000ULL);
+  EXPECT_EQ(cov.rebased_to, 0x400000ULL);
+  EXPECT_EQ(cov.hit_blocks, 2U);
+  EXPECT_EQ(cov.hit_instructions, 2U);
+
+  // Out-of-segment block in v4 must be rejected.
+  const std::string v4_oob =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 4, count 2\n"
+      "Columns: id, containing_id, start, end, entry, offset, checksum, timestamp, path\n"
+      "0, 0, 0x0000550000, 0x0000551000, 0x0000550100, 0x0, 0x0, 0x0, /tmp/target.bin\n"
+      "1, 0, 0x0000551000, 0x0000552000, 0x0000550100, 0x1000, 0x0, 0x0, /tmp/target.bin\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  1]: 0x00002500,   4\n";
+  EXPECT_FALSE(donkey::parse_drcov(v4_oob).has_value());
+
+  // v5 with explicit Columns header including preferred_base succeeds.
+  const std::string v5 =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 5, count 1\n"
+      "Columns: id, containing_id, start, end, entry, offset, preferred_base, checksum, timestamp, "
+      "path\n"
+      "0, 0, 0x00007ff700000000, 0x00007ff700010000, 0x00007ff700001000, 0x0, 0x140000000, "
+      "0x12345678, 0x0, C:\\bin\\target.exe\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x00001000,   4\n";
+  auto p5 = donkey::parse_drcov(v5);
+  ASSERT_TRUE(p5.has_value()) << p5.diagnostic().message;
+  EXPECT_EQ(p5.value().modules.at(0).segment_offset, 0x0ULL);
+  EXPECT_EQ(p5.value().modules.at(0).checksum, 0x12345678U);
+  EXPECT_EQ(p5.value().modules.at(0).file_name(), "target.exe");
+
+  // v5 without Columns header is refused.
+  const std::string v5_no_cols =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 5, count 1\n"
+      "0, 0, 0x1000, 0x2000, 0x1000, 0x0, 0x1000, 0x0, 0x0, /tmp/target.bin\n"
+      "BB Table: 0 bbs\n";
+  auto p5_bad = donkey::parse_drcov(v5_no_cols);
+  ASSERT_FALSE(p5_bad.has_value());
+  EXPECT_EQ(p5_bad.diagnostic().code, "drcov.malformed");
+}
+
+TEST(Coverage, ParsesUnheaderedUnixV3AndV4Rows) {
+  const std::string v3_unix =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 3, count 1\n"
+      "0, 0, 0x1000, 0x2000, 0x1000, /tmp/dir,v3/app\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  0]: 0x00000010,   4\n";
+  auto p3 = donkey::parse_drcov(v3_unix);
+  ASSERT_TRUE(p3.has_value()) << p3.diagnostic().message;
+  EXPECT_EQ(p3.value().modules.at(0).containing_id, 0U);
+  EXPECT_EQ(p3.value().modules.at(0).path, "/tmp/dir,v3/app");
+
+  const std::string v4_unix =
+      "DRCOV VERSION: 2\n"
+      "DRCOV FLAVOR: drcov\n"
+      "Module Table: version 4, count 2\n"
+      "0, 0, 0x1000, 0x2000, 0x1000, 0x0, /tmp/dir,v4/app\n"
+      "1, 0, 0x2000, 0x4000, 0x1000, 0x1000, /tmp/dir,v4/app\n"
+      "BB Table: 1 bbs\n"
+      "module id, start, size:\n"
+      "module[  1]: 0x00001200,   4\n";
+  auto p4 = donkey::parse_drcov(v4_unix);
+  ASSERT_TRUE(p4.has_value()) << p4.diagnostic().message;
+  EXPECT_EQ(p4.value().modules.at(1).containing_id, 0U);
+  EXPECT_EQ(p4.value().modules.at(1).segment_offset, 0x1000ULL);
+  EXPECT_EQ(p4.value().modules.at(1).path, "/tmp/dir,v4/app");
+}
+
+TEST(Coverage, MergesMultipleRunsWithoutDoubleCounting) {
+  auto trace_a = donkey::parse_drcov(make_binary_drcov());
+  auto trace_b = donkey::parse_drcov(make_text_drcov());
+  ASSERT_TRUE(trace_a.has_value());
+  ASSERT_TRUE(trace_b.has_value());
+
+  donkey::BinaryImage image;
+  image.path = "target.exe";
+  image.image_base = 0x140000000ULL;
+
+  donkey::AnalysisResult analysis;
+  donkey::Function fn;
+  fn.id = donkey::FunctionId{1};
+  fn.address = 0x140001000ULL;
+  fn.name = "func_a";
+  analysis.functions.push_back(fn);
+
+  donkey::Instruction i0;
+  i0.address = 0x140001000ULL;
+  i0.length = 4;
+  donkey::Instruction i1;
+  i1.address = 0x140001004ULL;
+  i1.length = 4;
+  donkey::Instruction i2;
+  i2.address = 0x140001010ULL;
+  i2.length = 4;
+  donkey::Instruction i3;
+  i3.address = 0x140001020ULL;
+  i3.length = 4;
+  analysis.instructions = {i0, i1, i2, i3};
+
+  donkey::BasicBlock b0;
+  b0.function = fn.id;
+  b0.address = 0x140001000ULL;
+  b0.end_address = 0x140001008ULL;
+  b0.first_instruction = 0;
+  b0.instruction_count = 2;
+  donkey::BasicBlock b1;
+  b1.function = fn.id;
+  b1.address = 0x140001010ULL;
+  b1.end_address = 0x140001014ULL;
+  b1.first_instruction = 2;
+  b1.instruction_count = 1;
+  donkey::BasicBlock b2;
+  b2.function = fn.id;
+  b2.address = 0x140001020ULL;
+  b2.end_address = 0x140001024ULL;
+  b2.first_instruction = 3;
+  b2.instruction_count = 1;
+  analysis.cfg.blocks = {b0, b1, b2};
+
+  donkey::CoverageMatchOptions opts;
+  opts.image_checksum = 0x12345678U;
+  const donkey::ImageCoverage cov_a =
+      donkey::map_drcov_to_analysis(trace_a.value(), image, analysis, opts);
+  const donkey::ImageCoverage cov_b =
+      donkey::map_drcov_to_analysis(trace_b.value(), image, analysis, opts);
+  donkey::ImageCoverage unmatched;
+
+  const donkey::ImageCoverage empty_merged =
+      donkey::merge_coverage(std::span<const donkey::ImageCoverage>{&unmatched, 1}, analysis);
+  EXPECT_FALSE(empty_merged.matched);
+  EXPECT_EQ(empty_merged.matched_by, "none");
+
+  const std::vector<donkey::ImageCoverage> runs = {unmatched, cov_a, cov_b};
+  const donkey::ImageCoverage merged = donkey::merge_coverage(runs, analysis);
+  EXPECT_TRUE(merged.matched);
+  EXPECT_EQ(merged.matched_by, "merged");
+  EXPECT_EQ(merged.hit_blocks, 3U);
+  EXPECT_EQ(merged.total_blocks, 3U);
+  EXPECT_EQ(merged.hit_instructions, 4U);
+  EXPECT_EQ(merged.total_instructions, 4U);
+  ASSERT_EQ(merged.functions.size(), 1U);
+  EXPECT_DOUBLE_EQ(merged.functions.at(0).block_coverage_pct, 100.0);
+  EXPECT_DOUBLE_EQ(merged.functions.at(0).instruction_coverage_pct, 100.0);
+}

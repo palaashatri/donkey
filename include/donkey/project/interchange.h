@@ -151,7 +151,9 @@ struct AnnotationImportReport {
 /// One entry where `ours` and `theirs` diverged relative to `base` (either both modified it
 /// differently or one modified an entry the other deleted). `merged` preserves `ours`.
 struct AnnotationMergeConflict {
-  /// "annotation", "local_name", "local_type", "type_application", or "type_library".
+  /// "annotation", "local_name", "local_type", or "type_application".
+  /// Note: for "type_application", `base_value` formats `base`'s unmapped TypeId while
+  /// `theirs_value` formats `theirs`'s remapped TypeId.
   std::string kind;
   std::optional<std::uint64_t> address;
   std::string key;

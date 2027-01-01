@@ -31,6 +31,15 @@ endif()
 if(NOT EXISTS "${OUT_ELF}")
   message(FATAL_ERROR "exported symbol ELF was not created")
 endif()
+file(READ "${OUT_ELF}" ELF_MAGIC LIMIT 4 HEX)
+if(NOT ELF_MAGIC STREQUAL "7f454c46")
+  message(FATAL_ERROR "exported file is not an ELF binary (magic=${ELF_MAGIC})")
+endif()
+file(READ "${OUT_ELF}" ELF_HEX HEX)
+string(FIND "${ELF_HEX}" "73796d5f616c70686100" SYM_POS)
+if(SYM_POS EQUAL -1)
+  message(FATAL_ERROR "exported symbol ELF does not contain null-terminated sym_alpha")
+endif()
 
 # Refuse overwriting the project database.
 execute_process(
