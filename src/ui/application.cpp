@@ -1,10 +1,13 @@
 #include "donkey/ui/application.h"
+#include "frame_pacing.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -251,6 +254,38 @@ std::string config_file(const AppOptions& options, const char* name) {
   return (std::filesystem::path(dir) / name).string();
 }
 
+/// A hash of everything a frame would draw; 0 while a texture still needs an upload.
+std::size_t draw_fingerprint(const ImDrawData& draw_data) {
+  if (draw_data.Textures != nullptr) {
+    for (const ImTextureData* texture : *draw_data.Textures) {
+      if (texture->Status != ImTextureStatus_OK) {
+        return 0;
+      }
+    }
+  }
+  std::size_t hash = 1;
+  const auto mix = [&hash](const void* data, std::size_t size) {
+    if (size == 0 || data == nullptr) {
+      return;
+    }
+    const std::string_view bytes(static_cast<const char*>(data), size);
+    hash ^= std::hash<std::string_view>{}(bytes) + 0x9e3779b9U + (hash << 6U) + (hash >> 2U);
+  };
+  mix(&draw_data.DisplaySize, sizeof(draw_data.DisplaySize));
+  mix(&draw_data.FramebufferScale, sizeof(draw_data.FramebufferScale));
+  for (const ImDrawList* list : draw_data.CmdLists) {
+    mix(list->VtxBuffer.Data, static_cast<std::size_t>(list->VtxBuffer.size_in_bytes()));
+    mix(list->IdxBuffer.Data, static_cast<std::size_t>(list->IdxBuffer.size_in_bytes()));
+    for (const ImDrawCmd& command : list->CmdBuffer) {
+      const ImTextureID texture = command.GetTexID();
+      mix(&command.ClipRect, sizeof(command.ClipRect));
+      mix(&texture, sizeof(texture));
+      mix(&command.ElemCount, sizeof(command.ElemCount));
+    }
+  }
+  return hash;
+}
+
 }  // namespace
 
 int run(const AppOptions& options) {
@@ -360,6 +395,7 @@ int run(const AppOptions& options) {
   host.renderer_name = graphics.name;
   host.set_scale_override = [&scale_override](float scale) { scale_override = scale; };
 
+  std::size_t shown_fingerprint = 0;
   auto recreate_graphics = [&]() {
     shutdown_backends(graphics);
     destroy_graphics(window, graphics);
@@ -367,6 +403,7 @@ int run(const AppOptions& options) {
       return false;
     }
     init_backends(window, graphics, vsync);
+    shown_fingerprint = 0;
     ++host.graphics_resets;
     host.renderer_name = graphics.name;
     std::fprintf(stderr, "donkey: graphics recreated (%s)\n", graphics.name.c_str());
@@ -376,6 +413,7 @@ int run(const AppOptions& options) {
   const ImVec4 clear_color(0.07f, 0.07f, 0.09f, 1.0f);
   bool quit = false;
   int frames = 0;
+  int quiet_frames = 0;
   int consecutive_render_failures = 0;
   int exit_code = 0;
 
@@ -386,9 +424,17 @@ int run(const AppOptions& options) {
         break;
       }
     }
+    const int wait_ms = frame_wait_ms(quiet_frames, state.session.busy(),
+                                      scripted || options.exit_after_frames != 0);
+    if (wait_ms > 0) {
+      SDL_WaitEventTimeout(nullptr, wait_ms);
+    }
     bool device_lost = false;
     SDL_Event event;
+    // Count what is polled: SDL_HasEvents also reports queue entries the poll never returns.
+    bool had_event = false;
     while (SDL_PollEvent(&event)) {
+      had_event = true;
       if (scripted && is_foreign_focus_event(event)) {
         continue;  // only the script's own focus events count in a scripted run
       }
@@ -432,6 +478,7 @@ int run(const AppOptions& options) {
           break;
       }
     }
+    quiet_frames = had_event ? 0 : quiet_frames + (quiet_frames <= kQuietFramesBeforeWait);
     if (device_lost && !recreate_graphics()) {
       fatal(window, "Donkey lost its graphics device and could not recreate it", SDL_GetError());
       exit_code = 1;
@@ -474,6 +521,15 @@ int run(const AppOptions& options) {
     ImGui::Render();
     ImDrawData* draw_data = ImGui::GetDrawData();
     const bool is_minimized = draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f;
+
+    // An idle wake draws only if something changed (progress, a debugger stop, the text
+    // cursor). The interface is still built, so nothing can go stale.
+    // Hashed only while waiting: scripted and busy frames are always shown.
+    const std::size_t fingerprint = wait_ms > 0 ? draw_fingerprint(*draw_data) : 0;
+    if (wait_ms > 0 && !had_event && fingerprint != 0 && fingerprint == shown_fingerprint) {
+      continue;
+    }
+    shown_fingerprint = fingerprint;
 
     double cpu_ms = 0.0;
     if (graphics.device != nullptr && scripted && !host.pending_screenshot.empty()) {

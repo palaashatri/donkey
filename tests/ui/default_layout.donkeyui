@@ -1,0 +1,27 @@
+# The default layout (#403, #404): code gets the middle and the right side, nothing floats, and
+# windows that start closed dock when opened. Opens nothing itself.
+wait_idle
+frames 8
+assert_no_error
+
+assert_docked Disassembly
+assert_docked Decompiler
+assert_docked Functions
+assert_docked Sections
+assert_docked Overview
+assert_docked Diagnostics
+assert_docked Hex
+assert_docked Strings
+assert_docked Xrefs
+
+key shortcut+shift+p
+text show classes
+key enter
+frames 5
+assert_docked Classes
+key shortcut+shift+p
+text show symbols
+key enter
+frames 5
+assert_docked Symbols
+assert_no_error

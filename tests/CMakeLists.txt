@@ -206,6 +206,7 @@ add_executable(donkey_unit_tests
   unit/problems_test.cpp
   unit/report_export_test.cpp
   unit/diff_test.cpp
+  unit/diff_view_logic_test.cpp
   unit/diff_carry_test.cpp
   unit/signature_gen_test.cpp
   unit/signatures_musl_test.cpp
@@ -268,6 +269,9 @@ add_executable(donkey_unit_tests
   unit/library_call_test.cpp
   unit/format_string_test.cpp
   unit/graph_layout_test.cpp
+  unit/graph_minimap_test.cpp
+  unit/keymap_test.cpp
+  unit/hex_inspector_test.cpp
   unit/interchange_test.cpp
   unit/symserver_test.cpp
   unit/ir_test.cpp
@@ -284,9 +288,11 @@ add_executable(donkey_unit_tests
   unit/stack_strings_test.cpp
   unit/stack_delta_measure_test.cpp
   unit/large_file_test.cpp
+  unit/nav_band_test.cpp
   unit/native_debug_test.cpp
   unit/gdb_remote_test.cpp
   unit/patch_test.cpp
+  unit/plugin_extensions_test.cpp
   unit/plugin_test.cpp
   unit/project_test.cpp
   unit/equates_test.cpp
@@ -295,6 +301,7 @@ add_executable(donkey_unit_tests
   unit/pattern_search_test.cpp
   unit/search_test.cpp
   unit/session_test.cpp
+  unit/stack_frame_model_test.cpp
   unit/rpc_backend_test.cpp
 )
 target_link_libraries(donkey_unit_tests PRIVATE donkey::session donkey::ir donkey::debug donkey::patch donkey::plugin GTest::gtest_main)
@@ -365,6 +372,14 @@ if(NOT MSVC)
   add_dependencies(donkey_unit_tests donkey_test_locals donkey_r1_pure_fixture)
 endif()
 add_dependencies(donkey_unit_tests donkey_demo donkey_test_debuggee donkey_test_module ${DONKEY_CORPUS_LIBRARIES} donkey_diff_v1 donkey_diff_v2 test_plugin_valid test_plugin_bad_abi test_plugin_crash test_plugin_hang test_plugin_ctor_crash test_plugin_non_terminated)
+if(WIN32 AND TARGET donkey-plugin-worker)
+  add_dependencies(donkey_unit_tests donkey-plugin-worker)
+  add_custom_command(TARGET donkey_unit_tests POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:donkey-plugin-worker>
+            $<TARGET_FILE_DIR:donkey_unit_tests>/donkey-plugin-worker.exe
+    VERBATIM)
+endif()
 donkey_apply_warnings(donkey_unit_tests)
 
 gtest_discover_tests(donkey_unit_tests DISCOVERY_TIMEOUT 30)
@@ -701,6 +716,14 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   set_tests_properties(ui.smoke_loads_pe ui.smoke_loads_macho ui.smoke_software_renderer
                        PROPERTIES TIMEOUT 120)
 
+  # An idle window must not keep drawing (#401). Reads /proc, so Linux only.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME ui.idle_cpu
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ui/idle_cpu.sh $<TARGET_FILE:donkey>
+                     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 40)
+    set_tests_properties(ui.idle_cpu PROPERTIES TIMEOUT 120)
+  endif()
+
   add_test(NAME ui.smoke_rejects_unknown_option COMMAND donkey --nope)
   set_tests_properties(ui.smoke_rejects_unknown_option PROPERTIES WILL_FAIL TRUE)
 
@@ -755,6 +778,7 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   endif()
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
   # Inline data/array/string/undefined rows in Disassembly (G12-T2), cross-platform fixture.
+  donkey_ui_script(default_layout)
   donkey_ui_script(data_inline FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings/hello-x86_64)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
@@ -846,6 +870,8 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(gallery_keyboard)
   # The mouse sweeps the window on the demo program; Dear ImGui must report no conflicting IDs.
   donkey_ui_script(id_conflicts FILE $<TARGET_FILE:donkey_demo>)
+  # Its time grows with the area of the panels it sweeps, one frame for each grid point.
+  set_tests_properties(ui.script_id_conflicts PROPERTIES TIMEOUT 600)
   donkey_ui_script(virtualization)
   donkey_ui_script(display_dpi_device)
   # Device loss on the default (SDL_GPU where available) renderer too.
@@ -1578,47 +1604,37 @@ set_tests_properties(cli.debug_remote_bad_port PROPERTIES WILL_FAIL TRUE)
 # Plugin CLI
 # ---------------------------------------------------------------------------
 
-if(NOT WIN32)
-  add_test(NAME cli.plugin_info_json
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_valid> --json)
-  set_tests_properties(cli.plugin_info_json PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"id\": \"org.donkey.test.valid\".*\"abi_version\": \\{\"major\": 1, \"minor\": 0\\}")
+add_test(NAME cli.plugin_info_json
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_valid> --json)
+set_tests_properties(cli.plugin_info_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"id\": \"org.donkey.test.valid\".*\"abi_version\": \\{\"major\": 1, \"minor\": 0\\}")
 
-  add_test(NAME cli.plugin_run_isolated_json
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_json PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": true.*status.*ok")
+add_test(NAME cli.plugin_run_isolated_json
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_json PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": true.*status.*ok")
 
-  add_test(NAME cli.plugin_info_catches_ctor_crash
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
-  set_tests_properties(cli.plugin_info_catches_ctor_crash PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.crashed")
+add_test(NAME cli.plugin_info_catches_ctor_crash
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
+set_tests_properties(cli.plugin_info_catches_ctor_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "plugin\\.crashed")
 
-  add_test(NAME cli.plugin_run_isolated_catches_crash
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_crash> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_catches_crash PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": false.*\"error_code\": \"plugin.crashed\"")
+add_test(NAME cli.plugin_run_isolated_catches_crash
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_crash> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_catches_crash PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": false.*\"error_code\": \"plugin.crashed\"")
 
-  add_test(NAME cli.plugin_run_isolated_non_terminated
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_non_terminated> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_non_terminated PROPERTIES
-    PASS_REGULAR_EXPRESSION "\"success\": true")
+add_test(NAME cli.plugin_run_isolated_non_terminated
+         COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_non_terminated> --isolate --json)
+set_tests_properties(cli.plugin_run_isolated_non_terminated PROPERTIES
+  PASS_REGULAR_EXPRESSION "\"success\": true")
 
-  add_test(NAME cli.plugin_rejects_bad_abi
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_bad_abi>)
-  set_tests_properties(cli.plugin_rejects_bad_abi PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.abi_version_mismatch")
-else()
-  add_test(NAME cli.plugin_info_fails_closed_on_windows
-           COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_ctor_crash>)
-  set_tests_properties(cli.plugin_info_fails_closed_on_windows PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.isolation_unavailable")
+add_test(NAME cli.plugin_rejects_bad_abi
+         COMMAND donkey-cli plugin info $<TARGET_FILE:test_plugin_bad_abi>)
+set_tests_properties(cli.plugin_rejects_bad_abi PROPERTIES
+  PASS_REGULAR_EXPRESSION "plugin\\.abi_version_mismatch")
 
-  add_test(NAME cli.plugin_run_isolated_fails_closed_on_windows
-           COMMAND donkey-cli plugin run $<TARGET_FILE:test_plugin_valid> --isolate --json)
-  set_tests_properties(cli.plugin_run_isolated_fails_closed_on_windows PROPERTIES
-    PASS_REGULAR_EXPRESSION "plugin\\.isolation_unavailable")
-
+if(WIN32)
   add_test(NAME cli.binary_isolated_fails_closed_on_windows
            COMMAND donkey-cli info $<TARGET_FILE:test_plugin_valid> --isolate --json)
   set_tests_properties(cli.binary_isolated_fails_closed_on_windows PROPERTIES
