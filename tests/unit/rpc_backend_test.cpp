@@ -220,7 +220,7 @@ TEST(RpcBackend, ServeAndLiveBackendsAgreeOnReadMethods) {
     }
     if (name == "ir") {
       // G31-T3: the verified IR JSON agrees across both backends (same lift).
-      EXPECT_EQ(text_of(cli_result, "schema"), "donkey.ir.v1") << name;
+      EXPECT_EQ(text_of(cli_result, "schema"), "donkey.ir.v2") << name;
       EXPECT_EQ(text_of(cli_result, "schema"), text_of(live_result, "schema")) << name;
       EXPECT_EQ(text_of(cli_result, "address"), text_of(live_result, "address")) << name;
       EXPECT_EQ(text_of(cli_result, "name"), text_of(live_result, "name")) << name;
@@ -286,7 +286,7 @@ TEST(RpcBackend, IrMethodShapeAndUnknownFunction) {
   ASSERT_TRUE(ir.has_value()) << *ir;
   EXPECT_EQ(error_code_of(*ir), "");
   const JsonValue result = result_value(*ir);
-  EXPECT_EQ(text_of(result, "schema"), "donkey.ir.v1");
+  EXPECT_EQ(text_of(result, "schema"), "donkey.ir.v2");
   EXPECT_EQ(text_of(result, "address"), "0x400100");
   const JsonValue* blocks = member(result, "blocks");
   ASSERT_NE(blocks, nullptr);
@@ -505,7 +505,7 @@ TEST(ScriptRunner, RunsFileAgainstLiveSession) {
   }
   EXPECT_TRUE(contains(joined, "file_entry")) << joined;
   EXPECT_TRUE(contains(joined, "pseudocode")) << joined;
-  EXPECT_TRUE(contains(joined, "\"schema\": \"donkey.ir.v1\"")) << joined;
+  EXPECT_TRUE(contains(joined, "\"schema\": \"donkey.ir.v2\"")) << joined;
   ASSERT_NE(session.annotations()->rename_at(0x400100), nullptr);
   EXPECT_EQ(*session.annotations()->rename_at(0x400100), "file_entry");
 

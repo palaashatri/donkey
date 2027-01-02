@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2902,12 +2903,11 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
 
   // Whole-function notes (plus pointer-struct notes) are kept deduplicated in `out.function_notes`
   // and summarized on a single header line so code always starts within 3 lines of top (#402).
+  std::unordered_set<std::string> seen_function_notes;
   auto add_function_note = [&](std::string code, std::string text,
                                std::optional<std::uint64_t> addr = std::nullopt) {
-    for (const IrNote& existing : out.function_notes) {
-      if (existing.text == text) {
-        return;
-      }
+    if (!seen_function_notes.insert(text).second) {
+      return;
     }
     out.function_notes.push_back(IrNote{std::move(code), std::move(text), addr});
   };
@@ -3053,51 +3053,47 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     return text;
   };
 
-  // Attach address-bearing notes to their affected code lines (#402); unmatched or whole-function
-  // notes go into `out.function_notes` so nothing is ever lost.
-  auto line_matches_addr = [&](std::size_t idx, std::uint64_t addr) {
+  // Index body lines by source, folded, and condition addresses once so attaching many
+  // site-specific notes runs in O(lines + notes) instead of O(notes * lines) (#402).
+  std::unordered_map<std::uint64_t, std::size_t> first_line_by_addr;
+  first_line_by_addr.reserve(body_lines.size() * 2U + 1U);
+  for (std::size_t idx = 0; idx < body_lines.size(); ++idx) {
     const PseudocodeLine& pl = body_lines[idx];
     const auto last = pl.text.find_last_not_of(" \t");
     if (last != std::string::npos && pl.text[last] == ':') {
-      return false;  // bare label line, not a statement
+      continue;  // bare label line, not a statement
     }
-    if (pl.has_source_address && pl.source_address == addr) {
-      return true;
+    if (pl.has_source_address) {
+      first_line_by_addr.try_emplace(pl.source_address, idx);
     }
-    if (std::find(pl.folded_addresses.begin(), pl.folded_addresses.end(), addr) !=
-        pl.folded_addresses.end()) {
-      return true;
+    for (const std::uint64_t folded : pl.folded_addresses) {
+      first_line_by_addr.try_emplace(folded, idx);
     }
-    const auto& conds = body_condition_addrs[idx];
-    return std::find(conds.begin(), conds.end(), addr) != conds.end();
-  };
+    for (const std::uint64_t cond_addr : body_condition_addrs[idx]) {
+      first_line_by_addr.try_emplace(cond_addr, idx);
+    }
+  }
 
   for (const IrNote& note : effective_notes) {
     if (!note.address.has_value()) {
       add_function_note(note.code, note.text, std::nullopt);
       continue;
     }
-    bool attached = false;
-    for (std::size_t idx = 0; idx < body_lines.size(); ++idx) {
-      if (!line_matches_addr(idx, *note.address)) {
-        continue;
-      }
-      PseudocodeLine& pl = body_lines[idx];
-      attached = true;
-      bool dup = false;
-      for (const IrNote& existing : pl.notes) {
-        if (existing.text == note.text) {
-          dup = true;
-          break;
-        }
-      }
-      if (!dup) {
-        pl.notes.push_back(note);
-      }
-      break;
-    }
-    if (!attached) {
+    const auto it = first_line_by_addr.find(*note.address);
+    if (it == first_line_by_addr.end()) {
       add_function_note(note.code, note.text, note.address);
+      continue;
+    }
+    PseudocodeLine& pl = body_lines[it->second];
+    bool dup = false;
+    for (const IrNote& existing : pl.notes) {
+      if (existing.text == note.text) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      pl.notes.push_back(note);
     }
   }
 

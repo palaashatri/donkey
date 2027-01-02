@@ -125,7 +125,7 @@ def test_read_only_tools_end_to_end_and_preserve_honesty_fields():
         assert "partial" in decomp and "notes" in decomp and "pseudocode" in decomp
 
         ir = _call_tool(server, 11, "donkey_ir", {"address": "0x400100"})["result"]["structuredContent"]
-        assert ir["schema"] == "donkey.ir.v1"
+        assert ir["schema"] == "donkey.ir.v2"
         assert "partial" in ir and "notes" in ir and ir["blocks"]
 
         emu = _call_tool(server, 110, "donkey_emulate", {"address": "0x400100"})["result"]["structuredContent"]
@@ -346,7 +346,7 @@ def test_stdio_subprocess_entrypoint_and_cli_flag_refusal(tmp_path):
     assert proc.stderr == ""
     lines = [json.loads(line) for line in proc.stdout.splitlines() if line]
     assert [line["id"] for line in lines] == [1, 2, 3]
-    assert lines[2]["result"]["structuredContent"]["schema"] == "donkey.ir.v1"
+    assert lines[2]["result"]["structuredContent"]["schema"] == "donkey.ir.v2"
 
 
 def test_malformed_oversized_deep_and_invalid_params_frames():

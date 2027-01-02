@@ -637,7 +637,7 @@ Reply callgraph_method(const JsonValue& params, Backend& backend, const Cancella
 // The one lift `decompile` and `ir` share (G31-T3): find the function, lift it, and name it
 // the way `donkey-cli decompile` names it -- debug names, then the user's rename and local
 // names, so a user name wins. `decompile` then formats pseudocode from it (the string
-// literals it prints are a formatter option, not IR); `ir` serializes it as `donkey.ir.v1`
+// literals it prints are a formatter option, not IR); `ir` serializes it as `donkey.ir.v2`
 // JSON. The lift runs on the caller's thread (never the render thread in the desktop);
 // callers publish the result only if the snapshot is still current and the token was not
 // cancelled while it ran.
@@ -806,7 +806,7 @@ Reply decompile_method(const JsonValue& params, Backend& backend, const Cancella
                  ", \"pseudocode\": " + json_quote_utf8(text.value()) + "}");
 }
 
-// One function's verified IR as `donkey.ir.v1` JSON (G31-T3), from the same lift as
+// One function's verified IR as `donkey.ir.v2` JSON (G31-T3), from the same lift as
 // `decompile`. An unknown function is `rpc.unknown_function`; a verifier failure is
 // `rpc.analysis_failed` and emits nothing. A Partial function still yields its IR, with
 // `partial` and `notes` verbatim.

@@ -77,9 +77,9 @@ write addresses as hexadecimal strings.
 | `xrefs` | `address` (optional), `limit` | `count` (matching xrefs, not capped by `limit`) and `xrefs` (from, to, kind). With `address`, only xrefs to that address |
 | `disasm` | `address` (required), `count` (1 to 4096, default 64) | `address` and `instructions` (address, bytes, length, mnemonic, operands, class, target or null), starting at the decoded instruction at `address` |
 | `callgraph` | `limit` | `edge_count`, `edges` (caller, callee, site), `unresolved` and `orphan_sites` |
-| `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (why the result is Partial, if it is), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names, then project local types after the names (G12-T3), as in `donkey-cli decompile --project` |
-| `ir` | `address` (required, the start of a function) | The verified IR as `donkey.ir.v1` JSON (see *Verified IR JSON* below). Shares the `decompile` lift, so debug names, a project rename and local names apply the same way; a Partial function still yields its IR with `partial` and `notes` verbatim. `rpc.unknown_function` when no function starts at the address; a verifier failure is `rpc.analysis_failed` and emits nothing |
-| `emulate` | `address` (required), `args` (optional array, up to 16), `registers` (optional object, up to 32 presets), `max_steps` (1 to 1000000, default 100000), `writable_image` (optional boolean, default false), `heap_size` (0 to 16777216, default 0) | Read-only bounded emulation of the verified IR over a copy of the loaded image bytes (never executes native code or modifies the file/project). Returns `address`, `name`, `stop`, `code`, `message`, `steps`, `return_value` (hex string or null), `registers`, `memory_writes`, `memory_writes_truncated`, `partial`, and `notes`. Invalid presets return `rpc.invalid_params`; a verifier failure is `rpc.analysis_failed` |
+| `decompile` | `address` (required, the start of a function) | `address`, `name`, `partial`, `notes` (legacy strings), `structured_notes` (`[{"code", "text", "address"?}]`, omitting `address` for whole-function notes and preserving `"0x0"` for address-0 instructions, #402), and `pseudocode`. Names come from the binary's debug information when it has any, as in `donkey-cli decompile`; a project rename names the function, and project local names are applied after the debug names, then project local types after the names (G12-T3), as in `donkey-cli decompile --project` |
+| `ir` | `address` (required, the start of a function) | The verified IR as `donkey.ir.v2` JSON (see *Verified IR JSON* below). Shares the `decompile` lift, so debug names, a project rename and local names apply the same way; a Partial function still yields its IR with `partial`, `notes`, and `structured_notes` verbatim. `rpc.unknown_function` when no function starts at the address; a verifier failure is `rpc.analysis_failed` and emits nothing |
+| `emulate` | `address` (required), `args` (optional array, up to 16), `registers` (optional object, up to 32 presets), `max_steps` (1 to 1000000, default 100000), `writable_image` (optional boolean, default false), `heap_size` (0 to 16777216, default 0) | Read-only bounded emulation of the verified IR over a copy of the loaded image bytes (never executes native code or modifies the file/project). Returns `address`, `name`, `stop`, `code`, `message`, `steps`, `return_value` (hex string or null), `registers`, `memory_writes`, `memory_writes_truncated`, `partial`, `notes`, and `structured_notes`. Invalid presets return `rpc.invalid_params`; a verifier failure is `rpc.analysis_failed` |
 | `annotations.list` | none; needs `--project` | `count` and `annotations` (kind, address, text) the project holds for the open binary |
 | `local_types.list` | none; needs `--project` | `count` and `local_types` (function, variable, type) the project holds for the open binary; `type` is the stored declaration template (see `local_type`) |
 | `rename` | `address` (required), `text` (required; empty clears it) | `method`, `address`, `text`. Needs `--project` and `--allow-write` |
@@ -138,7 +138,7 @@ session owns it; G31-T2).
 | 1 | Open a binary; image info | `open`, `info` | Partial (no project attach/close at runtime; the project is fixed at start-up, for `serve` and for both batch forms) |
 | 2 | List functions, strings; disassemble; call graph | `functions`, `strings`, `disasm`, `callgraph` | Covered |
 | 3 | Cross-references to an address | `xrefs` | Covered |
-| 4 | Decompile a function | `decompile`, `ir` | Partial (pseudocode text with project renames, local names and string literals, and the verified IR as `donkey.ir.v1` JSON from G31-T3; no line/source map linking pseudocode lines to statements) |
+| 4 | Decompile a function | `decompile`, `ir` | Partial (pseudocode text with project renames, local names and string literals, `structured_notes` with codes and instruction addresses (#402), and the verified IR as `donkey.ir.v2` JSON from G31-T3; no line/source map linking pseudocode lines to statements) |
 | 5 | Rename at an address | `rename` | Covered |
 | 6 | Comment at an address | `comment` | Covered |
 | 7 | Make code | `make_code` | Covered |
@@ -153,17 +153,19 @@ session owns it; G31-T2).
 | 16 | Debugger control | `debug.*` in the desktop Script Console (enqueue-only; `debug.launch` raises the consent modal); `rpc.method_not_found` here | Covered live-only (G31-T2) |
 | 17 | Analysis control: re-run with user edits, cancel, options | `analyze`; boundary writes re-analyse on the next read; in the desktop, the Script Console's Stop cancels the running request's token | Partial (cancelling an in-flight analysis is a live-session action; this sequential loop cannot cancel its own request) |
 
-## Verified IR JSON (`donkey.ir.v1`, G31-T3)
+## Verified IR JSON (`donkey.ir.v2`, G31-T3, #402)
 
-The `ir` method returns one JSON object with `"schema": "donkey.ir.v1"` (the version constant
-`kIrJsonSchema` in `include/donkey/ir/ir_json.h`; bump it only with a documented schema change)
-and `"tool_version"`. It is the `IrFunction` the `decompile` lift produced — verified before
-anything is emitted, so a verifier failure is `rpc.analysis_failed` with no partial object, while
-a Partial function still yields its IR with `partial` and `notes` verbatim, never dropped.
+The `ir` method returns one JSON object with `"schema": "donkey.ir.v2"` (the version constant
+`kIrJsonSchema` in `include/donkey/ir/ir_json.h`; bumped from `donkey.ir.v1` when adding
+`structured_notes`) and `"tool_version"`. It is the `IrFunction` the `decompile` lift produced —
+verified before anything is emitted, so a verifier failure is `rpc.analysis_failed` with no partial
+object, while a Partial function still yields its IR with `partial`, `notes`, and
+`structured_notes` verbatim, never dropped.
 
 ```json
-{"schema": "donkey.ir.v1", "tool_version": "<version>",
+{"schema": "donkey.ir.v2", "tool_version": "<version>",
  "address": "0x400100", "name": "_start", "partial": false, "notes": [],
+ "structured_notes": [{"code": "call_args_unknown", "text": "...", "address": "0x400109"}],
  "parameters": [{"name": "a0", "width": 8, "abi_register": "rdi",
                  "floating_point": false, "pointee_struct": ""}],
  "return_width": 0, "return_floating_point": false, "signature_inferred": true,

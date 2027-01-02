@@ -28,6 +28,7 @@
 
 #include "donkey/analysis/analysis.h"
 #include "donkey/binary/image.h"
+#include "donkey/core/json.h"
 #include "donkey/ir/abi.h"
 #include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
@@ -14882,7 +14883,25 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     }
     auto json = donkey::ir_to_json(lifted.value());
     ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
-    EXPECT_NE(json.value().find("\"address\": \"0x0\""), std::string::npos) << json.value();
+    auto parsed = donkey::parse_json(json.value());
+    ASSERT_TRUE(parsed.has_value()) << json.value();
+    const donkey::JsonValue* schema = parsed.value().find("schema");
+    ASSERT_NE(schema, nullptr);
+    EXPECT_EQ(schema->text, "donkey.ir.v2");
+    const donkey::JsonValue* snotes = parsed.value().find("structured_notes");
+    ASSERT_NE(snotes, nullptr);
+    bool found_zero_in_json = false;
+    for (const donkey::JsonValue& item : snotes->items) {
+      const donkey::JsonValue* code = item.find("code");
+      const donkey::JsonValue* addr = item.find("address");
+      if (code != nullptr && code->is_string() && code->text == "call_args_unknown") {
+        ASSERT_NE(addr, nullptr) << json.value();
+        ASSERT_TRUE(addr->is_string()) << json.value();
+        EXPECT_EQ(addr->text, "0x0") << json.value();
+        found_zero_in_json = true;
+      }
+    }
+    EXPECT_TRUE(found_zero_in_json) << json.value();
   }
 
   // 4. Structured `if` and `while` headers preserve their branch instruction address so
@@ -15075,6 +15094,118 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     for (const donkey::IrNote& note : pc.value().function_notes) {
       EXPECT_NE(note.code, "branch_flags_unmodelled") << pc.value().full_text;
     }
+  }
+
+  // 7. Folded comparison instruction addresses attach `post_call_read` / `sign_only_result_used`
+  // notes inline to the `if (...) {` condition line rather than the function header.
+  {
+    IrFunction cmp_fn;
+    cmp_fn.address = 0x5000;
+    cmp_fn.name = "folded_cmp_note";
+    cmp_fn.partial = true;
+    cmp_fn.return_width = 8;
+    cmp_fn.add_note("post_call_read", "register rax is read after a call that does not define it",
+                    0x5005ULL);
+
+    IrBlock b0;
+    b0.address = 0x5000;
+    IrStatement call_st;
+    call_st.op = IrOp::Call;
+    call_st.source_address = 0x5000;
+    call_st.width = 8;
+    call_st.a = IrOperand::constant_value(0x9000, 8);
+    IrStatement cmp_st = make_cmp(IrOperand::register_ref("rax", 8),
+                                  IrOperand::constant_value(0, 8), IrCondition::Equal, 8, 0x5005);
+    IrStatement cbr;
+    cbr.op = IrOp::CondBranch;
+    cbr.condition = IrCondition::Equal;
+    cbr.a = IrOperand::register_ref("rax", 8);
+    cbr.b = IrOperand::block_ref(2);
+    cbr.width = 8;
+    cbr.source_address = 0x5008;
+    b0.statements = {call_st, cmp_st, cbr};
+
+    IrBlock b1;
+    b1.address = 0x500c;
+    b1.statements = {make_assign_const("rax", 1, 8, 0x500c), make_ret_reg("rax")};
+
+    IrBlock b2;
+    b2.address = 0x5014;
+    b2.statements = {make_assign_const("rax", 2, 8, 0x5014), make_ret_reg("rax")};
+
+    cmp_fn.blocks = {b0, b1, b2};
+    ASSERT_TRUE(donkey::verify_ir(cmp_fn).has_value());
+
+    auto pc = donkey::format_pseudocode_lines(cmp_fn);
+    ASSERT_TRUE(pc.has_value()) << pc.diagnostic().message;
+    bool attached_to_if = false;
+    for (const donkey::PseudocodeLine& line : pc.value().lines) {
+      if (line.text.find("if (") != std::string::npos) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "post_call_read" &&
+              note.address == std::optional<std::uint64_t>{0x5005ULL}) {
+            attached_to_if = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_to_if) << pc.value().full_text;
+    for (const donkey::IrNote& note : pc.value().function_notes) {
+      EXPECT_NE(note.code, "post_call_read") << pc.value().full_text;
+    }
+  }
+
+  // 8. Synthetic `while (1) {` loop headers in structure_goto do not steal site notes from the
+  // first instruction of the loop body (e.g., an indirect call at the loop header's address).
+  {
+    IrFunction loop_call_fn;
+    loop_call_fn.address = 0x6000;
+    loop_call_fn.name = "while1_call_note";
+    loop_call_fn.partial = true;
+    loop_call_fn.return_width = 8;
+    loop_call_fn.add_note("call_args_unknown",
+                          "outgoing call arguments and return values follow no modelled ABI",
+                          0x6000ULL);
+
+    IrBlock b0;
+    b0.address = 0x6000;
+    IrStatement call_st;
+    call_st.op = IrOp::Call;
+    call_st.source_address = 0x6000;
+    call_st.width = 8;
+    call_st.a = IrOperand::register_ref("rax", 8);
+    IrStatement sw;
+    sw.op = IrOp::Switch;
+    sw.source_address = 0x6002;
+    sw.width = 8;
+    sw.dest = IrOperand::register_ref("rdi", 8);
+    sw.a = IrOperand::block_ref(1);
+    sw.switch_cases = {IrSwitchCase{0, 0}, IrSwitchCase{1, 1}};
+    b0.statements = {call_st, sw};
+
+    IrBlock b1;
+    b1.address = 0x6010;
+    b1.statements = {make_ret_reg("rax")};
+
+    loop_call_fn.blocks = {b0, b1};
+    ASSERT_TRUE(donkey::verify_ir(loop_call_fn).has_value());
+
+    auto pc = donkey::format_pseudocode_lines(loop_call_fn);
+    ASSERT_TRUE(pc.has_value()) << pc.diagnostic().message;
+    bool attached_to_call = false;
+    for (const donkey::PseudocodeLine& line : pc.value().lines) {
+      if (line.text.find("while (1)") != std::string::npos) {
+        EXPECT_TRUE(line.notes.empty()) << pc.value().full_text;
+      }
+      if (line.text.find("((void (*)(void))rax)()") != std::string::npos) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "call_args_unknown") {
+            attached_to_call = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_to_call) << pc.value().full_text;
   }
 }
 

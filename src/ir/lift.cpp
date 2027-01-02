@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1621,9 +1622,28 @@ struct Lifter {
     ++statement_count;
   }
 
+  std::set<std::string> seen_note_texts;
+  std::set<std::tuple<std::string, std::string, std::optional<std::uint64_t>>>
+      seen_structured_notes;
+
   void note(std::string text, std::string code = "note",
             std::optional<std::uint64_t> address = std::nullopt) {
+    seen_note_texts.insert(text);
+    seen_structured_notes.emplace(code, text, address);
     out.add_note(std::move(code), std::move(text), address);
+  }
+
+  /// Append a structured note unless an identical `(code, text, address)` has already been
+  /// recorded during this lift, and keep `out.notes` deduplicated by text in O(log n) (#402).
+  void add_note_once(std::string code, std::string text,
+                     std::optional<std::uint64_t> address = std::nullopt) {
+    if (!seen_structured_notes.emplace(code, text, address).second) {
+      return;
+    }
+    out.structured_notes.push_back(IrNote{std::move(code), text, address});
+    if (seen_note_texts.insert(text).second) {
+      out.notes.push_back(std::move(text));
+    }
   }
 
   /// A result that depends on the MXCSR rounding mode. The caller may set a mode other than round
@@ -1633,7 +1653,7 @@ struct Lifter {
     static const std::string kNote =
         "floating-point results assume the MXCSR rounding mode is round to nearest; a caller "
         "may set another mode, which is not modelled";
-    out.add_note_once("mxcsr_rounding", kNote);
+    add_note_once("mxcsr_rounding", kNote);
     out.partial = true;
   }
 
@@ -1642,7 +1662,7 @@ struct Lifter {
 
   void mark_partial(std::string text, std::string code = "partial",
                     std::optional<std::uint64_t> address = std::nullopt) {
-    out.add_note(std::move(code), std::move(text), address);
+    note(std::move(text), std::move(code), address);
     out.partial = true;
   }
 
@@ -1650,7 +1670,7 @@ struct Lifter {
   /// address)` in `structured_notes` and per `text` in `notes`.
   void mark_partial_once(const std::string& text, std::string code = "partial",
                          std::optional<std::uint64_t> address = std::nullopt) {
-    out.add_note_once(std::move(code), text, address);
+    add_note_once(std::move(code), text, address);
     out.partial = true;
   }
 
@@ -6503,23 +6523,23 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
     // the same deduplicated external exit block (#402).
     switch (exit->second.kind) {
       case TailExitKind::Modelled:
-        lifter.out.add_note_once(
+        lifter.add_note_once(
             "conditional_tail_call_model",
             "a conditional jump to a C library function is lifted as a branch to a call of its "
             "model, followed by a return",
             instruction.address);
         break;
       case TailExitKind::Known:
-        lifter.out.add_note_once(
+        lifter.add_note_once(
             "conditional_tail_call_known",
             "a conditional jump to a known function is lifted as a branch to a call with its "
             "inferred arguments and result, followed by a return",
             instruction.address);
         break;
       case TailExitKind::Unresolved:
-        lifter.out.add_note_once("conditional_tail_call",
-                                 "conditional jump leaves the function; treated as a tail call",
-                                 instruction.address);
+        lifter.add_note_once("conditional_tail_call",
+                             "conditional jump leaves the function; treated as a tail call",
+                             instruction.address);
         lifter.out.unresolved_calls.push_back(lifter.classify_unresolved_call(
             instruction, IrOperand::constant_value(target, lifter.pointer_width)));
         break;

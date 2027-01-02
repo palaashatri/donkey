@@ -9,6 +9,7 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -174,20 +175,37 @@ struct Lifter {
 
   bool limit_reached() const { return statement_count >= options.max_statements; }
 
+  std::set<std::string> seen_note_texts;
+  std::set<std::tuple<std::string, std::string, std::optional<std::uint64_t>>>
+      seen_structured_notes;
+
   void note(std::string text, std::string code = "note",
             std::optional<std::uint64_t> address = std::nullopt) {
+    seen_note_texts.insert(text);
+    seen_structured_notes.emplace(code, text, address);
     out.add_note(std::move(code), std::move(text), address);
+  }
+
+  void add_note_once(std::string code, std::string text,
+                     std::optional<std::uint64_t> address = std::nullopt) {
+    if (!seen_structured_notes.emplace(code, text, address).second) {
+      return;
+    }
+    out.structured_notes.push_back(IrNote{std::move(code), text, address});
+    if (seen_note_texts.insert(text).second) {
+      out.notes.push_back(std::move(text));
+    }
   }
 
   void mark_partial(std::string text, std::string code = "partial",
                     std::optional<std::uint64_t> address = std::nullopt) {
-    out.add_note(std::move(code), std::move(text), address);
+    note(std::move(text), std::move(code), address);
     out.partial = true;
   }
 
   void mark_partial_once(const std::string& text, std::string code = "partial",
                          std::optional<std::uint64_t> address = std::nullopt) {
-    out.add_note_once(std::move(code), text, address);
+    add_note_once(std::move(code), text, address);
     out.partial = true;
   }
 
@@ -280,7 +298,7 @@ struct Lifter {
     static const std::string kNote =
         "floating-point results assume the FPCR rounding mode is round to nearest; a caller may "
         "set another mode, which is not modelled";
-    out.add_note_once("fpcr_rounding", kNote);
+    add_note_once("fpcr_rounding", kNote);
     out.partial = true;
   }
 

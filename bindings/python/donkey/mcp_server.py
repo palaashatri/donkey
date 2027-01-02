@@ -156,7 +156,7 @@ def _build_tools() -> tuple[ToolSpec, ...]:
         ToolSpec(
             "donkey_ir",
             "ir",
-            "Return the verified IR of the function starting at `address` as `donkey.ir.v1` JSON; preserves partial and notes verbatim.",
+            "Return the verified IR of the function starting at `address` as `donkey.ir.v2` JSON; preserves partial and notes verbatim.",
             _obj_schema(
                 {"address": _addr_schema("Function start address (hex string or integer).")},
                 required=("address",),

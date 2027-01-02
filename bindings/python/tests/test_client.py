@@ -137,7 +137,7 @@ def test_typed_wrappers_and_writes(tmp_path):
 
         assert session.decompile(0x400100)["address"] == "0x400100"
         ir = session.ir(0x400100)
-        assert ir["schema"] == "donkey.ir.v1"
+        assert ir["schema"] == "donkey.ir.v2"
         assert ir["address"] == "0x400100"
         assert ir["blocks"]
         assert session.bytes(0x400100, count=1)["hex"] == "55"
