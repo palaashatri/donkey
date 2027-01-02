@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -581,10 +584,51 @@ TEST(Session, SupersededRestoreAtCommitBoundaryDoesNotMutateDatabase) {
   session.open_project(db_path.str());
   ASSERT_TRUE(wait_idle(session));
 
-  // Trigger restore into db_path, then immediately supersede it with open()
+  // Hold the restore worker deterministically right at the commit boundary so
+  // open() always supersedes it before the atomic database replacement runs.
+  struct CommitGate {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool at_commit_boundary = false;
+    bool release = false;
+  };
+  auto gate = std::make_shared<CommitGate>();
+  struct ReleaseGuard {
+    std::shared_ptr<CommitGate> gate;
+    Session* session = nullptr;
+    ~ReleaseGuard() {
+      {
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        gate->release = true;
+      }
+      gate->cv.notify_all();
+      if (session != nullptr) {
+        session->set_restore_pre_commit_hook_for_testing({});
+      }
+    }
+  } guard{gate, &session};
+
+  session.set_restore_pre_commit_hook_for_testing([gate]() {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    gate->at_commit_boundary = true;
+    gate->cv.notify_all();
+    gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return gate->release; });
+  });
+
   session.restore_project(backup_path.str());
+  {
+    std::unique_lock<std::mutex> lock(gate->mutex);
+    ASSERT_TRUE(gate->cv.wait_for(lock, std::chrono::seconds(5),
+                                  [&]() { return gate->at_commit_boundary; }));
+  }
   session.open(fixture_path("tiny-macho-arm64"));
+  {
+    std::lock_guard<std::mutex> lock(gate->mutex);
+    gate->release = true;
+  }
+  gate->cv.notify_all();
   ASSERT_TRUE(wait_idle(session));
+  session.set_restore_pre_commit_hook_for_testing({});
 
   EXPECT_FALSE(session.busy());
   EXPECT_FALSE(session.take_error().has_value());

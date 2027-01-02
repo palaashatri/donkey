@@ -874,13 +874,18 @@ void Session::restore_project(const std::string& backup_path) {
       return;
     }
 
+    std::function<void()> pre_commit_hook;
     std::function<void()> replace_hook;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      pre_commit_hook = restore_pre_commit_hook_;
       replace_hook = restore_replace_hook_;
     }
-    auto commit_hook = [this, generation, replace_hook](const std::string& temp,
-                                                        const std::string& dest) -> Result<void> {
+    auto commit_hook = [this, generation, pre_commit_hook, replace_hook](
+                           const std::string& temp, const std::string& dest) -> Result<void> {
+      if (pre_commit_hook) {
+        pre_commit_hook();
+      }
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (generation != generation_.load() || current_cancellation_.is_cancelled()) {
@@ -1117,6 +1122,11 @@ void Session::set_load_hook_for_testing(std::function<void(const CancellationTok
 void Session::set_debug_info_hook_for_testing(std::function<void()> hook) {
   std::lock_guard<std::mutex> lock(mutex_);
   debug_info_hook_ = std::move(hook);
+}
+
+void Session::set_restore_pre_commit_hook_for_testing(std::function<void()> hook) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  restore_pre_commit_hook_ = std::move(hook);
 }
 
 void Session::set_restore_replace_hook_for_testing(std::function<void()> hook) {
