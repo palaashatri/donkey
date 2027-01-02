@@ -1564,14 +1564,10 @@ void decompiler(const Document& document, UiState& state) {
       80.0f, emulate_open ? available * 0.55f : available - ImGui::GetFrameHeightWithSpacing());
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, pseudocode_height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
-  {
-    const float row_h = ImGui::GetTextLineHeightWithSpacing();
-    const float scrollbar_h =
-        ImGui::GetScrollMaxX() > 0.0f ? ImGui::GetStyle().ScrollbarSize : 0.0f;
-    const float body_h = std::max(
-        0.0f, ImGui::GetWindowHeight() - scrollbar_h - 2.0f * ImGui::GetStyle().WindowPadding.y);
-    state.decompiler_visible_rows = row_h > 0.0f ? static_cast<int>(std::floor(body_h / row_h)) : 0;
-  }
+  const float scrollbar_h = ImGui::GetScrollMaxX() > 0.0f ? ImGui::GetStyle().ScrollbarSize : 0.0f;
+  const float pseudocode_body_h = std::max(
+      0.0f, ImGui::GetWindowHeight() - scrollbar_h - 2.0f * ImGui::GetStyle().WindowPadding.y);
+  float measured_line_step = 0.0f;
   if (state.pseudocode_in_progress) {
     const std::string shown = shown_function_name(state, *function);
     ImGui::TextDisabled("Decompiling %s in background...", shown.c_str());
@@ -1605,11 +1601,19 @@ void decompiler(const Document& document, UiState& state) {
       // claims to have followed.
       state.followed(SynchronisedView::Decompiler) = function->address;
     }
+    bool prev_line_plain = false;
+    float prev_line_y = 0.0f;
     for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
       const auto& line = state.pseudocode_lines[i];
       const bool has_addr = line.has_source_address;
       const bool selected = has_addr && state.selected_address == line.source_address;
       const bool has_notes = !line.notes.empty();
+      const float line_y = ImGui::GetCursorScreenPos().y;
+      if (measured_line_step <= 0.0f && prev_line_plain && line_y > prev_line_y) {
+        measured_line_step = line_y - prev_line_y;
+      }
+      prev_line_plain = !(selected && has_notes);
+      prev_line_y = line_y;
       if (selected) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.9f, 0.4f, 1.0f));
       }
@@ -1658,6 +1662,10 @@ void decompiler(const Document& document, UiState& state) {
       }
     }
   }
+  const float line_step =
+      measured_line_step > 0.0f ? measured_line_step : ImGui::GetTextLineHeightWithSpacing();
+  state.decompiler_visible_rows =
+      line_step > 0.0f ? static_cast<int>(std::floor(pseudocode_body_h / line_step)) : 0;
   ImGui::EndChild();
 
   draw_emulate_panel(document, state, *function);

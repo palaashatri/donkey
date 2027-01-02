@@ -306,11 +306,11 @@ void disassembly(const Document& document, UiState& state) {
   const float row_height = ImGui::GetTextLineHeightWithSpacing();
   const float cell_pad_y = ImGui::GetStyle().CellPadding.y * 2.0f;
   const float header_height = ImGui::GetTextLineHeight() + cell_pad_y + 1.0f;
-  const float row_step = std::max(row_height, ImGui::GetTextLineHeight() + cell_pad_y);
   const float table_height = std::min(table_avail_height, ImGui::GetWindowHeight());
   const float body_height = std::max(0.0f, table_height - header_height);
-  state.disasm_visible_rows =
-      row_step > 0.0f ? static_cast<int>(std::floor(body_height / row_step)) : 0;
+  float measured_row_step = 0.0f;
+  int prev_measured_row = -1;
+  float prev_row_y = 0.0f;
   if (state.follow_selection &&
       state.selected_address != state.followed(SynchronisedView::Disassembly)) {
     std::size_t found_row = total_rows;
@@ -362,6 +362,12 @@ void disassembly(const Document& document, UiState& state) {
 
       ImGui::TableNextRow(ImGuiTableRowFlags_None, row_height);
       ImGui::TableSetColumnIndex(0);
+      const float row_y = ImGui::GetCursorScreenPos().y;
+      if (measured_row_step <= 0.0f && prev_measured_row == row - 1 && row_y > prev_row_y) {
+        measured_row_step = row_y - prev_row_y;
+      }
+      prev_measured_row = row;
+      prev_row_y = row_y;
       const bool bookmarked =
           state.annotations != nullptr && state.annotations->has_bookmark(instruction.address);
       const std::string address =
@@ -496,6 +502,11 @@ void disassembly(const Document& document, UiState& state) {
       ImGui::PopID();
     }
   }
+  const float fallback_step = std::max(
+      {row_height, ImGui::GetTextLineHeight() + cell_pad_y, ImGui::GetFrameHeight() + cell_pad_y});
+  const float row_step = measured_row_step > 0.0f ? measured_row_step : fallback_step;
+  state.disasm_visible_rows =
+      row_step > 0.0f ? static_cast<int>(std::floor(body_height / row_step)) : 0;
   ImGui::EndTable();
 }
 
