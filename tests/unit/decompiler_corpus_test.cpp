@@ -3776,8 +3776,59 @@ TEST(DecompilerCorpus, PrototypeMayOverlapHandlesExtremeOffsetsWithoutOverflow) 
 
 namespace {
 
-bool has_non_c_construct(const donkey::IrFunction& fn, const std::string& code,
+std::optional<std::size_t> abi_slot_for_register(IrCallingConvention conv, std::string_view reg) {
+  if (conv == IrCallingConvention::Win64) {
+    if (reg == "rcx") return 0;
+    if (reg == "rdx") return 1;
+    if (reg == "r8") return 2;
+    if (reg == "r9") return 3;
+    return std::nullopt;
+  }
+  if (conv == IrCallingConvention::Aapcs64) {
+    if (reg.size() == 2 && reg[0] == 'x' && reg[1] >= '0' && reg[1] <= '7') {
+      return static_cast<std::size_t>(reg[1] - '0');
+    }
+    return std::nullopt;
+  }
+  if (reg == "rdi") return 0;
+  if (reg == "rsi") return 1;
+  if (reg == "rdx") return 2;
+  if (reg == "rcx") return 3;
+  if (reg == "r8") return 4;
+  if (reg == "r9") return 5;
+  return std::nullopt;
+}
+
+bool has_static_image_address_instruction(const donkey::AnalysisResult& analysis,
+                                          const donkey::Function& function) {
+  const auto& insns = analysis.instructions;
+  for (const donkey::BasicBlock& block : analysis.cfg.blocks) {
+    if (block.function != function.id) {
+      continue;
+    }
+    const std::size_t first = block.first_instruction;
+    const std::size_t count = block.instruction_count;
+    for (std::size_t i = 0; i < count && first + i < insns.size(); ++i) {
+      if (insns[first + i].mnemonic == "adr" || insns[first + i].mnemonic == "adrp") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool is_static_memory_operand(const donkey::IrOperand& op) {
+  return op.kind == donkey::IrOperandKind::Memory &&
+         (op.reg.empty() || op.reg == "rip" || op.reg == "pc") && op.index.empty();
+}
+
+bool has_non_c_construct(const donkey::AnalysisResult& analysis, const donkey::Function& function,
+                         const donkey::IrFunction& fn, const std::string& code,
                          std::string& reason) {
+  if (has_static_image_address_instruction(analysis, function)) {
+    reason = "references static image address";
+    return true;
+  }
   for (const donkey::IrBlock& block : fn.blocks) {
     for (const donkey::IrStatement& st : block.statements) {
       if (st.op == donkey::IrOp::Call) {
@@ -3796,8 +3847,7 @@ bool has_non_c_construct(const donkey::IrFunction& fn, const std::string& code,
       }
       if ((st.op == donkey::IrOp::Lea || st.op == donkey::IrOp::Load ||
            st.op == donkey::IrOp::Store) &&
-          st.a.kind == donkey::IrOperandKind::Memory && (st.a.reg.empty() || st.a.reg == "rip") &&
-          st.a.index.empty()) {
+          (is_static_memory_operand(st.a) || is_static_memory_operand(st.dest))) {
         reason = "references static image address";
         return true;
       }
@@ -3845,6 +3895,15 @@ std::size_t max_temp_index(const donkey::IrFunction& fn) {
   return best;
 }
 
+std::string read_file_text(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream ss;
+  if (in) {
+    ss << in.rdbuf();
+  }
+  return ss.str();
+}
+
 bool compile_shared_c(const std::string& compiler, const std::filesystem::path& src_path,
                       const std::filesystem::path& out_path, const std::filesystem::path& err_path,
                       std::string& compiler_output) {
@@ -3890,8 +3949,7 @@ bool compile_shared_c(const std::string& compiler, const std::filesystem::path& 
   }
   CloseHandle(pi.hProcess);
   CloseHandle(pi.hThread);
-  std::ifstream in(err_path);
-  compiler_output.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  compiler_output = read_file_text(err_path);
   return exit_code == 0;
 #else
   const pid_t pid = fork();
@@ -3923,8 +3981,7 @@ bool compile_shared_c(const std::string& compiler, const std::filesystem::path& 
   int status = 0;
   while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
   }
-  std::ifstream in(err_path);
-  compiler_output.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  compiler_output = read_file_text(err_path);
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
@@ -3951,6 +4008,7 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
     std::string trampoline_name;
     std::string code;
     std::vector<std::string> param_types;
+    std::vector<std::size_t> param_slots;
     bool returns_void = false;
   };
 
@@ -4005,7 +4063,7 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
           << library.level << " " << entry.name << ": " << rendered.diagnostic().message;
 
       std::string skip_reason;
-      if (has_non_c_construct(copy, rendered.value(), skip_reason)) {
+      if (has_non_c_construct(analysis.value(), *function, copy, rendered.value(), skip_reason)) {
         ++skipped[skip_reason];
         continue;
       }
@@ -4019,7 +4077,9 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
       cand.trampoline_name = "call_printed_" + std::to_string(idx);
       cand.code = std::move(rendered.value());
       cand.returns_void = (copy.return_width == 0);
-      for (const donkey::IrParameter& param : copy.parameters) {
+      const IrCallingConvention conv = host_convention();
+      for (std::size_t p = 0; p < copy.parameters.size(); ++p) {
+        const donkey::IrParameter& param = copy.parameters[p];
         std::string ptype;
         for (const donkey::IrPointerStruct& ps : copy.pointer_structs) {
           if (ps.parameter == param.name) {
@@ -4047,6 +4107,8 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
           }
         }
         cand.param_types.push_back(std::move(ptype));
+        const auto slot = abi_slot_for_register(conv, param.abi_register);
+        cand.param_slots.push_back(slot.value_or(p));
       }
       candidates.push_back(std::move(cand));
     }
@@ -4123,7 +4185,7 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
         << "static u64 x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;\n"
         << "static u64 x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, "
            "x30, sp, xzr;\n"
-        << "static unsigned char donkey_stack[65536];\n";
+        << "_Alignas(16) static unsigned char donkey_stack[65536];\n";
     for (std::size_t t = 0; t < max_temps; ++t) {
       out << "static u64 var_" << t << ";\n";
     }
@@ -4169,7 +4231,7 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
              "x30 = xzr = 0;\n"
           << "  memset(donkey_stack, 0, sizeof(donkey_stack));\n"
           << "  rsp = rbp = sp = x29 = (u64)(uintptr_t)(donkey_stack + sizeof(donkey_stack) - "
-             "128);\n";
+             "256);\n";
       if (conv == IrCallingConvention::Win64) {
         out << "  rcx = a0; rdx = a1; r8 = a2; r9 = a3;\n"
             << "  *(u64 *)(uintptr_t)(rsp + 0x28) = a4;\n"
@@ -4195,10 +4257,11 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
         if (p != 0) {
           out << ", ";
         }
+        const std::size_t slot = cand.param_slots[p] < 9 ? cand.param_slots[p] : p;
         if (cand.param_types[p].find('*') != std::string::npos) {
-          out << "(" << cand.param_types[p] << ")(uintptr_t)a" << p;
+          out << "(" << cand.param_types[p] << ")(uintptr_t)a" << slot;
         } else {
-          out << "(" << cand.param_types[p] << ")a" << p;
+          out << "(" << cand.param_types[p] << ")a" << slot;
         }
       }
       out << ");\n";
