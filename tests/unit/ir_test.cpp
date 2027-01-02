@@ -14823,3 +14823,83 @@ TEST(Ir, SinglePrecisionFloatCompareSnapshotRendersWithoutIntegerCast) {
   EXPECT_EQ(arm_printed.value().find("(u32)v0"), std::string::npos) << arm_printed.value();
   EXPECT_NE(arm_printed.value().find("var_0 > v1"), std::string::npos) << arm_printed.value();
 }
+
+TEST(Ir, FloatCompareMemorySourceRendersTypedFloatLoad) {
+  // ucomiss xmm0, dword ptr [rdi]; ja +6; mov eax, 0; ret; mov eax, 1; ret
+  const std::string single_mem = printed_x86_64(
+      {0x0F, 0x2E, 0x07, 0x77, 0x06, 0xB8, 0, 0, 0, 0, 0xC3, 0xB8, 1, 0, 0, 0, 0xC3});
+  EXPECT_NE(single_mem.find("*(float *)(rdi)"), std::string::npos) << single_mem;
+  EXPECT_EQ(single_mem.find("*(u32 *)"), std::string::npos) << single_mem;
+  EXPECT_NE(single_mem.find("xmm0 > var_0"), std::string::npos) << single_mem;
+
+  // ucomisd xmm0, qword ptr [rdi]; ja +6; mov eax, 0; ret; mov eax, 1; ret
+  const std::string double_mem = printed_x86_64(
+      {0x66, 0x0F, 0x2E, 0x07, 0x77, 0x06, 0xB8, 0, 0, 0, 0, 0xC3, 0xB8, 1, 0, 0, 0, 0xC3});
+  EXPECT_NE(double_mem.find("*(double *)(rdi)"), std::string::npos) << double_mem;
+  EXPECT_EQ(double_mem.find("*(u64 *)"), std::string::npos) << double_mem;
+  EXPECT_NE(double_mem.find("xmm0 > var_0"), std::string::npos) << double_mem;
+
+  // ucomiss xmm0, dword ptr [rip + 0x10]; ja +6; mov eax, 0; ret; mov eax, 1; ret
+  const std::string rip_mem =
+      printed_x86_64({0x0F, 0x2E, 0x05, 0x10, 0x00, 0x00, 0x00, 0x77, 0x06, 0xB8, 0,
+                      0,    0,    0,    0xC3, 0xB8, 1,    0,    0,    0,    0xC3});
+  EXPECT_NE(rip_mem.find("*(float *)("), std::string::npos) << rip_mem;
+  EXPECT_EQ(rip_mem.find("*(u32 *)"), std::string::npos) << rip_mem;
+
+  // Direct memory operand on FCompare overwritten by an intervening store before CondBranch:
+  // finish_lifted_function emits a float-tagged Load snapshot (`var_0 = *(float *)(rdi);`).
+  IrFunction fn;
+  fn.address = 0x1000;
+  fn.name = "float_mem_snapshot";
+  fn.return_width = 8;
+
+  IrBlock entry;
+  entry.address = 0x1000;
+
+  IrOperand mem = IrOperand::memory_reference("rdi", "", 1, 0, 4);
+  IrStatement fcmp;
+  fcmp.op = IrOp::FCompare;
+  fcmp.width = 4;
+  fcmp.float_model = donkey::IrFloatModel::X86;
+  fcmp.a = IrOperand::register_ref("xmm0", 4);
+  fcmp.b = mem;
+  fcmp.source_address = 0x1000;
+  entry.statements.push_back(fcmp);
+
+  IrStatement store;
+  store.op = IrOp::Store;
+  store.width = 4;
+  store.a = mem;
+  store.b = IrOperand::constant_value(0, 4);
+  store.source_address = 0x1004;
+  entry.statements.push_back(store);
+
+  IrStatement branch;
+  branch.op = IrOp::CondBranch;
+  branch.condition = IrCondition::UnsignedGreater;
+  branch.a = IrOperand::register_ref("rax", 8);
+  branch.b = IrOperand::block_ref(2);
+  branch.width = 8;
+  branch.source_address = 0x1008;
+  entry.statements.push_back(branch);
+
+  IrBlock not_taken;
+  not_taken.address = 0x1010;
+  not_taken.statements = {make_assign_const("rax", 0, 8, 0x1010), make_ret_reg("rax")};
+
+  IrBlock taken;
+  taken.address = 0x1020;
+  taken.statements = {make_assign_const("rax", 1, 8, 0x1020), make_ret_reg("rax")};
+
+  fn.blocks = {entry, not_taken, taken};
+  donkey::internal::finish_lifted_function(fn, donkey::Architecture::X86_64,
+                                           donkey::BinaryFormat::Elf);
+  auto verified = donkey::verify_ir(fn);
+  ASSERT_TRUE(verified.has_value()) << verified.diagnostic().message;
+
+  auto printed = donkey::format_pseudocode(fn);
+  ASSERT_TRUE(printed.has_value()) << printed.diagnostic().message;
+  EXPECT_NE(printed.value().find("var_0 = *(float *)(rdi);"), std::string::npos) << printed.value();
+  EXPECT_EQ(printed.value().find("var_0 = *(u32 *)"), std::string::npos) << printed.value();
+  EXPECT_NE(printed.value().find("xmm0 > var_0"), std::string::npos) << printed.value();
+}

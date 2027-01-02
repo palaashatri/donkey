@@ -2615,9 +2615,12 @@ struct Lifter {
   }
 
   /// A source operand of `width` bytes: a vector register, or a memory operand loaded
-  /// into a temporary. Returns nullopt for anything else.
+  /// into a temporary. When `as_float` is true for a 4- or 8-byte scalar operand, the
+  /// load is marked `"float"` so printed C loads `*(float *)` / `*(double *)` rather
+  /// than an integer bit pattern. Returns nullopt for anything else.
   std::optional<IrOperand> sse_source(IrBlock& block, const Instruction& instruction,
-                                      const Operand& operand, std::uint8_t width) {
+                                      const Operand& operand, std::uint8_t width,
+                                      bool as_float = false) {
     if (is_vector_register(operand)) {
       return IrOperand::register_ref(operand.reg, width);
     }
@@ -2627,8 +2630,12 @@ struct Lifter {
     const std::uint32_t id = temporary_id();
     IrOperand address = memory_operand(operand, instruction);
     address.width = width;
-    push(block, statement_of(IrOp::Load, temp_operand(id, width), address, IrOperand::none(), width,
-                             instruction));
+    IrStatement load = statement_of(IrOp::Load, temp_operand(id, width), address, IrOperand::none(),
+                                    width, instruction);
+    if (as_float && (width == 4 || width == 8)) {
+      load.text = "float";
+    }
+    push(block, std::move(load));
     return temp_operand(id, width);
   }
 
@@ -3253,7 +3260,7 @@ struct Lifter {
       if (!is_xmm(ops[0])) {
         return false;
       }
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3806,7 +3813,7 @@ struct Lifter {
       if (integer_width != 4 && integer_width != 8) {
         return false;
       }
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3822,7 +3829,7 @@ struct Lifter {
         return false;
       }
       const bool widen = m == "cvtss2sd";
-      const auto source = sse_source(block, instruction, ops[1], widen ? 4 : 8);
+      const auto source = sse_source(block, instruction, ops[1], widen ? 4 : 8, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3840,7 +3847,7 @@ struct Lifter {
         return false;
       }
       const std::uint8_t width = single ? 4 : 8;
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }

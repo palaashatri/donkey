@@ -192,10 +192,15 @@ class Renderer {
     return out;
   }
 
-  /// A floating-point operand: a constant is an exact hexadecimal float.
+  /// A floating-point operand: a constant is an exact hexadecimal float, and a 4- or 8-byte
+  /// memory operand loads as `float` / `double` rather than an integer bit pattern.
   std::string float_operand(const IrOperand& value, std::uint8_t width) const {
     if (value.kind == IrOperandKind::Constant) {
       return hex_float_literal(value.constant, width);
+    }
+    if (value.kind == IrOperandKind::Memory && (width == 4 || width == 8)) {
+      return "*(" + std::string(width == 4 ? "float" : "double") + " *)(" +
+             address_expression(value) + ")";
     }
     // A register read here is a floating-point value: the integer width cast of operand()
     // would misstate it, so the register is shown by name.
@@ -1136,6 +1141,11 @@ class Renderer {
         }
         return destination(statement.dest) + " = (u64)(" + address_expression(statement.a) + ");";
       case IrOp::Load:
+        if (statement.text == "float" && statement.a.kind == IrOperandKind::Memory &&
+            (statement.width == 4 || statement.width == 8)) {
+          return destination(statement.dest) + " = " + float_operand(statement.a, statement.width) +
+                 ";";
+        }
         return destination(statement.dest) + " = " + operand(statement.a) + ";";
       case IrOp::Store:
         return operand(statement.a) + " = " + operand(statement.b) + ";";
