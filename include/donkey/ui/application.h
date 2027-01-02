@@ -15,6 +15,8 @@ struct AppOptions {
   int exit_after_frames = 0;
   /// "auto" (SDL_GPU, else SDL_Renderer), "gpu" or "software".
   std::string renderer = "auto";
+  /// Wait for vertical sync when presenting frames (false with --no-vsync or UI scripts).
+  bool vsync = true;
   /// Directory for the saved dock layout; empty uses SDL's per-user
   /// preference path.
   std::string config_dir;

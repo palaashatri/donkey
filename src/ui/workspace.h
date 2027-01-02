@@ -637,6 +637,10 @@ class Workspace {
   /// user asks to close the application.
   void draw(bool& quit);
 
+  /// True while any off-render-thread workspace activity (async decompile, search, diff, emulate,
+  /// script console, queued script UI actions, patch export, or active debugger) is in flight.
+  [[nodiscard]] bool has_background_activity() const;
+
   /// The in-app script runner (G31-T2), or null after `stop_script_runner`
   /// has torn it down at shutdown.
   [[nodiscard]] std::shared_ptr<ScriptRunner> script_runner() { return state_.script_runner; }

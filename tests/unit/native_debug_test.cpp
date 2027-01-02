@@ -971,6 +971,31 @@ TEST(DebugController, ReportsFailuresInTheSnapshot) {
   EXPECT_NE(controller.snapshot().message.find("Launch failed"), std::string::npos);
 }
 
+TEST(DebugController, ActiveTracksIdleRunningAndStoppedStates) {
+  DebugController controller(/*mock=*/true);
+  ASSERT_TRUE(controller.wait_until(
+      [](const DebugSnapshot& s) { return s.revision > 0 && !s.busy; }, 5000));
+  EXPECT_FALSE(controller.active());
+
+  LaunchConfig config;
+  config.binary_path = "mock";
+  config.stop_at_entry = false;
+  controller.launch(config);
+  ASSERT_TRUE(controller.wait_until(
+      [](const DebugSnapshot& s) { return s.state == SessionState::Running && !s.busy; }, 5000));
+  EXPECT_TRUE(controller.active());
+
+  controller.pause();
+  ASSERT_TRUE(controller.wait_until(
+      [](const DebugSnapshot& s) { return s.state == SessionState::Stopped && !s.busy; }, 5000));
+  EXPECT_FALSE(controller.active());
+
+  controller.terminate();
+  ASSERT_TRUE(controller.wait_until(
+      [](const DebugSnapshot& s) { return s.state == SessionState::Exited && !s.busy; }, 5000));
+  EXPECT_FALSE(controller.active());
+}
+
 }  // namespace
 
 // Conditional breakpoints (G14-T5). A breakpoint whose condition is false is passed over: the

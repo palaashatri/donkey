@@ -74,9 +74,16 @@ TEST(Keymap, ShortcutLabelsFollowThePlatform) {
 
 TEST(FramePacing, TheLoopWaitsOnlyWhenNothingIsHappening) {
   EXPECT_EQ(frame_wait_ms(0, false, false), 0);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait, false, false), 0);
   EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, false), kIdleWaitMs);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, false, false), kIdleWaitMs);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, false, true), kBackgroundWaitMs);
+  EXPECT_GT(kBackgroundWaitMs, 0);
+  EXPECT_LT(kBackgroundWaitMs, kIdleWaitMs);
   EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, true, false), 0);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, true, false, true), 0);
   EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, true), 0);
+  EXPECT_EQ(frame_wait_ms(kQuietFramesBeforeWait + 1, false, true, true), 0);
 }
 
 }  // namespace
