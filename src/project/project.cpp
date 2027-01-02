@@ -1248,8 +1248,8 @@ Result<std::vector<ProjectImage>> Project::images() const {
                                                  "no project database is open");
   }
   Statement query(impl_->db,
-                  "SELECT i.id, i.path, i.sha256, i.format, i.architecture, i.bits, i.image_base, "
-                  "i.entry_point, i.file_size, "
+                  "SELECT i.id, i.path, i.sha256, i.format, i.architecture, i.bits, i.endian, "
+                  "i.image_base, i.entry_point, i.file_size, "
                   "(SELECT COUNT(*) FROM sections s WHERE s.image_id = i.id), "
                   "(SELECT COUNT(*) FROM functions f WHERE f.image_id = i.id), "
                   "(SELECT COUNT(*) FROM annotations a WHERE a.image_id = i.id), "
@@ -1270,13 +1270,14 @@ Result<std::vector<ProjectImage>> Project::images() const {
     image.format = query.text(3);
     image.architecture = query.text(4);
     image.bits = static_cast<unsigned>(query.integer(5));
-    image.image_base = static_cast<std::uint64_t>(query.integer(6));
-    image.entry_point = static_cast<std::uint64_t>(query.integer(7));
-    image.file_size = static_cast<std::uint64_t>(query.integer(8));
-    image.sections = static_cast<std::size_t>(query.integer(9));
-    image.functions = static_cast<std::size_t>(query.integer(10));
-    image.annotations = static_cast<std::size_t>(query.integer(11));
-    image.analysis_partial = query.integer(12) != 0;
+    image.endian = query.text(6);
+    image.image_base = static_cast<std::uint64_t>(query.integer(7));
+    image.entry_point = static_cast<std::uint64_t>(query.integer(8));
+    image.file_size = static_cast<std::uint64_t>(query.integer(9));
+    image.sections = static_cast<std::size_t>(query.integer(10));
+    image.functions = static_cast<std::size_t>(query.integer(11));
+    image.annotations = static_cast<std::size_t>(query.integer(12));
+    image.analysis_partial = query.integer(13) != 0;
     out.push_back(std::move(image));
   }
   if (!query.done()) {

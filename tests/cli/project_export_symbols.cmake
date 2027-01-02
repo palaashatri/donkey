@@ -113,8 +113,8 @@ if(DEFINED BINARY_BE AND EXISTS "${BINARY_BE}")
   endif()
 endif()
 
-# Refuse raw bi-endian images cleanly: ProjectImage does not store endianness and raw files have no
-# header, so reloading with default LoadOptions must never assume little-endian.
+# Raw big-endian MIPS32 saved with --endian big persists endian="big" in ProjectImage and is
+# refused with symbol_export.unsupported_endianness.
 set(RAW_BIN "${DIR}/raw_mips32be.bin")
 file(WRITE "${RAW_BIN}" "0123456789abcdef")
 set(DB_RAW "${DIR}/syms_raw.db")
@@ -133,14 +133,41 @@ execute_process(
   OUTPUT_VARIABLE raw_out
   ERROR_VARIABLE raw_err)
 if(raw_rc EQUAL 0)
-  message(FATAL_ERROR "export-symbols unexpectedly succeeded on raw bi-endian MIPS32 image")
+  message(FATAL_ERROR "export-symbols unexpectedly succeeded on raw big-endian MIPS32 image")
 endif()
-string(FIND "${raw_err}" "symbol_export.endianness_unknown" POS_RAW_ERR)
+string(FIND "${raw_err}" "symbol_export.unsupported_endianness" POS_RAW_ERR)
 if(POS_RAW_ERR EQUAL -1)
-  message(FATAL_ERROR "expected symbol_export.endianness_unknown, got: ${raw_err}")
+  message(FATAL_ERROR "expected symbol_export.unsupported_endianness, got: ${raw_err}")
 endif()
 if(EXISTS "${OUT_ELF_RAW}")
-  message(FATAL_ERROR "refused raw bi-endian export-symbols unexpectedly created output file")
+  message(FATAL_ERROR "refused raw big-endian export-symbols unexpectedly created output file")
+endif()
+
+# Saved little-endian bi-endian image (e.g. aarch64/arm, raw, or dyld-cache slice) exports cleanly
+# using the persisted ProjectImage endianness even when the original file is no longer on disk.
+set(RAW_LE_BIN "${DIR}/raw_arm_le.bin")
+file(WRITE "${RAW_LE_BIN}" "0123456789abcdef")
+set(DB_RAW_LE "${DIR}/syms_raw_le.db")
+run_ok("project save raw LE" "${DONKEY_CLI}" project save "${DB_RAW_LE}" "${RAW_LE_BIN}"
+       --arch aarch64 --endian little --base 0x2000 --entry 0x2000 --json)
+string(REGEX MATCH "\"image_id\": ([0-9]+)" _mrawle "${out}")
+set(IMG_RAW_LE_ID "${CMAKE_MATCH_1}")
+if("${IMG_RAW_LE_ID}" STREQUAL "")
+  message(FATAL_ERROR "missing image_id for raw little-endian binary")
+endif()
+run_ok("project rename raw LE" "${DONKEY_CLI}" project rename "${DB_RAW_LE}" "${IMG_RAW_LE_ID}" "0x2000" "sym_aarch64_le")
+file(REMOVE "${RAW_LE_BIN}")
+set(OUT_ELF_RAW_LE "${DIR}/symbols_raw_le.elf")
+run_ok("export-symbols persisted LE without source file" "${DONKEY_CLI}" project export-symbols
+       "${DB_RAW_LE}" "${IMG_RAW_LE_ID}" "${OUT_ELF_RAW_LE}" --base 0x2000 --json)
+string(FIND "${out}" "\"elf_class\": 64" POS_RAW_LE_CLASS)
+if(POS_RAW_LE_CLASS EQUAL -1)
+  message(FATAL_ERROR "expected elf_class 64 for persisted AArch64 image: ${out}")
+endif()
+run_ok("info exported AArch64 LE" "${DONKEY_CLI}" info "${OUT_ELF_RAW_LE}" --json)
+string(FIND "${out}" "\"name\": \"sym_aarch64_le\"" POS_INFO_RAW_LE)
+if(POS_INFO_RAW_LE EQUAL -1)
+  message(FATAL_ERROR "donkey-cli info did not parse sym_aarch64_le: ${out}")
 endif()
 
 # Refuse overwriting the project database.

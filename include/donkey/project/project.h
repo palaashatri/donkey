@@ -154,6 +154,7 @@ struct ProjectImage {
   std::string format;
   std::string architecture;
   unsigned bits = 0;
+  std::string endian;
   std::uint64_t image_base = 0;
   std::uint64_t entry_point = 0;
   std::uint64_t file_size = 0;

@@ -6923,40 +6923,15 @@ int command_project(const std::vector<std::string_view>& arguments) {
         }
       }
     }
-    const bool is_bi_endian =
-        opts.architecture == Architecture::Arm || opts.architecture == Architecture::AArch64 ||
-        opts.architecture == Architecture::Mips32 || opts.architecture == Architecture::Mips64 ||
-        opts.architecture == Architecture::Ppc32 || opts.architecture == Architecture::Ppc64;
-    std::optional<Endian> verified_endian;
-    if (!target_image.path.empty()) {
-      std::filesystem::path src_fs{target_image.path};
-      std::error_code ec;
-      if (!std::filesystem::is_regular_file(src_fs, ec) && src_fs.is_relative()) {
-        const std::filesystem::path db_dir = std::filesystem::path(database).parent_path();
-        if (!db_dir.empty()) {
-          const std::filesystem::path beside = db_dir / src_fs;
-          if (std::filesystem::is_regular_file(beside, ec)) {
-            src_fs = beside;
-          }
-        }
-      }
-      if (target_image.format != "raw" && std::filesystem::is_regular_file(src_fs, ec)) {
-        auto loaded = load_binary(src_fs.string(), LoadOptions{});
-        if (loaded && loaded.value().image.format != BinaryFormat::Raw &&
-            (target_image.sha256.empty() || loaded.value().image.sha256 == target_image.sha256)) {
-          verified_endian = loaded.value().image.endian;
-        }
-      }
-    }
-    if (verified_endian.has_value() && *verified_endian == Endian::Big) {
+    if (target_image.endian == "big") {
       return fail(Diagnostic::make(Status::Unsupported, "symbol_export.unsupported_endianness",
                                    "big-endian ELF symbol export is not supported yet"));
     }
-    if (is_bi_endian && verified_endian != Endian::Little) {
+    if (target_image.endian != "little") {
       return fail(Diagnostic::make(
           Status::InvalidInput, "symbol_export.endianness_unknown",
-          "cannot verify little-endian target byte order for bi-endian architecture "
-          "(recorded binary is missing, unreadable, or modified)"));
+          "recorded image byte order is missing or invalid; cannot export little-endian ELF "
+          "symbols"));
     }
     const bool is_elf32 =
         opts.architecture == Architecture::X86 || opts.architecture == Architecture::Arm ||
