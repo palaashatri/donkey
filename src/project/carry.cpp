@@ -5,6 +5,8 @@
 #include <tuple>
 #include <utility>
 
+#include "donkey/core/checked.h"
+
 namespace donkey {
 namespace {
 
@@ -157,12 +159,14 @@ Result<CarryReport> compute_plan(Project& project, std::int64_t old_image_id,
         continue;
       }
       const std::uint64_t offset = annotation.address - containing->old_address;
-      if (containing->new_size == 0 || offset >= containing->new_size) {
+      std::uint64_t computed_target = 0;
+      if (containing->new_size == 0 || offset >= containing->new_size ||
+          checked::add_overflow(containing->new_address, offset, computed_target)) {
         finish(item, CarryOutcome::Skipped, "interior_outside_new_function");
         items.push_back(std::move(item));
         continue;
       }
-      target = containing->new_address + offset;
+      target = computed_target;
     } else {
       finish(item, CarryOutcome::Skipped, no_pair_reason(annotation.address, diff, old_analysis));
       items.push_back(std::move(item));
@@ -250,12 +254,14 @@ Result<CarryReport> compute_plan(Project& project, std::int64_t old_image_id,
         continue;
       }
       const std::uint64_t offset = application.address - containing->old_address;
-      if (containing->new_size == 0 || offset >= containing->new_size) {
+      std::uint64_t computed_target = 0;
+      if (containing->new_size == 0 || offset >= containing->new_size ||
+          checked::add_overflow(containing->new_address, offset, computed_target)) {
         finish(item, CarryOutcome::Skipped, "interior_outside_new_function");
         items.push_back(std::move(item));
         continue;
       }
-      target = containing->new_address + offset;
+      target = computed_target;
     }
     item.new_address = target;
     const auto existing = new_type_by_key.find(std::make_pair(application.kind, target.value()));

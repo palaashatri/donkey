@@ -2060,6 +2060,9 @@ TEST(Types, ParserErrorsAreLocated) {
   expect_located_error("typedef int T;\n  #define X 1\n", "cdecl.preprocessor",
                        "line 2, column 3: ");
   expect_located_error("/* abc\n  def", "cdecl.unterminated_comment", "line 1, column 1: ");
+  expect_located_error("/* a\nb */ #pragma", "cdecl.preprocessor", "line 2, column 6: ");
+  expect_located_error("int x; /* a\nb */ #pragma", "cdecl.bad_character", "line 2, column 6: ");
+  expect_located_error("int x; /* a\nb */\n#pragma", "cdecl.preprocessor", "line 3, column 1: ");
   expect_located_error("typedef int T $;", "cdecl.bad_character", "line 1, column 15: ");
   expect_located_error("foo x;", "cdecl.unknown_type", "line 1, column 1: ");
   expect_located_error("struct s { int a[]; };", "cdecl.array_size_required",

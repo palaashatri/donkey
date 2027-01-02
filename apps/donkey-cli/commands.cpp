@@ -52,6 +52,7 @@
 #include "donkey/binary/separate_debug.h"
 #include "donkey/binary/svd.h"
 #include "donkey/core/checked.h"
+#include "donkey/core/sha256.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
 #include "donkey/debug/condition.h"
@@ -71,6 +72,7 @@
 #include "donkey/project/local_types.h"
 #include "donkey/project/project.h"
 #include "donkey/project/string_literals.h"
+#include "donkey/project/symbol_export.h"
 #include "donkey/project/typelib.h"
 #include "donkey/project/typelib_apply.h"
 #include "donkey/project/typelib_gen.h"
@@ -1410,6 +1412,7 @@ void print_usage(std::FILE* out) {
       "  donkey-cli project bookmark <database> <image-id> <address> [<text>]|--clear\n"
       "  donkey-cli project annotations <database> <image-id> [--json]\n"
       "  donkey-cli project export-annotations <database> <image-id> <out.json> [--json]\n"
+      "  donkey-cli project export-symbols <database> <image-id> <out.elf> [--base HEX] [--json]\n"
       "  donkey-cli project import-annotations <database> <image-id> <in.json> [--apply] "
       "[--json]\n"
       "  donkey-cli project local-name <database> <image-id> <function> <variable> <name>|--clear\n"
@@ -5659,6 +5662,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
   bool clear = false;
   bool force = false;
   bool apply = false;
+  std::string base_override;
   LoadOptions load_options;
   std::vector<std::string_view> positional;
   for (std::size_t i = 1; i < arguments.size(); ++i) {
@@ -5672,6 +5676,12 @@ int command_project(const std::vector<std::string_view>& arguments) {
       force = true;
     } else if (argument == "--apply") {
       apply = true;
+    } else if (subcommand == "export-symbols" && argument == "--base") {
+      std::string_view value;
+      if (!take_value(arguments, i, value) || value.empty()) {
+        return usage_error("--base needs a hex address");
+      }
+      base_override = std::string(value);
     } else if (try_parse_load_flag(arguments, i, load_options, flag_error)) {
       if (flag_error != nullptr) {
         return report_flag_error(flag_error);
@@ -5692,7 +5702,15 @@ int command_project(const std::vector<std::string_view>& arguments) {
       return usage_error("project save needs a database path and a binary path");
     }
     const std::string database(positional[0]);
-    const std::string binary(positional[1]);
+    std::string binary(positional[1]);
+    {
+      std::error_code abs_ec;
+      const std::filesystem::path abs_bin =
+          std::filesystem::absolute(std::filesystem::path(binary), abs_ec);
+      if (!abs_ec && !abs_bin.empty()) {
+        binary = abs_bin.string();
+      }
+    }
     LoadedBinary loaded;
     if (!load(binary, loaded, load_options)) {
       return kExitFailure;
@@ -6718,9 +6736,218 @@ int command_project(const std::vector<std::string_view>& arguments) {
     return kExitOk;
   }
 
+  if (subcommand == "export-symbols") {
+    if (positional.size() != 3) {
+      return usage_error("project export-symbols needs a database, an image id and an output path");
+    }
+    const std::string database(positional[0]);
+    std::uint64_t parsed_id = 0;
+    if (!parse_u64(positional[1], parsed_id) || parsed_id == 0 ||
+        parsed_id > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      return usage_error("invalid image id");
+    }
+    const std::string out_path(positional[2]);
+    const bool json_out = json;
+    if (out_path.empty()) {
+      return usage_error("output path must not be empty");
+    }
+    const std::filesystem::path out_fs{out_path};
+    std::vector<std::string> db_bases;
+    db_bases.push_back(database);
+    {
+      std::error_code res_ec;
+      std::filesystem::path resolved =
+          std::filesystem::canonical(std::filesystem::path(database), res_ec);
+      if (res_ec || resolved.empty()) {
+        res_ec.clear();
+        resolved = std::filesystem::weakly_canonical(std::filesystem::path(database), res_ec);
+      }
+      if (!res_ec && !resolved.empty()) {
+        const std::string resolved_str = resolved.string();
+        if (resolved_str != database) {
+          db_bases.push_back(resolved_str);
+        }
+      }
+    }
+    for (const std::string& base : db_bases) {
+      for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::filesystem::path db_cand{base + suffix};
+        std::error_code ec;
+        const bool both_exist =
+            std::filesystem::exists(out_fs, ec) && std::filesystem::exists(db_cand, ec);
+        if (both_exist && std::filesystem::equivalent(out_fs, db_cand, ec) && !ec) {
+          return usage_error("output path must not overwrite the project database or its sidecars");
+        }
+        std::error_code wc_ec;
+        const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
+        const auto cb = std::filesystem::weakly_canonical(db_cand, wc_ec);
+        if (!wc_ec && ca == cb) {
+          return usage_error("output path must not overwrite the project database or its sidecars");
+        }
+      }
+    }
+
+    auto project = Project::open(database);
+    if (!project) {
+      return fail(project.diagnostic());
+    }
+    ProjectImage target_image;
+    bool found_image = false;
+    std::vector<Annotation> anns;
+    auto tx = project.value().read_transaction([&]() -> Result<void> {
+      auto images = project.value().images();
+      if (!images) {
+        return Result<void>(images.diagnostic());
+      }
+      for (const ProjectImage& img : images.value()) {
+        if (img.id == static_cast<std::int64_t>(parsed_id)) {
+          target_image = img;
+          found_image = true;
+          break;
+        }
+      }
+      if (!found_image) {
+        return Diagnostic::make(Status::InvalidInput, "project.image_not_found",
+                                "no image with that id in the project");
+      }
+      auto found_anns = project.value().annotations(static_cast<std::int64_t>(parsed_id));
+      if (!found_anns) {
+        return Result<void>(found_anns.diagnostic());
+      }
+      anns = std::move(found_anns.value());
+      return Result<void>();
+    });
+    if (!tx) {
+      return fail(tx.diagnostic());
+    }
+
+    SymbolExportOptions opts;
+    opts.producer = std::string("donkey ") + std::string(version());
+    if (target_image.architecture == "x86-64" || target_image.architecture == "x86_64") {
+      opts.architecture = Architecture::X86_64;
+    } else if (target_image.architecture == "aarch64" || target_image.architecture == "arm64") {
+      opts.architecture = Architecture::AArch64;
+    } else if (target_image.architecture == "riscv64") {
+      opts.architecture = Architecture::RiscV64;
+    } else if (target_image.architecture == "mips64") {
+      opts.architecture = Architecture::Mips64;
+    } else if (target_image.architecture == "ppc64") {
+      opts.architecture = Architecture::Ppc64;
+    } else {
+      opts.architecture = Architecture::Unknown;
+    }
+    opts.base_address = target_image.image_base;
+    if (!base_override.empty()) {
+      std::string_view hex_text = base_override;
+      if (hex_text.size() > 2 && hex_text[0] == '0' && (hex_text[1] == 'x' || hex_text[1] == 'X')) {
+        hex_text.remove_prefix(2);
+      }
+      std::uint64_t parsed_base = 0;
+      const auto res =
+          std::from_chars(hex_text.data(), hex_text.data() + hex_text.size(), parsed_base, 16);
+      if (hex_text.empty() || res.ec != std::errc{} ||
+          res.ptr != hex_text.data() + hex_text.size()) {
+        return usage_error("invalid --base hex address");
+      }
+      opts.base_address = parsed_base;
+    }
+
+    std::vector<DebugSymbolInput> symbols;
+    for (const Annotation& ann : anns) {
+      if (ann.kind == AnnotationKind::Rename && !ann.text.empty()) {
+        symbols.push_back(DebugSymbolInput{ann.address, 0, ann.text, "rename"});
+      }
+    }
+    auto matches_recorded_path = [&](const std::filesystem::path& candidate) -> bool {
+      std::error_code ec;
+      const bool both_exist =
+          std::filesystem::exists(out_fs, ec) && std::filesystem::exists(candidate, ec);
+      if (both_exist && std::filesystem::equivalent(out_fs, candidate, ec) && !ec) {
+        return true;
+      }
+      std::error_code wc_ec;
+      const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
+      const auto cb = std::filesystem::weakly_canonical(candidate, wc_ec);
+      return !wc_ec && ca == cb;
+    };
+    if (!target_image.path.empty()) {
+      const std::filesystem::path src_fs{target_image.path};
+      bool same = matches_recorded_path(src_fs);
+      if (!same && src_fs.is_relative()) {
+        const std::filesystem::path db_dir = std::filesystem::path(database).parent_path();
+        if (!db_dir.empty()) {
+          same = matches_recorded_path(db_dir / src_fs);
+        }
+      }
+      if (same) {
+        return usage_error("output path must not overwrite the recorded binary");
+      }
+    }
+    if (!target_image.sha256.empty()) {
+      std::error_code ex_ec;
+      if (std::filesystem::is_regular_file(out_fs, ex_ec) && !ex_ec) {
+        std::error_code sz_ec;
+        const std::uint64_t existing_size = std::filesystem::file_size(out_fs, sz_ec);
+        if (sz_ec || target_image.file_size == 0 || existing_size == target_image.file_size) {
+          std::ifstream existing_in(out_fs, std::ios::binary);
+          if (!existing_in) {
+            return usage_error(
+                "cannot read existing output path to verify against recorded binary");
+          }
+          Sha256 hasher;
+          std::array<char, 65536> buf{};
+          while (existing_in) {
+            existing_in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const std::streamsize n = existing_in.gcount();
+            if (n > 0) {
+              hasher.update(
+                  std::as_bytes(std::span<const char>(buf.data(), static_cast<std::size_t>(n))));
+            }
+          }
+          if (!existing_in.eof()) {
+            return usage_error(
+                "cannot read existing output path to verify against recorded binary");
+          }
+          if (Sha256::hex(hasher.finish()) == target_image.sha256) {
+            return usage_error("output path must not overwrite the recorded binary");
+          }
+        }
+      }
+    }
+    auto exported = export_elf64_symbols(symbols, opts);
+    if (!exported) {
+      return fail(exported.diagnostic());
+    }
+    std::string raw(reinterpret_cast<const char*>(exported.value().elf_bytes.data()),
+                    exported.value().elf_bytes.size());
+    std::string write_err;
+    if (!write_file_atomic(out_path, raw, write_err)) {
+      return fail(Diagnostic::make(Status::InvalidInput, "symbol_export.write_failed", write_err));
+    }
+    if (json_out) {
+      std::string out;
+      out += "{\n  \"schema_version\": " + std::to_string(kJsonSchemaVersion) + ",\n";
+      out += "  \"tool\": \"donkey-cli\",\n";
+      out += "  \"tool_version\": " + quote(version()) + ",\n";
+      out += "  \"database\": " + quote(database) + ",\n";
+      out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
+      out += "  \"out\": " + quote(out_path) + ",\n";
+      out += "  \"exported\": " + std::to_string(exported.value().exported.size()) + ",\n";
+      out += "  \"skipped\": " + std::to_string(exported.value().skipped) + ",\n";
+      out += "  \"bytes\": " + std::to_string(raw.size()) + "\n";
+      out += "}\n";
+      std::fwrite(out.data(), 1, out.size(), stdout);
+    } else {
+      std::printf("Exported %zu symbols to %s (%zu skipped, %zu bytes)\n",
+                  exported.value().exported.size(), out_path.c_str(), exported.value().skipped,
+                  raw.size());
+    }
+    return kExitOk;
+  }
+
   return usage_error(
       "unknown project subcommand (expected save, info, link, carry, rename, comment, bookmark, "
-      "annotations, export-annotations, import-annotations, "
+      "annotations, export-annotations, export-symbols, import-annotations, "
       "local-name, local-names, local-type, local-types, backup, restore or type)");
 }
 
