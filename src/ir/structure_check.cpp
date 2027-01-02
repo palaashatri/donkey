@@ -1034,7 +1034,8 @@ std::string expected_condition(const IrFunction& function, BlockId block, bool n
     return std::string();
   }
   const IrStatement* previous = flags_producer(ir, ir.statements.size() - 1);
-  return render_condition(function, ir.statements.back(), previous, negated, literals);
+  return render_condition(function, ir.statements.back(), previous, negated, literals, &ir,
+                          ir.statements.size() - 1);
 }
 
 /// The text of each control line must say what its tag says: the condition of a branch, the value

@@ -1565,6 +1565,178 @@ TEST(Ir, ConditionsKeepTheirOperandsAcrossAFlagNeutralInstruction) {
   EXPECT_EQ(code.find("flags >"), std::string::npos) << code;
 }
 
+// #400: x86 FCompare conditions print NaN-exact C (including when an XMM operand is overwritten
+// before the branch).
+TEST(Ir, FloatCompareConditionsPrintNanExactCAndSaveOverwrittenOperand) {
+  // ucomisd xmm0, xmm1; movsd xmm0, xmm2; jb +10; movsd [rdi], xmm0; mov eax, 7; ret;
+  // mov eax, 3; ret
+  // ucomisd xmm0, xmm1: 66 0F 2E C1
+  // movsd xmm0, xmm2:   F2 0F 10 C2
+  // jb +10:             72 0A
+  // movsd [rdi], xmm0:  F2 0F 11 07
+  // mov eax, 7; ret:    B8 07 00 00 00 C3
+  // mov eax, 3; ret:    B8 03 00 00 00 C3
+  const std::string code = printed_x86_64({0x66, 0x0F, 0x2E, 0xC1, 0xF2, 0x0F, 0x10, 0xC2, 0x72,
+                                           0x0A, 0xF2, 0x0F, 0x11, 0x07, 0xB8, 7,    0,    0,
+                                           0,    0xC3, 0xB8, 3,    0,    0,    0,    0xC3});
+  EXPECT_NE(code.find("var_0 = xmm0;"), std::string::npos) << code;
+  EXPECT_NE(code.find("!(var_0 >= xmm1)"), std::string::npos) << code;
+  EXPECT_EQ(code.find("if (flags"), std::string::npos) << code;
+  EXPECT_NE(code.find("/* flags = fcompare(var_0, xmm1) */"), std::string::npos) << code;
+}
+
+// #400: AArch64 fcmp, adds/cmn, ccmp/ccmn chains, and adcs print valid C without `if (flags ...)`,
+// saving operands overwritten even after a ccmp; unprintable flag conditions mark Partial.
+TEST(Ir, AArch64FCompareAddsCcmpAdcsPrintValidCAndUnknownFlagsMarkPartial) {
+  auto make_cond_func = [](std::vector<donkey::IrStatement> stmts,
+                           donkey::IrCondition branch_cond) {
+    donkey::IrFunction f;
+    f.address = 0x1000;
+    f.name = "test_fn";
+    donkey::IrBlock b0;
+    b0.address = 0x1000;
+    b0.statements = std::move(stmts);
+    donkey::IrStatement br;
+    br.op = donkey::IrOp::CondBranch;
+    br.condition = branch_cond;
+    br.a = donkey::IrOperand::register_ref("x0", 8);
+    br.b = donkey::IrOperand::block_ref(2);
+    br.width = 8;
+    b0.statements.push_back(br);
+    donkey::IrBlock b1;
+    b1.address = 0x1010;
+    donkey::IrStatement r1;
+    r1.op = donkey::IrOp::Return;
+    r1.a = donkey::IrOperand::constant_value(1, 4);
+    r1.width = 4;
+    b1.statements.push_back(r1);
+    donkey::IrBlock b2;
+    b2.address = 0x1020;
+    donkey::IrStatement r2;
+    r2.op = donkey::IrOp::Return;
+    r2.a = donkey::IrOperand::constant_value(2, 4);
+    r2.width = 4;
+    b2.statements.push_back(r2);
+    f.blocks = {std::move(b0), std::move(b1), std::move(b2)};
+    return f;
+  };
+
+  // 1. AArch64 FCompare (fcmp d0, d1; b.gt -> d0 > d1).
+  {
+    donkey::IrStatement fcmp;
+    fcmp.op = donkey::IrOp::FCompare;
+    fcmp.float_model = donkey::IrFloatModel::AArch64;
+    fcmp.width = 8;
+    fcmp.a = donkey::IrOperand::register_ref("d0", 8);
+    fcmp.b = donkey::IrOperand::register_ref("d1", 8);
+    auto f = make_cond_func({fcmp}, donkey::IrCondition::SignedGreater);
+    donkey::internal::finish_lifted_function(f, donkey::Architecture::AArch64,
+                                             donkey::BinaryFormat::Elf);
+    EXPECT_FALSE(f.partial);
+    const auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("d0 > d1"), std::string::npos) << text.value();
+    EXPECT_EQ(text.value().find("if (flags"), std::string::npos) << text.value();
+  }
+
+  // 2. Unconditional CondCompareAdd (adds/cmn) with carry check (b.hs) and overwritten operand.
+  {
+    donkey::IrStatement adds;
+    adds.op = donkey::IrOp::CondCompareAdd;
+    adds.condition = donkey::IrCondition::None;
+    adds.width = 4;
+    adds.a = donkey::IrOperand::register_ref("x0", 4);
+    adds.b = donkey::IrOperand::register_ref("x1", 4);
+    adds.c = donkey::IrOperand::constant_value(0, 1);
+    donkey::IrStatement clobber;
+    clobber.op = donkey::IrOp::Assign;
+    clobber.width = 4;
+    clobber.dest = donkey::IrOperand::register_ref("x0", 4);
+    clobber.a = donkey::IrOperand::constant_value(99, 4);
+    auto f = make_cond_func({adds, clobber}, donkey::IrCondition::Carry);
+    donkey::internal::finish_lifted_function(f, donkey::Architecture::AArch64,
+                                             donkey::BinaryFormat::Elf);
+    EXPECT_FALSE(f.partial);
+    const auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("var_0 = (u32)x0;"), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("(u32)((u32)var_0 + (u32)x1) < (u32)var_0"), std::string::npos)
+        << text.value();
+    EXPECT_EQ(text.value().find("if (flags"), std::string::npos) << text.value();
+  }
+
+  // 3. Chained ccmp (cmp x0, #0; ccmp x1, #10, #0, gt; mov x0, #5; b.lt):
+  //    clobber of x0 AFTER ccmp still saves x0 before cmp so the printed C stays valid.
+  {
+    donkey::IrStatement cmp;
+    cmp.op = donkey::IrOp::Compare;
+    cmp.condition = donkey::IrCondition::Equal;
+    cmp.width = 4;
+    cmp.a = donkey::IrOperand::register_ref("x0", 4);
+    cmp.b = donkey::IrOperand::constant_value(0, 4);
+    donkey::IrStatement ccmp;
+    ccmp.op = donkey::IrOp::CondCompare;
+    ccmp.condition = donkey::IrCondition::SignedGreater;
+    ccmp.width = 4;
+    ccmp.a = donkey::IrOperand::register_ref("x1", 4);
+    ccmp.b = donkey::IrOperand::constant_value(10, 4);
+    ccmp.c = donkey::IrOperand::constant_value(0, 1);
+    donkey::IrStatement clobber_after_ccmp;
+    clobber_after_ccmp.op = donkey::IrOp::Assign;
+    clobber_after_ccmp.width = 4;
+    clobber_after_ccmp.dest = donkey::IrOperand::register_ref("x0", 4);
+    clobber_after_ccmp.a = donkey::IrOperand::constant_value(5, 4);
+    auto f = make_cond_func({cmp, ccmp, clobber_after_ccmp}, donkey::IrCondition::SignedLess);
+    donkey::internal::finish_lifted_function(f, donkey::Architecture::AArch64,
+                                             donkey::BinaryFormat::Elf);
+    EXPECT_FALSE(f.partial);
+    const auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("var_0 = (u32)x0;"), std::string::npos) << text.value();
+    EXPECT_NE(text.value().find("((i32)var_0 > 0x0) && ((i32)x1 < 0xa)"), std::string::npos)
+        << text.value();
+    EXPECT_EQ(text.value().find("if (flags"), std::string::npos) << text.value();
+  }
+
+  // 4. AddCarryFlags (adcs x2, x2, x3) prints exact C without `if (flags ...)` and saves its
+  //    self-clobbered operand.
+  {
+    donkey::IrStatement cmp;
+    cmp.op = donkey::IrOp::Compare;
+    cmp.condition = donkey::IrCondition::Equal;
+    cmp.width = 8;
+    cmp.a = donkey::IrOperand::register_ref("x0", 8);
+    cmp.b = donkey::IrOperand::register_ref("x1", 8);
+    donkey::IrStatement adcs;
+    adcs.op = donkey::IrOp::AddCarryFlags;
+    adcs.width = 8;
+    adcs.dest = donkey::IrOperand::register_ref("x2", 8);
+    adcs.a = donkey::IrOperand::register_ref("x2", 8);
+    adcs.b = donkey::IrOperand::register_ref("x3", 8);
+    auto f = make_cond_func({cmp, adcs}, donkey::IrCondition::Equal);
+    donkey::internal::finish_lifted_function(f, donkey::Architecture::AArch64,
+                                             donkey::BinaryFormat::Elf);
+    EXPECT_FALSE(f.partial);
+    const auto text = donkey::format_pseudocode(f);
+    ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+    EXPECT_NE(text.value().find("var_0 = x2;"), std::string::npos) << text.value();
+    EXPECT_NE(
+        text.value().find("(u64)((u64)((u64)var_0 + (u64)x3) + (u64)((x0 >= x1) ? 1 : 0)) == 0"),
+        std::string::npos)
+        << text.value();
+    EXPECT_EQ(text.value().find("if (flags"), std::string::npos) << text.value();
+  }
+
+  // 5. A conditional branch with no printable flag producer in the block MUST mark the function
+  //    Partial rather than emitting `if (flags ...)` in a Complete function.
+  {
+    auto f = make_cond_func({}, donkey::IrCondition::Equal);
+    donkey::internal::finish_lifted_function(f, donkey::Architecture::AArch64,
+                                             donkey::BinaryFormat::Elf);
+    EXPECT_TRUE(f.partial);
+  }
+}
+
 TEST(Ir, LiftsElfEntryPointIntoVerifiedIr) {
   auto loaded = donkey::load_binary(fixture_path("tiny-elf-x86_64"));
   ASSERT_TRUE(loaded.has_value()) << loaded.diagnostic().message;
@@ -4225,9 +4397,10 @@ TEST(Ir, AArch64LowAfterLogicalTestIsTrue) {
   EXPECT_EQ(run_aarch64_args(data, {5}), 1U);
 }
 
-TEST(Ir, PseudocodeDoesNotNameAnEarlierCompareAfterACondCompare) {
+TEST(Ir, PseudocodeComposesChainedCondCompareCondition) {
   // cmp rax, rbx; ccmp rax, rcx, #0, lo; if (lo) rdx = rsi. The lo condition
-  // reads the NZCV that ccmp set, not the comparison of rax with rbx.
+  // reads the NZCV that ccmp set: when rax < rbx holds, it tests rax < rcx;
+  // otherwise nzcv=0 has C=0 so lo (!C) holds unconditionally -> (rax >= rbx) || (rax < rcx).
   donkey::IrFunction function;
   function.name = "conditional";
   donkey::IrBlock block;
@@ -4261,8 +4434,9 @@ TEST(Ir, PseudocodeDoesNotNameAnEarlierCompareAfterACondCompare) {
   function.blocks.push_back(std::move(block));
   const auto text = donkey::format_pseudocode(function);
   ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
-  EXPECT_NE(text.value().find("if (flags"), std::string::npos) << text.value();
-  EXPECT_EQ(text.value().find("if (rax"), std::string::npos) << text.value();
+  EXPECT_NE(text.value().find("if ((rax >= rbx) || (rax < rcx))"), std::string::npos)
+      << text.value();
+  EXPECT_EQ(text.value().find("if (flags"), std::string::npos) << text.value();
 }
 
 /// True when the AArch64 code lifts to a Partial function.
@@ -8025,13 +8199,12 @@ TEST(Ir, NegatedIntegerCompareIsPrintedAsItsComplement) {
   EXPECT_EQ(text.find("!("), std::string::npos) << text;
 }
 
-// G04-T3 step 3, the floating-point rule: a negated float compare stays a flag test. The operands
-// are not rewritten, because `!(a < b)` is not `a >= b` when either operand is NaN. The flag form
-// is exact: after ucomis* CF is 0 only when the operands are ordered and a >= b.
-TEST(Ir, NegatedFloatCompareStaysAFlagTest) {
+// G04-T3 step 3 + #400, the floating-point rule: a negated x86 float compare (`!CF` after
+// ucomisd) is ordered `xmm0 >= xmm1` (false on NaN), valid NaN-exact C without `if (flags >=)`.
+TEST(Ir, NegatedFloatComparePrintsNanExactC) {
   const std::string text = skip_layout_text(/*floating=*/true);
-  EXPECT_NE(text.find("if (flags >=) {"), std::string::npos) << text;
-  EXPECT_EQ(text.find("xmm0"), std::string::npos) << text;
+  EXPECT_NE(text.find("if (xmm0 >= xmm1) {"), std::string::npos) << text;
+  EXPECT_EQ(text.find("flags"), std::string::npos) << text;
   EXPECT_EQ(text.find("!("), std::string::npos) << text;
 }
 
