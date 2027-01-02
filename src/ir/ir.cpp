@@ -248,9 +248,12 @@ class Renderer {
       case IrOperandKind::None:
         return "?";
       case IrOperandKind::Constant: {
+        const std::uint64_t mask = (value.width >= 1 && value.width < 8)
+                                       ? ((std::uint64_t{1} << (8U * value.width)) - 1U)
+                                       : ~std::uint64_t{0};
         char buffer[32];
         std::snprintf(buffer, sizeof(buffer), "0x%llx",
-                      static_cast<unsigned long long>(value.constant));
+                      static_cast<unsigned long long>(value.constant & mask));
         return buffer;
       }
       case IrOperandKind::Register:
@@ -298,8 +301,10 @@ class Renderer {
             }
           }
         }
-        if (!value.reg.empty() && !value.index.empty() && value.constant == 0) {
-          return value.reg + "[" + value.index + "]";
+        if (!value.reg.empty() && !value.index.empty() && value.constant == 0 &&
+            value.scale == value.width && value.width != 0) {
+          return "((" + std::string(width_type(value.width)) + " *)" + value.reg + ")[" +
+                 value.index + "]";
         }
         std::string out = "*(";
         out += width_type(value.width);
@@ -588,15 +593,25 @@ class Renderer {
       case IrOp::ZeroExtend:
         return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
                operand(statement.a) + ";";
-      case IrOp::SignExtend:
-        return destination(statement.dest) + " = (s" +
-               std::to_string(static_cast<unsigned>(statement.dest.width) * 8) + ")" +
-               operand(statement.a) + ";";
-      case IrOp::Lea:
-        if (const std::string* literal = string_literal_for(statement.a)) {
-          return destination(statement.dest) + " = (u64)(" + *literal + ");";
+      case IrOp::SignExtend: {
+        const std::string bits = std::to_string(static_cast<unsigned>(statement.dest.width) * 8U);
+        const std::string ext = "(s" + bits + ")" + signed_operand(statement.a);
+        if (statement.dest.width >= 1 && statement.dest.width < 8) {
+          return destination(statement.dest) + " = (" + width_type(statement.dest.width) + ")" +
+                 ext + ";";
         }
-        return destination(statement.dest) + " = (u64)(" + address_expression(statement.a) + ");";
+        return destination(statement.dest) + " = " + ext + ";";
+      }
+      case IrOp::Lea: {
+        const char* cast = (statement.dest.width >= 1 && statement.dest.width <= 8)
+                               ? width_type(statement.dest.width)
+                               : "u64";
+        if (const std::string* literal = string_literal_for(statement.a)) {
+          return destination(statement.dest) + " = (" + std::string(cast) + ")(" + *literal + ");";
+        }
+        return destination(statement.dest) + " = (" + std::string(cast) + ")(" +
+               address_expression(statement.a) + ");";
+      }
       case IrOp::Load:
         return destination(statement.dest) + " = " + operand(statement.a) + ";";
       case IrOp::Store:
