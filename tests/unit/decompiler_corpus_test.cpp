@@ -669,6 +669,24 @@ TEST(DecompilerCorpus, CompleteResultsAgreeWithTheCompiledCode) {
       }
       const bool complete = !lifted.value().partial;
       outcome.lift = complete ? "Complete" : "Partial";
+      if (complete) {
+        // #400: no Complete function may print an operand-less condition such as `if (flags >)`.
+        auto rendered = donkey::format_pseudocode_lines(lifted.value());
+        ASSERT_TRUE(rendered.has_value())
+            << library.level << " " << entry.name << ": " << rendered.diagnostic().message;
+        for (const donkey::PseudocodeLine& pl : rendered.value().lines) {
+          std::string_view code = pl.text;
+          if (const std::size_t slash = code.find("//"); slash != std::string_view::npos) {
+            code = code.substr(0, slash);
+          }
+          if (const std::size_t blk = code.find("/*"); blk != std::string_view::npos) {
+            code = code.substr(0, blk);
+          }
+          EXPECT_EQ(code.find("flags "), std::string_view::npos)
+              << library.level << " " << entry.name
+              << " printed operand-less condition: " << pl.text;
+        }
+      }
       const auto native = reinterpret_cast<Native>(symbol);
 
       Rng rng(0x5EEDULL ^ std::hash<std::string>{}(entry.name));
@@ -2831,8 +2849,10 @@ std::vector<const donkey::IrStatement*> unprinted_statements(const donkey::IrFun
     for (const donkey::IrStatement& statement : block.statements) {
       if (statement.source_address == 0 || statement.op == donkey::IrOp::Compare ||
           statement.op == donkey::IrOp::Test || statement.op == donkey::IrOp::FCompare ||
-          statement.op == donkey::IrOp::Branch || statement.op == donkey::IrOp::CondBranch ||
-          statement.op == donkey::IrOp::Switch || statement.op == donkey::IrOp::Return) {
+          statement.op == donkey::IrOp::CondCompare ||
+          statement.op == donkey::IrOp::CondCompareAdd || statement.op == donkey::IrOp::Branch ||
+          statement.op == donkey::IrOp::CondBranch || statement.op == donkey::IrOp::Switch ||
+          statement.op == donkey::IrOp::Return) {
         continue;
       }
       ++checked;

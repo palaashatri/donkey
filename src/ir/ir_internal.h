@@ -123,23 +123,29 @@ std::string render_operand(const IrFunction& function, const IrOperand& operand,
 
 /// Render one non-control-flow statement (or a `return`) without indentation.
 /// `previous` is the statement before it in the same block; conditions on a
-/// compare/test depend on it.
+/// compare/test depend on it. When `block` and `index` are supplied, chained
+/// conditional compares (`ccmp`/`ccmn`) inside the same block are resolved too.
 std::string render_statement(const IrFunction& function, const IrStatement& statement,
                              const IrStatement* previous,
-                             const std::map<std::uint64_t, std::string>* string_literals = nullptr);
+                             const std::map<std::uint64_t, std::string>* string_literals = nullptr,
+                             const IrBlock* block = nullptr, std::size_t index = 0);
 
 /// The textual condition of a conditional branch, e.g. `rax == 0x0`, derived
 /// from the branch's condition and the compare/test that precedes it. When
 /// `negate` is true, an exactly complementary condition is used (so `==`
 /// becomes `!=`); conditions without a total complement are wrapped in `!(...)`.
+/// When `block` and `index` are supplied, chained conditional compares
+/// (`ccmp`/`ccmn`) inside the same block are resolved too.
 std::string render_condition(const IrFunction& function, const IrStatement& statement,
                              const IrStatement* previous, bool negate = false,
-                             const std::map<std::uint64_t, std::string>* string_literals = nullptr);
+                             const std::map<std::uint64_t, std::string>* string_literals = nullptr,
+                             const IrBlock* block = nullptr, std::size_t index = 0);
 
-/// The Compare/Test whose flags the statement at `index` of `block` reads:
-/// the nearest one before it in the block. Null when there is none, or when
-/// a statement in between overwrites a register the comparison names (the
-/// condition would then read as if it tested the new value).
+/// The flag-setting statement whose flags the statement at `index` of `block`
+/// reads: the nearest Compare, Test, FCompare, or CondCompare/CondCompareAdd
+/// before it in the block. Null when there is none, when a statement in between
+/// overwrites a register or memory the comparison names, or when a conditional
+/// CondCompare chain cannot resolve back to a printable flag setter in `block`.
 const IrStatement* flags_producer(const IrBlock& block, std::size_t index);
 
 /// Immediate post-dominator of every block (goal 8, step 1). A block that ends in a return flows

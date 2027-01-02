@@ -2615,9 +2615,12 @@ struct Lifter {
   }
 
   /// A source operand of `width` bytes: a vector register, or a memory operand loaded
-  /// into a temporary. Returns nullopt for anything else.
+  /// into a temporary. When `as_float` is true for a 4- or 8-byte scalar operand, the
+  /// load is marked `"float"` so printed C loads `*(float *)` / `*(double *)` rather
+  /// than an integer bit pattern. Returns nullopt for anything else.
   std::optional<IrOperand> sse_source(IrBlock& block, const Instruction& instruction,
-                                      const Operand& operand, std::uint8_t width) {
+                                      const Operand& operand, std::uint8_t width,
+                                      bool as_float = false) {
     if (is_vector_register(operand)) {
       return IrOperand::register_ref(operand.reg, width);
     }
@@ -2627,8 +2630,12 @@ struct Lifter {
     const std::uint32_t id = temporary_id();
     IrOperand address = memory_operand(operand, instruction);
     address.width = width;
-    push(block, statement_of(IrOp::Load, temp_operand(id, width), address, IrOperand::none(), width,
-                             instruction));
+    IrStatement load = statement_of(IrOp::Load, temp_operand(id, width), address, IrOperand::none(),
+                                    width, instruction);
+    if (as_float && (width == 4 || width == 8)) {
+      load.text = "float";
+    }
+    push(block, std::move(load));
     return temp_operand(id, width);
   }
 
@@ -3253,7 +3260,7 @@ struct Lifter {
       if (!is_xmm(ops[0])) {
         return false;
       }
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3806,7 +3813,7 @@ struct Lifter {
       if (integer_width != 4 && integer_width != 8) {
         return false;
       }
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3822,7 +3829,7 @@ struct Lifter {
         return false;
       }
       const bool widen = m == "cvtss2sd";
-      const auto source = sse_source(block, instruction, ops[1], widen ? 4 : 8);
+      const auto source = sse_source(block, instruction, ops[1], widen ? 4 : 8, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -3840,7 +3847,7 @@ struct Lifter {
         return false;
       }
       const std::uint8_t width = single ? 4 : 8;
-      const auto source = sse_source(block, instruction, ops[1], width);
+      const auto source = sse_source(block, instruction, ops[1], width, /*as_float=*/true);
       if (!source) {
         return false;
       }
@@ -4707,8 +4714,22 @@ std::size_t last_flags_writer(const IrBlock& block, std::size_t end) {
   return kNoStatement;
 }
 
-bool is_integer_compare(const IrStatement& statement) {
-  return statement.op == IrOp::Compare || statement.op == IrOp::Test;
+bool consumes_flags_for_carry(const IrStatement& statement) {
+  return consumes_flags(statement) || statement.op == IrOp::AddCarryFlags ||
+         ((statement.op == IrOp::CondCompare || statement.op == IrOp::CondCompareAdd) &&
+          statement.condition != IrCondition::None);
+}
+
+bool is_printable_unconditional_flags_writer(const IrStatement& statement) {
+  return statement.op == IrOp::Compare || statement.op == IrOp::Test ||
+         statement.op == IrOp::FCompare ||
+         ((statement.op == IrOp::CondCompare || statement.op == IrOp::CondCompareAdd) &&
+          statement.condition == IrCondition::None);
+}
+
+bool is_printable_flags_writer(const IrStatement& statement) {
+  return is_printable_unconditional_flags_writer(statement) || statement.op == IrOp::CondCompare ||
+         statement.op == IrOp::CondCompareAdd || statement.op == IrOp::AddCarryFlags;
 }
 
 /// Whether `later` may change the value `operand` had.
@@ -4793,7 +4814,7 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
         continue;
       }
       const auto consumer =
-          std::find_if(block.statements.begin(), block.statements.end(), consumes_flags);
+          std::find_if(block.statements.begin(), block.statements.end(), consumes_flags_for_carry);
       if (consumer == block.statements.end() ||
           last_flags_writer(block, static_cast<std::size_t>(consumer - block.statements.begin())) !=
               kNoStatement) {
@@ -4801,7 +4822,7 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
       }
       const IrBlock& pred = function.blocks[from.front()];
       const std::size_t at = last_flags_writer(pred, pred.statements.size());
-      if (at == kNoStatement || !is_integer_compare(pred.statements[at]) ||
+      if (at == kNoStatement || !is_printable_unconditional_flags_writer(pred.statements[at]) ||
           changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].a) ||
           changed_between(pred, at + 1, pred.statements.size(), pred.statements[at].b)) {
         continue;
@@ -4832,22 +4853,47 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
       if (!consumes_flags(block.statements[i])) {
         continue;
       }
-      const std::size_t at = last_flags_writer(block, i);
+      // Walk the full chain of flag writers feeding statement `i` (length 1 for Compare/Test/
+      // FCompare/unconditional CondCompare*, longer for chained conditional ccmp/ccmn).
+      std::vector<std::pair<std::size_t, IrCondition>> chain;
+      std::size_t cursor = i;
+      IrCondition tested = block.statements[i].condition;
+      bool chain_ok = true;
+      while (chain.size() <= 8) {
+        const std::size_t at = last_flags_writer(block, cursor);
+        if (at == kNoStatement || !is_printable_flags_writer(block.statements[at])) {
+          chain_ok = false;
+          break;
+        }
+        const IrStatement& writer = block.statements[at];
+        if ((tested == IrCondition::Parity || tested == IrCondition::NoParity) &&
+            !(writer.op == IrOp::FCompare && writer.float_model == IrFloatModel::X86)) {
+          chain_ok = false;
+          break;
+        }
+        chain.push_back({at, tested});
+        if ((writer.op == IrOp::CondCompare || writer.op == IrOp::CondCompareAdd) &&
+            writer.condition != IrCondition::None) {
+          cursor = at;
+          tested = writer.condition;
+          continue;
+        }
+        if (writer.op == IrOp::AddCarryFlags) {
+          cursor = at;
+          tested = IrCondition::Carry;
+          continue;
+        }
+        break;
+      }
+      if (!chain_ok || chain.size() > 8) {
+        unprintable = true;
+        continue;
+      }
+
+      const std::size_t nearest = chain.front().first;
       IrCondition condition = block.statements[i].condition;
-      if (at == kNoStatement) {
-        unprintable = true;
-        continue;
-      }
-      // Flags from ccmp, adds, adcs and floating compares still print as flags (#400).
-      if (!is_integer_compare(block.statements[at])) {
-        continue;
-      }
-      if (condition == IrCondition::Parity || condition == IrCondition::NoParity) {
-        unprintable = true;
-        continue;
-      }
       const bool aarch64 = architecture == Architecture::AArch64;
-      if (block.statements[at].op == IrOp::Test) {
+      if (block.statements[nearest].op == IrOp::Test) {
         // A logical test clears carry and overflow, so some conditions are constants that the
         // printed `(a & b) op 0` cannot say.
         std::optional<bool> value;
@@ -4866,40 +4912,61 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
           block.statements[i].text = *value ? "always" : "never";
           continue;
         }
-      } else if (condition == IrCondition::Carry || condition == IrCondition::NoCarry) {
+      } else if (block.statements[nearest].op == IrOp::Compare &&
+                 (condition == IrCondition::Carry || condition == IrCondition::NoCarry)) {
         // The carry of a subtraction is x86's borrow and AArch64's not-borrow.
         const bool below = (condition == IrCondition::Carry) != aarch64;
         block.statements[i].condition =
             below ? IrCondition::UnsignedLess : IrCondition::UnsignedGreaterEqual;
       }
-      std::string saved_register;  // the register operand `a` was saved from, and into where
-      IrOperand saved;
-      for (const bool first : {true, false}) {
-        const std::size_t compare = last_flags_writer(block, i);
-        const IrOperand operand = first ? block.statements[compare].a : block.statements[compare].b;
-        if (!changed_between(block, compare + 1, i, operand)) {
-          continue;
+
+      // Save any operand of any writer in the chain that is overwritten before statement `i`,
+      // working from oldest writer to newest so earlier insertions adjust later indices cleanly.
+      for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+        std::size_t compare = it->first;
+        // Account for saves inserted before earlier writers in this pass.
+        // We track `compare` by scanning forward from its previous position: simpler — adjust
+        // all remaining indices in `chain` when inserting a save!
+        std::string saved_register;
+        IrOperand saved;
+        for (const bool first : {true, false}) {
+          const IrOperand operand =
+              first ? block.statements[compare].a : block.statements[compare].b;
+          const std::size_t check_from =
+              block.statements[compare].op == IrOp::AddCarryFlags ? compare : compare + 1;
+          if (!changed_between(block, check_from, i, operand)) {
+            continue;
+          }
+          if (!first && operand.kind == IrOperandKind::Register && operand.reg == saved_register &&
+              operand.width == saved.width) {
+            block.statements[compare].b = saved;  // `test eax, eax` saves one value
+            continue;
+          }
+          IrStatement save;
+          save.op = operand.kind == IrOperandKind::Memory ? IrOp::Load : IrOp::Assign;
+          save.width = operand.width;
+          save.a = operand;
+          save.dest =
+              IrOperand::register_ref("var_" + std::to_string(next_temporary++), operand.width);
+          save.source_address = block.statements[compare].source_address;
+          if (block.statements[compare].op == IrOp::FCompare) {
+            save.text = "float";
+          }
+          (first ? block.statements[compare].a : block.statements[compare].b) = save.dest;
+          if (first && operand.kind == IrOperandKind::Register) {
+            saved_register = operand.reg;
+            saved = save.dest;
+          }
+          block.statements.insert(block.statements.begin() + static_cast<std::ptrdiff_t>(compare),
+                                  std::move(save));
+          ++compare;
+          ++i;
+          for (auto& entry : chain) {
+            if (entry.first >= compare - 1) {
+              ++entry.first;
+            }
+          }
         }
-        if (!first && operand.kind == IrOperandKind::Register && operand.reg == saved_register &&
-            operand.width == saved.width) {
-          block.statements[compare].b = saved;  // `test eax, eax` saves one value
-          continue;
-        }
-        IrStatement save;
-        save.op = operand.kind == IrOperandKind::Memory ? IrOp::Load : IrOp::Assign;
-        save.width = operand.width;
-        save.a = operand;
-        save.dest =
-            IrOperand::register_ref("var_" + std::to_string(next_temporary++), operand.width);
-        save.source_address = block.statements[compare].source_address;
-        (first ? block.statements[compare].a : block.statements[compare].b) = save.dest;
-        if (first && operand.kind == IrOperandKind::Register) {
-          saved_register = operand.reg;
-          saved = save.dest;
-        }
-        block.statements.insert(block.statements.begin() + static_cast<std::ptrdiff_t>(compare),
-                                std::move(save));
-        ++i;
       }
     }
   }
