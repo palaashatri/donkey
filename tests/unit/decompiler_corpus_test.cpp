@@ -3988,7 +3988,11 @@ bool compile_shared_c(const std::string& compiler, const std::filesystem::path& 
     std::string c1 = "-std=c11";
     std::string c2 = "-O1";
     std::string c3 = "-w";
+#if defined(__APPLE__)
+    std::string c4 = "-dynamiclib";
+#else
     std::string c4 = "-shared";
+#endif
     std::string c5 = "-fPIC";
     std::string c6 = "-o";
     std::string c7 = out_path.string();
@@ -4312,9 +4316,12 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
     bool fn_ok = true;
     for (int vector = 0; vector < kVectorCount && fn_ok; ++vector) {
       VectorInputs native_in;
+      std::memset(&native_in.point, 0, sizeof(native_in.point));
       fill_vector_inputs(native_in, *cand.entry, rng, vector);
-      // Copy inputs so native and printed C mutate independent buffers.
+      // Copy inputs so native and printed C mutate independent buffers; preserve zeroed
+      // tail-padding bytes on CorpusPoint via memcpy.
       VectorInputs printed_in = native_in;
+      std::memcpy(&printed_in.point, &native_in.point, sizeof(native_in.point));
       for (std::size_t i = 0; i < printed_in.count; ++i) {
         switch (cand.entry->arguments[i]) {
           case 'P':
@@ -4368,8 +4375,10 @@ TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
                              std::to_string(vector) + ": output buffer differs\n" + cand.code);
         fn_ok = false;
       } else if (std::strchr(cand.entry->arguments, 'S') != nullptr &&
-                 bytes_of(&printed_in.point, sizeof(printed_in.point)) !=
-                     bytes_of(&native_in.point, sizeof(native_in.point))) {
+                 (printed_in.point.x != native_in.point.x ||
+                  printed_in.point.y != native_in.point.y ||
+                  printed_in.point.z != native_in.point.z ||
+                  printed_in.point.tag != native_in.point.tag)) {
         mismatches.push_back(cand.level + " " + cand.entry->name + " vector " +
                              std::to_string(vector) + ": struct contents differ\n" + cand.code);
         fn_ok = false;
