@@ -6843,19 +6843,8 @@ int command_project(const std::vector<std::string_view>& arguments) {
 
     SymbolExportOptions opts;
     opts.producer = std::string("donkey ") + std::string(version());
-    if (target_image.architecture == "x86-64" || target_image.architecture == "x86_64") {
-      opts.architecture = Architecture::X86_64;
-    } else if (target_image.architecture == "aarch64" || target_image.architecture == "arm64") {
-      opts.architecture = Architecture::AArch64;
-    } else if (target_image.architecture == "riscv64") {
-      opts.architecture = Architecture::RiscV64;
-    } else if (target_image.architecture == "mips64") {
-      opts.architecture = Architecture::Mips64;
-    } else if (target_image.architecture == "ppc64") {
-      opts.architecture = Architecture::Ppc64;
-    } else {
-      opts.architecture = Architecture::Unknown;
-    }
+    opts.architecture =
+        parse_architecture(target_image.architecture).value_or(Architecture::Unknown);
     opts.base_address = target_image.image_base;
     if (!base_override.empty()) {
       std::string_view hex_text = base_override;
@@ -6934,7 +6923,11 @@ int command_project(const std::vector<std::string_view>& arguments) {
         }
       }
     }
-    auto exported = export_elf64_symbols(symbols, opts);
+    const bool is_elf32 =
+        opts.architecture == Architecture::X86 || opts.architecture == Architecture::Arm ||
+        opts.architecture == Architecture::Mips32 || opts.architecture == Architecture::Ppc32;
+    auto exported =
+        is_elf32 ? export_elf32_symbols(symbols, opts) : export_elf64_symbols(symbols, opts);
     if (!exported) {
       return fail(exported.diagnostic());
     }
@@ -6952,15 +6945,16 @@ int command_project(const std::vector<std::string_view>& arguments) {
       out += "  \"database\": " + quote(database) + ",\n";
       out += "  \"image_id\": " + std::to_string(parsed_id) + ",\n";
       out += "  \"out\": " + quote(out_path) + ",\n";
+      out += "  \"elf_class\": " + std::to_string(is_elf32 ? 32 : 64) + ",\n";
       out += "  \"exported\": " + std::to_string(exported.value().exported.size()) + ",\n";
       out += "  \"skipped\": " + std::to_string(exported.value().skipped) + ",\n";
       out += "  \"bytes\": " + std::to_string(raw.size()) + "\n";
       out += "}\n";
       std::fwrite(out.data(), 1, out.size(), stdout);
     } else {
-      std::printf("Exported %zu symbols to %s (%zu skipped, %zu bytes)\n",
-                  exported.value().exported.size(), out_path.c_str(), exported.value().skipped,
-                  raw.size());
+      std::printf("Exported %zu ELF%d symbols to %s (%zu skipped, %zu bytes)\n",
+                  exported.value().exported.size(), is_elf32 ? 32 : 64, out_path.c_str(),
+                  exported.value().skipped, raw.size());
     }
     return kExitOk;
   }
