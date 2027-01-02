@@ -192,10 +192,15 @@ class Renderer {
     return out;
   }
 
-  /// A floating-point operand: a constant is an exact hexadecimal float.
+  /// A floating-point operand: a constant is an exact hexadecimal float, and a 4- or 8-byte
+  /// memory operand loads as `float` / `double` rather than an integer bit pattern.
   std::string float_operand(const IrOperand& value, std::uint8_t width) const {
     if (value.kind == IrOperandKind::Constant) {
       return hex_float_literal(value.constant, width);
+    }
+    if (value.kind == IrOperandKind::Memory && (width == 4 || width == 8)) {
+      return "*(" + std::string(width == 4 ? "float" : "double") + " *)(" +
+             address_expression(value) + ")";
     }
     // A register read here is a floating-point value: the integer width cast of operand()
     // would misstate it, so the register is shown by name.
@@ -318,15 +323,594 @@ class Renderer {
     return text.rfind(cast, 0) == 0 ? text : cast + text;
   }
 
-  /// The condition of a conditional branch. A compare/test statement directly
+  /// Whether an explicit 4-bit AArch64 NZCV constant satisfies `condition`.
+  static bool nzcv_condition_holds(std::uint64_t nzcv, IrCondition condition) noexcept {
+    const bool n = (nzcv & 8U) != 0;
+    const bool z = (nzcv & 4U) != 0;
+    const bool c = (nzcv & 2U) != 0;
+    const bool v = (nzcv & 1U) != 0;
+    switch (condition) {
+      case IrCondition::Equal:
+      case IrCondition::Zero:
+        return z;
+      case IrCondition::NotEqual:
+      case IrCondition::NonZero:
+        return !z;
+      case IrCondition::UnsignedLess:
+        return !c;
+      case IrCondition::UnsignedGreaterEqual:
+        return c;
+      case IrCondition::UnsignedGreater:
+        return c && !z;
+      case IrCondition::UnsignedLessEqual:
+        return !c || z;
+      case IrCondition::SignedLess:
+        return n != v;
+      case IrCondition::SignedGreaterEqual:
+        return n == v;
+      case IrCondition::SignedGreater:
+        return !z && n == v;
+      case IrCondition::SignedLessEqual:
+        return z || n != v;
+      case IrCondition::Negative:
+        return n;
+      case IrCondition::Positive:
+        return !n;
+      case IrCondition::Overflow:
+        return v;
+      case IrCondition::NoOverflow:
+        return !v;
+      case IrCondition::Carry:
+        return c;
+      case IrCondition::NoCarry:
+        return !c;
+      case IrCondition::Parity:
+      case IrCondition::NoParity:
+      case IrCondition::None:
+        return false;
+    }
+    return false;
+  }
+
+  /// Exact NaN-aware ISO C expression for a condition over `FCompare(a, b)`.
+  std::optional<std::string> float_compare_condition(const IrStatement& producer,
+                                                     IrCondition condition_kind) const {
+    const std::string a = float_operand(producer.a, producer.width);
+    const std::string b = float_operand(producer.b, producer.width);
+    if (producer.float_model == IrFloatModel::X86) {
+      switch (condition_kind) {
+        case IrCondition::Equal:
+        case IrCondition::Zero:
+        case IrCondition::SignedLessEqual:
+          return "!(" + a + " < " + b + ") && !(" + a + " > " + b + ")";
+        case IrCondition::NotEqual:
+        case IrCondition::NonZero:
+        case IrCondition::SignedGreater:
+          return "(" + a + " < " + b + ") || (" + a + " > " + b + ")";
+        case IrCondition::UnsignedLess:
+        case IrCondition::Carry:
+          return "!(" + a + " >= " + b + ")";
+        case IrCondition::UnsignedGreaterEqual:
+        case IrCondition::NoCarry:
+          return a + " >= " + b;
+        case IrCondition::UnsignedGreater:
+          return a + " > " + b;
+        case IrCondition::UnsignedLessEqual:
+          return "!(" + a + " > " + b + ")";
+        case IrCondition::Parity:
+          return "(" + a + " != " + a + ") || (" + b + " != " + b + ")";
+        case IrCondition::NoParity:
+          return "(" + a + " == " + a + ") && (" + b + " == " + b + ")";
+        case IrCondition::SignedLess:
+        case IrCondition::Negative:
+        case IrCondition::Overflow:
+          return std::string("0");
+        case IrCondition::SignedGreaterEqual:
+        case IrCondition::Positive:
+        case IrCondition::NoOverflow:
+          return std::string("1");
+        case IrCondition::None:
+          return std::nullopt;
+      }
+      return std::nullopt;
+    }
+    // AArch64 fcmp: unordered=0011, equal=0110, less=1000, greater=0010.
+    switch (condition_kind) {
+      case IrCondition::Equal:
+      case IrCondition::Zero:
+        return a + " == " + b;
+      case IrCondition::NotEqual:
+      case IrCondition::NonZero:
+        return a + " != " + b;
+      case IrCondition::UnsignedLess:
+      case IrCondition::NoCarry:
+      case IrCondition::Negative:
+        return a + " < " + b;
+      case IrCondition::UnsignedGreaterEqual:
+      case IrCondition::Carry:
+      case IrCondition::Positive:
+        return "!(" + a + " < " + b + ")";
+      case IrCondition::UnsignedGreater:
+        return "!(" + a + " <= " + b + ")";
+      case IrCondition::UnsignedLessEqual:
+        return a + " <= " + b;
+      case IrCondition::SignedLess:
+        return "!(" + a + " >= " + b + ")";
+      case IrCondition::SignedGreaterEqual:
+        return a + " >= " + b;
+      case IrCondition::SignedGreater:
+        return a + " > " + b;
+      case IrCondition::SignedLessEqual:
+        return "!(" + a + " > " + b + ")";
+      case IrCondition::Overflow:
+        return "(" + a + " != " + a + ") || (" + b + " != " + b + ")";
+      case IrCondition::NoOverflow:
+        return "(" + a + " == " + a + ") && (" + b + " == " + b + ")";
+      case IrCondition::Parity:
+      case IrCondition::NoParity:
+      case IrCondition::None:
+        return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  /// Exact C expression for an AArch64 NZCV condition over `a - b` (`!is_add`) or `a + b`
+  /// (`is_add`).
+  std::optional<std::string> nzcv_arith_condition(bool is_add, const IrStatement& producer,
+                                                  IrCondition condition_kind) const {
+    const unsigned width = producer.a.width == 1 || producer.a.width == 2 || producer.a.width == 4
+                               ? producer.a.width
+                               : 8;
+    const std::string bits = std::to_string(width * 8U);
+    const std::string ucast = "(u" + bits + ")";
+    const std::string icast = "(i" + bits + ")";
+    const std::string ua = unsigned_operand(producer.a, ucast);
+    const std::string ub = unsigned_operand(producer.b, ucast);
+
+    if (!is_add) {
+      switch (condition_kind) {
+        case IrCondition::Equal:
+        case IrCondition::Zero:
+          return operand(producer.a) + " == " + operand(producer.b);
+        case IrCondition::NotEqual:
+        case IrCondition::NonZero:
+          return operand(producer.a) + " != " + operand(producer.b);
+        case IrCondition::UnsignedLess:
+        case IrCondition::NoCarry:
+          return operand(producer.a) + " < " + operand(producer.b);
+        case IrCondition::UnsignedGreaterEqual:
+        case IrCondition::Carry:
+          return operand(producer.a) + " >= " + operand(producer.b);
+        case IrCondition::UnsignedGreater:
+          return operand(producer.a) + " > " + operand(producer.b);
+        case IrCondition::UnsignedLessEqual:
+          return operand(producer.a) + " <= " + operand(producer.b);
+        case IrCondition::SignedLess:
+        case IrCondition::SignedGreaterEqual:
+        case IrCondition::SignedGreater:
+        case IrCondition::SignedLessEqual:
+          return signed_operand(producer.a) + " " + ir_condition_operator(condition_kind) + " " +
+                 signed_operand(producer.b);
+        case IrCondition::Negative:
+        case IrCondition::Positive:
+          return icast + "(" + ua + " - " + ub + ") " + ir_condition_operator(condition_kind) +
+                 " 0";
+        case IrCondition::Overflow:
+        case IrCondition::NoOverflow:
+          return icast + "((" + ua + " ^ " + ub + ") & (" + ua + " ^ (" + ua + " - " + ub + "))) " +
+                 (condition_kind == IrCondition::Overflow ? "<" : ">=") + " 0";
+        case IrCondition::Parity:
+        case IrCondition::NoParity:
+        case IrCondition::None:
+          return std::nullopt;
+      }
+      return std::nullopt;
+    }
+
+    // Addition (adds / cmn / ccmn): N, Z, C, V of `ua + ub` modulo 2^(bits).
+    const std::string sum = ucast + "(" + ua + " + " + ub + ")";
+    const std::string ovf = "(~(" + ua + " ^ " + ub + ") & (" + ua + " ^ " + sum + "))";
+    switch (condition_kind) {
+      case IrCondition::Equal:
+      case IrCondition::Zero:
+        return sum + " == 0";
+      case IrCondition::NotEqual:
+      case IrCondition::NonZero:
+        return sum + " != 0";
+      case IrCondition::Carry:
+      case IrCondition::UnsignedGreaterEqual:
+        return sum + " < " + ua;
+      case IrCondition::NoCarry:
+      case IrCondition::UnsignedLess:
+        return sum + " >= " + ua;
+      case IrCondition::UnsignedGreater:
+        return "(" + sum + " < " + ua + ") && (" + sum + " != 0)";
+      case IrCondition::UnsignedLessEqual:
+        return "(" + sum + " >= " + ua + ") || (" + sum + " == 0)";
+      case IrCondition::Negative:
+        return icast + sum + " < 0";
+      case IrCondition::Positive:
+        return icast + sum + " >= 0";
+      case IrCondition::Overflow:
+        return icast + ovf + " < 0";
+      case IrCondition::NoOverflow:
+        return icast + ovf + " >= 0";
+      case IrCondition::SignedLess:
+        return icast + "(" + sum + " ^ " + ovf + ") < 0";
+      case IrCondition::SignedGreaterEqual:
+        return icast + "(" + sum + " ^ " + ovf + ") >= 0";
+      case IrCondition::SignedGreater:
+        return "(" + sum + " != 0) && (" + icast + "(" + sum + " ^ " + ovf + ") >= 0)";
+      case IrCondition::SignedLessEqual:
+        return "(" + sum + " == 0) || (" + icast + "(" + sum + " ^ " + ovf + ") < 0)";
+      case IrCondition::Parity:
+      case IrCondition::NoParity:
+      case IrCondition::None:
+        return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  /// Resolve a condition against a flag producer at `producer_index` in `block` (or a standalone
+  /// `previous` pointer when `block == nullptr`), tracking registers/memory written between the
+  /// producer and the consuming branch/select.
+  std::optional<std::string> condition_from_producer(
+      const IrStatement* previous, IrCondition condition_kind, bool negate, const IrBlock* block,
+      std::size_t producer_index, const std::vector<std::string>& written_after,
+      bool memory_written_after, unsigned depth, bool aarch64_context = false) const {
+    if (previous == nullptr || depth > 8) {
+      return std::nullopt;
+    }
+    bool wrap = false;
+    if (negate) {
+      if (const IrCondition* complement = complement_of(condition_kind); complement != nullptr) {
+        condition_kind = *complement;
+      } else {
+        wrap = true;
+      }
+    }
+    auto finish = [&](std::string expr) -> std::string { return wrap ? "!(" + expr + ")" : expr; };
+    const bool is_signed = condition_kind == IrCondition::SignedLess ||
+                           condition_kind == IrCondition::SignedGreaterEqual ||
+                           condition_kind == IrCondition::SignedGreater ||
+                           condition_kind == IrCondition::SignedLessEqual ||
+                           condition_kind == IrCondition::Negative ||
+                           condition_kind == IrCondition::Positive;
+    if (previous->op == IrOp::FCompare) {
+      auto expr = float_compare_condition(*previous, condition_kind);
+      return expr ? std::optional<std::string>(finish(std::move(*expr))) : std::nullopt;
+    }
+    if (previous->op == IrOp::AddCarryFlags) {
+      if (block == nullptr || producer_index == 0) {
+        return std::nullopt;
+      }
+      // `adcs`/`sbcs` reads carry-in from the preceding flag writer and writes `dest` before the
+      // consuming branch executes, so `previous->dest` is also clobbered for any operand read at
+      // the branch.
+      std::vector<std::string> written = written_after;
+      bool mem_written = memory_written_after;
+      if (previous->dest.kind == IrOperandKind::Register) {
+        written.push_back(internal::register_family(previous->dest.reg));
+      }
+      for (const IrOperand* op : {&previous->a, &previous->b}) {
+        if (op->kind == IrOperandKind::Memory && mem_written) {
+          return std::nullopt;
+        }
+        const std::string families[] = {internal::register_family(op->reg),
+                                        internal::register_family(op->index)};
+        for (const std::string& family : families) {
+          if (!family.empty() &&
+              std::find(written.begin(), written.end(), family) != written.end()) {
+            return std::nullopt;
+          }
+        }
+      }
+      std::optional<std::size_t> prior;
+      for (std::size_t i = producer_index; i-- > 0;) {
+        const IrStatement& cand = block->statements[i];
+        if (cand.op == IrOp::Compare || cand.op == IrOp::Test || cand.op == IrOp::FCompare ||
+            cand.op == IrOp::CondCompare || cand.op == IrOp::CondCompareAdd ||
+            cand.op == IrOp::AddCarryFlags) {
+          std::vector<std::string> check_written = written;
+          if (cand.op == IrOp::AddCarryFlags && cand.dest.kind == IrOperandKind::Register) {
+            check_written.push_back(internal::register_family(cand.dest.reg));
+          }
+          bool clobbered = false;
+          for (const IrOperand* op : {&cand.a, &cand.b}) {
+            if (op->kind == IrOperandKind::Memory && mem_written) {
+              clobbered = true;
+              break;
+            }
+            const std::string families[] = {internal::register_family(op->reg),
+                                            internal::register_family(op->index)};
+            for (const std::string& family : families) {
+              if (!family.empty() && std::find(check_written.begin(), check_written.end(),
+                                               family) != check_written.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+            if (clobbered) {
+              break;
+            }
+          }
+          if (!clobbered) {
+            prior = i;
+          }
+          break;
+        }
+        if (cand.op == IrOp::Store) {
+          mem_written = true;
+        }
+        if (cand.dest.kind == IrOperandKind::Register) {
+          written.push_back(internal::register_family(cand.dest.reg));
+        }
+        for (const std::string& name : cand.call_writes) {
+          written.push_back(internal::register_family(name));
+        }
+        if (cand.op == IrOp::Call || cand.op == IrOp::Unsupported ||
+            ((cand.op == IrOp::AddCarry || cand.op == IrOp::SubBorrow) && cand.writes_flags)) {
+          break;
+        }
+      }
+      if (!prior) {
+        return std::nullopt;
+      }
+      auto prev_carry = condition_from_producer(&block->statements[*prior], IrCondition::Carry,
+                                                /*negate=*/false, block, *prior, written,
+                                                mem_written, depth + 1, /*aarch64_context=*/true);
+      if (!prev_carry) {
+        return std::nullopt;
+      }
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      const std::string bits = std::to_string(width * 8U);
+      const std::string ucast = "(u" + bits + ")";
+      const std::string icast = "(i" + bits + ")";
+      const std::string ua = unsigned_operand(previous->a, ucast);
+      const std::string ub = unsigned_operand(previous->b, ucast);
+      const std::string cin = ucast + "((" + *prev_carry + ") ? 1 : 0)";
+      const std::string partial = ucast + "(" + ua + " + " + ub + ")";
+      const std::string sum = ucast + "(" + partial + " + " + cin + ")";
+      const std::string carry_expr =
+          "((" + partial + " < " + ua + ") || (" + sum + " < " + partial + "))";
+      const std::string nocarry_expr =
+          "((" + partial + " >= " + ua + ") && (" + sum + " >= " + partial + "))";
+      const std::string ovf = "(~(" + ua + " ^ " + ub + ") & (" + ua + " ^ " + sum + "))";
+      switch (condition_kind) {
+        case IrCondition::Equal:
+        case IrCondition::Zero:
+          return finish(sum + " == 0");
+        case IrCondition::NotEqual:
+        case IrCondition::NonZero:
+          return finish(sum + " != 0");
+        case IrCondition::Carry:
+        case IrCondition::UnsignedGreaterEqual:
+          return finish(carry_expr);
+        case IrCondition::NoCarry:
+        case IrCondition::UnsignedLess:
+          return finish(nocarry_expr);
+        case IrCondition::UnsignedGreater:
+          return finish(carry_expr + " && (" + sum + " != 0)");
+        case IrCondition::UnsignedLessEqual:
+          return finish(nocarry_expr + " || (" + sum + " == 0)");
+        case IrCondition::Negative:
+          return finish(icast + sum + " < 0");
+        case IrCondition::Positive:
+          return finish(icast + sum + " >= 0");
+        case IrCondition::Overflow:
+          return finish(icast + ovf + " < 0");
+        case IrCondition::NoOverflow:
+          return finish(icast + ovf + " >= 0");
+        case IrCondition::SignedLess:
+          return finish(icast + "(" + sum + " ^ " + ovf + ") < 0");
+        case IrCondition::SignedGreaterEqual:
+          return finish(icast + "(" + sum + " ^ " + ovf + ") >= 0");
+        case IrCondition::SignedGreater:
+          return finish("(" + sum + " != 0) && (" + icast + "(" + sum + " ^ " + ovf + ") >= 0)");
+        case IrCondition::SignedLessEqual:
+          return finish("(" + sum + " == 0) || (" + icast + "(" + sum + " ^ " + ovf + ") < 0)");
+        case IrCondition::Parity:
+        case IrCondition::NoParity:
+        case IrCondition::None:
+          return std::nullopt;
+      }
+      return std::nullopt;
+    }
+    if (previous->op == IrOp::CondCompare || previous->op == IrOp::CondCompareAdd) {
+      const bool is_add = previous->op == IrOp::CondCompareAdd;
+      auto rhs = nzcv_arith_condition(is_add, *previous, condition_kind);
+      if (!rhs) {
+        return std::nullopt;
+      }
+      if (previous->condition == IrCondition::None) {
+        return finish(std::move(*rhs));
+      }
+      if (block == nullptr || producer_index == 0) {
+        return std::nullopt;
+      }
+      // Walk backward from `producer_index` inside `block`, extending `written_after` and
+      // `memory_written_after` so any clobber between the prior compare and the final branch
+      // rejects reusing stale operands.
+      std::vector<std::string> written = written_after;
+      bool mem_written = memory_written_after;
+      std::optional<std::size_t> prior;
+      for (std::size_t i = producer_index; i-- > 0;) {
+        const IrStatement& cand = block->statements[i];
+        if (cand.op == IrOp::Compare || cand.op == IrOp::Test || cand.op == IrOp::FCompare ||
+            cand.op == IrOp::CondCompare || cand.op == IrOp::CondCompareAdd ||
+            cand.op == IrOp::AddCarryFlags) {
+          std::vector<std::string> check_written = written;
+          if (cand.op == IrOp::AddCarryFlags && cand.dest.kind == IrOperandKind::Register) {
+            check_written.push_back(internal::register_family(cand.dest.reg));
+          }
+          bool clobbered = false;
+          for (const IrOperand* op : {&cand.a, &cand.b}) {
+            if (op->kind == IrOperandKind::Memory && mem_written) {
+              clobbered = true;
+              break;
+            }
+            const std::string families[] = {internal::register_family(op->reg),
+                                            internal::register_family(op->index)};
+            for (const std::string& family : families) {
+              if (!family.empty() && std::find(check_written.begin(), check_written.end(),
+                                               family) != check_written.end()) {
+                clobbered = true;
+                break;
+              }
+            }
+            if (clobbered) {
+              break;
+            }
+          }
+          if (!clobbered) {
+            prior = i;
+          }
+          break;
+        }
+        if (cand.op == IrOp::Store) {
+          mem_written = true;
+        }
+        if (cand.dest.kind == IrOperandKind::Register) {
+          written.push_back(internal::register_family(cand.dest.reg));
+        }
+        for (const std::string& name : cand.call_writes) {
+          written.push_back(internal::register_family(name));
+        }
+        if (cand.op == IrOp::Call || cand.op == IrOp::Unsupported ||
+            ((cand.op == IrOp::AddCarry || cand.op == IrOp::SubBorrow) && cand.writes_flags)) {
+          break;
+        }
+      }
+      if (!prior) {
+        return std::nullopt;
+      }
+      const bool fallback = nzcv_condition_holds(previous->c.constant, condition_kind);
+      auto lhs = condition_from_producer(&block->statements[*prior], previous->condition,
+                                         /*negate=*/fallback, block, *prior, written, mem_written,
+                                         depth + 1, /*aarch64_context=*/true);
+      if (!lhs) {
+        return std::nullopt;
+      }
+      std::string combined =
+          fallback ? ("(" + *lhs + ") || (" + *rhs + ")") : ("(" + *lhs + ") && (" + *rhs + ")");
+      return finish(std::move(combined));
+    }
+    if (previous->op == IrOp::Compare &&
+        (condition_kind == IrCondition::Overflow || condition_kind == IrCondition::NoOverflow)) {
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      const std::string cast = "(u" + std::to_string(width * 8U) + ")";
+      const std::string a = unsigned_operand(previous->a, cast);
+      const std::string b = unsigned_operand(previous->b, cast);
+      return finish("(i" + std::to_string(width * 8U) + ")((" + a + " ^ " + b + ") & (" + a +
+                    " ^ (" + a + " - " + b + "))) " +
+                    (condition_kind == IrCondition::Overflow ? "<" : ">=") + " 0");
+    }
+    if (previous->op == IrOp::Compare &&
+        (condition_kind == IrCondition::Negative || condition_kind == IrCondition::Positive)) {
+      const unsigned width =
+          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
+              ? previous->a.width
+              : 8;
+      const std::string bits = std::to_string(width * 8U);
+      return finish("(i" + bits + ")(" + unsigned_operand(previous->a, "(u" + bits + ")") + " - " +
+                    unsigned_operand(previous->b, "(u" + bits + ")") + ") " +
+                    ir_condition_operator(condition_kind) + " 0");
+    }
+    if (previous->op == IrOp::Compare &&
+        (condition_kind == IrCondition::Carry || condition_kind == IrCondition::NoCarry)) {
+      if (aarch64_context) {
+        return finish(operand(previous->a) +
+                      (condition_kind == IrCondition::Carry ? " >= " : " < ") +
+                      operand(previous->b));
+      }
+      return std::nullopt;
+    }
+    if (previous->op == IrOp::Compare &&
+        (condition_kind == IrCondition::Parity || condition_kind == IrCondition::NoParity)) {
+      return std::nullopt;
+    }
+    if (previous->op == IrOp::Compare && is_signed) {
+      return finish(signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) +
+                    " " + signed_operand(previous->b));
+    }
+    if (previous->op == IrOp::Test) {
+      if (condition_kind == IrCondition::Carry || condition_kind == IrCondition::Overflow) {
+        return finish("0");
+      }
+      if (condition_kind == IrCondition::NoCarry || condition_kind == IrCondition::NoOverflow) {
+        return finish("1");
+      }
+      if (aarch64_context && (condition_kind == IrCondition::UnsignedLess ||
+                              condition_kind == IrCondition::UnsignedLessEqual)) {
+        return finish("1");
+      }
+      if (aarch64_context && (condition_kind == IrCondition::UnsignedGreater ||
+                              condition_kind == IrCondition::UnsignedGreaterEqual)) {
+        return finish("0");
+      }
+      if (condition_kind == IrCondition::Parity || condition_kind == IrCondition::NoParity) {
+        return std::nullopt;
+      }
+      if (is_signed) {
+        return finish("(" + signed_operand(previous->a) + " & " + signed_operand(previous->b) +
+                      ") " + ir_condition_operator(condition_kind) + " 0");
+      }
+      return finish("(" + operand(previous->a) + " & " + operand(previous->b) + ") " +
+                    ir_condition_operator(condition_kind) + " 0");
+    }
+    if (previous->op == IrOp::Compare) {
+      return finish(operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
+                    operand(previous->b));
+    }
+    return std::nullopt;
+  }
+
+  /// The condition of a conditional branch. A compare/test/fcompare/ccmp statement
   /// before the branch supplies the operands; otherwise only the condition
   /// kind is known. `negate` selects an exactly complementary condition when one
   /// exists (`==` becomes `!=`); otherwise the whole condition is wrapped.
   std::string condition(const IrStatement& statement, const IrStatement* previous,
-                        bool negate = false) const {
+                        bool negate = false, const IrBlock* block = nullptr,
+                        std::size_t index = 0) const {
     // A condition the lifter proved constant (flags after a logical test).
     if (statement.text == "always" || statement.text == "never") {
       return (statement.text == "always") != negate ? "1" : "0";
+    }
+    if (statement.condition != IrCondition::None && previous != nullptr) {
+      std::size_t producer_index = 0;
+      std::vector<std::string> written_after;
+      bool mem_written_after = false;
+      const IrBlock* use_block = nullptr;
+      if (block != nullptr && index <= block->statements.size()) {
+        for (std::size_t i = index; i-- > 0;) {
+          if (&block->statements[i] == previous) {
+            producer_index = i;
+            use_block = block;
+            break;
+          }
+          const IrStatement& mid = block->statements[i];
+          if (mid.op == IrOp::Store) {
+            mem_written_after = true;
+          }
+          if (mid.dest.kind == IrOperandKind::Register) {
+            written_after.push_back(internal::register_family(mid.dest.reg));
+          }
+          for (const std::string& name : mid.call_writes) {
+            written_after.push_back(internal::register_family(name));
+          }
+        }
+      }
+      if (auto resolved =
+              condition_from_producer(previous, statement.condition, negate, use_block,
+                                      producer_index, written_after, mem_written_after, 0)) {
+        return *resolved;
+      }
     }
     IrCondition condition_kind = statement.condition;
     bool wrap = false;
@@ -338,53 +922,7 @@ class Renderer {
       }
     }
     std::string text;
-    const bool is_signed = condition_kind == IrCondition::SignedLess ||
-                           condition_kind == IrCondition::SignedGreaterEqual ||
-                           condition_kind == IrCondition::SignedGreater ||
-                           condition_kind == IrCondition::SignedLessEqual ||
-                           condition_kind == IrCondition::Negative ||
-                           condition_kind == IrCondition::Positive;
-    if (previous != nullptr && previous->op == IrOp::Compare &&
-        (condition_kind == IrCondition::Overflow || condition_kind == IrCondition::NoOverflow)) {
-      // Signed overflow of a - b: the operands' signs differ and the wrapped difference does not
-      // have the sign of a.
-      const unsigned width =
-          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
-              ? previous->a.width
-              : 8;
-      // Unsigned casts: a frame local may carry a signed type, and signed overflow in the
-      // printed subtraction would be undefined.
-      const std::string cast = "(u" + std::to_string(width * 8U) + ")";
-      const std::string a = unsigned_operand(previous->a, cast);
-      const std::string b = unsigned_operand(previous->b, cast);
-      text = "(i" + std::to_string(width * 8U) + ")((" + a + " ^ " + b + ") & (" + a + " ^ (" + a +
-             " - " + b + "))) " + (condition_kind == IrCondition::Overflow ? "<" : ">=") + " 0";
-    } else if (previous != nullptr && previous->op == IrOp::Compare &&
-               (condition_kind == IrCondition::Negative ||
-                condition_kind == IrCondition::Positive)) {
-      // SF is the sign of the wrapped difference, not a signed comparison: the
-      // two differ when the subtraction overflows.
-      const unsigned width =
-          previous->a.width == 1 || previous->a.width == 2 || previous->a.width == 4
-              ? previous->a.width
-              : 8;
-      const std::string bits = std::to_string(width * 8U);
-      text = "(i" + bits + ")(" + unsigned_operand(previous->a, "(u" + bits + ")") + " - " +
-             unsigned_operand(previous->b, "(u" + bits + ")") + ") " +
-             ir_condition_operator(condition_kind) + " 0";
-    } else if (previous != nullptr && previous->op == IrOp::Compare && is_signed) {
-      text = signed_operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
-             signed_operand(previous->b);
-    } else if (previous != nullptr && previous->op == IrOp::Test && is_signed) {
-      text = signed_operand(previous->a) + " & " + signed_operand(previous->b);
-      text = "(" + text + ") " + ir_condition_operator(condition_kind) + " 0";
-    } else if (previous != nullptr && previous->op == IrOp::Compare) {
-      text = operand(previous->a) + " " + ir_condition_operator(condition_kind) + " " +
-             operand(previous->b);
-    } else if (previous != nullptr && previous->op == IrOp::Test) {
-      text = "(" + operand(previous->a) + " & " + operand(previous->b) + ") " +
-             ir_condition_operator(condition_kind) + " 0";
-    } else if (condition_kind != IrCondition::None) {
+    if (condition_kind != IrCondition::None) {
       text = "flags " + std::string(ir_condition_operator(condition_kind));
     } else {
       text = operand(statement.a);
@@ -395,11 +933,16 @@ class Renderer {
     return text;
   }
 
-  std::string statement(const IrStatement& statement, const IrStatement* previous) const {
+  std::string statement(const IrStatement& statement, const IrStatement* previous,
+                        const IrBlock* block = nullptr, std::size_t index = 0) const {
     switch (statement.op) {
       case IrOp::Nop:
         return "";
       case IrOp::Assign:
+        if (statement.text == "float") {
+          return destination(statement.dest) + " = " + float_operand(statement.a, statement.width) +
+                 ";";
+        }
         // A pointer-sized constant that is exactly a user-defined string's address is that string
         // (G12-T2): a `mov` of an absolute address, as a non-PIE build loads a string.
         if (statement.a.kind == IrOperandKind::Constant &&
@@ -598,6 +1141,11 @@ class Renderer {
         }
         return destination(statement.dest) + " = (u64)(" + address_expression(statement.a) + ");";
       case IrOp::Load:
+        if (statement.text == "float" && statement.a.kind == IrOperandKind::Memory &&
+            (statement.width == 4 || statement.width == 8)) {
+          return destination(statement.dest) + " = " + float_operand(statement.a, statement.width) +
+                 ";";
+        }
         return destination(statement.dest) + " = " + operand(statement.a) + ";";
       case IrOp::Store:
         return operand(statement.a) + " = " + operand(statement.b) + ";";
@@ -675,7 +1223,8 @@ class Renderer {
       case IrOp::Branch:
         return "goto " + operand(statement.a) + ";";
       case IrOp::CondBranch:
-        return "if (" + condition(statement, previous) + ") goto " + operand(statement.b) + ";";
+        return "if (" + condition(statement, previous, false, block, index) + ") goto " +
+               operand(statement.b) + ";";
       case IrOp::Switch: {
         std::string out = "switch (" + operand(statement.dest) + ") {";
         for (const auto& sc : statement.switch_cases) {
@@ -702,6 +1251,9 @@ class Renderer {
       }
       case IrOp::CondCompare:
       case IrOp::CondCompareAdd:
+        if (statement.text == "carried") {
+          return "";
+        }
         // IrCondition::None is an unconditional compare (AArch64 cmn and cmp
         // forms, which set the flags unconditionally).
         return "/* flags = " + operand(statement.a) +
@@ -724,8 +1276,8 @@ class Renderer {
       case IrOp::Unsupported:
         return "/* unsupported: " + statement.text + " */";
       case IrOp::CondAssign:
-        return "if (" + condition(statement, previous) + ") " + destination(statement.dest) +
-               " = " + operand(statement.a) + ";";
+        return "if (" + condition(statement, previous, false, block, index) + ") " +
+               destination(statement.dest) + " = " + operand(statement.a) + ";";
       case IrOp::FAdd:
       case IrOp::FSub:
       case IrOp::FMul:
@@ -762,8 +1314,11 @@ class Renderer {
                float_operand(statement.a, statement.width) + "); /* " +
                (statement.width == 4 ? "float" : "double") + " */";
       case IrOp::FCompare:
-        return "flags = fcompare(" + float_operand(statement.a, statement.width) + ", " +
-               float_operand(statement.b, statement.width) + ");";
+        if (statement.text == "carried") {
+          return "";
+        }
+        return "/* flags = fcompare(" + float_operand(statement.a, statement.width) + ", " +
+               float_operand(statement.b, statement.width) + ") */";
       case IrOp::IntToFloat:
       case IrOp::UIntToFloat:
         // An unsigned source keeps all of its bytes: the cast names the source's width.
@@ -872,40 +1427,66 @@ bool flags_written_in_block(const IrBlock& block, std::size_t index) {
 }
 
 const IrStatement* flags_producer(const IrBlock& block, std::size_t index) {
-  std::vector<std::string> written;
-  for (std::size_t i = index; i-- > 0;) {
-    const IrStatement& candidate = block.statements[i];
-    if (candidate.op == IrOp::CondCompare || candidate.op == IrOp::CondCompareAdd ||
-        candidate.op == IrOp::AddCarryFlags || candidate.op == IrOp::FCompare) {
-      return nullptr;  // its flags are not the comparison of two integer operands
+  auto find_chain = [](const IrBlock& blk, std::size_t from, std::vector<std::string> written,
+                       bool mem_written, unsigned depth, auto&& self) -> const IrStatement* {
+    if (depth > 8) {
+      return nullptr;
     }
-    if (candidate.op == IrOp::Compare || candidate.op == IrOp::Test) {
-      for (const IrOperand* operand : {&candidate.a, &candidate.b}) {
-        const std::string families[] = {internal::register_family(operand->reg),
-                                        internal::register_family(operand->index)};
-        for (const std::string& family : families) {
-          if (!family.empty() &&
-              std::find(written.begin(), written.end(), family) != written.end()) {
+    for (std::size_t i = from; i-- > 0;) {
+      const IrStatement& candidate = blk.statements[i];
+      if (candidate.op == IrOp::Call || candidate.op == IrOp::Unsupported ||
+          ((candidate.op == IrOp::AddCarry || candidate.op == IrOp::SubBorrow) &&
+           candidate.writes_flags)) {
+        return nullptr;
+      }
+      if (candidate.op == IrOp::Compare || candidate.op == IrOp::Test ||
+          candidate.op == IrOp::FCompare || candidate.op == IrOp::CondCompare ||
+          candidate.op == IrOp::CondCompareAdd || candidate.op == IrOp::AddCarryFlags) {
+        if (candidate.op == IrOp::AddCarryFlags && candidate.dest.kind == IrOperandKind::Register) {
+          written.push_back(internal::register_family(candidate.dest.reg));
+        }
+        for (const IrOperand* operand : {&candidate.a, &candidate.b}) {
+          if (operand->kind == IrOperandKind::Memory && mem_written) {
+            return nullptr;
+          }
+          const std::string families[] = {internal::register_family(operand->reg),
+                                          internal::register_family(operand->index)};
+          for (const std::string& family : families) {
+            if (!family.empty() &&
+                std::find(written.begin(), written.end(), family) != written.end()) {
+              return nullptr;
+            }
+          }
+        }
+        if (((candidate.op == IrOp::CondCompare || candidate.op == IrOp::CondCompareAdd) &&
+             candidate.condition != IrCondition::None) ||
+            candidate.op == IrOp::AddCarryFlags) {
+          if (self(blk, i, written, mem_written, depth + 1, self) == nullptr) {
             return nullptr;
           }
         }
+        return &candidate;
       }
-      return &candidate;
+      if (candidate.op == IrOp::Store) {
+        mem_written = true;
+      }
+      if (candidate.dest.kind == IrOperandKind::Register) {
+        written.push_back(internal::register_family(candidate.dest.reg));
+      }
+      for (const std::string& name : candidate.call_writes) {
+        written.push_back(internal::register_family(name));
+      }
     }
-    if (candidate.dest.kind == IrOperandKind::Register) {
-      written.push_back(internal::register_family(candidate.dest.reg));
-    }
-    if (candidate.op == IrOp::Call || candidate.op == IrOp::Unsupported) {
-      return nullptr;  // flags may have changed in a way the IR does not show
-    }
-  }
-  return nullptr;
+    return nullptr;
+  };
+  return find_chain(block, index, {}, false, 0, find_chain);
 }
 
 std::string render_statement(const IrFunction& function, const IrStatement& statement,
                              const IrStatement* previous,
-                             const std::map<std::uint64_t, std::string>* string_literals) {
-  return Renderer(function, string_literals).statement(statement, previous);
+                             const std::map<std::uint64_t, std::string>* string_literals,
+                             const IrBlock* block, std::size_t index) {
+  return Renderer(function, string_literals).statement(statement, previous, block, index);
 }
 
 std::string render_operand(const IrFunction& function, const IrOperand& operand,
@@ -915,8 +1496,9 @@ std::string render_operand(const IrFunction& function, const IrOperand& operand,
 
 std::string render_condition(const IrFunction& function, const IrStatement& statement,
                              const IrStatement* previous, bool negate,
-                             const std::map<std::uint64_t, std::string>* string_literals) {
-  return Renderer(function, string_literals).condition(statement, previous, negate);
+                             const std::map<std::uint64_t, std::string>* string_literals,
+                             const IrBlock* block, std::size_t index) {
+  return Renderer(function, string_literals).condition(statement, previous, negate, block, index);
 }
 
 }  // namespace detail
@@ -2331,12 +2913,15 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   };
 
   std::vector<PseudocodeLine> body_lines;
+  std::vector<std::vector<std::uint64_t>> body_condition_addrs;
   auto append_body = [&](std::string line, std::uint64_t source_address = 0,
                          std::vector<std::uint64_t> folded_addresses = {},
-                         std::optional<bool> explicit_has_address = std::nullopt) {
+                         std::optional<bool> explicit_has_address = std::nullopt,
+                         std::vector<std::uint64_t> condition_addresses = {}) {
     const bool has_addr = explicit_has_address.value_or(source_address != 0);
     body_lines.push_back(
         PseudocodeLine{std::move(line), source_address, std::move(folded_addresses), {}, has_addr});
+    body_condition_addrs.push_back(std::move(condition_addresses));
   };
 
   for (const IrPointerStruct& recovered : function.pointer_structs) {
@@ -2427,7 +3012,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     for (const auto& sline : structure.lines) {
       if (!sline.text.empty()) {  // markers carry a block's start, not text
         append_body(sline.text, sline.source_address, sline.folded_addresses,
-                    sline.has_source_address);
+                    sline.has_source_address, sline.condition_addresses);
       }
     }
     append_body("}");
@@ -2443,7 +3028,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
            ++statement_index) {
         const IrStatement& statement = block.statements[statement_index];
         const IrStatement* previous = detail::flags_producer(block, statement_index);
-        std::string line = renderer.statement(statement, previous);
+        std::string line = renderer.statement(statement, previous, &block, statement_index);
         if (line.empty()) {
           continue;
         }
@@ -2470,7 +3055,8 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
 
   // Attach address-bearing notes to their affected code lines (#402); unmatched or whole-function
   // notes go into `out.function_notes` so nothing is ever lost.
-  auto line_matches_addr = [](const PseudocodeLine& pl, std::uint64_t addr) {
+  auto line_matches_addr = [&](std::size_t idx, std::uint64_t addr) {
+    const PseudocodeLine& pl = body_lines[idx];
     const auto last = pl.text.find_last_not_of(" \t");
     if (last != std::string::npos && pl.text[last] == ':') {
       return false;  // bare label line, not a statement
@@ -2478,8 +3064,12 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     if (pl.has_source_address && pl.source_address == addr) {
       return true;
     }
-    return std::find(pl.folded_addresses.begin(), pl.folded_addresses.end(), addr) !=
-           pl.folded_addresses.end();
+    if (std::find(pl.folded_addresses.begin(), pl.folded_addresses.end(), addr) !=
+        pl.folded_addresses.end()) {
+      return true;
+    }
+    const auto& conds = body_condition_addrs[idx];
+    return std::find(conds.begin(), conds.end(), addr) != conds.end();
   };
 
   for (const IrNote& note : effective_notes) {
@@ -2488,10 +3078,11 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
       continue;
     }
     bool attached = false;
-    for (PseudocodeLine& pl : body_lines) {
-      if (!line_matches_addr(pl, *note.address)) {
+    for (std::size_t idx = 0; idx < body_lines.size(); ++idx) {
+      if (!line_matches_addr(idx, *note.address)) {
         continue;
       }
+      PseudocodeLine& pl = body_lines[idx];
       attached = true;
       bool dup = false;
       for (const IrNote& existing : pl.notes) {

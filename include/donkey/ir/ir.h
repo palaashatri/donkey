@@ -8,6 +8,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "donkey/binary/image.h"
@@ -507,10 +508,26 @@ struct IrFunction {
   std::vector<std::string> notes;
   /// Structured notes with machine-readable code and optional affected instruction address (#402).
   std::vector<IrNote> structured_notes;
+  /// Indexed deduplication caches for `add_note_once` so recording many site-specific notes stays
+  /// O(n log n) instead of O(n^2) (#402). Re-synced lazily if callers mutate `notes` or
+  /// `structured_notes` directly.
+  std::set<std::string> seen_note_texts_;
+  std::size_t seen_note_texts_synced_ = 0;
+  std::set<std::tuple<std::string, std::string, std::optional<std::uint64_t>>>
+      seen_structured_notes_;
+  std::size_t seen_structured_notes_synced_ = 0;
 
   /// Append a note to both `notes` (for backward compatibility) and `structured_notes`.
   void add_note(std::string code, std::string text,
                 std::optional<std::uint64_t> note_address = std::nullopt) {
+    if (seen_note_texts_synced_ == notes.size()) {
+      seen_note_texts_.insert(text);
+      ++seen_note_texts_synced_;
+    }
+    if (seen_structured_notes_synced_ == structured_notes.size()) {
+      seen_structured_notes_.emplace(code, text, note_address);
+      ++seen_structured_notes_synced_;
+    }
     notes.push_back(text);
     structured_notes.push_back(IrNote{std::move(code), std::move(text), note_address});
   }
@@ -519,18 +536,29 @@ struct IrFunction {
   /// The plain `notes` list avoids repeating the same `text` more than once.
   void add_note_once(std::string code, std::string text,
                      std::optional<std::uint64_t> note_address = std::nullopt) {
-    for (const IrNote& existing : structured_notes) {
-      if (existing.code == code && existing.text == text && existing.address == note_address) {
-        return;
+    if (seen_structured_notes_synced_ != structured_notes.size()) {
+      seen_structured_notes_.clear();
+      for (const IrNote& existing : structured_notes) {
+        seen_structured_notes_.emplace(existing.code, existing.text, existing.address);
       }
+      seen_structured_notes_synced_ = structured_notes.size();
+    }
+    if (!seen_structured_notes_.emplace(code, text, note_address).second) {
+      return;
     }
     structured_notes.push_back(IrNote{std::move(code), text, note_address});
-    for (const std::string& existing_text : notes) {
-      if (existing_text == text) {
-        return;
+    ++seen_structured_notes_synced_;
+    if (seen_note_texts_synced_ != notes.size()) {
+      seen_note_texts_.clear();
+      for (const std::string& existing_text : notes) {
+        seen_note_texts_.insert(existing_text);
       }
+      seen_note_texts_synced_ = notes.size();
     }
-    notes.push_back(std::move(text));
+    if (seen_note_texts_.insert(text).second) {
+      notes.push_back(std::move(text));
+      ++seen_note_texts_synced_;
+    }
   }
   /// Signature recovered from ABI register use. Empty `parameters` plus
   /// `return_width == 0` renders as `void f(void)`. This is an inference, not

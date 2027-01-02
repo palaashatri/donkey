@@ -657,14 +657,55 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
     out.text = text.diagnostic().code + ": " + text.diagnostic().message;
     return out;
   }
-  // Keep a note-bearing plain-text representation for Copy so clipboard output preserves
-  // whole-function and per-line Partial notes while the interactive view renders badges (#402).
-  PseudocodeOptions copy_options;
-  copy_options.string_literals = literals;
-  copy_options.inline_note_comments = true;
-  auto copy_text = format_pseudocode(lifted.value(), copy_options);
+  // Build the note-bearing clipboard text directly from the formatted lines and function notes
+  // instead of verifying and structuring the IR a second time (#402).
+  auto sanitize_note = [](std::string value, bool escape_comment_end) {
+    if (escape_comment_end) {
+      std::size_t pos = 0;
+      while ((pos = value.find("*/", pos)) != std::string::npos) {
+        value.replace(pos, 2, "* /");
+        pos += 3;
+      }
+    }
+    for (char& ch : value) {
+      if (ch == '\n' || ch == '\r') {
+        ch = ' ';
+      }
+    }
+    return value;
+  };
+  std::string clipboard_text;
+  const auto& formatted = text.value();
+  for (std::size_t i = 0; i < formatted.lines.size(); ++i) {
+    const PseudocodeLine& pl = formatted.lines[i];
+    clipboard_text += pl.text;
+    std::string inline_notes;
+    for (const IrNote& note : pl.notes) {
+      if (note.code == "unsupported_instruction") {
+        continue;  // line already prints `/* unsupported: ... */`
+      }
+      if (!inline_notes.empty()) {
+        inline_notes += "; ";
+      }
+      inline_notes += sanitize_note(note.text, true);
+    }
+    if (!inline_notes.empty()) {
+      clipboard_text += "  /* note: " + inline_notes + " */";
+    }
+    clipboard_text += '\n';
+    if (i == 0 && !formatted.function_notes.empty()) {
+      clipboard_text += "// note: ";
+      for (std::size_t n = 0; n < formatted.function_notes.size(); ++n) {
+        if (n != 0) {
+          clipboard_text += "; ";
+        }
+        clipboard_text += sanitize_note(formatted.function_notes[n].text, false);
+      }
+      clipboard_text += '\n';
+    }
+  }
   out.status = lifted.value().partial ? "Partial" : "Complete";
-  out.text = copy_text ? std::move(copy_text.value()) : std::move(text.value().full_text);
+  out.text = std::move(clipboard_text);
   out.lines = std::move(text.value().lines);
   out.function_notes = std::move(text.value().function_notes);
   return out;

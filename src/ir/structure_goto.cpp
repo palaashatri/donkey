@@ -93,7 +93,9 @@ struct LoopInfo {
 
 bool is_flag_setter(const IrStatement& statement) {
   return statement.op == IrOp::Compare || statement.op == IrOp::Test ||
-         statement.op == IrOp::FCompare;
+         statement.op == IrOp::FCompare ||
+         ((statement.op == IrOp::CondCompare || statement.op == IrOp::CondCompareAdd) &&
+          statement.condition == IrCondition::None);
 }
 
 class Emitter {
@@ -408,7 +410,8 @@ class Emitter {
     const IrBlock& block = function_.blocks[block_index];
     const IrStatement& branch = block.statements.back();
     const IrStatement* previous = flags_producer(block, block.statements.size() - 1);
-    return render_condition(function_, branch, previous, negate, literals_);
+    return render_condition(function_, branch, previous, negate, literals_, &block,
+                            block.statements.size() - 1);
   }
 
   void emit_statements(BlockId block_index, bool include_terminator, bool fold_flags) {
@@ -426,7 +429,8 @@ class Emitter {
         continue;
       }
       const IrStatement* previous = flags_producer(block, index);
-      const std::string text = render_statement(function_, statement, previous, literals_);
+      const std::string text =
+          render_statement(function_, statement, previous, literals_, &block, index);
       if (statement.op == IrOp::Return && statement.unreachable) {
         // After a call that does not return (G24-T3): nothing is printed, but the line still
         // tells the control-flow check that the block ends here.
@@ -534,7 +538,8 @@ class Emitter {
     std::size_t printed = 0;
     for (std::size_t index = 0; index + 1 < ir.statements.size() && printed <= limit; ++index) {
       const IrStatement* previous = flags_producer(ir, index);
-      if (!render_statement(function_, ir.statements[index], previous, literals_).empty()) {
+      if (!render_statement(function_, ir.statements[index], previous, literals_, &ir, index)
+               .empty()) {
         ++printed;
       }
     }
