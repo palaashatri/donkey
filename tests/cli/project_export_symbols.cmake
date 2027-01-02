@@ -85,6 +85,34 @@ if(DEFINED BINARY32 AND EXISTS "${BINARY32}")
   endif()
 endif()
 
+# Refuse big-endian images cleanly instead of writing a wrong-endianness little-endian ELF.
+if(DEFINED BINARY_BE AND EXISTS "${BINARY_BE}")
+  set(DB_BE "${DIR}/syms_be.db")
+  run_ok("project save BE" "${DONKEY_CLI}" project save "${DB_BE}" "${BINARY_BE}" --json)
+  string(REGEX MATCH "\"image_id\": ([0-9]+)" _mbe "${out}")
+  set(IMG_BE_ID "${CMAKE_MATCH_1}")
+  if("${IMG_BE_ID}" STREQUAL "")
+    message(FATAL_ERROR "missing image_id for big-endian binary")
+  endif()
+  run_ok("project rename BE" "${DONKEY_CLI}" project rename "${DB_BE}" "${IMG_BE_ID}" "0x1000" "sym_be")
+  set(OUT_ELF_BE "${DIR}/symbols_be.elf")
+  execute_process(
+    COMMAND "${DONKEY_CLI}" project export-symbols "${DB_BE}" "${IMG_BE_ID}" "${OUT_ELF_BE}" --base 0x1000
+    RESULT_VARIABLE be_rc
+    OUTPUT_VARIABLE be_out
+    ERROR_VARIABLE be_err)
+  if(be_rc EQUAL 0)
+    message(FATAL_ERROR "export-symbols unexpectedly succeeded on big-endian MIPS32 image")
+  endif()
+  string(FIND "${be_err}" "symbol_export.unsupported_endianness" POS_BE_ERR)
+  if(POS_BE_ERR EQUAL -1)
+    message(FATAL_ERROR "expected symbol_export.unsupported_endianness, got: ${be_err}")
+  endif()
+  if(EXISTS "${OUT_ELF_BE}")
+    message(FATAL_ERROR "refused big-endian export-symbols unexpectedly created output file")
+  endif()
+endif()
+
 # Refuse overwriting the project database.
 execute_process(
   COMMAND "${DONKEY_CLI}" project export-symbols "${DB}" "${IMG_ID}" "${DB}"
