@@ -14527,7 +14527,7 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     f.partial = true;
     f.return_width = 8;
     for (int k = 0; k < 6; ++k) {
-      f.add_note("fn_reason_" + std::to_string(k), "whole-function reason " + std::to_string(k), 0);
+      f.add_note("fn_reason_" + std::to_string(k), "whole-function reason " + std::to_string(k));
     }
     f.add_note("call_args_unknown",
                "outgoing call arguments and return values follow no modelled ABI", 0x2004);
@@ -14617,7 +14617,8 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     EXPECT_NE(json.value().find("\"address\": \"0x2004\""), std::string::npos) << json.value();
   }
 
-  // 2. Real lifted x86-64 indirect call emits call_args_unknown with the call instruction address.
+  // 2. Real lifted x86-64 indirect call emits call_args_unknown at exact address 0x1014 and
+  // attaches it to the rendered `call rax` line rather than the compact header.
   {
     const auto data = extension_function();
     const auto image = synthetic_image(data.size());
@@ -14630,7 +14631,8 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     ASSERT_TRUE(lifted.value().partial);
     bool has_addressed_call_note = false;
     for (const donkey::IrNote& note : lifted.value().structured_notes) {
-      if (note.code == "call_args_unknown" && note.address != 0) {
+      if (note.code == "call_args_unknown" &&
+          note.address == std::optional<std::uint64_t>{0x1014ULL}) {
         has_addressed_call_note = true;
       }
     }
@@ -14646,5 +14648,200 @@ TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
     }
     EXPECT_GE(first_code_line, 1);
     EXPECT_LE(first_code_line, 3) << pc.value().full_text;
+    bool attached_to_call_line = false;
+    for (const donkey::PseudocodeLine& line : pc.value().lines) {
+      if (line.has_source_address && line.source_address == 0x1014ULL) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "call_args_unknown") {
+            attached_to_call_line = line.text.find("rax") != std::string::npos &&
+                                    line.text.find("/* note:") != std::string::npos;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_to_call_line) << pc.value().full_text;
+    for (const donkey::IrNote& note : pc.value().function_notes) {
+      EXPECT_NE(note.code, "call_args_unknown") << pc.value().full_text;
+    }
+  }
+
+  // 3. Raw binary loaded at base address 0x0 preserves address-0 notes as address-bearing.
+  {
+    const std::vector<std::byte> raw = {std::byte{0xff}, std::byte{0xd0},
+                                        std::byte{0xc3}};  // 0x0: call rax; 0x2: ret
+    BinaryImage image = synthetic_image(raw.size());
+    image.format = donkey::BinaryFormat::Raw;
+    image.entry_point = 0;
+    image.sections[0].address = 0;
+    if (!image.segments.empty()) {
+      image.segments[0].virtual_address = 0;
+    }
+    donkey::AnalysisOptions raw_opts;
+    raw_opts.user_function_starts = {0ULL};
+    auto analyzed = donkey::analyze(image, raw, raw_opts);
+    ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+    ASSERT_EQ(analyzed.value().functions.size(), 1U);
+    auto lifted =
+        donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+    ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+    bool has_zero_addr_note = false;
+    for (const donkey::IrNote& note : lifted.value().structured_notes) {
+      if (note.code == "call_args_unknown" && note.address == std::optional<std::uint64_t>{0ULL}) {
+        has_zero_addr_note = true;
+      }
+    }
+    EXPECT_TRUE(has_zero_addr_note);
+    auto pc = donkey::format_pseudocode_lines(lifted.value());
+    ASSERT_TRUE(pc.has_value()) << pc.diagnostic().message;
+    bool attached_at_zero = false;
+    for (const donkey::PseudocodeLine& line : pc.value().lines) {
+      if (line.has_source_address && line.source_address == 0ULL) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "call_args_unknown") {
+            attached_at_zero = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_at_zero) << pc.value().full_text;
+    for (const donkey::IrNote& note : pc.value().function_notes) {
+      EXPECT_NE(note.code, "call_args_unknown") << pc.value().full_text;
+    }
+    auto json = donkey::ir_to_json(lifted.value());
+    ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
+    EXPECT_NE(json.value().find("\"address\": \"0x0\""), std::string::npos) << json.value();
+  }
+
+  // 4. Structured `if` and `while` headers preserve their branch instruction address so
+  // `branch_flags_unmodelled` attaches inline rather than falling back to function_notes.
+  {
+    // AArch64: 0x1000: b.eq +12 (0x100c); 0x1004: mov w0, #1; 0x1008: ret;
+    //          0x100c: mov w0, #2; 0x1010: ret (no cmp before b.eq -> branch_flags_unmodelled).
+    const auto data =
+        aarch64_bytes({0x54000060U, 0x52800020U, 0xd65f03c0U, 0x52800040U, 0xd65f03c0U});
+    BinaryImage image = synthetic_image(data.size());
+    image.architecture = donkey::Architecture::AArch64;
+    auto analyzed = donkey::analyze(image, data);
+    ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+    ASSERT_EQ(analyzed.value().functions.size(), 1U);
+    auto lifted =
+        donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+    ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+    auto pc = donkey::format_pseudocode_lines(lifted.value());
+    ASSERT_TRUE(pc.has_value()) << pc.diagnostic().message;
+    bool attached_to_if = false;
+    for (const donkey::PseudocodeLine& line : pc.value().lines) {
+      if (line.has_source_address && line.source_address == 0x1000ULL &&
+          line.text.find("if (") != std::string::npos) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "branch_flags_unmodelled") {
+            attached_to_if = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_to_if) << pc.value().full_text;
+    for (const donkey::IrNote& note : pc.value().function_notes) {
+      EXPECT_NE(note.code, "branch_flags_unmodelled") << pc.value().full_text;
+    }
+
+    // Structured `while` header carries its branch address too.
+    IrFunction loop_fn;
+    loop_fn.address = 0x3000;
+    loop_fn.name = "while_branch_note";
+    loop_fn.partial = true;
+    loop_fn.return_width = 8;
+    loop_fn.add_note("branch_flags_unmodelled", "unmodelled flags at while header", 0x3004ULL);
+
+    IrBlock entry;
+    entry.address = 0x3000;
+    IrStatement init = make_assign_const("x0", 0, 8, 0x3000);
+    IrStatement to_hdr;
+    to_hdr.op = IrOp::Branch;
+    to_hdr.a = IrOperand::block_ref(1);
+    to_hdr.width = 8;
+    entry.statements = {init, to_hdr};
+
+    IrBlock hdr;
+    hdr.address = 0x3004;
+    IrStatement cbr;
+    cbr.op = IrOp::CondBranch;
+    cbr.condition = IrCondition::Equal;
+    cbr.a = IrOperand::register_ref("flags", 8);
+    cbr.b = IrOperand::block_ref(3);
+    cbr.width = 8;
+    cbr.source_address = 0x3004;
+    hdr.statements = {cbr};
+
+    IrBlock body;
+    body.address = 0x3008;
+    IrStatement step = make_add_const("x0", 1, 8, 0x3008);
+    IrStatement back;
+    back.op = IrOp::Branch;
+    back.a = IrOperand::block_ref(1);
+    back.width = 8;
+    body.statements = {step, back};
+
+    IrBlock exit_b;
+    exit_b.address = 0x3010;
+    exit_b.statements = {make_ret_reg("x0")};
+
+    loop_fn.blocks = {entry, hdr, body, exit_b};
+    ASSERT_TRUE(donkey::verify_ir(loop_fn).has_value());
+    auto loop_pc = donkey::format_pseudocode_lines(loop_fn);
+    ASSERT_TRUE(loop_pc.has_value()) << loop_pc.diagnostic().message;
+    bool attached_to_while = false;
+    for (const donkey::PseudocodeLine& line : loop_pc.value().lines) {
+      if (line.has_source_address && line.source_address == 0x3004ULL &&
+          line.text.find("while (") != std::string::npos) {
+        for (const donkey::IrNote& note : line.notes) {
+          if (note.code == "branch_flags_unmodelled") {
+            attached_to_while = true;
+          }
+        }
+      }
+    }
+    EXPECT_TRUE(attached_to_while) << loop_pc.value().full_text;
+    for (const donkey::IrNote& note : loop_pc.value().function_notes) {
+      EXPECT_NE(note.code, "branch_flags_unmodelled") << loop_pc.value().full_text;
+    }
+  }
+
+  // 5. Two conditional tail-call branches to the same external target record structured notes at
+  // BOTH branch addresses even though the exit block is deduplicated by target.
+  {
+    const std::uint8_t bytes[] = {
+        0x85, 0xff,                          // 0x1000: test edi, edi
+        0x0f, 0x84, 0xf8, 0x0f, 0x00, 0x00,  // 0x1002: je 0x2000
+        0x85, 0xf6,                          // 0x1008: test esi, esi
+        0x0f, 0x84, 0xf0, 0x0f, 0x00, 0x00,  // 0x100a: je 0x2000
+        0x31, 0xc0,                          // 0x1010: xor eax, eax
+        0xc3,                                // 0x1012: ret
+    };
+    std::vector<std::byte> data(sizeof(bytes));
+    for (std::size_t i = 0; i < sizeof(bytes); ++i) {
+      data[i] = static_cast<std::byte>(bytes[i]);
+    }
+    const auto image = synthetic_image(data.size());
+    auto analyzed = donkey::analyze(image, data);
+    ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+    ASSERT_EQ(analyzed.value().functions.size(), 1U);
+    auto lifted =
+        donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+    ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+    bool saw_first_tail = false;
+    bool saw_second_tail = false;
+    for (const donkey::IrNote& note : lifted.value().structured_notes) {
+      if (note.code == "conditional_tail_call") {
+        if (note.address == std::optional<std::uint64_t>{0x1002ULL}) {
+          saw_first_tail = true;
+        }
+        if (note.address == std::optional<std::uint64_t>{0x100aULL}) {
+          saw_second_tail = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_first_tail);
+    EXPECT_TRUE(saw_second_tail);
   }
 }

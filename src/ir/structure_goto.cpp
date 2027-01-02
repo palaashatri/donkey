@@ -341,27 +341,50 @@ class Emitter {
 
   // ---- emission helpers ----------------------------------------------------------------------
 
+  /// The address of a block's terminating branch instruction, falling back to the block address.
+  [[nodiscard]] std::optional<std::uint64_t> branch_address_of(BlockId block) const {
+    if (block >= function_.blocks.size()) {
+      return std::nullopt;
+    }
+    const IrBlock& ir_block = function_.blocks[block];
+    if (!ir_block.statements.empty()) {
+      const IrStatement& term = ir_block.statements.back();
+      if (term.source_address != 0 || ir_block.address == 0) {
+        return term.source_address;
+      }
+    }
+    if (ir_block.address != 0) {
+      return ir_block.address;
+    }
+    return std::nullopt;
+  }
+
   /// Appends a line at the current depth. An empty text is an empty line (a marker that prints
   /// nothing): it gets no indentation, so no printed line is only spaces.
-  std::size_t push(const std::string& text, std::uint64_t address, LineTag tag) {
+  std::size_t push(const std::string& text, std::uint64_t address, LineTag tag,
+                   std::optional<bool> explicit_has_address = std::nullopt) {
     if (depth_ > static_cast<int>(kMaxStructureNesting)) {
       too_deep_ = true;
     }
+    const bool has_addr = explicit_has_address.value_or(address != 0);
     lines_.push_back(
         StructuredLine{text.empty() ? std::string()
                                     : std::string(static_cast<std::size_t>(depth_) * 2, ' ') + text,
                        address,
                        tag,
-                       {}});
+                       {},
+                       has_addr});
     return lines_.size() - 1;
   }
 
   /// Inserts a line before `position`, indented for `depth`.
   void insert_line(std::size_t position, const std::string& text, std::uint64_t address,
-                   LineTag tag, int depth, std::vector<std::uint64_t> folded = {}) {
+                   LineTag tag, int depth, std::vector<std::uint64_t> folded = {},
+                   std::optional<bool> explicit_has_address = std::nullopt) {
+    const bool has_addr = explicit_has_address.value_or(address != 0);
     StructuredLine line{
         text.empty() ? std::string() : std::string(static_cast<std::size_t>(depth) * 2, ' ') + text,
-        address, tag, std::move(folded)};
+        address, tag, std::move(folded), has_addr};
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(position), std::move(line));
   }
 
@@ -407,14 +430,16 @@ class Emitter {
       if (statement.op == IrOp::Return && statement.unreachable) {
         // After a call that does not return (G24-T3): nothing is printed, but the line still
         // tells the control-flow check that the block ends here.
-        push(std::string(), statement.source_address, make_tag(LineKind::Return, block_index));
+        push(std::string(), statement.source_address, make_tag(LineKind::Return, block_index),
+             statement.source_address != 0 || block.address == 0);
         continue;
       }
       if (text.empty()) {
         continue;
       }
       const LineKind kind = statement.op == IrOp::Return ? LineKind::Return : LineKind::Plain;
-      push(text, statement.source_address, make_tag(kind, block_index));
+      push(text, statement.source_address, make_tag(kind, block_index),
+           statement.source_address != 0 || block.address == 0);
     }
   }
 
@@ -674,9 +699,9 @@ class Emitter {
       emitted_[header] = true;
       const bool negated = !loop.stay_taken;
       const std::string label = labelled_[header] ? names_[header] + ": " : std::string();
-      push(label + "while (" + condition_of(header, negated) + ") {",
-           function_.blocks[header].address,
-           make_tag(LineKind::WhileOpen, header, follow, negated, true));
+      const auto header_addr = branch_address_of(header);
+      push(label + "while (" + condition_of(header, negated) + ") {", header_addr.value_or(0),
+           make_tag(LineKind::WhileOpen, header, follow, negated, true), header_addr.has_value());
       ++depth_;
       const Ctx body{header, header, true};
       const Next first = decide(loop.stay, body);
@@ -995,8 +1020,9 @@ class Emitter {
     // Without the rule, the taken side is a goto and the fall-through goes on.
     LineTag jump = make_tag(LineKind::IfJump, block, taken);
     jump.jump = LineKind::Goto;
+    const auto branch_addr = branch_address_of(block);
     push("if (" + condition_of(block, false) + ") goto " + names_[taken] + ";",
-         function_.blocks[block].address, jump);
+         branch_addr.value_or(0), jump, branch_addr.has_value());
     ++gotos_;
     return decide(fall, ctx);
   }
@@ -1035,11 +1061,11 @@ class Emitter {
       return folded;
     }
     const std::uint64_t entry = function_.blocks[compound_test].address;
-    if (entry != 0 && entry != address) {
+    if ((entry != 0 || function_.address == 0) && entry != address) {
       folded.push_back(entry);
     }
     for (const IrStatement& statement : function_.blocks[compound_test].statements) {
-      if (statement.source_address != 0 && statement.source_address != address &&
+      if ((statement.source_address != 0 || entry == 0) && statement.source_address != address &&
           std::find(folded.begin(), folded.end(), statement.source_address) == folded.end()) {
         folded.push_back(statement.source_address);
       }
@@ -1048,23 +1074,26 @@ class Emitter {
   }
 
   void finish_conditional_first_jumps(BlockId block, const Compound& compound, BlockId fall,
-                                      BlockId first, std::uint64_t address, int depth,
-                                      std::size_t first_begin) {
+                                      BlockId first, std::optional<std::uint64_t> address,
+                                      int depth, std::size_t first_begin) {
     // The first arm never falls out: `if (cond) { first }`, then the second arm is the rest here.
-    insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
+    const std::uint64_t addr = address.value_or(0);
+    insert_line(first_begin, format_arm_open(block, compound, fall, first), addr,
                 make_arm_tag(block, compound, fall, first), depth,
-                collect_folded(compound.test, address));
+                collect_folded(compound.test, addr), address.has_value());
     push("}", 0, make_tag(LineKind::Close));
   }
 
   void finish_conditional_second(BlockId block, const Compound& compound, BlockId fall,
-                                 BlockId first, BlockId second, std::uint64_t address, int depth,
+                                 BlockId first, BlockId second,
+                                 std::optional<std::uint64_t> address, int depth,
                                  std::size_t first_begin, std::size_t first_end,
                                  std::size_t second_end, Outcome second_outcome) {
     const std::size_t second_length = second_end - first_end;
     const bool first_empty = first_end == first_begin;
     const bool second_empty = second_length == 0;
-    std::vector<std::uint64_t> folded = collect_folded(compound.test, address);
+    const std::uint64_t addr = address.value_or(0);
+    std::vector<std::uint64_t> folded = collect_folded(compound.test, addr);
 
     if (second_outcome == Outcome::Jumps) {
       // The second arm jumps: `if (cond) { second }`, and the first arm, which falls out, follows
@@ -1074,28 +1103,33 @@ class Emitter {
                     lines_.begin() + static_cast<std::ptrdiff_t>(first_end),
                     lines_.begin() + static_cast<std::ptrdiff_t>(second_end));
       }
-      insert_line(first_begin, format_arm_open(block, compound, fall, second), address,
-                  make_arm_tag(block, compound, fall, second), depth, std::move(folded));
+      insert_line(first_begin, format_arm_open(block, compound, fall, second), addr,
+                  make_arm_tag(block, compound, fall, second), depth, std::move(folded),
+                  address.has_value());
       insert_line(first_begin + 1 + second_length, "}", 0, make_tag(LineKind::Close), depth);
       dedent_from(first_begin + 2 + second_length);
     } else if (first_empty && second_empty) {
       // Both arms are empty: the branch's two targets are the same block, the join. The test is
       // still printed, as an empty `if`, so that the printed code has the block's branch.
-      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
-                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), addr,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded),
+                  address.has_value());
       push("}", 0, make_tag(LineKind::Close));
     } else if (first_empty) {
-      insert_line(first_begin, format_arm_open(block, compound, fall, second), address,
-                  make_arm_tag(block, compound, fall, second), depth, std::move(folded));
+      insert_line(first_begin, format_arm_open(block, compound, fall, second), addr,
+                  make_arm_tag(block, compound, fall, second), depth, std::move(folded),
+                  address.has_value());
       push("}", 0, make_tag(LineKind::Close));
     } else if (second_empty) {
-      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
-                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), addr,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded),
+                  address.has_value());
       push("}", 0, make_tag(LineKind::Close));
     } else {
       // Both arms fall out: `if (cond) { first } else { second }`, with the first printed first.
-      insert_line(first_begin, format_arm_open(block, compound, fall, first), address,
-                  make_arm_tag(block, compound, fall, first), depth, std::move(folded));
+      insert_line(first_begin, format_arm_open(block, compound, fall, first), addr,
+                  make_arm_tag(block, compound, fall, first), depth, std::move(folded),
+                  address.has_value());
       insert_line(first_end + 1, "} else {", 0, make_tag(LineKind::Else), depth);
       push("}", 0, make_tag(LineKind::Close));
     }
@@ -1119,7 +1153,7 @@ class Emitter {
     const bool has_join = join != kNoBlock && join < function_.blocks.size();
     const bool falls = falls_to_join(join, ctx);
     const BlockId arm_stop = has_join ? join : kNoBlock;
-    const std::uint64_t address = function_.blocks[block].address;
+    const auto address = branch_address_of(block);
     const int depth = depth_;
     const Ctx a_ctx{arm_a, arm_stop, falls};
     const Ctx b_ctx{arm_b, arm_stop, falls};

@@ -2313,14 +2313,15 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     }
     for (const std::string& raw : function.notes) {
       if (covered.insert(raw).second) {
-        effective_notes.push_back(IrNote{"note", raw, 0});
+        effective_notes.push_back(IrNote{"note", raw, std::nullopt});
       }
     }
   }
 
   // Whole-function notes (plus pointer-struct notes) are kept deduplicated in `out.function_notes`
   // and summarized on a single header line so code always starts within 3 lines of top (#402).
-  auto add_function_note = [&](std::string code, std::string text, std::uint64_t addr = 0) {
+  auto add_function_note = [&](std::string code, std::string text,
+                               std::optional<std::uint64_t> addr = std::nullopt) {
     for (const IrNote& existing : out.function_notes) {
       if (existing.text == text) {
         return;
@@ -2331,9 +2332,11 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
 
   std::vector<PseudocodeLine> body_lines;
   auto append_body = [&](std::string line, std::uint64_t source_address = 0,
-                         std::vector<std::uint64_t> folded_addresses = {}) {
+                         std::vector<std::uint64_t> folded_addresses = {},
+                         std::optional<bool> explicit_has_address = std::nullopt) {
+    const bool has_addr = explicit_has_address.value_or(source_address != 0);
     body_lines.push_back(
-        PseudocodeLine{std::move(line), source_address, std::move(folded_addresses), {}});
+        PseudocodeLine{std::move(line), source_address, std::move(folded_addresses), {}, has_addr});
   };
 
   for (const IrPointerStruct& recovered : function.pointer_structs) {
@@ -2423,7 +2426,8 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     }
     for (const auto& sline : structure.lines) {
       if (!sline.text.empty()) {  // markers carry a block's start, not text
-        append_body(sline.text, sline.source_address, sline.folded_addresses);
+        append_body(sline.text, sline.source_address, sline.folded_addresses,
+                    sline.has_source_address);
       }
     }
     append_body("}");
@@ -2434,7 +2438,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     }
     for (std::size_t index = 0; index < function.blocks.size(); ++index) {
       const IrBlock& block = function.blocks[index];
-      append_body("loc_" + Renderer::hex(block.address) + ":", block.address);
+      append_body("loc_" + Renderer::hex(block.address) + ":", block.address, {}, false);
       for (std::size_t statement_index = 0; statement_index < block.statements.size();
            ++statement_index) {
         const IrStatement& statement = block.statements[statement_index];
@@ -2443,7 +2447,8 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
         if (line.empty()) {
           continue;
         }
-        append_body("  " + line, statement.source_address);
+        append_body("  " + line, statement.source_address, {},
+                    statement.source_address != 0 || block.address == 0);
       }
     }
     append_body("}");
@@ -2470,7 +2475,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     if (last != std::string::npos && pl.text[last] == ':') {
       return false;  // bare label line, not a statement
     }
-    if (pl.source_address == addr) {
+    if (pl.has_source_address && pl.source_address == addr) {
       return true;
     }
     return std::find(pl.folded_addresses.begin(), pl.folded_addresses.end(), addr) !=
@@ -2478,13 +2483,13 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   };
 
   for (const IrNote& note : effective_notes) {
-    if (note.address == 0) {
-      add_function_note(note.code, note.text, 0);
+    if (!note.address.has_value()) {
+      add_function_note(note.code, note.text, std::nullopt);
       continue;
     }
     bool attached = false;
     for (PseudocodeLine& pl : body_lines) {
-      if (!line_matches_addr(pl, note.address)) {
+      if (!line_matches_addr(pl, *note.address)) {
         continue;
       }
       attached = true;
@@ -2511,7 +2516,8 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   std::map<std::uint64_t, std::string> unsupported_by_addr;
   for (const IrBlock& block : function.blocks) {
     for (const IrStatement& st : block.statements) {
-      if (st.op == IrOp::Unsupported && st.source_address != 0 && !st.text.empty()) {
+      if (st.op == IrOp::Unsupported && (st.source_address != 0 || block.address == 0) &&
+          !st.text.empty()) {
         unsupported_by_addr.try_emplace(st.source_address, st.text);
       }
     }
@@ -2534,7 +2540,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   }
 
   for (PseudocodeLine& pl : body_lines) {
-    if (pl.source_address == 0) {
+    if (!pl.has_source_address) {
       continue;
     }
     if (const auto it = unsupported_by_addr.find(pl.source_address);
@@ -2562,7 +2568,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
   if (function.partial) {
     header += "  [partial]";
   }
-  emit_line(PseudocodeLine{std::move(header), 0, {}, {}});
+  emit_line(PseudocodeLine{std::move(header), 0, {}, {}, false});
 
   if (options.inline_note_comments && !out.function_notes.empty()) {
     std::string summary = "// note: ";
@@ -2578,7 +2584,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
       }
       summary += text;
     }
-    emit_line(PseudocodeLine{std::move(summary), 0, {}, {}});
+    emit_line(PseudocodeLine{std::move(summary), 0, {}, {}, false});
   }
 
   for (PseudocodeLine& pl : body_lines) {

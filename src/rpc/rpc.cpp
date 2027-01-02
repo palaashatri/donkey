@@ -787,8 +787,8 @@ Reply decompile_method(const JsonValue& params, Backend& backend, const Cancella
     structured_texts.insert(note.text);
     std::string item =
         "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
-    if (note.address != 0) {
-      item += ", \"address\": " + quote(hex(note.address));
+    if (note.address.has_value()) {
+      item += ", \"address\": " + quote(hex(*note.address));
     }
     item += "}";
     structured_notes.push_back(std::move(item));
@@ -966,8 +966,8 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
     structured_texts.insert(note.text);
     std::string item =
         "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
-    if (note.address != 0) {
-      item += ", \"address\": " + quote(hex(note.address));
+    if (note.address.has_value()) {
+      item += ", \"address\": " + quote(hex(*note.address));
     }
     item += "}";
     structured_notes.push_back(std::move(item));

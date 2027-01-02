@@ -1293,7 +1293,7 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     bool found = false;
     for (const PseudocodeLine& line : workspace.state().pseudocode_lines) {
-      if (line.source_address == 0) {
+      if (!line.has_source_address) {
         continue;
       }
       for (const IrNote& note : line.notes) {

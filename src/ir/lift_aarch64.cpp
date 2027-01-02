@@ -174,17 +174,19 @@ struct Lifter {
 
   bool limit_reached() const { return statement_count >= options.max_statements; }
 
-  void note(std::string text, std::string code = "note", std::uint64_t address = 0) {
+  void note(std::string text, std::string code = "note",
+            std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note(std::move(code), std::move(text), address);
   }
 
-  void mark_partial(std::string text, std::string code = "partial", std::uint64_t address = 0) {
+  void mark_partial(std::string text, std::string code = "partial",
+                    std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note(std::move(code), std::move(text), address);
     out.partial = true;
   }
 
   void mark_partial_once(const std::string& text, std::string code = "partial",
-                         std::uint64_t address = 0) {
+                         std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note_once(std::move(code), text, address);
     out.partial = true;
   }
@@ -278,7 +280,7 @@ struct Lifter {
     static const std::string kNote =
         "floating-point results assume the FPCR rounding mode is round to nearest; a caller may "
         "set another mode, which is not modelled";
-    out.add_note_once("fpcr_rounding", kNote, 0);
+    out.add_note_once("fpcr_rounding", kNote);
     out.partial = true;
   }
 

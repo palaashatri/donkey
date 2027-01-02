@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -489,12 +490,13 @@ struct IrUnresolvedCall {
 [[nodiscard]] const char* unresolved_call_class_name(
     IrUnresolvedCall::OperandClass operand_class) noexcept;
 
-/// A structured reason attached to a lifted function (whole-function when `address == 0`,
-/// or bound to the call, branch, return, or instruction at `address`, #402).
+/// A structured reason attached to a lifted function (whole-function when `address` is nullopt,
+/// or bound to the call, branch, return, or instruction at `*address`, including `0x0`, #402).
 struct IrNote {
-  std::string code;           ///< stable machine-readable tag, e.g. "call_args_unknown"
-  std::string text;           ///< human-readable explanation
-  std::uint64_t address = 0;  ///< 0 = whole-function note; nonzero = affected instruction address
+  std::string code;  ///< stable machine-readable tag, e.g. "call_args_unknown"
+  std::string text;  ///< human-readable explanation
+  std::optional<std::uint64_t> address =
+      std::nullopt;  ///< nullopt = whole-function; set = instruction address
 };
 
 struct IrFunction {
@@ -507,14 +509,16 @@ struct IrFunction {
   std::vector<IrNote> structured_notes;
 
   /// Append a note to both `notes` (for backward compatibility) and `structured_notes`.
-  void add_note(std::string code, std::string text, std::uint64_t note_address = 0) {
+  void add_note(std::string code, std::string text,
+                std::optional<std::uint64_t> note_address = std::nullopt) {
     notes.push_back(text);
     structured_notes.push_back(IrNote{std::move(code), std::move(text), note_address});
   }
 
   /// Append a structured note unless an identical `(code, text, note_address)` is already present.
   /// The plain `notes` list avoids repeating the same `text` more than once.
-  void add_note_once(std::string code, std::string text, std::uint64_t note_address = 0) {
+  void add_note_once(std::string code, std::string text,
+                     std::optional<std::uint64_t> note_address = std::nullopt) {
     for (const IrNote& existing : structured_notes) {
       if (existing.code == code && existing.text == text && existing.address == note_address) {
         return;
@@ -617,6 +621,9 @@ struct PseudocodeLine {
   std::vector<std::uint64_t> folded_addresses = {};
   /// Structured notes attached to the instruction(s) printed on this line (#402).
   std::vector<IrNote> notes = {};
+  /// True when `source_address` names a real instruction (including `0x0` in raw binaries loaded
+  /// at base 0); false for synthetic header, brace, label, and declaration lines (#402).
+  bool has_source_address = false;
 };
 
 struct Pseudocode {

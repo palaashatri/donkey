@@ -1621,7 +1621,8 @@ struct Lifter {
     ++statement_count;
   }
 
-  void note(std::string text, std::string code = "note", std::uint64_t address = 0) {
+  void note(std::string text, std::string code = "note",
+            std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note(std::move(code), std::move(text), address);
   }
 
@@ -1632,14 +1633,15 @@ struct Lifter {
     static const std::string kNote =
         "floating-point results assume the MXCSR rounding mode is round to nearest; a caller "
         "may set another mode, which is not modelled";
-    out.add_note_once("mxcsr_rounding", kNote, 0);
+    out.add_note_once("mxcsr_rounding", kNote);
     out.partial = true;
   }
 
   /// True when the function reads the stack-protector canary (G21-T8).
   bool uses_canary = false;
 
-  void mark_partial(std::string text, std::string code = "partial", std::uint64_t address = 0) {
+  void mark_partial(std::string text, std::string code = "partial",
+                    std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note(std::move(code), std::move(text), address);
     out.partial = true;
   }
@@ -1647,7 +1649,7 @@ struct Lifter {
   /// mark_partial for a reason that every call of a kind gives: deduplicated per `(code, text,
   /// address)` in `structured_notes` and per `text` in `notes`.
   void mark_partial_once(const std::string& text, std::string code = "partial",
-                         std::uint64_t address = 0) {
+                         std::optional<std::uint64_t> address = std::nullopt) {
     out.add_note_once(std::move(code), text, address);
     out.partial = true;
   }
@@ -4098,7 +4100,7 @@ struct Lifter {
     IndirectCallResolution resolution =
         known_indirect_callee(image, analysis, options, instruction);
     if (!resolution.failure.empty()) {
-      note(resolution.failure);
+      note(resolution.failure, "indirect_call_unresolved", instruction.address);
     }
     return std::move(resolution.callee);
   }
@@ -4181,9 +4183,10 @@ struct Lifter {
         if (extra.contains(family) && !read_later.contains(family) &&
             !written_later.contains(family)) {
           note("possible argument mismatch: " + family + " is written at " +
-               hex_address(earlier.source_address) + " and not read before the call at " +
-               hex_address(statement.source_address) + ", whose prototype has " +
-               std::to_string(prototype.parameter_widths.size()) + " parameter(s)");
+                   hex_address(earlier.source_address) + " and not read before the call at " +
+                   hex_address(statement.source_address) + ", whose prototype has " +
+                   std::to_string(prototype.parameter_widths.size()) + " parameter(s)",
+               "call_arg_mismatch", statement.source_address);
         }
         written_later.insert(family);
       }
@@ -6377,9 +6380,12 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
   }
   // The exit blocks of conditional tail calls, one per target: a call of the target, with its
   // inferred signature when it is a known function of the image, and a return of its result.
-  std::map<std::uint64_t, std::uint32_t> tail_exit_by_target;
-  // The targets whose exit call stays unresolved: each branch to one is a call site of the census.
-  std::set<std::uint64_t> unresolved_tail_targets;
+  enum class TailExitKind : std::uint8_t { Modelled, NoReturn, Known, Unresolved };
+  struct TailExitInfo {
+    std::uint32_t block = 0;
+    TailExitKind kind = TailExitKind::Unresolved;
+  };
+  std::map<std::uint64_t, TailExitInfo> tail_exit_by_target;
   for (const ConditionalTailCall& pending : conditional_tail_calls) {
     if (pending.block >= lifter.out.blocks.size() ||
         pending.statement >= lifter.out.blocks[pending.block].statements.size()) {
@@ -6396,30 +6402,21 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       call.source_address = instruction.address;
       call.width = lifter.pointer_width;
       call.a = IrOperand::constant_value(target, lifter.pointer_width);
+      TailExitKind kind = TailExitKind::Unresolved;
       if (const LibcModel* model = lifter.modelled_call(call.a); model != nullptr) {
         lifter.resolve_model_call(call, *model);
-        lifter.out.add_note_once(
-            "conditional_tail_call_model",
-            "a conditional jump to a C library function is lifted as a branch to a call of its "
-            "model, followed by a return",
-            instruction.address);
+        kind = TailExitKind::Modelled;
       } else if (const auto* prototype = internal::no_return_prototype(image, analysis, call.a)) {
         // A conditional tail call of a bound no-return import with a fixed prototype (G21-T5).
         internal::apply_no_return_prototype(image, call, *prototype);
+        kind = TailExitKind::NoReturn;
       } else if (const auto callee = lifter.known_callee(instruction)) {
         // A conditional tail call: the branch pushes no return address either (G21-T3).
         lifter.resolve_call_statement(call, *callee, 0);
-        lifter.out.add_note_once(
-            "conditional_tail_call_known",
-            "a conditional jump to a known function is lifted as a branch to a call with its "
-            "inferred arguments and result, followed by a return",
-            instruction.address);
+        kind = TailExitKind::Known;
       } else {
-        unresolved_tail_targets.insert(target);
         lifter.out.partial = true;
-        lifter.out.add_note_once("conditional_tail_call",
-                                 "conditional jump leaves the function; treated as a tail call",
-                                 instruction.address);
+        kind = TailExitKind::Unresolved;
       }
       exit_block.statements.push_back(std::move(call));
       // A conditional tail call to a function that does not return (G24-T3): nothing comes back.
@@ -6431,17 +6428,41 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         tail.a = IrOperand::register_ref(lifter.return_register, lifter.pointer_width);
         exit_block.statements.push_back(std::move(tail));
       }
-      exit =
-          tail_exit_by_target.emplace(target, static_cast<std::uint32_t>(lifter.out.blocks.size()))
-              .first;
+      exit = tail_exit_by_target
+                 .emplace(target,
+                          TailExitInfo{static_cast<std::uint32_t>(lifter.out.blocks.size()), kind})
+                 .first;
       lifter.out.blocks.push_back(std::move(exit_block));
     }
-    if (unresolved_tail_targets.contains(target)) {
-      lifter.out.unresolved_calls.push_back(lifter.classify_unresolved_call(
-          instruction, IrOperand::constant_value(target, lifter.pointer_width)));
+    // Record each conditional branch site's own structured note even when multiple branches share
+    // the same deduplicated external exit block (#402).
+    switch (exit->second.kind) {
+      case TailExitKind::Modelled:
+        lifter.out.add_note_once(
+            "conditional_tail_call_model",
+            "a conditional jump to a C library function is lifted as a branch to a call of its "
+            "model, followed by a return",
+            instruction.address);
+        break;
+      case TailExitKind::Known:
+        lifter.out.add_note_once(
+            "conditional_tail_call_known",
+            "a conditional jump to a known function is lifted as a branch to a call with its "
+            "inferred arguments and result, followed by a return",
+            instruction.address);
+        break;
+      case TailExitKind::Unresolved:
+        lifter.out.add_note_once("conditional_tail_call",
+                                 "conditional jump leaves the function; treated as a tail call",
+                                 instruction.address);
+        lifter.out.unresolved_calls.push_back(lifter.classify_unresolved_call(
+            instruction, IrOperand::constant_value(target, lifter.pointer_width)));
+        break;
+      case TailExitKind::NoReturn:
+        break;
     }
     lifter.out.blocks[pending.block].statements[pending.statement].b =
-        IrOperand::block_ref(exit->second);
+        IrOperand::block_ref(exit->second.block);
   }
   const ReturnRegisters return_registers = image.architecture == Architecture::AArch64
                                                ? ReturnRegisters{"x0", "v0", true}

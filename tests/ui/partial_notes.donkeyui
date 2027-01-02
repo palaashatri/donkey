@@ -11,4 +11,6 @@ frames 5
 assert_pseudocode_code_starts_within 3
 assert_pseudocode_line_note call_args_unknown
 assert_pseudocode_function_note lifter_subset
+assert_pseudocode /* note:
+assert_pseudocode // note:
 assert_no_error

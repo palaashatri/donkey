@@ -657,8 +657,14 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
     out.text = text.diagnostic().code + ": " + text.diagnostic().message;
     return out;
   }
+  // Keep a note-bearing plain-text representation for Copy so clipboard output preserves
+  // whole-function and per-line Partial notes while the interactive view renders badges (#402).
+  PseudocodeOptions copy_options;
+  copy_options.string_literals = literals;
+  copy_options.inline_note_comments = true;
+  auto copy_text = format_pseudocode(lifted.value(), copy_options);
   out.status = lifted.value().partial ? "Partial" : "Complete";
-  out.text = std::move(text.value().full_text);
+  out.text = copy_text ? std::move(copy_text.value()) : std::move(text.value().full_text);
   out.lines = std::move(text.value().lines);
   out.function_notes = std::move(text.value().function_notes);
   return out;
@@ -1505,7 +1511,7 @@ void decompiler(const Document& document, UiState& state) {
   std::size_t selected_line = static_cast<std::size_t>(-1);
   for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
     const auto& line = state.pseudocode_lines[i];
-    if (line.source_address != 0 && line.source_address == state.selected_address) {
+    if (line.has_source_address && line.source_address == state.selected_address) {
       selected_line = i;
       break;
     }
@@ -1552,7 +1558,7 @@ void decompiler(const Document& document, UiState& state) {
     }
     for (std::size_t i = 0; i < state.pseudocode_lines.size(); ++i) {
       const auto& line = state.pseudocode_lines[i];
-      const bool has_addr = line.source_address != 0;
+      const bool has_addr = line.has_source_address;
       const bool selected = has_addr && state.selected_address == line.source_address;
       const bool has_notes = !line.notes.empty();
       if (selected) {

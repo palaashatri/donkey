@@ -2673,8 +2673,8 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         structured_texts.insert(sn.text);
         structured_notes += (structured_count++ == 0 ? "" : ", ") + std::string("{\"code\": ") +
                             quote(sn.code) + ", \"text\": " + quote(sn.text);
-        if (sn.address != 0) {
-          structured_notes += ", \"address\": " + quote(hex(sn.address));
+        if (sn.address.has_value()) {
+          structured_notes += ", \"address\": " + quote(hex(*sn.address));
         }
         structured_notes += "}";
       }
@@ -2750,7 +2750,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         out +=
             "        {\"line\": " + std::to_string(li + 1) +
             ", \"text\": " + quote(pc.lines[li].text) + ", \"source_address\": " +
-            (pc.lines[li].source_address != 0 ? quote(hex(pc.lines[li].source_address)) : "null") +
+            (pc.lines[li].has_source_address ? quote(hex(pc.lines[li].source_address)) : "null") +
             "}";
       }
       out += pc.lines.empty() ? "]}" : "\n      ]}";
