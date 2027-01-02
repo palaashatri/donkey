@@ -469,6 +469,10 @@ struct UiState {
   StackFrameLayout pseudocode_stack_frame;
   std::string selected_local;
   bool pseudocode_in_progress = false;
+  /// Number of whole instruction / pseudocode rows fitting in each code viewport without scrolling
+  /// (updated on each frame those panels draw; checked by default_layout.donkeyui for #403).
+  int disasm_visible_rows = 0;
+  int decompiler_visible_rows = 0;
   std::shared_ptr<AsyncDecompileState> async_decompile = std::make_shared<AsyncDecompileState>();
 
   // --- emulation panel (G27-T3) ---------------------------------------------

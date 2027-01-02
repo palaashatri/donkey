@@ -134,8 +134,9 @@ function containing the selection), `measure LABEL FRAMES`,
 `hover_sweep XSTEP YSTEP WINDOW` (moves the mouse over the panel WINDOW on a grid, one stop a frame, and
 fails if Dear ImGui reports items with conflicting IDs under it),
 `background_load [THREADS]`, `stop_background_load`, `storage_baseline`,
-`require_window_off_display` … `end_require`, `require_native_debugger` …
-`end_require`, `dump_nav`, `quit`.
+`require_window_off_display` … `end_require`,
+`require_window_size MIN_W MIN_H` … `end_require` (effective unscaled window size after display/font scale),
+`require_native_debugger` … `end_require`, `dump_nav`, `quit`.
 
 Assertions: `assert_selected ADDRESS|NAME`, `assert_view_followed VIEW ADDRESS|NAME` (VIEW is
 `disassembly`, `hex`, `decompiler` or `graph`: the address that view last brought into view),
@@ -162,6 +163,7 @@ N rows: a save also attaches the debuggee's DWARF types, G05-T1), `assert_type_s
 `assert_focus WINDOW`, `assert_text_input 0|1`, `assert_ime_rect`,
 `assert_scale F`, `assert_window_on_display`, `assert_graphics_resets N`,
 `assert_floating WINDOW`, `assert_docked WINDOW`,
+`assert_visible_rows Disassembly|Decompiler MIN_ROWS`,
 `assert_gallery_rows_max N`, `assert_gallery_selected ROW`,
 `assert_theme_open 0|1`, `assert_theme_font_scale F`,
 `assert_theme_accent R G B A`,
