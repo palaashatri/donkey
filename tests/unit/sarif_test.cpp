@@ -80,5 +80,46 @@ TEST(Sarif, RejectsBadVersionInvalidLevelAndExceededLimits) {
   EXPECT_EQ(too_many.status(), Status::ResourceLimit);
 }
 
+TEST(Sarif, HandlesExponentOffsetsDefaultsArtifactIndexLevelOrderAndRegionOnly) {
+  const std::string input =
+      R"({"version":"2.1.0","runs":[{"tool":{"driver":{"name":"donkey","rules":[{"id":"rule.note","defaultConfiguration":{"level":"note"}}]}},"artifacts":[{"location":{"uri":"first.elf"}},{"location":{"uri":"second.elf"}}],"results":[{"ruleId":"r.default","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":1},"region":{"byteOffset":1e3}}}]},{"ruleId":"rule.note","message":{"text":"m2"}}]}]})";
+  auto parsed = import_sarif(input);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().results.size(), 2u);
+  EXPECT_EQ(parsed.value().results[0].level, "warning");
+  EXPECT_EQ(parsed.value().results[0].artifact_uri, "second.elf");
+  EXPECT_EQ(parsed.value().results[0].file_offset, 1000u);
+  EXPECT_EQ(parsed.value().results[1].level, "note");
+
+  EXPECT_FALSE(
+      import_sarif(
+          R"({"version":"2.1.0","runs":[{"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"a"},"region":{"byteOffset":1.5}}}]}]}]})")
+          .has_value());
+  auto bad_idx = import_sarif(
+      R"({"version":"2.1.0","runs":[{"artifacts":[{"location":{"uri":"only.elf"}}],"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":2}}}]}]}]})");
+  ASSERT_FALSE(bad_idx.has_value());
+  EXPECT_EQ(bad_idx.diagnostic().code, "sarif.bad_artifact_index");
+
+  SarifDocument region_only;
+  SarifResult ro;
+  ro.rule_id = "r";
+  ro.level = "warning";
+  ro.message = "m";
+  ro.file_offset = 512;
+  region_only.results.push_back(ro);
+  auto ro_out = export_sarif(region_only);
+  ASSERT_FALSE(ro_out.has_value());
+  EXPECT_EQ(ro_out.diagnostic().code, "sarif.invalid_location");
+
+  SarifResult r_err{"r", "error", "same", "a.elf", std::nullopt, std::nullopt};
+  SarifResult r_warn{"r", "warning", "same", "a.elf", std::nullopt, std::nullopt};
+  SarifDocument d1{"donkey", "", "a.elf", "", {r_err, r_warn}};
+  SarifDocument d2{"donkey", "", "a.elf", "", {r_warn, r_err}};
+  auto e1 = export_sarif(d1);
+  auto e2 = export_sarif(d2);
+  ASSERT_TRUE(e1.has_value() && e2.has_value());
+  EXPECT_EQ(e1.value(), e2.value());
+}
+
 }  // namespace
 }  // namespace donkey

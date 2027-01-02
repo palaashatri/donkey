@@ -19,8 +19,18 @@ Result<std::pair<bool, std::uint64_t>> resolve_bitfield_signedness(const TypeTab
       return Diagnostic::make(Status::InvalidInput, "bitfields.unknown_type",
                               "bitfield references an unknown type id");
     }
-    if (def->kind == TypeKind::Integer || def->kind == TypeKind::Enum) {
+    if (def->kind == TypeKind::Integer) {
       return std::pair<bool, std::uint64_t>{def->is_signed, def->size};
+    }
+    if (def->kind == TypeKind::Enum) {
+      bool enum_signed = def->is_signed;
+      for (const TypeEnumerator& en : def->enumerators) {
+        if (en.value < 0) {
+          enum_signed = true;
+          break;
+        }
+      }
+      return std::pair<bool, std::uint64_t>{enum_signed, def->size};
     }
     if (def->kind == TypeKind::Typedef) {
       id = def->target;

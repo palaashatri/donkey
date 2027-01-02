@@ -2039,11 +2039,36 @@ Result<AnnotationMergeResult> merge_annotation_bundles(const AnnotationBundle& b
   }
 
   // Merge types: start from `ours.types` and structurally deduplicate / remap `theirs.types`.
+  // Discriminate buckets by up to 4 target hops so unnamed pointer types do not share one bucket.
+  using TypeHopKey = std::tuple<std::uint8_t, TypeKind, std::uint64_t, std::string, bool,
+                                std::uint64_t, std::size_t, std::size_t>;
+  auto make_type_bucket_key = [](const TypeTable& table, const TypeDefinition& def) {
+    std::vector<TypeHopKey> hops;
+    TypeId cur = def.id;
+    for (int depth = 0; depth < 4; ++depth) {
+      if (!cur.valid()) {
+        hops.emplace_back(0, TypeKind::Void, 0, std::string{}, false, 0, 0, 0);
+        break;
+      }
+      const TypeDefinition* node = table.find(cur);
+      if (node == nullptr) {
+        hops.emplace_back(1, TypeKind::Void, 0, std::string{}, false, 0, 0, 0);
+        break;
+      }
+      hops.emplace_back(2, node->kind, node->size, node->name, node->is_signed, node->count,
+                        node->fields.size(), node->enumerators.size());
+      if (!node->target.valid()) {
+        break;
+      }
+      cur = node->target;
+    }
+    return hops;
+  };
   TypeTable merged_types = ours.types;
-  std::map<std::tuple<std::string, std::uint64_t, TypeKind>, std::vector<TypeId>> ours_buckets;
+  std::map<std::vector<TypeHopKey>, std::vector<TypeId>> ours_buckets;
   std::uint64_t max_id = 0;
   for (const TypeDefinition& def : ours.types.list()) {
-    ours_buckets[std::make_tuple(def.name, def.size, def.kind)].push_back(def.id);
+    ours_buckets[make_type_bucket_key(ours.types, def)].push_back(def.id);
     max_id = std::max(max_id, def.id.value());
   }
   const std::vector<TypeDefinition> theirs_types = theirs.types.list();
@@ -2060,7 +2085,7 @@ Result<AnnotationMergeResult> merge_annotation_bundles(const AnnotationBundle& b
     if (ours.types.find(def.id) != nullptr && theirs_vs_ours.same(def.id, def.id)) {
       matched = def.id;
     } else {
-      const auto bucket = ours_buckets.find(std::make_tuple(def.name, def.size, def.kind));
+      const auto bucket = ours_buckets.find(make_type_bucket_key(theirs.types, def));
       if (bucket != ours_buckets.end()) {
         for (const TypeId candidate : bucket->second) {
           if (theirs_vs_ours.same(def.id, candidate)) {

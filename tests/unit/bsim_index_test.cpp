@@ -408,6 +408,51 @@ TEST(BsimIndex, ValidatesPathsNonSqliteFilesCorruptSchemaAndCorruptRows) {
     EXPECT_EQ(q.diagnostic().code, "bsim.corrupt_row");
   }
   std::filesystem::remove(corrupt_rows_path);
+
+  // Reject v1 schema lacking ON DELETE CASCADE on bsim_functions.binary_id.
+  ScopedTempFile scoped_no_cascade("no_cascade");
+  {
+    sqlite3* raw = nullptr;
+    ASSERT_EQ(sqlite3_open(scoped_no_cascade.path.string().c_str(), &raw), SQLITE_OK);
+    static constexpr const char* kNoCascadeSql =
+        "CREATE TABLE bsim_binaries (id TEXT PRIMARY KEY, sha256 TEXT NOT NULL,"
+        " arch TEXT NOT NULL, label TEXT NOT NULL, function_count INTEGER NOT NULL);"
+        "CREATE TABLE bsim_functions (binary_id TEXT NOT NULL REFERENCES bsim_binaries(id),"
+        " entry INTEGER NOT NULL, name TEXT NOT NULL, block_count INTEGER NOT NULL,"
+        " statement_count INTEGER NOT NULL, call_count INTEGER NOT NULL,"
+        " branch_count INTEGER NOT NULL, cond_branch_count INTEGER NOT NULL,"
+        " switch_count INTEGER NOT NULL, load_count INTEGER NOT NULL,"
+        " store_count INTEGER NOT NULL, return_count INTEGER NOT NULL,"
+        " parameter_count INTEGER NOT NULL, exact_hash INTEGER NOT NULL,"
+        " op_histogram BLOB NOT NULL, PRIMARY KEY (binary_id, entry));"
+        "PRAGMA user_version = 1;";
+    ASSERT_EQ(sqlite3_exec(raw, kNoCascadeSql, nullptr, nullptr, nullptr), SQLITE_OK);
+    sqlite3_close(raw);
+  }
+  auto no_cascade = BsimIndex::open(scoped_no_cascade.path.string());
+  EXPECT_FALSE(no_cascade.has_value());
+  EXPECT_EQ(no_cascade.diagnostic().code, "bsim.corrupt_schema");
+
+  // Enforce configured name cap on query() reads after reopening with a smaller limit.
+  ScopedTempFile scoped_cap("name_cap");
+  {
+    auto opened = BsimIndex::open(scoped_cap.path.string());
+    ASSERT_TRUE(opened.has_value());
+    IrFunctionFingerprint long_fp = fp;
+    long_fp.name = std::string(17, 'x');
+    ASSERT_TRUE(opened.value()
+                    .ingest_binary({"b", "", "x86_64", "", 0}, std::span(&long_fp, 1))
+                    .has_value());
+  }
+  {
+    BsimLimits tight;
+    tight.max_name_bytes = 16;
+    auto reopened = BsimIndex::open(scoped_cap.path.string(), tight);
+    ASSERT_TRUE(reopened.has_value());
+    auto q = reopened.value().query(fp);
+    EXPECT_FALSE(q.has_value());
+    EXPECT_EQ(q.diagnostic().code, "bsim.corrupt_row");
+  }
 }
 
 }  // namespace

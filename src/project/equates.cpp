@@ -228,7 +228,7 @@ bool EquateTable::remove_set(std::string_view set_name) noexcept {
   if (it == sets_.end()) {
     return false;
   }
-  sets_.erase(it);
+  // Remove bindings before erasing the set so a `set_name` aliasing `it->second.name` stays live.
   for (auto bit = bindings_.begin(); bit != bindings_.end();) {
     if (bit->second == set_name) {
       bit = bindings_.erase(bit);
@@ -236,6 +236,7 @@ bool EquateTable::remove_set(std::string_view set_name) noexcept {
       ++bit;
     }
   }
+  sets_.erase(it);
   return true;
 }
 

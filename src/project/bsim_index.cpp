@@ -65,13 +65,14 @@ bool exec_sql(sqlite3* db, const char* sql, std::string& error_out) {
   return true;
 }
 
-bool read_text_column_checked(sqlite3_stmt* stmt, int col, std::string& out) {
+bool read_text_column_checked(sqlite3_stmt* stmt, int col, std::size_t max_bytes,
+                              std::string& out) {
   if (sqlite3_column_type(stmt, col) != SQLITE_TEXT) {
     return false;
   }
   const unsigned char* text = sqlite3_column_text(stmt, col);
   const int bytes = sqlite3_column_bytes(stmt, col);
-  if (bytes < 0 || (bytes > 0 && text == nullptr)) {
+  if (bytes < 0 || static_cast<std::size_t>(bytes) > max_bytes || (bytes > 0 && text == nullptr)) {
     return false;
   }
   out.assign(reinterpret_cast<const char*>(
@@ -199,6 +200,8 @@ Result<bool> initialize_schema(sqlite3* db) {
       "  PRIMARY KEY (binary_id, entry)"
       ");"
       "CREATE INDEX IF NOT EXISTS idx_bsim_exact_hash ON bsim_functions(exact_hash);"
+      "CREATE INDEX IF NOT EXISTS idx_bsim_scan_order"
+      "  ON bsim_functions(binary_id ASC, (entry < 0) ASC, entry ASC);"
       "PRAGMA user_version = 1;";
 
   if (!exec_sql(db, "BEGIN IMMEDIATE;", err)) {
@@ -263,6 +266,42 @@ Result<bool> initialize_schema(sqlite3* db) {
     if (check_rc != SQLITE_DONE && check_rc != SQLITE_ROW) {
       return sqlite_error(Status::InvalidInput, "bsim.corrupt_schema", db,
                           "failed to validate BSim index schema");
+    }
+    auto fk_stmt = prepare(db, "PRAGMA foreign_key_list(bsim_functions);");
+    if (!fk_stmt.has_value()) {
+      return fk_stmt.diagnostic();
+    }
+    bool has_cascade_fk = false;
+    while (true) {
+      const int fk_rc = sqlite3_step(fk_stmt.value().get());
+      if (fk_rc == SQLITE_DONE) {
+        break;
+      }
+      if (fk_rc != SQLITE_ROW) {
+        return sqlite_error(Status::InvalidInput, "bsim.corrupt_schema", db,
+                            "failed to inspect BSim foreign keys");
+      }
+      std::string table;
+      std::string from;
+      std::string to;
+      std::string on_delete;
+      if (!read_text_column_checked(fk_stmt.value().get(), 2, 256, table) ||
+          !read_text_column_checked(fk_stmt.value().get(), 3, 256, from) ||
+          !read_text_column_checked(fk_stmt.value().get(), 6, 64, on_delete)) {
+        continue;
+      }
+      const bool to_ok =
+          sqlite3_column_type(fk_stmt.value().get(), 4) == SQLITE_NULL ||
+          (read_text_column_checked(fk_stmt.value().get(), 4, 256, to) && to == "id");
+      if (table == "bsim_binaries" && from == "binary_id" && to_ok && on_delete == "CASCADE") {
+        has_cascade_fk = true;
+        break;
+      }
+    }
+    if (!has_cascade_fk) {
+      return Diagnostic::make(
+          Status::InvalidInput, "bsim.corrupt_schema",
+          "BSim index schema version 1 is missing ON DELETE CASCADE foreign key on bsim_functions");
     }
   }
 
@@ -533,9 +572,10 @@ Result<BsimOverview> BsimIndex::overview() const {
                           "failed to read BSim overview");
     }
     BsimBinaryMeta meta;
-    if (!read_text_column_checked(s, 0, meta.binary_id) ||
-        !read_text_column_checked(s, 1, meta.sha256) ||
-        !read_text_column_checked(s, 2, meta.arch) || !read_text_column_checked(s, 3, meta.label) ||
+    if (!read_text_column_checked(s, 0, limits_.max_binary_id_bytes, meta.binary_id) ||
+        !read_text_column_checked(s, 1, limits_.max_sha256_bytes, meta.sha256) ||
+        !read_text_column_checked(s, 2, limits_.max_arch_bytes, meta.arch) ||
+        !read_text_column_checked(s, 3, limits_.max_label_bytes, meta.label) ||
         !read_u64_nonneg_checked(s, 4, meta.function_count) ||
         meta.function_count > std::numeric_limits<std::uint64_t>::max() - out.function_count) {
       return Diagnostic::make(Status::InvalidInput, "bsim.corrupt_row",
@@ -611,6 +651,19 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
                         "failed to bind arch_filter");
   }
 
+  auto match_better = [](const BsimMatch& lhs, const BsimMatch& rhs) {
+    if (lhs.score != rhs.score) {
+      return lhs.score > rhs.score;
+    }
+    if (lhs.exact_hash_match != rhs.exact_hash_match) {
+      return lhs.exact_hash_match;
+    }
+    if (lhs.binary_id != rhs.binary_id) {
+      return lhs.binary_id < rhs.binary_id;
+    }
+    return lhs.entry < rhs.entry;
+  };
+
   while (true) {
     const int rc = sqlite3_step(s);
     if (rc == SQLITE_DONE) {
@@ -631,11 +684,12 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
     std::string label;
     std::string sha256;
     std::string arch;
-    bool text_ok = read_text_column_checked(s, 0, binary_id) &&
-                   read_text_column_checked(s, 1, label) &&
-                   read_text_column_checked(s, 2, sha256) && read_text_column_checked(s, 3, arch);
+    bool text_ok = read_text_column_checked(s, 0, limits_.max_binary_id_bytes, binary_id) &&
+                   read_text_column_checked(s, 1, limits_.max_label_bytes, label) &&
+                   read_text_column_checked(s, 2, limits_.max_sha256_bytes, sha256) &&
+                   read_text_column_checked(s, 3, limits_.max_arch_bytes, arch);
     const bool entry_ok = read_u64_bits_checked(s, 4, candidate.entry);
-    text_ok = text_ok && read_text_column_checked(s, 5, candidate.name);
+    text_ok = text_ok && read_text_column_checked(s, 5, limits_.max_name_bytes, candidate.name);
     bool counts_ok = text_ok && entry_ok && read_u32_checked(s, 6, candidate.block_count) &&
                      read_u32_checked(s, 7, candidate.statement_count) &&
                      read_u32_checked(s, 8, candidate.call_count) &&
@@ -680,26 +734,19 @@ Result<BsimQueryResult> BsimIndex::query(const IrFunctionFingerprint& query_fp,
     match.score = score;
     match.exact_hash_match = exact_match;
     match.provenance = build_provenance(match.binary_id, match.arch, exact_match);
-    result.matches.push_back(std::move(match));
+    if (result.matches.size() < options.max_results) {
+      result.matches.push_back(std::move(match));
+      if (result.matches.size() == options.max_results) {
+        std::make_heap(result.matches.begin(), result.matches.end(), match_better);
+      }
+    } else if (match_better(match, result.matches.front())) {
+      std::pop_heap(result.matches.begin(), result.matches.end(), match_better);
+      result.matches.back() = std::move(match);
+      std::push_heap(result.matches.begin(), result.matches.end(), match_better);
+    }
   }
 
-  std::sort(result.matches.begin(), result.matches.end(),
-            [](const BsimMatch& lhs, const BsimMatch& rhs) {
-              if (lhs.score != rhs.score) {
-                return lhs.score > rhs.score;
-              }
-              if (lhs.exact_hash_match != rhs.exact_hash_match) {
-                return lhs.exact_hash_match;
-              }
-              if (lhs.binary_id != rhs.binary_id) {
-                return lhs.binary_id < rhs.binary_id;
-              }
-              return lhs.entry < rhs.entry;
-            });
-
-  if (result.matches.size() > options.max_results) {
-    result.matches.resize(options.max_results);
-  }
+  std::sort(result.matches.begin(), result.matches.end(), match_better);
   return result;
 }
 

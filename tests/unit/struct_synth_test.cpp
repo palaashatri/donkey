@@ -60,6 +60,10 @@ TEST(StructSynth, HandlesUnalignedAccessAndRejectsBadInputsWithoutMutation) {
   EXPECT_EQ(synthesize_struct_type(table, "bad_w", badw).diagnostic().code,
             "struct_synth.unsupported_width");
   EXPECT_EQ(synthesize_struct_type(table, "bad_empty", {}).diagnostic().code, "struct_synth.empty");
+  const std::vector<ObservedFieldAccess> kw_struct = {{0, 4, "value"}};
+  EXPECT_FALSE(synthesize_struct_type(table, "int", kw_struct).has_value());
+  const std::vector<ObservedFieldAccess> kw_member = {{0, 4, "return"}};
+  EXPECT_FALSE(synthesize_struct_type(table, "ok_name", kw_member).has_value());
   EXPECT_EQ(table.size(), size_before);
 }
 

@@ -171,9 +171,11 @@ struct AnnotationMergeResult {
 
 /// Deterministic 3-way merge of three `donkey.annotations.v1` bundles sharing the same image
 /// SHA-256. Validates all three bundles (same rules as `import_annotations`), applies disjoint
-/// additions, edits, and deletions, structurally deduplicates and remaps `TypeId`s via
-/// `CrossTableTypeComparer`, and records any concurrent differing edit or edit-vs-delete in
-/// `conflicts` while keeping `ours`.
+/// additions, edits, and deletions to annotations, local names, local types, and type applications
+/// (recording concurrent differing edits or edit-vs-deletes in `conflicts` while keeping `ours`),
+/// and combines the type and type-library catalogs additively with structural `TypeId`
+/// deduplication and remapping (no three-way edit, deletion, or conflict handling on those
+/// catalogs).
 [[nodiscard]] Result<AnnotationMergeResult> merge_annotation_bundles(
     const AnnotationBundle& base, const AnnotationBundle& ours, const AnnotationBundle& theirs);
 

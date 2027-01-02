@@ -50,3 +50,27 @@ execute_process(
 if(bad_rc EQUAL 0)
   message(FATAL_ERROR "export-symbols unexpectedly allowed overwriting the project database")
 endif()
+
+# Refuse overwriting the recorded target binary.
+set(BIN_COPY "${DIR}/target_copy.bin")
+set(DB_COPY "${DIR}/target_copy.db")
+file(COPY_FILE "${BINARY}" "${BIN_COPY}")
+file(SHA256 "${BIN_COPY}" BIN_SHA_BEFORE)
+run_ok("project save copy" "${DONKEY_CLI}" project save "${DB_COPY}" "${BIN_COPY}" --json)
+string(REGEX MATCH "\"image_id\": ([0-9]+)" _m2 "${out}")
+set(COPY_IMG_ID "${CMAKE_MATCH_1}")
+if("${COPY_IMG_ID}" STREQUAL "")
+  message(FATAL_ERROR "missing image_id for copied binary")
+endif()
+execute_process(
+  COMMAND "${DONKEY_CLI}" project export-symbols "${DB_COPY}" "${COPY_IMG_ID}" "${BIN_COPY}"
+  RESULT_VARIABLE bin_rc
+  OUTPUT_VARIABLE bin_out
+  ERROR_VARIABLE bin_err)
+if(bin_rc EQUAL 0)
+  message(FATAL_ERROR "export-symbols unexpectedly allowed overwriting the target binary")
+endif()
+file(SHA256 "${BIN_COPY}" BIN_SHA_AFTER)
+if(NOT BIN_SHA_BEFORE STREQUAL BIN_SHA_AFTER)
+  message(FATAL_ERROR "target binary bytes changed after refused export-symbols")
+endif()

@@ -13,8 +13,30 @@
 namespace donkey {
 namespace {
 
+bool is_c_keyword(std::string_view name) noexcept {
+  static constexpr std::string_view kKeywords[] = {
+      "auto",       "break",     "case",           "char",
+      "const",      "continue",  "default",        "do",
+      "double",     "else",      "enum",           "extern",
+      "float",      "for",       "goto",           "if",
+      "inline",     "int",       "long",           "register",
+      "restrict",   "return",    "short",          "signed",
+      "sizeof",     "static",    "struct",         "switch",
+      "typedef",    "union",     "unsigned",       "void",
+      "volatile",   "while",     "_Alignas",       "_Alignof",
+      "_Atomic",    "_Bool",     "_Complex",       "_Generic",
+      "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
+  };
+  for (std::string_view kw : kKeywords) {
+    if (name == kw) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool is_valid_c_ident(std::string_view name) {
-  if (name.empty() || name.size() > 128) {
+  if (name.empty() || name.size() > 128 || is_c_keyword(name)) {
     return false;
   }
   const char f = name.front();

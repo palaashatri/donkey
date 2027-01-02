@@ -1,4 +1,5 @@
 #include "donkey/project/bitfields.h"
+#include "donkey/project/cdecl.h"
 
 #include <gtest/gtest.h>
 
@@ -106,6 +107,34 @@ TEST(Bitfields, ExtractsStructMembersAndRejectsInvalidInputs) {
             "bitfields.out_of_bounds");
   EXPECT_EQ(extract_struct_bitfields(data, table, u32_id).diagnostic().code,
             "bitfields.not_a_struct");
+}
+
+TEST(Bitfields, DecodesParsedNegativeEnumBitfieldAsSigned) {
+  TypeTable table;
+  CDeclarationOptions opts;
+  opts.bit_fields = CBitFieldLayout::SystemV;
+  auto parsed = parse_c_declarations(
+      "enum E { NEG = -1, ZERO = 0 }; struct S { signed int i:3; enum E e:3; };", table, opts);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  TypeId struct_id{};
+  for (TypeDefinition& def : parsed.value()) {
+    if (def.kind == TypeKind::Struct && def.name == "S") {
+      struct_id = def.id;
+    }
+    table.put(std::move(def));
+  }
+  ASSERT_TRUE(struct_id.valid());
+  ASSERT_TRUE(table.validate().has_value());
+
+  // 0x3f = 0b00_111_111 -> i = -1, e = -1.
+  const std::array<std::byte, 4> data = {std::byte{0x3F}, std::byte{0}, std::byte{0}, std::byte{0}};
+  auto vals = extract_struct_bitfields(data, table, struct_id);
+  ASSERT_TRUE(vals.has_value()) << vals.diagnostic().message;
+  ASSERT_EQ(vals.value().size(), 2u);
+  EXPECT_TRUE(vals.value()[0].is_signed);
+  EXPECT_EQ(vals.value()[0].signed_value, -1);
+  EXPECT_TRUE(vals.value()[1].is_signed);
+  EXPECT_EQ(vals.value()[1].signed_value, -1);
 }
 
 }  // namespace

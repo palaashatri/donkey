@@ -22,6 +22,7 @@ TEST(GhidraXml, RoundTripsDeterministicSubsetWithEscaping) {
   const std::string xml2 = export_ghidra_xml(bundle);
   EXPECT_EQ(xml1, xml2);
   EXPECT_EQ(xml1.find("NAME=\"remove\""), std::string::npos);
+  EXPECT_NE(xml1.find("TYPE=\"end-of-line\""), std::string::npos);
 
   auto parsed = parse_ghidra_xml(xml1);
   ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
@@ -63,6 +64,36 @@ TEST(GhidraXml, RejectsDtdBadRootMismatchAndLimits) {
   auto r_size = parse_ghidra_xml("<PROGRAM/>", small);
   ASSERT_FALSE(r_size.has_value());
   EXPECT_EQ(r_size.diagnostic().code, "ghidra_xml.too_large");
+}
+
+TEST(GhidraXml, HandlesHexAddressesWhitespaceEntitiesUtf8AndRawLessThan) {
+  const std::string raw =
+      "<PROGRAM NAME=\"p\">"
+      "<COMMENTS>"
+      "<COMMENT ADDRESS=\"00401000\" TYPE=\"end-of-line\">caf&#233;</COMMENT>"
+      "<COMMENT ADDRESS=\"004010ab\" TYPE=\"end-of-line\">hex</COMMENT>"
+      "<COMMENT ADDRESS=\"0x4010cd\" TYPE=\"end-of-line\">prefixed</COMMENT>"
+      "</COMMENTS>"
+      "<BOOKMARKS>"
+      "<BOOKMARK ADDRESS=\"00401000\" DESCRIPTION=\"first&#10;second&#9;third&#13;end\"/>"
+      "</BOOKMARKS>"
+      "</PROGRAM>";
+  auto parsed = parse_ghidra_xml(raw);
+  ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
+  ASSERT_EQ(parsed.value().annotations.size(), 4u);
+  EXPECT_EQ(parsed.value().annotations[0].address, 0x00401000u);
+  EXPECT_EQ(parsed.value().annotations[0].text, "caf\xC3\xA9");
+  EXPECT_EQ(parsed.value().annotations[1].address, 0x004010abu);
+  EXPECT_EQ(parsed.value().annotations[2].address, 0x004010cdu);
+  EXPECT_EQ(parsed.value().annotations[3].text, "first\nsecond\tthird\rend");
+
+  const std::string exported = export_ghidra_xml(parsed.value());
+  EXPECT_NE(exported.find("&#10;"), std::string::npos);
+  EXPECT_NE(exported.find("&#9;"), std::string::npos);
+  EXPECT_NE(exported.find("&#13;"), std::string::npos);
+
+  EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"a<b\"/>").has_value());
+  EXPECT_TRUE(parse_ghidra_xml("<PROGRAM NAME=\"a&lt;b\"/>").has_value());
 }
 
 }  // namespace

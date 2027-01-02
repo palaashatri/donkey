@@ -125,6 +125,19 @@ TEST(Equates, FormatsIntegerRepresentationsAndOperandOverrides) {
   EXPECT_EQ(table.binding_count(), 0U);
   EXPECT_EQ(table.format_operand(0x1000, 0, 5).value(), "0b101");
 
+  // Removing via an aliased view into the stored long set name must remain safe.
+  EquateSet long_eq;
+  long_eq.name = std::string(80, 'k');
+  long_eq.width = 4;
+  long_eq.members = {{"FLAG", 1}};
+  ASSERT_TRUE(table.add_set(long_eq).has_value());
+  ASSERT_TRUE(table.bind(0x1000, 0, long_eq.name).has_value());
+  const EquateSet* stored = table.find_set(long_eq.name);
+  ASSERT_NE(stored, nullptr);
+  EXPECT_TRUE(table.remove_set(stored->name));
+  EXPECT_EQ(table.binding_count(), 0U);
+  EXPECT_EQ(table.format_operand(0x1000, 0, 5).value(), "0b101");
+
   EXPECT_TRUE(table.unbind(0x1000, 0));
   EXPECT_FALSE(table.unbind(0x1000, 0));
   EXPECT_EQ(table.repr_binding_count(), 0U);

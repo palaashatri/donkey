@@ -6830,6 +6830,22 @@ int command_project(const std::vector<std::string_view>& arguments) {
         symbols.push_back(DebugSymbolInput{ann.address, 0, ann.text, "rename"});
       }
     }
+    if (!target_image.path.empty()) {
+      const std::filesystem::path src_fs{target_image.path};
+      std::error_code ec;
+      const bool both_exist =
+          std::filesystem::exists(out_fs, ec) && std::filesystem::exists(src_fs, ec);
+      bool same = both_exist && std::filesystem::equivalent(out_fs, src_fs, ec) && !ec;
+      if (!same) {
+        std::error_code wc_ec;
+        const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
+        const auto cb = std::filesystem::weakly_canonical(src_fs, wc_ec);
+        same = !wc_ec && ca == cb;
+      }
+      if (same) {
+        return usage_error("output path must not overwrite the recorded binary");
+      }
+    }
     auto exported = export_elf64_symbols(symbols, opts);
     if (!exported) {
       return fail(exported.diagnostic());
