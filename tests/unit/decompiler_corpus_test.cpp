@@ -2834,8 +2834,10 @@ std::vector<const donkey::IrStatement*> unprinted_statements(const donkey::IrFun
     for (const donkey::IrStatement& statement : block.statements) {
       if (statement.source_address == 0 || statement.op == donkey::IrOp::Compare ||
           statement.op == donkey::IrOp::Test || statement.op == donkey::IrOp::FCompare ||
-          statement.op == donkey::IrOp::Branch || statement.op == donkey::IrOp::CondBranch ||
-          statement.op == donkey::IrOp::Switch || statement.op == donkey::IrOp::Return) {
+          statement.op == donkey::IrOp::CondCompare ||
+          statement.op == donkey::IrOp::CondCompareAdd || statement.op == donkey::IrOp::Branch ||
+          statement.op == donkey::IrOp::CondBranch || statement.op == donkey::IrOp::Switch ||
+          statement.op == donkey::IrOp::Return) {
         continue;
       }
       ++checked;
