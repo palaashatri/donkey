@@ -1335,8 +1335,8 @@ TEST(Ir, LiftsExtensionsLeaAndIndirectCall) {
   const std::string& code = text.value();
   EXPECT_NE(code.find("rax = (u32)(u8)rax;"), std::string::npos) << code;
   EXPECT_NE(code.find("rcx = (u64)(u8)rax;"), std::string::npos) << code;
-  EXPECT_NE(code.find("rdx = (s32)(u8)rax;"), std::string::npos) << code;
-  EXPECT_NE(code.find("rax = (s64)(u32)rax;"), std::string::npos) << code;
+  EXPECT_NE(code.find("rdx = (u32)(s32)(i8)rax;"), std::string::npos) << code;
+  EXPECT_NE(code.find("rax = (s64)(i32)rax;"), std::string::npos) << code;
   // LEA must print an address expression, not a dereference.
   EXPECT_NE(code.find("rcx = (u64)(0x"), std::string::npos) << code;
   EXPECT_EQ(code.find("(u64)&*"), std::string::npos) << code;
@@ -1791,7 +1791,7 @@ TEST(Ir, LiftsAArch64StraightLineFunction) {
   EXPECT_NE(code.find("x30 = *(u64 *)(sp + 0x8);"), std::string::npos) << code;
   EXPECT_NE(code.find("sp = sp + 0x10;"), std::string::npos) << code;
   // ldrsw sign-extends a 32-bit load into a 64-bit register.
-  EXPECT_NE(code.find("x5 = (s64)var_0;"), std::string::npos) << code;
+  EXPECT_NE(code.find("x5 = (s64)(i32)var_0;"), std::string::npos) << code;
   // madd must produce a multiply plus an add, never a single bogus op.
   EXPECT_NE(code.find("x6 = x4 * x5;"), std::string::npos) << code;
   EXPECT_NE(code.find("x7 = var_1 + x6;"), std::string::npos) << code;
@@ -2399,8 +2399,89 @@ TEST(Ir, RecoversStackVariablesAndFormatsArrayExpressions) {
   // Local variable use instead of dereference
   EXPECT_NE(code.find("eax = arg_8;"), std::string::npos) << code;
   EXPECT_NE(code.find("local_4 = eax;"), std::string::npos) << code;
-  // Array expression
-  EXPECT_NE(code.find("ebx = rsi[rax];"), std::string::npos) << code;
+  // Unscaled byte-offset memory expression (scale 1, width 4) must not drop the scale.
+  EXPECT_NE(code.find("ebx = *(u32 *)(rsi + rax);"), std::string::npos) << code;
+}
+
+// #396: SignExtend casts its source signed (and narrows 32-bit dests), narrow constants mask
+// sign-extended bits, 32-bit LEA casts to u32, and scaled indexed loads cast the base pointer.
+TEST(Ir, SignExtendNarrowConstantLeaAndIndexedMemoryPrintValidC) {
+  IrFunction f;
+  f.address = 0x3000;
+  f.name = "printed_c_checks";
+  IrBlock b0;
+  b0.address = 0x3000;
+
+  IrStatement sext32;
+  sext32.op = IrOp::SignExtend;
+  sext32.width = 4;
+  sext32.dest = IrOperand::register_ref("rax", 4);
+  sext32.a = IrOperand::register_ref("rcx", 1);
+  b0.statements.push_back(sext32);
+
+  IrStatement sext64;
+  sext64.op = IrOp::SignExtend;
+  sext64.width = 8;
+  sext64.dest = IrOperand::register_ref("rdx", 8);
+  sext64.a = IrOperand::register_ref("rcx", 4);
+  b0.statements.push_back(sext64);
+
+  IrStatement lea32;
+  lea32.op = IrOp::Lea;
+  lea32.width = 4;
+  lea32.dest = IrOperand::register_ref("r8", 4);
+  lea32.a = IrOperand::memory_reference("rcx", "rdx", 1, 4, 4);
+  b0.statements.push_back(lea32);
+
+  IrStatement scaled_load;
+  scaled_load.op = IrOp::Load;
+  scaled_load.width = 4;
+  scaled_load.dest = IrOperand::register_ref("r9", 4);
+  scaled_load.a = IrOperand::memory_reference("rcx", "rax", 4, 0, 4);
+  b0.statements.push_back(scaled_load);
+
+  IrStatement cmp;
+  cmp.op = IrOp::Compare;
+  cmp.condition = IrCondition::Equal;
+  cmp.width = 4;
+  cmp.a = IrOperand::register_ref("r9", 4);
+  cmp.b = IrOperand::constant_value(0xffffffffffffffffULL, 4);
+  b0.statements.push_back(cmp);
+
+  IrStatement br;
+  br.op = IrOp::CondBranch;
+  br.condition = IrCondition::NotEqual;
+  br.a = IrOperand::register_ref("r9", 4);
+  br.b = IrOperand::block_ref(2);
+  br.width = 4;
+  b0.statements.push_back(br);
+
+  IrBlock b1;
+  b1.address = 0x3020;
+  IrStatement r1;
+  r1.op = IrOp::Return;
+  r1.a = IrOperand::constant_value(0, 4);
+  r1.width = 4;
+  b1.statements.push_back(r1);
+
+  IrBlock b2;
+  b2.address = 0x3030;
+  IrStatement r2;
+  r2.op = IrOp::Return;
+  r2.a = IrOperand::constant_value(1, 4);
+  r2.width = 4;
+  b2.statements.push_back(r2);
+
+  f.blocks = {std::move(b0), std::move(b1), std::move(b2)};
+  auto text = donkey::format_pseudocode(f);
+  ASSERT_TRUE(text.has_value()) << text.diagnostic().message;
+  const std::string& code = text.value();
+  EXPECT_NE(code.find("rax = (u32)(s32)(i8)rcx;"), std::string::npos) << code;
+  EXPECT_NE(code.find("rdx = (s64)(i32)rcx;"), std::string::npos) << code;
+  EXPECT_NE(code.find("r8 = (u32)(rcx + rdx + 0x4);"), std::string::npos) << code;
+  EXPECT_NE(code.find("r9 = ((u32 *)rcx)[rax];"), std::string::npos) << code;
+  EXPECT_NE(code.find("(u32)r9 != 0xffffffff"), std::string::npos) << code;
+  EXPECT_EQ(code.find("0xffffffffffffffff"), std::string::npos) << code;
 }
 
 TEST(Ir, AcceptanceScenarioA16_SourceMapNavigation) {

@@ -47,6 +47,10 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <cerrno>
 #endif
 
 namespace {
@@ -274,6 +278,17 @@ void* open_library(const char* path) {
   return reinterpret_cast<void*>(LoadLibraryA(path));
 #else
   return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#endif
+}
+
+void close_library(void* library) {
+  if (library == nullptr) {
+    return;
+  }
+#if defined(_WIN32)
+  FreeLibrary(static_cast<HMODULE>(library));
+#else
+  dlclose(library);
 #endif
 }
 
@@ -3777,4 +3792,623 @@ TEST(DecompilerCorpus, PrototypeMayOverlapHandlesExtremeOffsetsWithoutOverflow) 
   run_case(std::numeric_limits<std::int64_t>::max() - 4, "");
   // Starts at INT64_MIN (with width 8): does not overlap [rsp - 16, rsp - 8).
   run_case(std::numeric_limits<std::int64_t>::min(), "p->z");
+}
+
+namespace {
+
+std::optional<std::size_t> abi_slot_for_register(IrCallingConvention conv, std::string_view reg) {
+  if (conv == IrCallingConvention::Win64) {
+    if (reg == "rcx") return 0;
+    if (reg == "rdx") return 1;
+    if (reg == "r8") return 2;
+    if (reg == "r9") return 3;
+    return std::nullopt;
+  }
+  if (conv == IrCallingConvention::Aapcs64) {
+    if (reg.size() == 2 && reg[0] == 'x' && reg[1] >= '0' && reg[1] <= '7') {
+      return static_cast<std::size_t>(reg[1] - '0');
+    }
+    return std::nullopt;
+  }
+  if (reg == "rdi") return 0;
+  if (reg == "rsi") return 1;
+  if (reg == "rdx") return 2;
+  if (reg == "rcx") return 3;
+  if (reg == "r8") return 4;
+  if (reg == "r9") return 5;
+  return std::nullopt;
+}
+
+bool has_static_image_address_instruction(const donkey::AnalysisResult& analysis,
+                                          const donkey::Function& function) {
+  const auto& insns = analysis.instructions;
+  for (const donkey::BasicBlock& block : analysis.cfg.blocks) {
+    if (block.function != function.id) {
+      continue;
+    }
+    const std::size_t first = block.first_instruction;
+    const std::size_t count = block.instruction_count;
+    for (std::size_t i = 0; i < count && first + i < insns.size(); ++i) {
+      if (insns[first + i].mnemonic == "adr" || insns[first + i].mnemonic == "adrp") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool is_static_memory_operand(const donkey::IrOperand& op) {
+  return op.kind == donkey::IrOperandKind::Memory &&
+         (op.reg.empty() || op.reg == "rip" || op.reg == "pc") && op.index.empty();
+}
+
+bool has_non_c_construct(const donkey::AnalysisResult& analysis, const donkey::Function& function,
+                         const donkey::IrFunction& fn, const std::string& code,
+                         std::string& reason) {
+  if (has_static_image_address_instruction(analysis, function)) {
+    reason = "references static image address";
+    return true;
+  }
+  for (const donkey::IrBlock& block : fn.blocks) {
+    for (const donkey::IrStatement& st : block.statements) {
+      if (st.op == donkey::IrOp::Call) {
+        reason = "calls another function";
+        return true;
+      }
+      if (st.op == donkey::IrOp::DivUnsigned || st.op == donkey::IrOp::DivSigned ||
+          st.op == donkey::IrOp::RemUnsigned || st.op == donkey::IrOp::RemSigned) {
+        reason = "uses double-width dividend syntax";
+        return true;
+      }
+      if (st.op == donkey::IrOp::AddCarry || st.op == donkey::IrOp::AddCarryFlags ||
+          st.op == donkey::IrOp::SubBorrow) {
+        reason = "uses CF pseudo-register";
+        return true;
+      }
+      if ((st.op == donkey::IrOp::Lea || st.op == donkey::IrOp::Load ||
+           st.op == donkey::IrOp::Store) &&
+          (is_static_memory_operand(st.a) || is_static_memory_operand(st.dest))) {
+        reason = "references static image address";
+        return true;
+      }
+    }
+  }
+  // Check non-comment lines for `flags ` (operand-less flag condition).
+  std::istringstream iss(code);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::string_view view = line;
+    if (const std::size_t slash = view.find("//"); slash != std::string_view::npos) {
+      view = view.substr(0, slash);
+    }
+    if (const std::size_t blk = view.find("/*"); blk != std::string_view::npos) {
+      view = view.substr(0, blk);
+    }
+    if (view.find("flags ") != std::string_view::npos) {
+      reason = "prints operand-less flags condition";
+      return true;
+    }
+  }
+  return false;
+}
+
+std::size_t max_temp_index(const donkey::IrFunction& fn) {
+  std::size_t best = 0;
+  auto check = [&](const donkey::IrOperand& op) {
+    if (op.kind == donkey::IrOperandKind::Register && op.reg.rfind("var_", 0) == 0) {
+      const char* p = op.reg.c_str() + 4;
+      char* end = nullptr;
+      const unsigned long long idx = std::strtoull(p, &end, 10);
+      if (end != p && *end == '\0' && idx < 4096) {
+        best = std::max<std::size_t>(best, static_cast<std::size_t>(idx) + 1);
+      }
+    }
+  };
+  for (const donkey::IrBlock& block : fn.blocks) {
+    for (const donkey::IrStatement& st : block.statements) {
+      check(st.dest);
+      check(st.a);
+      check(st.b);
+      check(st.c);
+    }
+  }
+  return best;
+}
+
+std::string read_file_text(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream ss;
+  if (in) {
+    ss << in.rdbuf();
+  }
+  return ss.str();
+}
+
+bool compile_shared_c(const std::string& compiler, const std::filesystem::path& src_path,
+                      const std::filesystem::path& out_path, const std::filesystem::path& err_path,
+                      std::string& compiler_output) {
+#if defined(_WIN32)
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = TRUE;
+  HANDLE err_file = CreateFileA(err_path.string().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa,
+                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (err_file == INVALID_HANDLE_VALUE) {
+    compiler_output = "failed to open compiler log file";
+    return false;
+  }
+  STARTUPINFOA si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdError = err_file;
+  si.hStdOutput = err_file;
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION pi{};
+  std::string cmd = "\"" + compiler + "\" -std=c11 -O1 -w -shared -o \"" + out_path.string() +
+                    "\" \"" + src_path.string() + "\"";
+  std::vector<char> mutable_cmd(cmd.begin(), cmd.end());
+  mutable_cmd.push_back('\0');
+  const BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                                 nullptr, &si, &pi);
+  CloseHandle(err_file);
+  if (!ok) {
+    compiler_output = "CreateProcessA failed for: " + cmd;
+    return false;
+  }
+  const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 60000);
+  DWORD exit_code = 1;
+  if (wait_rc == WAIT_OBJECT_0) {
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+  } else {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+    compiler_output = "compiler timed out";
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return false;
+  }
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  compiler_output = read_file_text(err_path);
+  return exit_code == 0;
+#else
+  const pid_t pid = fork();
+  if (pid < 0) {
+    compiler_output = "fork failed";
+    return false;
+  }
+  if (pid == 0) {
+    const int fd = open(err_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+      dup2(fd, STDOUT_FILENO);
+      dup2(fd, STDERR_FILENO);
+      close(fd);
+    }
+    std::string c0 = compiler;
+    std::string c1 = "-std=c11";
+    std::string c2 = "-O1";
+    std::string c3 = "-w";
+#if defined(__APPLE__)
+    std::string c4 = "-dynamiclib";
+#else
+    std::string c4 = "-shared";
+#endif
+    std::string c5 = "-fPIC";
+    std::string c6 = "-o";
+    std::string c7 = out_path.string();
+    std::string c8 = src_path.string();
+    char* const argv[] = {c0.data(), c1.data(), c2.data(), c3.data(), c4.data(),
+                          c5.data(), c6.data(), c7.data(), c8.data(), nullptr};
+    execv(c0.c_str(), argv);
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  compiler_output = read_file_text(err_path);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
+}
+
+}  // namespace
+
+// #396: compile the verbatim printed C of every standalone Complete corpus function with the host
+// C compiler, run it on the same input vectors as the real compiled binary, and verify that return
+// values and written memory match bit for bit.
+TEST(DecompilerCorpus, PrintedCCompilesAndMatchesCompiledCode) {
+#ifndef DONKEY_HOST_C_COMPILER
+  GTEST_SKIP() << "no native GCC/Clang host C compiler configured";
+#else
+  const std::string compiler = DONKEY_HOST_C_COMPILER;
+  if (compiler.empty() || !std::filesystem::exists(compiler)) {
+    GTEST_SKIP() << "host C compiler not found: " << compiler;
+  }
+
+  struct Candidate {
+    std::string level;
+    const CorpusFunction* entry = nullptr;
+    Native native = nullptr;
+    std::string printed_name;
+    std::string trampoline_name;
+    std::string code;
+    std::vector<std::string> param_types;
+    std::vector<std::size_t> param_slots;
+    bool returns_void = false;
+  };
+
+  std::vector<void*> loaded_handles;
+  std::vector<Candidate> candidates;
+  std::map<std::string, int> skipped;
+  std::size_t max_temps = 16;
+
+  // Test the primary optimization levels (O0, O2, O3, O3-x86-64-v2). Stack-canary builds read
+  // thread-local segments (fs:[0x28]/gs:[0x28]) that have no portable C representation.
+  for (const Library& library : kLibraries) {
+    if (std::strstr(library.level, "canary") != nullptr) {
+      continue;
+    }
+    auto loaded = donkey::load_binary(library.path);
+    ASSERT_TRUE(loaded.has_value()) << library.path << ": " << loaded.diagnostic().message;
+    auto analysis =
+        donkey::analyze(loaded.value().image, loaded.value().data, corpus_analysis_options());
+    ASSERT_TRUE(analysis.has_value()) << analysis.diagnostic().message;
+    void* handle = open_library(library.path);
+    ASSERT_NE(handle, nullptr) << "failed to load " << library.path;
+    loaded_handles.push_back(handle);
+
+    for (const CorpusFunction& entry : kCorpus) {
+      const donkey::Function* function = find_corpus_function(analysis.value(), entry.name);
+      void* symbol = find_symbol(handle, entry.name);
+      if (function == nullptr || symbol == nullptr) {
+        continue;
+      }
+      auto lifted = donkey::lift_function(loaded.value().image, analysis.value(), *function);
+      if (!lifted || !donkey::verify_ir(lifted.value()).has_value() || lifted.value().partial) {
+        continue;
+      }
+
+      donkey::IrFunction copy = lifted.value();
+      const std::size_t idx = candidates.size();
+      const std::string printed_name = "printed_fn_" + std::to_string(idx);
+      copy.name = printed_name;
+      // Disambiguate recovered pointer-struct tag names across functions compiled into one TU.
+      for (donkey::IrPointerStruct& ps : copy.pointer_structs) {
+        const std::string old_tag = ps.type_name;
+        const std::string new_tag = "s_" + std::to_string(idx) + "_" + old_tag;
+        ps.type_name = new_tag;
+        for (donkey::IrParameter& param : copy.parameters) {
+          if (param.pointee_struct == old_tag) {
+            param.pointee_struct = new_tag;
+          }
+        }
+      }
+      auto rendered = donkey::format_pseudocode(copy);
+      ASSERT_TRUE(rendered.has_value())
+          << library.level << " " << entry.name << ": " << rendered.diagnostic().message;
+
+      std::string skip_reason;
+      if (has_non_c_construct(analysis.value(), *function, copy, rendered.value(), skip_reason)) {
+        ++skipped[skip_reason];
+        continue;
+      }
+
+      max_temps = std::max(max_temps, max_temp_index(copy));
+      Candidate cand;
+      cand.level = library.level;
+      cand.entry = &entry;
+      cand.native = reinterpret_cast<Native>(symbol);
+      cand.printed_name = printed_name;
+      cand.trampoline_name = "call_printed_" + std::to_string(idx);
+      cand.code = std::move(rendered.value());
+      cand.returns_void = (copy.return_width == 0);
+      const IrCallingConvention conv = host_convention();
+      for (std::size_t p = 0; p < copy.parameters.size(); ++p) {
+        const donkey::IrParameter& param = copy.parameters[p];
+        std::string ptype;
+        for (const donkey::IrPointerStruct& ps : copy.pointer_structs) {
+          if (ps.parameter == param.name) {
+            ptype = "struct " + ps.type_name + " *";
+            break;
+          }
+        }
+        if (ptype.empty() && !param.pointee_struct.empty()) {
+          ptype = "struct " + param.pointee_struct + " *";
+        }
+        if (ptype.empty()) {
+          switch (param.width) {
+            case 1:
+              ptype = "u8";
+              break;
+            case 2:
+              ptype = "u16";
+              break;
+            case 4:
+              ptype = "u32";
+              break;
+            default:
+              ptype = "u64";
+              break;
+          }
+        }
+        cand.param_types.push_back(std::move(ptype));
+        const auto slot = abi_slot_for_register(conv, param.abi_register);
+        cand.param_slots.push_back(slot.value_or(p));
+      }
+      candidates.push_back(std::move(cand));
+    }
+  }
+
+  ASSERT_GE(candidates.size(), 30u)
+      << "expected at least 30 standalone Complete corpus functions to compile";
+
+  const std::filesystem::path dir = DONKEY_CORPUS_BUILD_DIR;
+#if defined(_WIN32)
+  const unsigned long proc_id = static_cast<unsigned long>(GetCurrentProcessId());
+  const std::string ext = ".dll";
+#elif defined(__APPLE__)
+  const unsigned long proc_id = static_cast<unsigned long>(getpid());
+  const std::string ext = ".dylib";
+#else
+  const unsigned long proc_id = static_cast<unsigned long>(getpid());
+  const std::string ext = ".so";
+#endif
+  const std::string stem = "donkey_printed_c_oracle_" + std::to_string(proc_id);
+  const std::filesystem::path src_path = dir / (stem + ".c");
+  const std::filesystem::path out_path = dir / (stem + ext);
+  const std::filesystem::path err_path = dir / (stem + ".err");
+
+  void* printed_lib = nullptr;
+  struct Cleanup {
+    void** printed = nullptr;
+    std::vector<void*>* handles = nullptr;
+    std::filesystem::path src;
+    std::filesystem::path out;
+    std::filesystem::path err;
+    ~Cleanup() {
+      if (printed != nullptr && *printed != nullptr) {
+        close_library(*printed);
+        *printed = nullptr;
+      }
+      if (handles != nullptr) {
+        for (void* h : *handles) {
+          close_library(h);
+        }
+      }
+      std::error_code ec;
+      std::filesystem::remove(src, ec);
+      std::filesystem::remove(out, ec);
+      std::filesystem::remove(err, ec);
+    }
+  } cleanup{&printed_lib, &loaded_handles, src_path, out_path, err_path};
+
+  {
+    std::ofstream out(src_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.good()) << "failed to write " << src_path;
+    out << "#include <stdint.h>\n"
+        << "#include <stddef.h>\n"
+        << "#include <string.h>\n"
+        << "typedef uint8_t u8;\n"
+        << "typedef uint16_t u16;\n"
+        << "typedef uint32_t u32;\n"
+        << "typedef uint64_t u64;\n"
+        << "typedef int8_t i8;\n"
+        << "typedef int16_t i16;\n"
+        << "typedef int32_t i32;\n"
+        << "typedef int64_t i64;\n"
+        << "typedef int8_t s8;\n"
+        << "typedef int16_t s16;\n"
+        << "typedef int32_t s32;\n"
+        << "typedef int64_t s64;\n"
+        << "#if defined(_WIN32)\n"
+        << "#define DONKEY_EXPORT __declspec(dllexport)\n"
+        << "#else\n"
+        << "#define DONKEY_EXPORT __attribute__((visibility(\"default\")))\n"
+        << "#endif\n"
+        << "static u64 rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8, r9, r10, r11, r12, r13, r14, "
+           "r15;\n"
+        << "static u64 x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15;\n"
+        << "static u64 x16, x17, x18, x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, "
+           "x30, sp, xzr;\n"
+        << "_Alignas(16) static unsigned char donkey_stack[65536];\n";
+    for (std::size_t t = 0; t < max_temps; ++t) {
+      out << "static u64 var_" << t << ";\n";
+    }
+    out << "static u32 donkey_ctz32(u32 v) { return v == 0u ? 32u : (u32)__builtin_ctz(v); }\n"
+        << "static u64 donkey_ctz64(u64 v) { return v == 0ull ? 64ull : (u64)__builtin_ctzll(v); "
+           "}\n"
+        << "#define ctz(v) _Generic((v), u32: donkey_ctz32, default: donkey_ctz64)(v)\n"
+        << "static u32 donkey_clz32(u32 v) { return v == 0u ? 32u : (u32)__builtin_clz(v); }\n"
+        << "static u64 donkey_clz64(u64 v) { return v == 0ull ? 64ull : (u64)__builtin_clzll(v); "
+           "}\n"
+        << "#define clz(v) _Generic((v), u32: donkey_clz32, default: donkey_clz64)(v)\n"
+        << "static u32 donkey_pop32(u32 v) { return (u32)__builtin_popcount(v); }\n"
+        << "static u64 donkey_pop64(u64 v) { return (u64)__builtin_popcountll(v); }\n"
+        << "#define popcount(v) _Generic((v), u32: donkey_pop32, default: donkey_pop64)(v)\n"
+        << "static u16 donkey_bswap16(u16 v) { return __builtin_bswap16(v); }\n"
+        << "static u32 donkey_bswap32(u32 v) { return __builtin_bswap32(v); }\n"
+        << "static u64 donkey_bswap64(u64 v) { return __builtin_bswap64(v); }\n"
+        << "#define bswap(v) _Generic((v), u16: donkey_bswap16, u32: donkey_bswap32, default: "
+           "donkey_bswap64)(v)\n"
+        << "static u32 donkey_mulhu32(u32 a, u32 b) { return (u32)(((u64)a * (u64)b) >> 32); }\n"
+        << "static u64 donkey_mulhu64(u64 a, u64 b) { return (u64)(((__uint128_t)a * "
+           "(__uint128_t)b) >> 64); }\n"
+        << "#define mulhu(a, b) _Generic((a), u32: donkey_mulhu32, default: donkey_mulhu64)((a), "
+           "(b))\n"
+        << "static u32 donkey_mulhs32(u32 a, u32 b) { return (u32)(((i64)(i32)a * (i64)(i32)b) >> "
+           "32); }\n"
+        << "static u64 donkey_mulhs64(u64 a, u64 b) { return (u64)(((__int128)(i64)a * "
+           "(__int128)(i64)b) >> 64); }\n"
+        << "#define mulhs(a, b) _Generic((a), u32: donkey_mulhs32, default: donkey_mulhs64)((a), "
+           "(b))\n\n";
+
+    const IrCallingConvention conv = host_convention();
+    for (const Candidate& cand : candidates) {
+      out << "/* === " << cand.level << " " << cand.entry->name << " === */\n";
+      out << cand.code << "\n";
+      out << "DONKEY_EXPORT u64 " << cand.trampoline_name
+          << "(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, u64 a6, u64 a7, u64 a8) {\n"
+          << "  rax = rbx = rcx = rdx = rsi = rdi = r8 = r9 = r10 = r11 = r12 = r13 = r14 = r15 = "
+             "0;\n"
+          << "  x0 = x1 = x2 = x3 = x4 = x5 = x6 = x7 = x8 = x9 = x10 = x11 = x12 = x13 = x14 = "
+             "x15 = 0;\n"
+          << "  x16 = x17 = x18 = x19 = x20 = x21 = x22 = x23 = x24 = x25 = x26 = x27 = x28 = "
+             "x30 = xzr = 0;\n"
+          << "  memset(donkey_stack, 0, sizeof(donkey_stack));\n"
+          << "  rsp = rbp = sp = x29 = (u64)(uintptr_t)(donkey_stack + sizeof(donkey_stack) - "
+             "256);\n";
+      if (conv == IrCallingConvention::Win64) {
+        out << "  rcx = a0; rdx = a1; r8 = a2; r9 = a3;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x28) = a4;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x30) = a5;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x38) = a6;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x40) = a7;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x48) = a8;\n";
+      } else if (conv == IrCallingConvention::Aapcs64) {
+        out << "  x0 = a0; x1 = a1; x2 = a2; x3 = a3; x4 = a4; x5 = a5; x6 = a6; x7 = a7;\n"
+            << "  *(u64 *)(uintptr_t)(sp + 0x00) = a8;\n";
+      } else {
+        out << "  rdi = a0; rsi = a1; rdx = a2; rcx = a3; r8 = a4; r9 = a5;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x08) = a6;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x10) = a7;\n"
+            << "  *(u64 *)(uintptr_t)(rsp + 0x18) = a8;\n";
+      }
+      out << "  ";
+      if (!cand.returns_void) {
+        out << "return (u64)";
+      }
+      out << cand.printed_name << "(";
+      for (std::size_t p = 0; p < cand.param_types.size() && p < 9; ++p) {
+        if (p != 0) {
+          out << ", ";
+        }
+        const std::size_t slot = cand.param_slots[p] < 9 ? cand.param_slots[p] : p;
+        if (cand.param_types[p].find('*') != std::string::npos) {
+          out << "(" << cand.param_types[p] << ")(uintptr_t)a" << slot;
+        } else {
+          out << "(" << cand.param_types[p] << ")a" << slot;
+        }
+      }
+      out << ");\n";
+      if (cand.returns_void) {
+        out << "  return 0;\n";
+      }
+      out << "}\n\n";
+    }
+  }
+
+  std::string compiler_output;
+  const bool compiled = compile_shared_c(compiler, src_path, out_path, err_path, compiler_output);
+  ASSERT_TRUE(compiled) << "printed C of Complete functions failed to compile ("
+                        << candidates.size() << " functions):\n"
+                        << compiler_output;
+
+  printed_lib = open_library(out_path.string().c_str());
+  ASSERT_NE(printed_lib, nullptr) << "failed to load compiled printed-C library " << out_path;
+
+  std::vector<std::string> mismatches;
+  std::size_t verified_functions = 0;
+  for (const Candidate& cand : candidates) {
+    void* sym = find_symbol(printed_lib, cand.trampoline_name.c_str());
+    ASSERT_NE(sym, nullptr) << "missing trampoline " << cand.trampoline_name;
+    const auto printed_fn = reinterpret_cast<Native>(sym);
+
+    Rng rng(0x5EEDULL ^ std::hash<std::string>{}(cand.entry->name));
+    bool fn_ok = true;
+    for (int vector = 0; vector < kVectorCount && fn_ok; ++vector) {
+      VectorInputs native_in;
+      std::memset(&native_in.point, 0, sizeof(native_in.point));
+      fill_vector_inputs(native_in, *cand.entry, rng, vector);
+      // Copy inputs so native and printed C mutate independent buffers; preserve zeroed
+      // tail-padding bytes on CorpusPoint via memcpy.
+      VectorInputs printed_in = native_in;
+      std::memcpy(&printed_in.point, &native_in.point, sizeof(native_in.point));
+      for (std::size_t i = 0; i < printed_in.count; ++i) {
+        switch (cand.entry->arguments[i]) {
+          case 'P':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.p.data());
+            break;
+          case 'Q':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.q.data());
+            break;
+          case 'B':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.bytes.data());
+            break;
+          case 'O':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.out.data());
+            break;
+          case 'S':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(&printed_in.point);
+            break;
+          case 'Z':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.text.data());
+            break;
+          case 'Y':
+            printed_in.native_args[i] = reinterpret_cast<std::uintptr_t>(printed_in.set.data());
+            break;
+          default:
+            break;
+        }
+      }
+
+      const std::uint64_t got_native =
+          cand.native(native_in.native_args[0], native_in.native_args[1], native_in.native_args[2],
+                      native_in.native_args[3], native_in.native_args[4], native_in.native_args[5],
+                      native_in.native_args[6], native_in.native_args[7], native_in.native_args[8]);
+      const std::uint64_t got_printed = printed_fn(
+          printed_in.native_args[0], printed_in.native_args[1], printed_in.native_args[2],
+          printed_in.native_args[3], printed_in.native_args[4], printed_in.native_args[5],
+          printed_in.native_args[6], printed_in.native_args[7], printed_in.native_args[8]);
+
+      const std::uint64_t m = width_mask(cand.entry->returns);
+      if ((got_printed & m) != (got_native & m)) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "%s %s vector %d: printed C returned 0x%llx, compiled code 0x%llx\n",
+                      cand.level.c_str(), cand.entry->name, vector,
+                      static_cast<unsigned long long>(got_printed & m),
+                      static_cast<unsigned long long>(got_native & m));
+        mismatches.push_back(std::string(buf) + cand.code);
+        fn_ok = false;
+      } else if (std::strchr(cand.entry->arguments, 'O') != nullptr &&
+                 printed_in.out != native_in.out) {
+        mismatches.push_back(cand.level + " " + cand.entry->name + " vector " +
+                             std::to_string(vector) + ": output buffer differs\n" + cand.code);
+        fn_ok = false;
+      } else if (std::strchr(cand.entry->arguments, 'S') != nullptr &&
+                 (printed_in.point.x != native_in.point.x ||
+                  printed_in.point.y != native_in.point.y ||
+                  printed_in.point.z != native_in.point.z ||
+                  printed_in.point.tag != native_in.point.tag)) {
+        mismatches.push_back(cand.level + " " + cand.entry->name + " vector " +
+                             std::to_string(vector) + ": struct contents differ\n" + cand.code);
+        fn_ok = false;
+      } else if (std::strchr(cand.entry->arguments, 'Z') != nullptr &&
+                 printed_in.text != native_in.text) {
+        mismatches.push_back(cand.level + " " + cand.entry->name + " vector " +
+                             std::to_string(vector) + ": text buffer differs\n" + cand.code);
+        fn_ok = false;
+      }
+    }
+    if (fn_ok) {
+      ++verified_functions;
+    }
+  }
+
+  std::printf("[printed-c oracle] %zu/%zu Complete functions compiled and matched compiled code",
+              verified_functions, candidates.size());
+  for (const auto& [reason, count] : skipped) {
+    std::printf(" (skipped %d: %s)", count, reason.c_str());
+  }
+  std::printf("\n");
+
+  std::string report;
+  for (std::size_t i = 0; i < mismatches.size() && i < 10; ++i) {
+    report += mismatches[i] + "\n";
+  }
+  EXPECT_TRUE(mismatches.empty()) << mismatches.size()
+                                  << " Complete functions printed C that disagreed with compiled "
+                                     "code:\n"
+                                  << report;
+  EXPECT_EQ(verified_functions, candidates.size());
+#endif
 }
