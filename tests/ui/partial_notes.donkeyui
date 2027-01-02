@@ -1,0 +1,14 @@
+# #402: Partial function notes appear inline on the affected line (with code + address) and
+# whole-function notes live in the status row so code starts within 3 lines of the top.
+wait_idle
+frames 5
+assert_no_error
+
+select_function caller
+wait_pseudocode
+frames 5
+
+assert_pseudocode_code_starts_within 3
+assert_pseudocode_line_note call_args_unknown
+assert_pseudocode_function_note lifter_subset
+assert_no_error

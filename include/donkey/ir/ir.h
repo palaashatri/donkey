@@ -489,12 +489,45 @@ struct IrUnresolvedCall {
 [[nodiscard]] const char* unresolved_call_class_name(
     IrUnresolvedCall::OperandClass operand_class) noexcept;
 
+/// A structured reason attached to a lifted function (whole-function when `address == 0`,
+/// or bound to the call, branch, return, or instruction at `address`, #402).
+struct IrNote {
+  std::string code;           ///< stable machine-readable tag, e.g. "call_args_unknown"
+  std::string text;           ///< human-readable explanation
+  std::uint64_t address = 0;  ///< 0 = whole-function note; nonzero = affected instruction address
+};
+
 struct IrFunction {
   std::uint64_t address = 0;
   std::string name;
   std::vector<IrBlock> blocks;
   bool partial = false;
   std::vector<std::string> notes;
+  /// Structured notes with machine-readable code and optional affected instruction address (#402).
+  std::vector<IrNote> structured_notes;
+
+  /// Append a note to both `notes` (for backward compatibility) and `structured_notes`.
+  void add_note(std::string code, std::string text, std::uint64_t note_address = 0) {
+    notes.push_back(text);
+    structured_notes.push_back(IrNote{std::move(code), std::move(text), note_address});
+  }
+
+  /// Append a structured note unless an identical `(code, text, note_address)` is already present.
+  /// The plain `notes` list avoids repeating the same `text` more than once.
+  void add_note_once(std::string code, std::string text, std::uint64_t note_address = 0) {
+    for (const IrNote& existing : structured_notes) {
+      if (existing.code == code && existing.text == text && existing.address == note_address) {
+        return;
+      }
+    }
+    structured_notes.push_back(IrNote{std::move(code), text, note_address});
+    for (const std::string& existing_text : notes) {
+      if (existing_text == text) {
+        return;
+      }
+    }
+    notes.push_back(std::move(text));
+  }
   /// Signature recovered from ABI register use. Empty `parameters` plus
   /// `return_width == 0` renders as `void f(void)`. This is an inference, not
   /// debug-info truth; `signature_inferred` records that it was derived here.
@@ -581,12 +614,16 @@ struct PseudocodeLine {
   std::uint64_t source_address = 0;
   /// Addresses of other statements this line prints in place: the step of a counted loop is
   /// printed in its `for (...)` header, which carries the init's address as `source_address`.
-  std::vector<std::uint64_t> folded_addresses;
+  std::vector<std::uint64_t> folded_addresses = {};
+  /// Structured notes attached to the instruction(s) printed on this line (#402).
+  std::vector<IrNote> notes = {};
 };
 
 struct Pseudocode {
   std::string full_text;
   std::vector<PseudocodeLine> lines;
+  /// Whole-function notes (plus any note whose address did not match a printed line, #402).
+  std::vector<IrNote> function_notes;
 };
 
 /// How the pseudocode renders addresses that the user has given meaning to (G12-T2).
@@ -599,6 +636,10 @@ struct PseudocodeOptions {
   /// Function starts of the image, sorted and unique (G21-T6-S5). When set, the verifier that
   /// guards the printer also checks that every proven indirect call target is one of them.
   const std::vector<std::uint64_t>* function_starts = nullptr;
+  /// When true (default for plain-text output), address-bearing notes are also printed as inline
+  /// `/* note: ... */` comments at the end of the affected line. Desktop UI sets this false and
+  /// renders interactive inline badges/tooltips from `PseudocodeLine::notes` instead (#402).
+  bool inline_note_comments = true;
 };
 
 /// Verified C-like rendering of an IR function broken into line records with source addresses.

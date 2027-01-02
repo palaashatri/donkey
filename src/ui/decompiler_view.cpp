@@ -649,6 +649,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
   out.stack_frame = build_stack_frame_layout(lifted.value(), document.loaded.image.architecture);
   PseudocodeOptions pseudo_options;
   pseudo_options.string_literals = literals;
+  pseudo_options.inline_note_comments = false;
   auto text = format_pseudocode_lines(lifted.value(), pseudo_options);
   if (!text) {
     out.status = "InvalidIR";
@@ -659,6 +660,7 @@ AsyncDecompileState::Output lift_and_format(const Document& document, const Func
   out.status = lifted.value().partial ? "Partial" : "Complete";
   out.text = std::move(text.value().full_text);
   out.lines = std::move(text.value().lines);
+  out.function_notes = std::move(text.value().function_notes);
   return out;
 }
 
@@ -740,6 +742,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
       ready_code = hit->second.code;
       ready_text = hit->second.text;
       ready_lines = hit->second.lines;
+      ready_function_notes = hit->second.function_notes;
       ready_locals = hit->second.locals;
       ready_stack_frame = hit->second.stack_frame;
       ready_address = request.function.address;
@@ -768,6 +771,7 @@ void AsyncDecompileState::request_lift(std::uint64_t gen, std::shared_ptr<const 
           ready_code = std::move(out.code);
           ready_text = std::move(out.text);
           ready_lines = std::move(out.lines);
+          ready_function_notes = std::move(out.function_notes);
           ready_locals = std::move(out.locals);
           ready_stack_frame = std::move(out.stack_frame);
           ready_address = request.function.address;
@@ -948,6 +952,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
       state.pseudocode_code = std::move(state.async_decompile->ready_code);
       state.pseudocode_text = std::move(state.async_decompile->ready_text);
       state.pseudocode_lines = std::move(state.async_decompile->ready_lines);
+      state.pseudocode_function_notes = std::move(state.async_decompile->ready_function_notes);
       state.pseudocode_locals = std::move(state.async_decompile->ready_locals);
       state.pseudocode_stack_frame = std::move(state.async_decompile->ready_stack_frame);
       if (state.selected_local.empty() && !state.pseudocode_locals.empty()) {
@@ -982,6 +987,7 @@ void refresh(UiState& state, const Document& document, const Function& function)
   state.pseudocode_code.clear();
   state.pseudocode_text = "Lifting in background...";
   state.pseudocode_lines.clear();
+  state.pseudocode_function_notes.clear();
   state.pseudocode_in_progress = true;
 
   if (!state.async_decompile) {
@@ -1277,8 +1283,31 @@ void decompiler(const Document& document, UiState& state) {
   ImGui::TextDisabled("%s", components::format_address(function->address).c_str());
   ImGui::SameLine();
   components::badge(state.pseudocode_status, components::status_color(state.pseudocode_status));
-  if (ImGui::IsItemHovered() && !state.pseudocode_code.empty()) {
-    ImGui::SetTooltip("%s", state.pseudocode_code.c_str());
+  if (ImGui::IsItemHovered() &&
+      (!state.pseudocode_code.empty() || !state.pseudocode_function_notes.empty())) {
+    ImGui::BeginTooltip();
+    if (!state.pseudocode_code.empty()) {
+      ImGui::TextUnformatted(state.pseudocode_code.c_str());
+    }
+    for (const IrNote& note : state.pseudocode_function_notes) {
+      ImGui::Text("[%s] %s", note.code.c_str(), note.text.c_str());
+    }
+    ImGui::EndTooltip();
+  }
+  if (!state.pseudocode_function_notes.empty()) {
+    ImGui::SameLine();
+    char label[64];
+    std::snprintf(label, sizeof(label), "%zu function note%s",
+                  state.pseudocode_function_notes.size(),
+                  state.pseudocode_function_notes.size() == 1 ? "" : "s");
+    ImGui::TextDisabled("%s", label);
+    if (ImGui::IsItemHovered()) {
+      ImGui::BeginTooltip();
+      for (const IrNote& note : state.pseudocode_function_notes) {
+        ImGui::Text("[%s] %s", note.code.c_str(), note.text.c_str());
+      }
+      ImGui::EndTooltip();
+    }
   }
   ImGui::SameLine();
   if (ImGui::SmallButton("Copy")) {
@@ -1525,6 +1554,7 @@ void decompiler(const Document& document, UiState& state) {
       const auto& line = state.pseudocode_lines[i];
       const bool has_addr = line.source_address != 0;
       const bool selected = has_addr && state.selected_address == line.source_address;
+      const bool has_notes = !line.notes.empty();
       if (selected) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.9f, 0.4f, 1.0f));
       }
@@ -1534,11 +1564,38 @@ void decompiler(const Document& document, UiState& state) {
       // identity, or Dear ImGui reports conflicting IDs under the pointer.
       ImGui::PushID(static_cast<int>(i));
       ImGui::TextDisabled("%s", num);
-      ImGui::SameLine();
+      ImGui::SameLine(0.0f, 2.0f);
+      if (has_notes) {
+        ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Partial"));
+        ImGui::TextUnformatted("[!]");
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) {
+          ImGui::BeginTooltip();
+          for (const IrNote& note : line.notes) {
+            ImGui::Text("[%s] %s", note.code.c_str(), note.text.c_str());
+          }
+          ImGui::EndTooltip();
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+      }
       if (ImGui::Selectable(line.text.c_str(), selected)) {
         if (has_addr) {
           state.navigate_to(line.source_address, &document);
         }
+      }
+      if (has_notes && ImGui::IsItemHovered()) {
+        ImGui::BeginTooltip();
+        for (const IrNote& note : line.notes) {
+          ImGui::Text("[%s] %s", note.code.c_str(), note.text.c_str());
+        }
+        ImGui::EndTooltip();
+      }
+      if (selected && has_notes) {
+        ImGui::PushStyleColor(ImGuiCol_Text, components::status_color("Partial"));
+        for (const IrNote& note : line.notes) {
+          ImGui::TextWrapped("      [%s] %s", note.code.c_str(), note.text.c_str());
+        }
+        ImGui::PopStyleColor();
       }
       ImGui::PopID();
       if (selected) {

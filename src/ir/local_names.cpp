@@ -310,7 +310,8 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
   if (result.applied == 0) {
     // Nothing is renamed, but each stale key is reported in the notes.
     for (const std::string& name : stale_variables) {
-      function.notes.push_back("local key '" + name + "' names no local of this function");
+      function.add_note("local_key_unknown",
+                        "local key '" + name + "' names no local of this function");
     }
     return result;
   }
@@ -391,7 +392,8 @@ Result<LocalNameResult> apply_user_local_names(IrFunction& function,
     function.local_variables.push_back(std::move(local));
   }
   for (const std::string& name : stale_variables) {
-    function.notes.push_back("local key '" + name + "' names no local of this function");
+    function.add_note("local_key_unknown",
+                      "local key '" + name + "' names no local of this function");
   }
   for (IrBlock& block : function.blocks) {
     for (IrStatement& statement : block.statements) {
@@ -586,7 +588,8 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
   }
   if (result.applied == 0) {
     for (const std::string& name : stale_variables) {
-      function.notes.push_back("local key '" + name + "' names no local of this function");
+      function.add_note("local_key_unknown",
+                        "local key '" + name + "' names no local of this function");
     }
     return result;
   }
@@ -681,7 +684,8 @@ Result<LocalNameResult> apply_user_local_types(IrFunction& function,
     }
   }
   for (const std::string& name : stale_variables) {
-    function.notes.push_back("local key '" + name + "' names no local of this function");
+    function.add_note("local_key_unknown",
+                      "local key '" + name + "' names no local of this function");
   }
   if (!created_names.empty()) {
     for (IrBlock& block : function.blocks) {

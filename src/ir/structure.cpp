@@ -1353,6 +1353,7 @@ std::optional<IrFunction> split_irreducible(const IrFunction& function, std::str
       out.name = function.name;
       out.partial = function.partial;
       out.notes = function.notes;
+      out.structured_notes = function.structured_notes;
       out.parameters = function.parameters;
       out.return_width = function.return_width;
       out.return_floating_point = function.return_floating_point;

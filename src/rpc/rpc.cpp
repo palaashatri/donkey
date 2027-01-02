@@ -781,10 +781,28 @@ Reply decompile_method(const JsonValue& params, Backend& backend, const Cancella
   for (const std::string& note : lift.function.notes) {
     notes.push_back(json_quote_utf8(note));
   }
+  std::vector<std::string> structured_notes;
+  std::set<std::string> structured_texts;
+  for (const IrNote& note : lift.function.structured_notes) {
+    structured_texts.insert(note.text);
+    std::string item =
+        "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
+    if (note.address != 0) {
+      item += ", \"address\": " + quote(hex(note.address));
+    }
+    item += "}";
+    structured_notes.push_back(std::move(item));
+  }
+  for (const std::string& note : lift.function.notes) {
+    if (!structured_texts.contains(note)) {
+      structured_notes.push_back("{\"code\": \"note\", \"text\": " + json_quote_utf8(note) + "}");
+    }
+  }
   return success("{\"address\": " + quote(hex(lift.address)) +
                  ", \"name\": " + json_quote_utf8(lift.display_name) +
                  ", \"partial\": " + (lift.function.partial ? "true" : "false") +
                  ", \"notes\": " + join(notes, "[", "]") +
+                 ", \"structured_notes\": " + join(structured_notes, "[", "]") +
                  ", \"pseudocode\": " + json_quote_utf8(text.value()) + "}");
 }
 
@@ -942,6 +960,23 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
   for (const std::string& note : lift.function.notes) {
     notes.push_back(json_quote_utf8(note));
   }
+  std::vector<std::string> structured_notes;
+  std::set<std::string> structured_texts;
+  for (const IrNote& note : lift.function.structured_notes) {
+    structured_texts.insert(note.text);
+    std::string item =
+        "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
+    if (note.address != 0) {
+      item += ", \"address\": " + quote(hex(note.address));
+    }
+    item += "}";
+    structured_notes.push_back(std::move(item));
+  }
+  for (const std::string& note : lift.function.notes) {
+    if (!structured_texts.contains(note)) {
+      structured_notes.push_back("{\"code\": \"note\", \"text\": " + json_quote_utf8(note) + "}");
+    }
+  }
   const std::string ret_json =
       outcome.return_value.has_value() ? quote(hex(*outcome.return_value)) : "null";
   return success(
@@ -953,8 +988,8 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
       ", \"registers\": " + join(regs_json, "[", "]") +
       ", \"memory_writes\": " + join(writes_json, "[", "]") +
       ", \"memory_writes_truncated\": " + (outcome.memory_writes_truncated ? "true" : "false") +
-      ", \"partial\": " + (lift.function.partial ? "true" : "false") +
-      ", \"notes\": " + join(notes, "[", "]") + "}");
+      ", \"partial\": " + (lift.function.partial ? "true" : "false") + ", \"notes\": " +
+      join(notes, "[", "]") + ", \"structured_notes\": " + join(structured_notes, "[", "]") + "}");
 }
 
 // The annotations the backend holds for the open binary.

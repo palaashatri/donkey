@@ -2303,41 +2303,58 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
 
   const Renderer renderer(function, &options.string_literals);
   Pseudocode out;
-  auto append_line = [&](const std::string& line, std::uint64_t source_address = 0,
-                         std::vector<std::uint64_t> folded_addresses = {}) {
-    out.lines.push_back(PseudocodeLine{line, source_address, std::move(folded_addresses)});
-    out.full_text += line + "\n";
-  };
 
-  std::string header = "// " + (function.name.empty() ? std::string("sub_1000") : function.name);
-  if (function.partial) {
-    header += "  [partial]";
-  }
-  append_line(header);
-
-  if (!function.notes.empty()) {
-    for (const std::string& note : function.notes) {
-      append_line("// note: " + note);
+  // Collect structured notes plus any legacy string-only notes pushed directly to `function.notes`.
+  std::vector<IrNote> effective_notes = function.structured_notes;
+  {
+    std::set<std::string> covered;
+    for (const IrNote& note : effective_notes) {
+      covered.insert(note.text);
+    }
+    for (const std::string& raw : function.notes) {
+      if (covered.insert(raw).second) {
+        effective_notes.push_back(IrNote{"note", raw, 0});
+      }
     }
   }
+
+  // Whole-function notes (plus pointer-struct notes) are kept deduplicated in `out.function_notes`
+  // and summarized on a single header line so code always starts within 3 lines of top (#402).
+  auto add_function_note = [&](std::string code, std::string text, std::uint64_t addr = 0) {
+    for (const IrNote& existing : out.function_notes) {
+      if (existing.text == text) {
+        return;
+      }
+    }
+    out.function_notes.push_back(IrNote{std::move(code), std::move(text), addr});
+  };
+
+  std::vector<PseudocodeLine> body_lines;
+  auto append_body = [&](std::string line, std::uint64_t source_address = 0,
+                         std::vector<std::uint64_t> folded_addresses = {}) {
+    body_lines.push_back(
+        PseudocodeLine{std::move(line), source_address, std::move(folded_addresses), {}});
+  };
 
   for (const IrPointerStruct& recovered : function.pointer_structs) {
     if (recovered.applied) {
-      append_line("// note: " + recovered.parameter + " points to struct " + recovered.type_name +
-                  " from the applied prototype");
+      add_function_note("applied_prototype_struct", recovered.parameter + " points to struct " +
+                                                        recovered.type_name +
+                                                        " from the applied prototype");
       continue;
     }
-    append_line("// note: struct " + recovered.type_name + " inferred from accesses through " +
-                recovered.parameter + "; only accessed fields are known");
-    append_line("struct " + recovered.type_name + " {");
+    add_function_note("inferred_pointer_struct",
+                      "struct " + recovered.type_name + " inferred from accesses through " +
+                          recovered.parameter + "; only accessed fields are known");
+    append_body("struct " + recovered.type_name + " {");
     for (const IrStructField& field : recovered.fields) {
       char buffer[96];
       std::snprintf(buffer, sizeof(buffer), "  %s f_%llx;  // +0x%llx", width_type(field.width),
                     static_cast<unsigned long long>(field.offset),
                     static_cast<unsigned long long>(field.offset));
-      append_line(buffer);
+      append_body(buffer);
     }
-    append_line("};");
+    append_body("};");
   }
 
   std::string signature;
@@ -2379,7 +2396,7 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
     }
   }
   signature += ") {";
-  append_line(signature);
+  append_body(std::move(signature));
 
   std::set<std::string> declared;
   for (const auto& var : function.local_variables) {
@@ -2387,9 +2404,9 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
       // A typed slot (G12-T3) declares its user's whole declaration; an untyped one keeps the
       // width-derived declaration it had before.
       if (!var.user_declaration.empty()) {
-        append_line("  " + var.user_declaration + ";");
+        append_body("  " + var.user_declaration + ";");
       } else {
-        append_line("  " + std::string(width_type(var.width)) + " " + var.name + ";");
+        append_body("  " + std::string(width_type(var.width)) + " " + var.name + ";");
       }
     }
   }
@@ -2401,37 +2418,172 @@ Result<Pseudocode> format_pseudocode_lines(const IrFunction& function,
       detail::structure_function(function, &options.string_literals);
   if (structure.outcome != detail::StructureOutcome::Labelled) {
     if (structure.gotos > 0) {
-      append_line("// note: " + std::to_string(structure.gotos) +
+      append_body("// note: " + std::to_string(structure.gotos) +
                   " goto(s) where control flow has no structured form");
     }
     for (const auto& sline : structure.lines) {
       if (!sline.text.empty()) {  // markers carry a block's start, not text
-        append_line(sline.text, sline.source_address, sline.folded_addresses);
+        append_body(sline.text, sline.source_address, sline.folded_addresses);
       }
     }
-    append_line("}");
-    return out;
+    append_body("}");
+  } else {
+    append_body("// note: control flow not fully structured; showing labeled blocks");
+    if (const StructureVerdict verdict = classify_structure(function); !verdict.reason.empty()) {
+      append_body("// note: " + verdict.reason);
+    }
+    for (std::size_t index = 0; index < function.blocks.size(); ++index) {
+      const IrBlock& block = function.blocks[index];
+      append_body("loc_" + Renderer::hex(block.address) + ":", block.address);
+      for (std::size_t statement_index = 0; statement_index < block.statements.size();
+           ++statement_index) {
+        const IrStatement& statement = block.statements[statement_index];
+        const IrStatement* previous = detail::flags_producer(block, statement_index);
+        std::string line = renderer.statement(statement, previous);
+        if (line.empty()) {
+          continue;
+        }
+        append_body("  " + line, statement.source_address);
+      }
+    }
+    append_body("}");
   }
 
-  append_line("// note: control flow not fully structured; showing labeled blocks");
-  if (const StructureVerdict verdict = classify_structure(function); !verdict.reason.empty()) {
-    append_line("// note: " + verdict.reason);
-  }
-  for (std::size_t index = 0; index < function.blocks.size(); ++index) {
-    const IrBlock& block = function.blocks[index];
-    append_line("loc_" + Renderer::hex(block.address) + ":", block.address);
-    for (std::size_t statement_index = 0; statement_index < block.statements.size();
-         ++statement_index) {
-      const IrStatement& statement = block.statements[statement_index];
-      const IrStatement* previous = detail::flags_producer(block, statement_index);
-      std::string line = renderer.statement(statement, previous);
-      if (line.empty()) {
+  auto sanitize_inline_comment = [](std::string text) {
+    std::size_t pos = 0;
+    while ((pos = text.find("*/", pos)) != std::string::npos) {
+      text.replace(pos, 2, "* /");
+      pos += 3;
+    }
+    for (char& ch : text) {
+      if (ch == '\n' || ch == '\r') {
+        ch = ' ';
+      }
+    }
+    return text;
+  };
+
+  // Attach address-bearing notes to their affected code lines (#402); unmatched or whole-function
+  // notes go into `out.function_notes` so nothing is ever lost.
+  auto line_matches_addr = [](const PseudocodeLine& pl, std::uint64_t addr) {
+    const auto last = pl.text.find_last_not_of(" \t");
+    if (last != std::string::npos && pl.text[last] == ':') {
+      return false;  // bare label line, not a statement
+    }
+    if (pl.source_address == addr) {
+      return true;
+    }
+    return std::find(pl.folded_addresses.begin(), pl.folded_addresses.end(), addr) !=
+           pl.folded_addresses.end();
+  };
+
+  for (const IrNote& note : effective_notes) {
+    if (note.address == 0) {
+      add_function_note(note.code, note.text, 0);
+      continue;
+    }
+    bool attached = false;
+    for (PseudocodeLine& pl : body_lines) {
+      if (!line_matches_addr(pl, note.address)) {
         continue;
       }
-      append_line("  " + line, statement.source_address);
+      attached = true;
+      bool dup = false;
+      for (const IrNote& existing : pl.notes) {
+        if (existing.text == note.text) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        pl.notes.push_back(note);
+      }
+      break;
+    }
+    if (!attached) {
+      add_function_note(note.code, note.text, note.address);
     }
   }
-  append_line("}");
+
+  // Also record Unsupported statements in `PseudocodeLine::notes` so the desktop UI marks them
+  // inline without appending duplicate comment text (their line already says `/* unsupported: ...
+  // */`).
+  std::map<std::uint64_t, std::string> unsupported_by_addr;
+  for (const IrBlock& block : function.blocks) {
+    for (const IrStatement& st : block.statements) {
+      if (st.op == IrOp::Unsupported && st.source_address != 0 && !st.text.empty()) {
+        unsupported_by_addr.try_emplace(st.source_address, st.text);
+      }
+    }
+  }
+
+  if (options.inline_note_comments) {
+    for (PseudocodeLine& pl : body_lines) {
+      if (pl.notes.empty()) {
+        continue;
+      }
+      std::string joined;
+      for (const IrNote& n : pl.notes) {
+        if (!joined.empty()) {
+          joined += "; ";
+        }
+        joined += sanitize_inline_comment(n.text);
+      }
+      pl.text += "  /* note: " + joined + " */";
+    }
+  }
+
+  for (PseudocodeLine& pl : body_lines) {
+    if (pl.source_address == 0) {
+      continue;
+    }
+    if (const auto it = unsupported_by_addr.find(pl.source_address);
+        it != unsupported_by_addr.end()) {
+      const std::string text = "unsupported instruction: " + it->second;
+      bool dup = false;
+      for (const IrNote& existing : pl.notes) {
+        if (existing.text == text) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        pl.notes.push_back(IrNote{"unsupported_instruction", text, pl.source_address});
+      }
+    }
+  }
+
+  auto emit_line = [&](PseudocodeLine pl) {
+    out.full_text += pl.text + "\n";
+    out.lines.push_back(std::move(pl));
+  };
+
+  std::string header = "// " + (function.name.empty() ? std::string("sub_1000") : function.name);
+  if (function.partial) {
+    header += "  [partial]";
+  }
+  emit_line(PseudocodeLine{std::move(header), 0, {}, {}});
+
+  if (options.inline_note_comments && !out.function_notes.empty()) {
+    std::string summary = "// note: ";
+    for (std::size_t i = 0; i < out.function_notes.size(); ++i) {
+      if (i != 0) {
+        summary += "; ";
+      }
+      std::string text = out.function_notes[i].text;
+      for (char& ch : text) {
+        if (ch == '\n' || ch == '\r') {
+          ch = ' ';
+        }
+      }
+      summary += text;
+    }
+    emit_line(PseudocodeLine{std::move(summary), 0, {}, {}});
+  }
+
+  for (PseudocodeLine& pl : body_lines) {
+    emit_line(std::move(pl));
+  }
   return out;
 }
 

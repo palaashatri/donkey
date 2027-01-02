@@ -31,6 +31,7 @@
 #include "donkey/ir/abi.h"
 #include "donkey/ir/eval.h"
 #include "donkey/ir/ir.h"
+#include "donkey/ir/ir_json.h"
 #include "donkey/ir/lift.h"
 #include "donkey/ir/prototype.h"
 #include "ir_internal.h"
@@ -14511,5 +14512,139 @@ TEST(Ir, CopyChainEliminatesThreeHopChainAndRespectsBudgetAndCycles) {
         donkey::detail::structure_with_gotos(function, nullptr, donkey::detail::kGotoRuleDefault);
     ASSERT_TRUE(res.has_value());
     EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, res->lines).has_value());
+  }
+}
+
+// #402: Notes about a call, branch, return or instruction carry code + address in library and JSON;
+// plain text places them inline on the affected line (merging repeats) so code starts within 3
+// lines of the top even for Partial functions with many notes.
+TEST(Ir, StructuredNotesAttachInlineAndKeepCodeWithinThreeLines) {
+  // 1. Hand-constructed Partial function with 6 whole-function notes and duplicate address notes.
+  {
+    IrFunction f;
+    f.address = 0x2000;
+    f.name = "many_notes";
+    f.partial = true;
+    f.return_width = 8;
+    for (int k = 0; k < 6; ++k) {
+      f.add_note("fn_reason_" + std::to_string(k), "whole-function reason " + std::to_string(k), 0);
+    }
+    f.add_note("call_args_unknown",
+               "outgoing call arguments and return values follow no modelled ABI", 0x2004);
+    // Duplicate on the same address must be merged in inline output.
+    f.add_note("call_args_unknown",
+               "outgoing call arguments and return values follow no modelled ABI", 0x2004);
+    f.add_note("post_call_read", "register rax is read after a call that does not define it",
+               0x2009);
+
+    IrBlock b0;
+    b0.address = 0x2000;
+    IrStatement call_st;
+    call_st.op = IrOp::Call;
+    call_st.source_address = 0x2004;
+    call_st.width = 8;
+    call_st.a = IrOperand::constant_value(0x3000, 8);
+    b0.statements.push_back(call_st);
+
+    IrStatement ret_st;
+    ret_st.op = IrOp::Return;
+    ret_st.source_address = 0x2009;
+    ret_st.width = 8;
+    ret_st.a = IrOperand::register_ref("rax", 8);
+    b0.statements.push_back(ret_st);
+    f.blocks.push_back(std::move(b0));
+
+    auto plain = donkey::format_pseudocode_lines(f);
+    ASSERT_TRUE(plain.has_value()) << plain.diagnostic().message;
+    // Code must start on line <= 3 (line 1 header, line 2 merged function notes, line 3 signature).
+    int first_code_line = -1;
+    for (std::size_t i = 0; i < plain.value().lines.size(); ++i) {
+      if (plain.value().lines[i].text.rfind("//", 0) != 0) {
+        first_code_line = static_cast<int>(i) + 1;
+        break;
+      }
+    }
+    EXPECT_GE(first_code_line, 1);
+    EXPECT_LE(first_code_line, 3) << plain.value().full_text;
+    EXPECT_EQ(plain.value().function_notes.size(), 6u);
+
+    bool saw_call_note = false;
+    bool saw_ret_note = false;
+    for (const donkey::PseudocodeLine& line : plain.value().lines) {
+      if (line.source_address == 0x2004) {
+        saw_call_note = true;
+        ASSERT_EQ(line.notes.size(), 1u);  // duplicate merged
+        EXPECT_EQ(line.notes[0].code, "call_args_unknown");
+        EXPECT_EQ(line.notes[0].address, 0x2004u);
+        EXPECT_NE(line.text.find("/* note: outgoing call arguments"), std::string::npos)
+            << line.text;
+      }
+      if (line.source_address == 0x2009) {
+        saw_ret_note = true;
+        ASSERT_EQ(line.notes.size(), 1u);
+        EXPECT_EQ(line.notes[0].code, "post_call_read");
+        EXPECT_NE(line.text.find("/* note: register rax is read"), std::string::npos) << line.text;
+      }
+    }
+    EXPECT_TRUE(saw_call_note);
+    EXPECT_TRUE(saw_ret_note);
+
+    // Desktop UI mode (`inline_note_comments = false`) keeps `line.notes` and `function_notes`
+    // populated without printing `// note:` header lines or trailing `/* note: ... */` comments.
+    donkey::PseudocodeOptions ui_opts;
+    ui_opts.inline_note_comments = false;
+    auto ui_pc = donkey::format_pseudocode_lines(f, ui_opts);
+    ASSERT_TRUE(ui_pc.has_value()) << ui_pc.diagnostic().message;
+    EXPECT_EQ(ui_pc.value().function_notes.size(), 6u);
+    EXPECT_EQ(ui_pc.value().full_text.find("// note:"), std::string::npos)
+        << ui_pc.value().full_text;
+    ASSERT_GE(ui_pc.value().lines.size(), 2u);
+    EXPECT_EQ(ui_pc.value().lines[1].text.rfind("//", 0), std::string::npos)
+        << ui_pc.value().full_text;
+    for (const donkey::PseudocodeLine& line : ui_pc.value().lines) {
+      if (line.source_address == 0x2004) {
+        ASSERT_EQ(line.notes.size(), 1u);
+        EXPECT_EQ(line.text.find("/* note:"), std::string::npos) << line.text;
+      }
+    }
+
+    // JSON output carries structured_notes with code, text and address alongside legacy notes.
+    auto json = donkey::ir_to_json(f);
+    ASSERT_TRUE(json.has_value()) << json.diagnostic().message;
+    EXPECT_NE(json.value().find("\"structured_notes\": ["), std::string::npos) << json.value();
+    EXPECT_NE(json.value().find("\"code\": \"call_args_unknown\""), std::string::npos)
+        << json.value();
+    EXPECT_NE(json.value().find("\"address\": \"0x2004\""), std::string::npos) << json.value();
+  }
+
+  // 2. Real lifted x86-64 indirect call emits call_args_unknown with the call instruction address.
+  {
+    const auto data = extension_function();
+    const auto image = synthetic_image(data.size());
+    auto analyzed = donkey::analyze(image, data);
+    ASSERT_TRUE(analyzed.has_value()) << analyzed.diagnostic().message;
+    ASSERT_EQ(analyzed.value().functions.size(), 1U);
+    auto lifted =
+        donkey::lift_function(image, analyzed.value(), analyzed.value().functions.front());
+    ASSERT_TRUE(lifted.has_value()) << lifted.diagnostic().message;
+    ASSERT_TRUE(lifted.value().partial);
+    bool has_addressed_call_note = false;
+    for (const donkey::IrNote& note : lifted.value().structured_notes) {
+      if (note.code == "call_args_unknown" && note.address != 0) {
+        has_addressed_call_note = true;
+      }
+    }
+    EXPECT_TRUE(has_addressed_call_note);
+    auto pc = donkey::format_pseudocode_lines(lifted.value());
+    ASSERT_TRUE(pc.has_value()) << pc.diagnostic().message;
+    int first_code_line = -1;
+    for (std::size_t i = 0; i < pc.value().lines.size(); ++i) {
+      if (pc.value().lines[i].text.rfind("//", 0) != 0) {
+        first_code_line = static_cast<int>(i) + 1;
+        break;
+      }
+    }
+    EXPECT_GE(first_code_line, 1);
+    EXPECT_LE(first_code_line, 3) << pc.value().full_text;
   }
 }

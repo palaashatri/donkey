@@ -486,8 +486,9 @@ Result<bool> apply_prototype(IrFunction& function, const IrPrototype& prototype)
   }
   name_followed_members(function, names, prototype);
   if (!prototype.name.empty()) {
-    function.notes.push_back("parameter and return types come from the applied prototype " +
-                             prototype.name);
+    function.add_note(
+        "applied_prototype",
+        "parameter and return types come from the applied prototype " + prototype.name);
   }
   return true;
 }

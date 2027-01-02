@@ -688,3 +688,47 @@ TEST(RpcBackend, LiveExposesProjectTypesTypeApplicationsAndLocalTypes) {
   std::filesystem::remove(db_path + "-wal", ignored);
   std::filesystem::remove(db_path + "-shm", ignored);
 }
+
+TEST(RpcBackend, DecompileReturnsStructuredNotesWithAddresses) {
+  const std::string bin = std::string(DONKEY_FIXTURE_DIR) + "/calls/lea_stack_argument-x86_64";
+  std::string error;
+  auto backend = donkey::cli::make_cli_backend("", false, error);
+  ASSERT_NE(backend, nullptr) << error;
+  const auto open_reply =
+      call(*backend, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"open\",\"params\":{\"path\":\"" +
+                         json_escape_path(bin) + "\"}}");
+  ASSERT_TRUE(open_reply.has_value());
+  EXPECT_EQ(error_code_of(*open_reply), "") << *open_reply;
+
+  const auto fns_reply = call(*backend, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"functions\"}");
+  ASSERT_TRUE(fns_reply.has_value());
+  const JsonValue fns_result = result_value(*fns_reply);
+  const JsonValue* list = member(fns_result, "functions");
+  ASSERT_NE(list, nullptr);
+  std::string caller_addr;
+  for (const JsonValue& fn : list->items) {
+    if (text_of(fn, "name") == "caller") {
+      caller_addr = text_of(fn, "address");
+      break;
+    }
+  }
+  ASSERT_FALSE(caller_addr.empty());
+
+  const auto dec_reply =
+      call(*backend,
+           "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"decompile\",\"params\":{\"address\":\"" +
+               caller_addr + "\"}}");
+  ASSERT_TRUE(dec_reply.has_value());
+  EXPECT_EQ(error_code_of(*dec_reply), "") << *dec_reply;
+  const JsonValue dec_result = result_value(*dec_reply);
+  const JsonValue* snotes = member(dec_result, "structured_notes");
+  ASSERT_NE(snotes, nullptr);
+  ASSERT_TRUE(snotes->is_array());
+  bool found_call_note = false;
+  for (const JsonValue& n : snotes->items) {
+    if (text_of(n, "code") == "call_args_unknown" && !text_of(n, "address").empty()) {
+      found_call_note = true;
+    }
+  }
+  EXPECT_TRUE(found_call_note) << *dec_reply;
+}

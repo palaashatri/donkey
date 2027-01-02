@@ -71,6 +71,7 @@ struct AsyncDecompileState {
     std::string code;
     std::string text;
     std::vector<PseudocodeLine> lines;
+    std::vector<IrNote> function_notes;
     /// The parameters and frame slots of the lifted function, in key order, so the view can
     /// offer to rename each (G12-T3).
     std::vector<LocalEntry> locals;
@@ -87,6 +88,7 @@ struct AsyncDecompileState {
   std::string ready_code;
   std::string ready_text;
   std::vector<PseudocodeLine> ready_lines;
+  std::vector<IrNote> ready_function_notes;
   std::vector<LocalEntry> ready_locals;
   StackFrameLayout ready_stack_frame;
 
@@ -461,6 +463,7 @@ struct UiState {
   std::string pseudocode_code;
   std::string pseudocode_text;
   std::vector<PseudocodeLine> pseudocode_lines;
+  std::vector<IrNote> pseudocode_function_notes;
   /// The locals of the lifted function, and the row the rename gesture acts on (G12-T3).
   std::vector<LocalEntry> pseudocode_locals;
   StackFrameLayout pseudocode_stack_frame;

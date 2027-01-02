@@ -4,6 +4,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -188,6 +189,24 @@ Result<std::string> ir_to_json(const IrFunction& function) {
     notes.push_back(json_quote_utf8(note));
   }
 
+  std::vector<std::string> structured_notes;
+  std::set<std::string> structured_texts;
+  for (const IrNote& note : function.structured_notes) {
+    structured_texts.insert(note.text);
+    std::string item =
+        "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
+    if (note.address != 0) {
+      item += ", \"address\": " + quoted_hex(note.address);
+    }
+    item += "}";
+    structured_notes.push_back(std::move(item));
+  }
+  for (const std::string& note : function.notes) {
+    if (!structured_texts.contains(note)) {
+      structured_notes.push_back("{\"code\": \"note\", \"text\": " + json_quote_utf8(note) + "}");
+    }
+  }
+
   std::vector<std::string> parameters;
   for (const IrParameter& parameter : function.parameters) {
     parameters.push_back("{\"name\": " + json_quote_utf8(parameter.name) +
@@ -257,6 +276,7 @@ Result<std::string> ir_to_json(const IrFunction& function) {
          ", \"address\": " + quoted_hex(function.address) +
          ", \"name\": " + json_quote_utf8(function.name) +
          ", \"partial\": " + boolean(function.partial) + ", \"notes\": " + join_items(notes) +
+         ", \"structured_notes\": " + join_items(structured_notes) +
          ", \"parameters\": " + join_items(parameters) +
          ", \"return_width\": " + std::to_string(function.return_width) +
          ", \"return_floating_point\": " + boolean(function.return_floating_point) +

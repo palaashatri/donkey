@@ -1264,6 +1264,74 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     }
     return true;
   }
+  if (c.name == "assert_pseudocode_code_starts_within") {
+    // assert_pseudocode_code_starts_within N: first non-comment C line starts at 1-based line <= N
+    // (#402).
+    const int limit = static_cast<int>(number(0, 3));
+    const auto& lines = workspace.state().pseudocode_lines;
+    int first_code_line = -1;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      const std::string& text = lines[i].text;
+      if (text.empty() || text.rfind("//", 0) == 0) {
+        continue;
+      }
+      first_code_line = static_cast<int>(i) + 1;
+      break;
+    }
+    if (first_code_line < 1 || first_code_line > limit) {
+      fail(c, "pseudocode C code starts at line " + std::to_string(first_code_line) +
+                  ", expected <= " + std::to_string(limit));
+    }
+    return true;
+  }
+  if (c.name == "assert_pseudocode_line_note") {
+    // assert_pseudocode_line_note SUBSTR: at least one address-bearing pseudocode line carries a
+    // structured note whose code or text contains SUBSTR (#402).
+    if (c.rest.empty()) {
+      fail(c, "assert_pseudocode_line_note needs a substring");
+      return true;
+    }
+    bool found = false;
+    for (const PseudocodeLine& line : workspace.state().pseudocode_lines) {
+      if (line.source_address == 0) {
+        continue;
+      }
+      for (const IrNote& note : line.notes) {
+        if (note.code.find(c.rest) != std::string::npos ||
+            note.text.find(c.rest) != std::string::npos) {
+          found = true;
+          break;
+        }
+      }
+      if (found) {
+        break;
+      }
+    }
+    if (!found) {
+      fail(c, "no address-bearing pseudocode line carries note matching '" + c.rest + "'");
+    }
+    return true;
+  }
+  if (c.name == "assert_pseudocode_function_note") {
+    // assert_pseudocode_function_note SUBSTR: the status row's whole-function notes contain a note
+    // whose code or text matches SUBSTR (#402).
+    if (c.rest.empty()) {
+      fail(c, "assert_pseudocode_function_note needs a substring");
+      return true;
+    }
+    bool found = false;
+    for (const IrNote& note : workspace.state().pseudocode_function_notes) {
+      if (note.code.find(c.rest) != std::string::npos ||
+          note.text.find(c.rest) != std::string::npos) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      fail(c, "no whole-function pseudocode note matches '" + c.rest + "'");
+    }
+    return true;
+  }
   if (c.name == "assert_focus") {
     ImGuiWindow* nav = GImGui->NavWindow;
     if (!name_matches(nav != nullptr ? nav->Name : nullptr, c.rest)) {

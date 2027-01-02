@@ -565,16 +565,17 @@ void infer_signature(IrFunction& function, Architecture architecture, BinaryForm
   function.return_floating_point = result.has_value_return && result.return_is_fp;
   function.signature_inferred = true;
 
-  function.notes.push_back("signature inferred from " + model.convention_name +
-                           " register use, not debug info");
+  function.add_note("signature_inferred", "signature inferred from " + model.convention_name +
+                                              " register use, not debug info");
   if (result.wide_argument_read) {
     function.partial = true;
-    function.notes.push_back(
-        "a register is read wider than 8 bytes before it is written on a non-vector "
-        "register; it is not seeded whole");
+    function.add_note("wide_argument_read",
+                      "a register is read wider than 8 bytes before it is written on a non-vector "
+                      "register; it is not seeded whole");
   }
   if (result.has_value_return && result.has_bare_return) {
-    function.notes.push_back("some return paths carry no value; return type is a guess");
+    function.add_note("return_paths_mixed",
+                      "some return paths carry no value; return type is a guess");
   }
 }
 
