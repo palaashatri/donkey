@@ -14686,3 +14686,140 @@ TEST(Ir, CopyChainEliminatesThreeHopChainAndRespectsBudgetAndCycles) {
     EXPECT_FALSE(donkey::detail::check_structured_control_flow(function, res->lines).has_value());
   }
 }
+
+TEST(Ir, SinglePrecisionFloatCompareSnapshotRendersWithoutIntegerCast) {
+  // Real x86-64 bytes: ucomiss xmm0, xmm1; movss xmm0, xmm2; ja +10; movss [rdi], xmm0;
+  // mov eax, 7; ret; mov eax, 3; ret.
+  // The saved snapshot of xmm0 must render as floating-point (`var_0 = xmm0;`), never `(u32)xmm0`.
+  const std::string lifted_code =
+      printed_x86_64({0x0F, 0x2E, 0xC1, 0xF3, 0x0F, 0x10, 0xC2, 0x77, 0x0A, 0xF3, 0x0F, 0x11, 0x07,
+                      0xB8, 7,    0,    0,    0,    0xC3, 0xB8, 3,    0,    0,    0,    0xC3});
+  EXPECT_NE(lifted_code.find("var_3 = xmm0;"), std::string::npos) << lifted_code;
+  EXPECT_EQ(lifted_code.find("var_3 = (u32)xmm0"), std::string::npos) << lifted_code;
+  EXPECT_NE(lifted_code.find("if (var_3 > xmm1)"), std::string::npos) << lifted_code;
+
+  // Hand-built x86-64 single-precision IR with runtime evaluation check (1.5f > 1.25f after
+  // overwriting xmm0 with 1.0f).
+  IrFunction function;
+  function.address = 0x1000;
+  function.name = "float_snapshot";
+  function.return_width = 8;
+
+  IrBlock entry;
+  entry.address = 0x1000;
+
+  IrStatement fcmp;
+  fcmp.op = IrOp::FCompare;
+  fcmp.width = 4;
+  fcmp.float_model = donkey::IrFloatModel::X86;
+  fcmp.a = IrOperand::register_ref("xmm0", 4);
+  fcmp.b = IrOperand::register_ref("xmm1", 4);
+  fcmp.source_address = 0x1000;
+  entry.statements.push_back(fcmp);
+
+  IrStatement overwrite;
+  overwrite.op = IrOp::Assign;
+  overwrite.width = 4;
+  overwrite.dest = IrOperand::register_ref("xmm0", 4);
+  overwrite.a = IrOperand::register_ref("xmm2", 4);
+  overwrite.source_address = 0x1004;
+  entry.statements.push_back(overwrite);
+
+  IrStatement branch;
+  branch.op = IrOp::CondBranch;
+  branch.condition = IrCondition::UnsignedGreater;
+  branch.a = IrOperand::register_ref("rax", 8);
+  branch.b = IrOperand::block_ref(2);
+  branch.width = 8;
+  branch.source_address = 0x1008;
+  entry.statements.push_back(branch);
+
+  IrBlock not_taken;
+  not_taken.address = 0x1010;
+  not_taken.statements = {make_assign_const("rax", 0, 8, 0x1010), make_ret_reg("rax")};
+
+  IrBlock taken;
+  taken.address = 0x1020;
+  taken.statements = {make_assign_const("rax", 1, 8, 0x1020), make_ret_reg("rax")};
+
+  function.blocks = {entry, not_taken, taken};
+  donkey::internal::finish_lifted_function(function, donkey::Architecture::X86_64,
+                                           donkey::BinaryFormat::Elf);
+  auto v_x86 = donkey::verify_ir(function);
+  ASSERT_TRUE(v_x86.has_value()) << v_x86.diagnostic().message;
+
+  auto printed = donkey::format_pseudocode(function);
+  ASSERT_TRUE(printed.has_value()) << printed.diagnostic().message;
+  EXPECT_NE(printed.value().find("var_0 = xmm0;"), std::string::npos) << printed.value();
+  EXPECT_EQ(printed.value().find("(u32)xmm0"), std::string::npos) << printed.value();
+  EXPECT_NE(printed.value().find("var_0 > xmm1"), std::string::npos) << printed.value();
+
+  // Verify the saved IR bits preserve 1.5f > 1.25f even after xmm0 is overwritten with 1.0f.
+  donkey::IrEvalMemory memory;
+  donkey::IrEmulationOptions emu_opts;
+  emu_opts.eval.architecture = donkey::Architecture::X86_64;
+  emu_opts.initial_registers = {
+      donkey::IrRegisterValue{"xmm0", 0x3fc00000ULL, 4},  // 1.5f
+      donkey::IrRegisterValue{"xmm1", 0x3fa00000ULL, 4},  // 1.25f
+      donkey::IrRegisterValue{"xmm2", 0x3f800000ULL, 4},  // 1.0f
+  };
+  auto emu_out = donkey::emulate_ir(function, {}, memory, emu_opts);
+  ASSERT_TRUE(emu_out.has_value()) << emu_out.diagnostic().message;
+  EXPECT_EQ(emu_out.value().stop, donkey::IrEmulationStop::Returned);
+  EXPECT_EQ(emu_out.value().return_value, std::optional<std::uint64_t>{1ULL});
+
+  // AArch64 single-precision variant: fcmp s0, s1; fmov s0, s2; b.gt taken.
+  IrFunction arm_fn;
+  arm_fn.address = 0x2000;
+  arm_fn.name = "aarch64_float_snapshot";
+  arm_fn.return_width = 8;
+
+  IrBlock arm_entry;
+  arm_entry.address = 0x2000;
+
+  IrStatement afcmp;
+  afcmp.op = IrOp::FCompare;
+  afcmp.width = 4;
+  afcmp.float_model = donkey::IrFloatModel::AArch64;
+  afcmp.a = IrOperand::register_ref("v0", 4);
+  afcmp.b = IrOperand::register_ref("v1", 4);
+  afcmp.source_address = 0x2000;
+  arm_entry.statements.push_back(afcmp);
+
+  IrStatement aoverwrite;
+  aoverwrite.op = IrOp::Assign;
+  aoverwrite.width = 4;
+  aoverwrite.dest = IrOperand::register_ref("v0", 4);
+  aoverwrite.a = IrOperand::register_ref("v2", 4);
+  aoverwrite.source_address = 0x2004;
+  arm_entry.statements.push_back(aoverwrite);
+
+  IrStatement abranch;
+  abranch.op = IrOp::CondBranch;
+  abranch.condition = IrCondition::SignedGreater;
+  abranch.a = IrOperand::register_ref("x0", 8);
+  abranch.b = IrOperand::block_ref(2);
+  abranch.width = 8;
+  abranch.source_address = 0x2008;
+  arm_entry.statements.push_back(abranch);
+
+  IrBlock a_not_taken;
+  a_not_taken.address = 0x2010;
+  a_not_taken.statements = {make_assign_const("x0", 0, 8, 0x2010), make_ret_reg("x0")};
+
+  IrBlock a_taken;
+  a_taken.address = 0x2020;
+  a_taken.statements = {make_assign_const("x0", 1, 8, 0x2020), make_ret_reg("x0")};
+
+  arm_fn.blocks = {arm_entry, a_not_taken, a_taken};
+  donkey::internal::finish_lifted_function(arm_fn, donkey::Architecture::AArch64,
+                                           donkey::BinaryFormat::Elf);
+  auto v_arm = donkey::verify_ir(arm_fn);
+  ASSERT_TRUE(v_arm.has_value()) << v_arm.diagnostic().message;
+
+  auto arm_printed = donkey::format_pseudocode(arm_fn);
+  ASSERT_TRUE(arm_printed.has_value()) << arm_printed.diagnostic().message;
+  EXPECT_NE(arm_printed.value().find("var_0 = v0;"), std::string::npos) << arm_printed.value();
+  EXPECT_EQ(arm_printed.value().find("(u32)v0"), std::string::npos) << arm_printed.value();
+  EXPECT_NE(arm_printed.value().find("var_0 > v1"), std::string::npos) << arm_printed.value();
+}

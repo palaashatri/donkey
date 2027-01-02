@@ -934,6 +934,10 @@ class Renderer {
       case IrOp::Nop:
         return "";
       case IrOp::Assign:
+        if (statement.text == "float") {
+          return destination(statement.dest) + " = " + float_operand(statement.a, statement.width) +
+                 ";";
+        }
         // A pointer-sized constant that is exactly a user-defined string's address is that string
         // (G12-T2): a `mov` of an absolute address, as a non-PIE build loads a string.
         if (statement.a.kind == IrOperandKind::Constant &&

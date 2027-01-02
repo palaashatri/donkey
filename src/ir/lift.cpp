@@ -4942,6 +4942,9 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
           save.dest =
               IrOperand::register_ref("var_" + std::to_string(next_temporary++), operand.width);
           save.source_address = block.statements[compare].source_address;
+          if (block.statements[compare].op == IrOp::FCompare) {
+            save.text = "float";
+          }
           (first ? block.statements[compare].a : block.statements[compare].b) = save.dest;
           if (first && operand.kind == IrOperandKind::Register) {
             saved_register = operand.reg;
