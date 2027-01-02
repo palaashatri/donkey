@@ -18,8 +18,12 @@ assert_docked Xrefs
 select_function main
 wait_pseudocode
 frames 6
+assert_visible_rows Disassembly 1
+assert_visible_rows Decompiler 1
+require_window_size 1000 500
 assert_visible_rows Disassembly 15
 assert_visible_rows Decompiler 14
+end_require
 require_window_size 1440 900
 assert_visible_rows Disassembly 25
 assert_visible_rows Decompiler 25

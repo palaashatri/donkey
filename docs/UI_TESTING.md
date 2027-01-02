@@ -134,7 +134,8 @@ function containing the selection), `measure LABEL FRAMES`,
 `hover_sweep XSTEP YSTEP WINDOW` (moves the mouse over the panel WINDOW on a grid, one stop a frame, and
 fails if Dear ImGui reports items with conflicting IDs under it),
 `background_load [THREADS]`, `stop_background_load`, `storage_baseline`,
-`require_window_off_display` … `end_require`, `require_window_size MIN_W MIN_H` … `end_require`,
+`require_window_off_display` … `end_require`,
+`require_window_size MIN_W MIN_H` … `end_require` (effective unscaled window size after display/font scale),
 `require_native_debugger` … `end_require`, `dump_nav`, `quit`.
 
 Assertions: `assert_selected ADDRESS|NAME`, `assert_view_followed VIEW ADDRESS|NAME` (VIEW is

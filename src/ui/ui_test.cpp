@@ -1459,20 +1459,33 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     return true;
   }
   if (c.name == "require_window_size") {
-    // require_window_size MIN_W MIN_H: skip up to end_require when the host display clamped the
-    // default window below MIN_W x MIN_H (e.g. a 1024x768 CI runner vs 1440x900).
+    // require_window_size MIN_W MIN_H: skip up to end_require when the host display or UI scale
+    // leaves fewer than MIN_W x MIN_H effective unscaled points (e.g. a smaller CI runner or a
+    // high-DPI display where SDL_GetDisplayContentScale enlarges the ImGui theme inside the
+    // point-sized window).
     const int min_w = static_cast<int>(number(0, 0));
     const int min_h = static_cast<int>(number(1, 0));
     int w = 0;
     int h = 0;
     SDL_GetWindowSize(host.window, &w, &h);
-    if (w < min_w || h < min_h) {
+    const float display_scale = theme::current_scale() > 0.0f ? theme::current_scale() : 1.0f;
+    const float font_scale =
+        ImGui::GetStyle().FontScaleDpi > 0.0f ? ImGui::GetStyle().FontScaleDpi : display_scale;
+    const float effective_scale = std::max(display_scale, font_scale);
+    const int effective_w = static_cast<int>(std::floor(static_cast<float>(w) / effective_scale));
+    const int effective_h = static_cast<int>(std::floor(static_cast<float>(h) / effective_scale));
+    if (effective_w < min_w || effective_h < min_h) {
       log_.push_back("line " + std::to_string(c.line) + ": window size " + std::to_string(w) + "x" +
-                     std::to_string(h) + " is smaller than " + std::to_string(min_w) + "x" +
-                     std::to_string(min_h) + "; size-gated assertions skipped on this display");
-      std::fprintf(stderr,
-                   "donkey ui-test: NOTE window size %dx%d < %dx%d; size-gated steps skipped\n", w,
-                   h, min_w, min_h);
+                     std::to_string(h) + " at scale " + std::to_string(effective_scale) +
+                     " (effective " + std::to_string(effective_w) + "x" +
+                     std::to_string(effective_h) + ") is smaller than " + std::to_string(min_w) +
+                     "x" + std::to_string(min_h) +
+                     "; size-gated assertions skipped on this display");
+      std::fprintf(
+          stderr,
+          "donkey ui-test: NOTE window size %dx%d at scale %.2f (effective %dx%d) < %dx%d; "
+          "size-gated steps skipped\n",
+          w, h, static_cast<double>(effective_scale), effective_w, effective_h, min_w, min_h);
       while (next_ < commands_.size() && commands_[next_].name != "end_require") {
         ++next_;
       }
@@ -1496,11 +1509,16 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
     int w = 0;
     int h = 0;
     SDL_GetWindowSize(host.window, &w, &h);
+    const float display_scale = theme::current_scale() > 0.0f ? theme::current_scale() : 1.0f;
+    const float font_scale =
+        ImGui::GetStyle().FontScaleDpi > 0.0f ? ImGui::GetStyle().FontScaleDpi : display_scale;
+    const float effective_scale = std::max(display_scale, font_scale);
     log_.push_back(panel + " visible rows at " + std::to_string(w) + "x" + std::to_string(h) +
-                   ": " + std::to_string(got));
+                   " (scale " + std::to_string(effective_scale) + "): " + std::to_string(got));
     if (got < want) {
       fail(c, panel + " shows " + std::to_string(got) + " visible rows at " + std::to_string(w) +
-                  "x" + std::to_string(h) + ", wanted at least " + std::to_string(want));
+                  "x" + std::to_string(h) + " (scale " + std::to_string(effective_scale) +
+                  "), wanted at least " + std::to_string(want));
     }
     return true;
   }

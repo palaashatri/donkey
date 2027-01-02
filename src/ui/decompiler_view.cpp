@@ -1663,7 +1663,7 @@ void decompiler(const Document& document, UiState& state) {
     }
   }
   const float line_step =
-      measured_line_step > 0.0f ? measured_line_step : ImGui::GetTextLineHeightWithSpacing();
+      measured_line_step > 0.0f ? measured_line_step : ImGui::GetFrameHeightWithSpacing();
   state.decompiler_visible_rows =
       line_step > 0.0f ? static_cast<int>(std::floor(pseudocode_body_h / line_step)) : 0;
   ImGui::EndChild();
