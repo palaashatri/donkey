@@ -174,6 +174,10 @@ class Session {
   /// DWARF is read, so a test can cancel at that point.
   void set_debug_info_hook_for_testing(std::function<void()> hook);
 
+  /// Test-only: runs on the restore worker immediately before checking whether
+  /// the restore was superseded/cancelled at the commit boundary.
+  void set_restore_pre_commit_hook_for_testing(std::function<void()> hook);
+
   /// Test-only: runs on the restore worker inside the database replacement,
   /// after the session lock is released, so a test can stand in for slow
   /// storage and check the session stays responsive.
@@ -320,6 +324,7 @@ class Session {
   std::function<void()> restore_post_commit_hook_;
   std::function<void(const CancellationToken&)> load_hook_;
   std::function<void()> debug_info_hook_;
+  std::function<void()> restore_pre_commit_hook_;
   std::function<void()> restore_replace_hook_;
   bool reanalysis_pending_ = false;
 
