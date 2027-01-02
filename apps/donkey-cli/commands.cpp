@@ -6940,9 +6940,9 @@ int command_project(const std::vector<std::string_view>& arguments) {
           }
         }
       }
-      if (std::filesystem::is_regular_file(src_fs, ec)) {
+      if (target_image.format != "raw" && std::filesystem::is_regular_file(src_fs, ec)) {
         auto loaded = load_binary(src_fs.string(), LoadOptions{});
-        if (loaded &&
+        if (loaded && loaded.value().image.format != BinaryFormat::Raw &&
             (target_image.sha256.empty() || loaded.value().image.sha256 == target_image.sha256)) {
           verified_endian = loaded.value().image.endian;
         }

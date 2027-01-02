@@ -113,6 +113,36 @@ if(DEFINED BINARY_BE AND EXISTS "${BINARY_BE}")
   endif()
 endif()
 
+# Refuse raw bi-endian images cleanly: ProjectImage does not store endianness and raw files have no
+# header, so reloading with default LoadOptions must never assume little-endian.
+set(RAW_BIN "${DIR}/raw_mips32be.bin")
+file(WRITE "${RAW_BIN}" "0123456789abcdef")
+set(DB_RAW "${DIR}/syms_raw.db")
+run_ok("project save raw BE" "${DONKEY_CLI}" project save "${DB_RAW}" "${RAW_BIN}"
+       --arch mips32 --endian big --base 0x1000 --entry 0x1000 --json)
+string(REGEX MATCH "\"image_id\": ([0-9]+)" _mraw "${out}")
+set(IMG_RAW_ID "${CMAKE_MATCH_1}")
+if("${IMG_RAW_ID}" STREQUAL "")
+  message(FATAL_ERROR "missing image_id for raw bi-endian binary")
+endif()
+run_ok("project rename raw BE" "${DONKEY_CLI}" project rename "${DB_RAW}" "${IMG_RAW_ID}" "0x1000" "sym_raw")
+set(OUT_ELF_RAW "${DIR}/symbols_raw.elf")
+execute_process(
+  COMMAND "${DONKEY_CLI}" project export-symbols "${DB_RAW}" "${IMG_RAW_ID}" "${OUT_ELF_RAW}" --base 0x1000
+  RESULT_VARIABLE raw_rc
+  OUTPUT_VARIABLE raw_out
+  ERROR_VARIABLE raw_err)
+if(raw_rc EQUAL 0)
+  message(FATAL_ERROR "export-symbols unexpectedly succeeded on raw bi-endian MIPS32 image")
+endif()
+string(FIND "${raw_err}" "symbol_export.endianness_unknown" POS_RAW_ERR)
+if(POS_RAW_ERR EQUAL -1)
+  message(FATAL_ERROR "expected symbol_export.endianness_unknown, got: ${raw_err}")
+endif()
+if(EXISTS "${OUT_ELF_RAW}")
+  message(FATAL_ERROR "refused raw bi-endian export-symbols unexpectedly created output file")
+endif()
+
 # Refuse overwriting the project database.
 execute_process(
   COMMAND "${DONKEY_CLI}" project export-symbols "${DB}" "${IMG_ID}" "${DB}"
