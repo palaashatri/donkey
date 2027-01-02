@@ -612,7 +612,7 @@ TEST(Session, SupersededRestoreAtCommitBoundaryDoesNotMutateDatabase) {
     std::unique_lock<std::mutex> lock(gate->mutex);
     gate->at_commit_boundary = true;
     gate->cv.notify_all();
-    gate->cv.wait_for(lock, std::chrono::seconds(5), [&]() { return gate->release; });
+    gate->cv.wait(lock, [&]() { return gate->release; });
   });
 
   session.restore_project(backup_path.str());
