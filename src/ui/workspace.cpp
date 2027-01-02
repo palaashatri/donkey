@@ -207,8 +207,17 @@ void Workspace::stop_script_runner() {
 }
 
 bool Workspace::has_background_activity() const {
-  if (state_.pseudocode_in_progress) {
-    return true;
+  if (state_.async_decompile) {
+    if (state_.async_decompile->scheduler.queued() != 0 ||
+        state_.async_decompile->scheduler.running() != 0) {
+      return true;
+    }
+    if (show_decompiler_ && state_.pseudocode_in_progress) {
+      std::lock_guard<std::mutex> lock(state_.async_decompile->mutex);
+      if (state_.async_decompile->ready) {
+        return true;
+      }
+    }
   }
   if (state_.search) {
     std::lock_guard<std::mutex> lock(state_.search->mutex);

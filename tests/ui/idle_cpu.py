@@ -107,15 +107,16 @@ def _process_cpu_seconds_windows(pid: int) -> float:
 
 def read_process_cpu_seconds(pid: int) -> float:
     if sys.platform.startswith("linux"):
-        with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
             stat_text = f.read()
         clk_tck = os.sysconf("SC_CLK_TCK")
         return _parse_proc_stat_cpu_seconds(stat_text, clk_tck)
     if sys.platform == "win32":
         return _process_cpu_seconds_windows(pid)
     # macOS and other POSIX/BSD systems.
+    ps_bin = shutil.which("ps") or "/bin/ps"
     out = subprocess.check_output(
-        ["ps", "-p", str(pid), "-o", "time="],
+        [ps_bin, "-p", str(pid), "-o", "time="],
         text=True,
         stderr=subprocess.STDOUT,
     )
@@ -143,55 +144,56 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     config_dir = tempfile.mkdtemp(prefix="donkey-idle-cpu-")
-    stderr_file = tempfile.TemporaryFile(mode="w+b")
-    proc: subprocess.Popen[bytes] | None = None
     try:
-        proc = subprocess.Popen(
-            [args.donkey, "--config-dir", config_dir, args.binary],
-            stdout=subprocess.DEVNULL,
-            stderr=stderr_file,
-        )
-        if not _sleep_while_alive(proc, args.settle):
-            stderr_file.seek(0)
-            detail = stderr_file.read(4096).decode("utf-8", errors="replace").strip()
-            print(
-                f"donkey exited during settle window with code {proc.returncode}: {detail}",
-                file=sys.stderr,
-            )
-            return 1
-
-        cpu_before = read_process_cpu_seconds(proc.pid)
-        wall_before = time.monotonic()
-        if not _sleep_while_alive(proc, args.sample):
-            stderr_file.seek(0)
-            detail = stderr_file.read(4096).decode("utf-8", errors="replace").strip()
-            print(
-                f"donkey exited during sample window with code {proc.returncode}: {detail}",
-                file=sys.stderr,
-            )
-            return 1
-        cpu_after = read_process_cpu_seconds(proc.pid)
-        wall_after = time.monotonic()
-
-        wall_delta = max(wall_after - wall_before, 1e-6)
-        cpu_delta = max(0.0, cpu_after - cpu_before)
-        percent = (cpu_delta / wall_delta) * 100.0
-        print(
-            f"idle CPU: {percent:.2f}% of one core "
-            f"(CPU {cpu_delta:.3f}s over {wall_delta:.2f}s; limit {args.max_percent:.0f}%)"
-        )
-        if percent > args.max_percent:
-            return 1
-        return 0
-    finally:
-        if proc is not None and proc.poll() is None:
-            proc.terminate()
+        with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+            proc: subprocess.Popen[bytes] | None = None
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-        stderr_file.close()
+                proc = subprocess.Popen(
+                    [args.donkey, "--config-dir", config_dir, args.binary],
+                    stdout=subprocess.DEVNULL,
+                    stderr=stderr_file,
+                )
+                if not _sleep_while_alive(proc, args.settle):
+                    stderr_file.seek(0)
+                    detail = stderr_file.read(4096).decode("utf-8", errors="replace").strip()
+                    print(
+                        f"donkey exited during settle window with code {proc.returncode}: {detail}",
+                        file=sys.stderr,
+                    )
+                    return 1
+
+                cpu_before = read_process_cpu_seconds(proc.pid)
+                wall_before = time.monotonic()
+                if not _sleep_while_alive(proc, args.sample):
+                    stderr_file.seek(0)
+                    detail = stderr_file.read(4096).decode("utf-8", errors="replace").strip()
+                    print(
+                        f"donkey exited during sample window with code {proc.returncode}: {detail}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                cpu_after = read_process_cpu_seconds(proc.pid)
+                wall_after = time.monotonic()
+
+                wall_delta = max(wall_after - wall_before, 1e-6)
+                cpu_delta = max(0.0, cpu_after - cpu_before)
+                percent = (cpu_delta / wall_delta) * 100.0
+                print(
+                    f"idle CPU: {percent:.2f}% of one core "
+                    f"(CPU {cpu_delta:.3f}s over {wall_delta:.2f}s; limit {args.max_percent:.0f}%)"
+                )
+                if percent > args.max_percent:
+                    return 1
+                return 0
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
+    finally:
         shutil.rmtree(config_dir, ignore_errors=True)
 
 
