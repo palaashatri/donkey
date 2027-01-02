@@ -290,8 +290,9 @@ void disassembly(const Document& document, UiState& state) {
   ImGui::TableSetupScrollFreeze(0, 1);
   const std::string max_addr_sample = "[*] " + components::format_address(std::max<std::uint64_t>(
                                                    cache.max_address, 0xffffffffULL));
-  ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed,
-                          ImGui::CalcTextSize(max_addr_sample.c_str()).x);
+  ImGui::TableSetupColumn(
+      "Address", ImGuiTableColumnFlags_WidthFixed,
+      ImGui::CalcTextSize(max_addr_sample.c_str()).x + ImGui::GetStyle().CellPadding.x * 2.0f);
   ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 0.85f);
   ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 3.1f);
   ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 1.15f);
