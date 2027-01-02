@@ -233,7 +233,7 @@ Result<bool> apply_debug_parameter_names(IrFunction& function, const DebugFuncti
   for (std::size_t i = 0; i < function.parameters.size(); ++i) {
     function.parameters[i].name = names[i];
   }
-  function.notes.push_back("parameter names come from the debug information");
+  function.add_note("debug_param_names", "parameter names come from the debug information");
   return true;
 }
 

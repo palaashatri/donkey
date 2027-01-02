@@ -16,12 +16,13 @@
 
 namespace donkey {
 
-inline constexpr std::string_view kIrJsonSchema = "donkey.ir.v1";
+inline constexpr std::string_view kIrJsonSchema = "donkey.ir.v2";
 
-/// Serializes `function` as one `donkey.ir.v1` JSON object. The function is
-/// verified first: a verifier failure returns its diagnostic and emits
-/// nothing (never a partial emission). A Partial function still yields its
-/// IR, with `partial` and `notes` verbatim.
+/// Serializes `function` as one `donkey.ir.v2` JSON object (adding `structured_notes` with
+/// machine-readable codes and optional hex instruction addresses alongside legacy `notes`). The
+/// function is verified first: a verifier failure returns its diagnostic and emits nothing (never
+/// a partial emission). A Partial function still yields its IR, with `partial`, `notes`, and
+/// `structured_notes` verbatim.
 [[nodiscard]] Result<std::string> ir_to_json(const IrFunction& function);
 
 }  // namespace donkey

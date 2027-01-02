@@ -125,7 +125,7 @@ TEST(IrJson, GoldenForTinyFunction) {
   const JsonValue root = parsed_json(golden_function());
 
   EXPECT_EQ(string_of(root, "schema"), donkey::kIrJsonSchema);
-  EXPECT_EQ(string_of(root, "schema"), "donkey.ir.v1");
+  EXPECT_EQ(string_of(root, "schema"), "donkey.ir.v2");
   EXPECT_EQ(string_of(root, "tool_version"), std::string(donkey::version()));
   EXPECT_EQ(string_of(root, "address"), "0x400100");
   EXPECT_EQ(string_of(root, "name"), "_start");

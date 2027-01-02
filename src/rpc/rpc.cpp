@@ -637,7 +637,7 @@ Reply callgraph_method(const JsonValue& params, Backend& backend, const Cancella
 // The one lift `decompile` and `ir` share (G31-T3): find the function, lift it, and name it
 // the way `donkey-cli decompile` names it -- debug names, then the user's rename and local
 // names, so a user name wins. `decompile` then formats pseudocode from it (the string
-// literals it prints are a formatter option, not IR); `ir` serializes it as `donkey.ir.v1`
+// literals it prints are a formatter option, not IR); `ir` serializes it as `donkey.ir.v2`
 // JSON. The lift runs on the caller's thread (never the render thread in the desktop);
 // callers publish the result only if the snapshot is still current and the token was not
 // cancelled while it ran.
@@ -781,14 +781,32 @@ Reply decompile_method(const JsonValue& params, Backend& backend, const Cancella
   for (const std::string& note : lift.function.notes) {
     notes.push_back(json_quote_utf8(note));
   }
+  std::vector<std::string> structured_notes;
+  std::set<std::string> structured_texts;
+  for (const IrNote& note : lift.function.structured_notes) {
+    structured_texts.insert(note.text);
+    std::string item =
+        "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
+    if (note.address.has_value()) {
+      item += ", \"address\": " + quote(hex(*note.address));
+    }
+    item += "}";
+    structured_notes.push_back(std::move(item));
+  }
+  for (const std::string& note : lift.function.notes) {
+    if (!structured_texts.contains(note)) {
+      structured_notes.push_back("{\"code\": \"note\", \"text\": " + json_quote_utf8(note) + "}");
+    }
+  }
   return success("{\"address\": " + quote(hex(lift.address)) +
                  ", \"name\": " + json_quote_utf8(lift.display_name) +
                  ", \"partial\": " + (lift.function.partial ? "true" : "false") +
                  ", \"notes\": " + join(notes, "[", "]") +
+                 ", \"structured_notes\": " + join(structured_notes, "[", "]") +
                  ", \"pseudocode\": " + json_quote_utf8(text.value()) + "}");
 }
 
-// One function's verified IR as `donkey.ir.v1` JSON (G31-T3), from the same lift as
+// One function's verified IR as `donkey.ir.v2` JSON (G31-T3), from the same lift as
 // `decompile`. An unknown function is `rpc.unknown_function`; a verifier failure is
 // `rpc.analysis_failed` and emits nothing. A Partial function still yields its IR, with
 // `partial` and `notes` verbatim.
@@ -942,6 +960,23 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
   for (const std::string& note : lift.function.notes) {
     notes.push_back(json_quote_utf8(note));
   }
+  std::vector<std::string> structured_notes;
+  std::set<std::string> structured_texts;
+  for (const IrNote& note : lift.function.structured_notes) {
+    structured_texts.insert(note.text);
+    std::string item =
+        "{\"code\": " + json_quote_utf8(note.code) + ", \"text\": " + json_quote_utf8(note.text);
+    if (note.address.has_value()) {
+      item += ", \"address\": " + quote(hex(*note.address));
+    }
+    item += "}";
+    structured_notes.push_back(std::move(item));
+  }
+  for (const std::string& note : lift.function.notes) {
+    if (!structured_texts.contains(note)) {
+      structured_notes.push_back("{\"code\": \"note\", \"text\": " + json_quote_utf8(note) + "}");
+    }
+  }
   const std::string ret_json =
       outcome.return_value.has_value() ? quote(hex(*outcome.return_value)) : "null";
   return success(
@@ -953,8 +988,8 @@ Reply emulate_method(const JsonValue& params, Backend& backend, const Cancellati
       ", \"registers\": " + join(regs_json, "[", "]") +
       ", \"memory_writes\": " + join(writes_json, "[", "]") +
       ", \"memory_writes_truncated\": " + (outcome.memory_writes_truncated ? "true" : "false") +
-      ", \"partial\": " + (lift.function.partial ? "true" : "false") +
-      ", \"notes\": " + join(notes, "[", "]") + "}");
+      ", \"partial\": " + (lift.function.partial ? "true" : "false") + ", \"notes\": " +
+      join(notes, "[", "]") + ", \"structured_notes\": " + join(structured_notes, "[", "]") + "}");
 }
 
 // The annotations the backend holds for the open binary.

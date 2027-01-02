@@ -224,6 +224,11 @@ struct StructuredLine {
   LineTag tag;
   /// The other statements printed in this line (the step of a `for` header).
   std::vector<std::uint64_t> folded_addresses;
+  /// True when `source_address` names a real instruction (including `0x0` in raw binaries).
+  bool has_source_address = false;
+  /// Condition/guard branch addresses printed inside this line (e.g. a `for` header's condition
+  /// branch) used to attach address-bearing notes without altering `folded_addresses` (#402).
+  std::vector<std::uint64_t> condition_addresses = {};
 };
 
 /// How the printer shows a function (G04-T5). Structured: no goto. WithGotos: structured code with

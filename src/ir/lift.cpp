@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -613,11 +614,13 @@ void note_canary_assumptions(IrFunction& function) {
   }
   if (slot_address_taken ||
       ((saved_unresolved || (frame_lea_unresolved && !saved_slots.empty())))) {
-    function.notes.push_back("the address of the saved stack-protector canary is taken");
+    function.add_note("canary_address_taken",
+                      "the address of the saved stack-protector canary is taken");
     function.partial = true;
   }
   if (wild_store) {
-    function.notes.push_back(
+    function.add_note(
+        "canary_assumption",
         "assumes the stack-protector canary is not modified by a store through a pointer");
   }
 }
@@ -1619,7 +1622,29 @@ struct Lifter {
     ++statement_count;
   }
 
-  void note(std::string text) { out.notes.push_back(std::move(text)); }
+  std::set<std::string> seen_note_texts;
+  std::set<std::tuple<std::string, std::string, std::optional<std::uint64_t>>>
+      seen_structured_notes;
+
+  void note(std::string text, std::string code = "note",
+            std::optional<std::uint64_t> address = std::nullopt) {
+    seen_note_texts.insert(text);
+    seen_structured_notes.emplace(code, text, address);
+    out.add_note(std::move(code), std::move(text), address);
+  }
+
+  /// Append a structured note unless an identical `(code, text, address)` has already been
+  /// recorded during this lift, and keep `out.notes` deduplicated by text in O(log n) (#402).
+  void add_note_once(std::string code, std::string text,
+                     std::optional<std::uint64_t> address = std::nullopt) {
+    if (!seen_structured_notes.emplace(code, text, address).second) {
+      return;
+    }
+    out.structured_notes.push_back(IrNote{std::move(code), text, address});
+    if (seen_note_texts.insert(text).second) {
+      out.notes.push_back(std::move(text));
+    }
+  }
 
   /// A result that depends on the MXCSR rounding mode. The caller may set a mode other than round
   /// to nearest, and this lifter does not model MXCSR, so the function is reported Partial with
@@ -1628,26 +1653,24 @@ struct Lifter {
     static const std::string kNote =
         "floating-point results assume the MXCSR rounding mode is round to nearest; a caller "
         "may set another mode, which is not modelled";
-    if (std::find(out.notes.begin(), out.notes.end(), kNote) == out.notes.end()) {
-      mark_partial(kNote);
-    } else {
-      out.partial = true;
-    }
+    add_note_once("mxcsr_rounding", kNote);
+    out.partial = true;
   }
 
   /// True when the function reads the stack-protector canary (G21-T8).
   bool uses_canary = false;
 
-  void mark_partial(std::string text) {
-    out.notes.push_back(std::move(text));
+  void mark_partial(std::string text, std::string code = "partial",
+                    std::optional<std::uint64_t> address = std::nullopt) {
+    note(std::move(text), std::move(code), address);
     out.partial = true;
   }
 
-  /// mark_partial for a reason that every call of a kind gives: the note is added once.
-  void mark_partial_once(const std::string& text) {
-    if (std::find(out.notes.begin(), out.notes.end(), text) == out.notes.end()) {
-      out.notes.push_back(text);
-    }
+  /// mark_partial for a reason that every call of a kind gives: deduplicated per `(code, text,
+  /// address)` in `structured_notes` and per `text` in `notes`.
+  void mark_partial_once(const std::string& text, std::string code = "partial",
+                         std::optional<std::uint64_t> address = std::nullopt) {
+    add_note_once(std::move(code), text, address);
     out.partial = true;
   }
 
@@ -2122,7 +2145,8 @@ struct Lifter {
                      const IrOperand& source) {
     mark_partial(
         "bsf and bsr with a zero source leave the destination undefined; that case is not "
-        "modelled");
+        "modelled",
+        "bit_scan_zero_undef", instruction.address);
     IrStatement statement;
     statement.dest = destination;
     statement.width = destination.width;
@@ -2548,7 +2572,8 @@ struct Lifter {
     const std::vector<Operand>& operands = instruction.structured_operands;
     const IrCondition condition = suffix_condition(instruction.mnemonic, set ? 3U : 4U);
     if (!flags_readable(condition)) {
-      mark_partial("'" + instruction.mnemonic + "' reads flags this lifter does not model");
+      mark_partial("'" + instruction.mnemonic + "' reads flags this lifter does not model",
+                   "flags_unmodelled", instruction.address);
     }
     if ((set && operands.size() != 1) || (!set && operands.size() != 2) ||
         operands[0].kind != OperandKind::Register) {
@@ -4102,7 +4127,7 @@ struct Lifter {
     IndirectCallResolution resolution =
         known_indirect_callee(image, analysis, options, instruction);
     if (!resolution.failure.empty()) {
-      note(resolution.failure);
+      note(resolution.failure, "indirect_call_unresolved", instruction.address);
     }
     return std::move(resolution.callee);
   }
@@ -4185,9 +4210,10 @@ struct Lifter {
         if (extra.contains(family) && !read_later.contains(family) &&
             !written_later.contains(family)) {
           note("possible argument mismatch: " + family + " is written at " +
-               hex_address(earlier.source_address) + " and not read before the call at " +
-               hex_address(statement.source_address) + ", whose prototype has " +
-               std::to_string(prototype.parameter_widths.size()) + " parameter(s)");
+                   hex_address(earlier.source_address) + " and not read before the call at " +
+                   hex_address(statement.source_address) + ", whose prototype has " +
+                   std::to_string(prototype.parameter_widths.size()) + " parameter(s)",
+               "call_arg_mismatch", statement.source_address);
         }
         written_later.insert(family);
       }
@@ -4220,13 +4246,15 @@ struct Lifter {
     const bool printf_family = is_printf_family(import);
     const bool scanf_family = is_scanf_family(import);
     if (!printf_family && !scanf_family) {
-      mark_partial_once("a variadic call shows its fixed arguments only");
+      mark_partial_once("a variadic call shows its fixed arguments only", "variadic_call",
+                        statement.source_address);
       return;
     }
     if (prototype.parameter_widths.empty() || prototype.parameter_widths.back() != 8) {
       mark_partial_once(
           "a variadic call whose last fixed parameter is not a pointer shows its fixed "
-          "arguments only");
+          "arguments only",
+          "variadic_call", statement.source_address);
       return;
     }
     const std::size_t format_index = prototype.parameter_widths.size() - 1;
@@ -4234,7 +4262,8 @@ struct Lifter {
         constant_register_value(block, internal::register_family(kSystemVArguments[format_index]));
     if (!address.has_value()) {
       mark_partial_once(
-          "a variadic call whose format string is not a constant shows its fixed arguments only");
+          "a variadic call whose format string is not a constant shows its fixed arguments only",
+          "variadic_call", statement.source_address);
       return;
     }
     std::optional<std::string> format;
@@ -4244,7 +4273,8 @@ struct Lifter {
     if (!format.has_value()) {
       mark_partial_once(
           "a variadic call whose format string is not readable in the image shows its fixed "
-          "arguments only");
+          "arguments only",
+          "variadic_call", statement.source_address);
       return;
     }
     const internal::FormatAnalysis parsed = scanf_family ? internal::analyze_scanf_format(*format)
@@ -4253,12 +4283,13 @@ struct Lifter {
     for (const internal::FormatArgument& argument : parsed.arguments) {
       if (argument.cls != internal::FormatArgumentClass::Integer) {
         mark_partial_once(
-            "a variadic call with a floating-point argument shows its integer arguments only");
+            "a variadic call with a floating-point argument shows its integer arguments only",
+            "variadic_call", statement.source_address);
         return;
       }
       if (next >= kSystemVArguments.size()) {
-        mark_partial_once(
-            "a variadic call with a stack argument shows its register arguments only");
+        mark_partial_once("a variadic call with a stack argument shows its register arguments only",
+                          "variadic_call", statement.source_address);
         return;
       }
       statement.call_arguments.push_back(
@@ -4269,7 +4300,8 @@ struct Lifter {
       mark_partial_once(
           "a variadic call shows the arguments of its format string up to the first not "
           "modelled: " +
-          parsed.reason);
+              parsed.reason,
+          "variadic_call", statement.source_address);
     }
   }
 
@@ -4316,14 +4348,16 @@ struct Lifter {
       // The callee is an import, with no body to run: the oracle cannot execute the call, so the
       // caller is not Complete (G22-T4). The arguments and the result are the prototype's.
       mark_partial_once(
-          "a call to an imported function is not executed, so its caller is not verified");
+          "a call to an imported function is not executed, so its caller is not verified",
+          "import_call_unverified", instruction.address);
       return;
     }
     out.unresolved_calls.push_back(classify_unresolved_call(instruction, statement.a));
     push(block, std::move(statement));
     // The callee's effects on registers and memory are not modelled, so the
     // function cannot be Complete. The call itself stays in the IR.
-    mark_partial("outgoing call arguments and return values follow no modelled ABI");
+    mark_partial("outgoing call arguments and return values follow no modelled ABI",
+                 "call_args_unknown", instruction.address);
   }
 
   /// What kind of target a call has that stays without arguments and a result (G21 call census).
@@ -4591,10 +4625,12 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
       const ReturnClasses classes = classes_reaching_return(function, b, s, regs);
       if (classes.integer && classes.floating) {
         function.partial = true;
-        function.notes.push_back("both " + regs.integer_family + " and " + regs.float_family +
-                                 " are written on a path to this return; which one carries the "
-                                 "return value is not determined, so " +
-                                 regs.integer_family + " is assumed");
+        function.add_note("return_reg_ambiguous",
+                          "both " + regs.integer_family + " and " + regs.float_family +
+                              " are written on a path to this return; which one carries the "
+                              "return value is not determined, so " +
+                              regs.integer_family + " is assumed",
+                          statement.source_address);
         continue;
       }
       ReturnDefinition found;
@@ -4607,9 +4643,11 @@ void resolve_return_registers(IrFunction& function, const ReturnRegisters& regs)
       if (!found.found || found.unknown) {
         function.partial = true;
         // Name the architecture's integer return register (rax, or x0 on AArch64).
-        function.notes.push_back(
+        function.add_note(
+            "return_reg_unknown",
             "the returned register is not determined by the definitions that reach the return; " +
-            regs.integer_family + " is assumed");
+                regs.integer_family + " is assumed",
+            statement.source_address);
       } else if (found.float_value) {
         // A definition at a vector register's whole width (a packed move
         // or packed arithmetic, G08-T3 stages 3 and 4) makes a vector
@@ -4670,7 +4708,8 @@ void mark_mixed_parameters(IrFunction& function) {
   }
   if (integer && floating) {
     function.partial = true;
-    function.notes.push_back(
+    function.add_note(
+        "signature_mixed_params",
         "integer and floating-point parameters are both present; their order in the source is "
         "not recoverable from the registers, so the signature is Partial");
   }
@@ -4848,6 +4887,7 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
   }
 
   bool unprintable = false;
+  std::optional<std::uint64_t> unprintable_address = std::nullopt;
   for (IrBlock& block : function.blocks) {
     for (std::size_t i = 0; i < block.statements.size(); ++i) {
       if (!consumes_flags(block.statements[i])) {
@@ -4887,6 +4927,10 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
       }
       if (!chain_ok || chain.size() > 8) {
         unprintable = true;
+        if (!unprintable_address.has_value() &&
+            (block.statements[i].source_address != 0 || block.address == 0)) {
+          unprintable_address = block.statements[i].source_address;
+        }
         continue;
       }
 
@@ -4972,7 +5016,9 @@ void keep_condition_operands(IrFunction& function, Architecture architecture) {
   }
   if (unprintable) {
     function.partial = true;
-    function.notes.push_back("a condition reads flags that have no C form; it prints as flags");
+    function.add_note("flags_unprintable",
+                      "a condition reads flags that have no C form; it prints as flags",
+                      unprintable_address);
   }
 }
 
@@ -5152,11 +5198,13 @@ Result<bool> keep_blocks_reachable_from_entry(IrFunction& function, const Analys
     if (removed > left_out.size()) {
       list += ", and " + std::to_string(removed - left_out.size()) + " more";
     }
-    function.notes.push_back(
+    function.add_note(
+        "unreachable_blocks",
         std::to_string(removed) +
-        " block(s) are not reached by modelled control flow from the entry and are not shown "
-        "(a jump out of the function is a tail call, so the code it reaches is not included): " +
-        list);
+            " block(s) are not reached by modelled control flow from the entry and are not shown "
+            "(a jump out of the function is a tail call, so the code it reaches is not "
+            "included): " +
+            list);
   }
   return true;
 }
@@ -5236,16 +5284,20 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture,
     }
   }
   // Simulates one block from `state`; with `report`, the first read of a clobbered register is
-  // returned.
+  // returned alongside the reading statement's source address (#402).
+  struct ClobberReport {
+    std::string family;
+    std::uint64_t address = 0;
+  };
   const auto simulate = [&](const IrBlock& block, State& state,
-                            std::optional<std::string>* report) {
+                            std::optional<ClobberReport>* report) {
     for (const IrStatement& statement : block.statements) {
       std::vector<std::string> reads;
       collect_reads(statement, reads);
       if (report != nullptr && !report->has_value()) {
         for (const std::string& family : reads) {
           if (state.count(family) != 0) {
-            *report = family;
+            *report = ClobberReport{family, statement.source_address};
             break;
           }
         }
@@ -5300,13 +5352,15 @@ void check_call_clobbers_impl(IrFunction& function, Architecture architecture,
   }
   for (std::size_t b = 0; b < count; ++b) {
     State state = in[b];
-    std::optional<std::string> report;
+    std::optional<ClobberReport> report;
     simulate(function.blocks[b], state, &report);
     if (report.has_value()) {
       function.partial = true;
-      function.notes.push_back("register " + *report +
-                               " is read after a call that does not define it; the value is not "
-                               "the caller's, so the function is not Complete");
+      function.add_note("post_call_read",
+                        "register " + report->family +
+                            " is read after a call that does not define it; the value is not "
+                            "the caller's, so the function is not Complete",
+                        report->address);
       return;
     }
   }
@@ -5431,8 +5485,16 @@ void check_sign_only_results_impl(IrFunction& function) {
   const auto is_whole = [&](const Junk& state, const IrOperand& operand) {
     return operand.width == 4 && holds_whole(state, operand);
   };
-  // Runs one block from `state`. Returns true when a tainted bit is used.
-  const auto simulate = [&](const IrBlock& block, Junk& state) {
+  // Runs one block from `state`. Returns true when a tainted bit is used, recording the
+  // offending statement's address when `offending_address` is non-null.
+  const auto simulate = [&](const IrBlock& block, Junk& state,
+                            std::uint64_t* offending_address = nullptr) {
+    const auto fail_at = [&](const IrStatement& statement) {
+      if (offending_address != nullptr) {
+        *offending_address = statement.source_address;
+      }
+      return true;
+    };
     // The flags come from an accepted zero test of the whole result. Zero, sign and the conditions
     // built on them agree for the model's -1, 0 or 1 and the library's int; parity does not (it
     // depends on the low byte), so a condition on it reads the value.
@@ -5441,7 +5503,7 @@ void check_sign_only_results_impl(IrFunction& function) {
       if (zero_flags && (statement.op == IrOp::CondBranch || statement.op == IrOp::CondAssign) &&
           (statement.condition == IrCondition::Parity ||
            statement.condition == IrCondition::NoParity)) {
-        return true;
+        return fail_at(statement);
       }
       if (statement.op == IrOp::Call || statement.op == IrOp::Test ||
           statement.op == IrOp::Compare || statement.op == IrOp::CondCompare ||
@@ -5453,11 +5515,11 @@ void check_sign_only_results_impl(IrFunction& function) {
             statement.call_model.empty() ? nullptr : find_libc_model(statement.call_model);
         for (const IrOperand& argument : statement.call_arguments) {
           if (read_junk(state, argument) != 0) {
-            return true;
+            return fail_at(statement);
           }
         }
         if (address_junk(state, statement.a)) {
-          return true;
+          return fail_at(statement);
         }
         if (model != nullptr && model->sign_only) {
           state["rax"] = 0xffff'ffffU;
@@ -5473,7 +5535,7 @@ void check_sign_only_results_impl(IrFunction& function) {
       }
       if (address_junk(state, statement.a) || address_junk(state, statement.b) ||
           address_junk(state, statement.c) || address_junk(state, statement.dest)) {
-        return true;
+        return fail_at(statement);
       }
       const std::uint64_t ja = read_junk(state, statement.a);
       const std::uint64_t jb = read_junk(state, statement.b);
@@ -5487,7 +5549,7 @@ void check_sign_only_results_impl(IrFunction& function) {
             (statement.op == IrOp::Compare && is_whole(state, statement.a) &&
              statement.b.kind == IrOperandKind::Constant && statement.b.constant == 0);
         if (any && !zero_test) {
-          return true;
+          return fail_at(statement);
         }
         zero_flags = any && zero_test;
         continue;
@@ -5495,13 +5557,13 @@ void check_sign_only_results_impl(IrFunction& function) {
       if (statement.op == IrOp::Return || statement.op == IrOp::Switch) {
         const auto rax = state.find("rax");
         if (any || (rax != state.end() && rax->second != 0)) {
-          return true;
+          return fail_at(statement);
         }
         continue;
       }
       if (statement.dest.kind != IrOperandKind::Register || statement.dest.reg.empty()) {
         if (any) {
-          return true;  // a store, or an operation with no register result
+          return fail_at(statement);  // a store, or an operation with no register result
         }
         continue;
       }
@@ -5553,7 +5615,8 @@ void check_sign_only_results_impl(IrFunction& function) {
           break;
         default:
           if (any) {
-            return true;  // an operation the check does not follow reads a tainted bit
+            return fail_at(
+                statement);  // an operation the check does not follow reads a tainted bit
           }
           break;
       }
@@ -5618,11 +5681,14 @@ void check_sign_only_results_impl(IrFunction& function) {
   }
   for (std::size_t b = 0; b < count; ++b) {
     Junk state = in[b];
-    if (simulate(function.blocks[b], state)) {
+    std::uint64_t bad_addr = 0;
+    if (simulate(function.blocks[b], state, &bad_addr)) {
       function.partial = true;
-      function.notes.push_back(
+      function.add_note(
+          "sign_only_result_used",
           "the result of strcmp, strncmp or memcmp is used other than in a test against zero; the "
-          "model gives its sign only, so the function is not Complete");
+          "model gives its sign only, so the function is not Complete",
+          bad_addr);
       return;
     }
   }
@@ -5865,7 +5931,7 @@ bool resolve_known_call(const BinaryImage& image, const AnalysisResult& analysis
     return true;
   }
   if (lifted != nullptr && !indirect.failure.empty()) {
-    lifted->notes.push_back(indirect.failure);
+    lifted->add_note("indirect_call_unresolved", indirect.failure, statement.source_address);
   }
   return false;
 }
@@ -5896,7 +5962,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       if (const auto broken = internal::check_frame(lifted.value(), image.architecture,
                                                     internal::FrameContract::Own)) {
         lifted.value().partial = true;
-        lifted.value().notes.push_back(*broken);
+        lifted.value().add_note("frame_contract_broken", *broken);
       }
       if (options.run_passes) {
         run_ir_passes(lifted.value(), PassOptions{image.architecture, image.format, {}});
@@ -5942,7 +6008,8 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
   lifter.out.address = function.address;
   lifter.out.name = function.name.empty() ? "sub" : function.name;
   lifter.out.partial = function.estimated;
-  lifter.out.notes.push_back(
+  lifter.out.add_note(
+      "lifter_subset",
       image.architecture == Architecture::X86
           ? "x86-32 subset; register aliases are not canonicalised, cdecl stack arguments are "
             "not recovered and locals are not recovered"
@@ -6039,7 +6106,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       // names. lea ignores the segment, so it keeps its meaning and is lifted as before.
       if (mnemonic != "lea" && has_segment_memory_operand(instruction)) {
         lifter.unsupported(out_block, instruction);
-        lifter.mark_partial(kSegmentRelativeNote);
+        lifter.mark_partial(kSegmentRelativeNote, "segment_relative", instruction.address);
         lifter.flags_state = Lifter::FlagsState::Unknown;
         continue;
       }
@@ -6053,10 +6120,12 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         statement.condition = condition;
         statement.a = IrOperand::register_ref("flags", lifter.pointer_width);
         if (!lifter.flags_readable(condition)) {
-          lifter.mark_partial("conditional branch depends on flags this lifter does not model");
+          lifter.mark_partial("conditional branch depends on flags this lifter does not model",
+                              "branch_flags_unmodelled", instruction.address);
         }
         if (condition == IrCondition::None) {
-          lifter.mark_partial("unsupported condition code '" + mnemonic + "'");
+          lifter.mark_partial("unsupported condition code '" + mnemonic + "'",
+                              "branch_condition_unsupported", instruction.address);
           condition = IrCondition::NonZero;
           statement.condition = condition;
         }
@@ -6073,7 +6142,8 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
           continue;
         }
         if (target == lifter.block_by_address.end()) {
-          lifter.mark_partial("conditional branch target is outside this function");
+          lifter.mark_partial("conditional branch target is outside this function",
+                              "branch_outside_function", instruction.address);
           statement.b = IrOperand::block_ref(0);
         } else {
           statement.b = IrOperand::block_ref(target->second);
@@ -6134,7 +6204,8 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
             lifter.push(out_block, std::move(sw));
             continue;
           }
-          lifter.mark_partial("jump table cases lie outside this function");
+          lifter.mark_partial("jump table cases lie outside this function",
+                              "jump_table_outside_function", instruction.address);
         }
         if (target == lifter.block_by_address.end()) {
           // Tail call or an unmodelled target: stop here instead of inventing
@@ -6161,9 +6232,11 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
           if (model != nullptr) {
             lifter.resolve_model_call(call, *model);
             lifter.push(out_block, std::move(call));
-            lifter.out.notes.push_back(
+            lifter.out.add_note(
+                "tail_call_model",
                 "a jump to a C library function is lifted as a call of its model, followed by a "
-                "return");
+                "return",
+                instruction.address);
           } else if (const auto* prototype =
                          lifter.function.import_name.empty()
                              ? internal::no_return_prototype(image, analysis, call.a)
@@ -6178,17 +6251,21 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
             // function's (0), and its stack arguments are at [rsp + offset] (G21-T3).
             lifter.resolve_call_statement(call, *callee, 0);
             lifter.push(out_block, std::move(call));
-            lifter.out.notes.push_back(
+            lifter.out.add_note(
+                "tail_call_known",
                 "a jump to a known function is lifted as a call with its inferred arguments and "
-                "result, followed by a return");
+                "result, followed by a return",
+                instruction.address);
           } else if (const auto indirect = lifter.known_indirect(instruction)) {
             // An indirect tail call whose whole target set the analysis proved and whose
             // summaries agree (G21-T6-S3): the operand stays indirect.
             lifter.resolve_indirect_statement(call, *indirect, 0);
             lifter.push(out_block, std::move(call));
-            lifter.out.notes.push_back(
+            lifter.out.add_note(
+                "tail_call_known",
                 "a jump to a known function is lifted as a call with its inferred arguments and "
-                "result, followed by a return");
+                "result, followed by a return",
+                instruction.address);
           } else {
             // An import stub's own jump through its slot is the import, not a call of the program.
             if (lifter.function.import_name.empty() && lifter.function.stub_target.empty()) {
@@ -6196,7 +6273,8 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
                   lifter.classify_unresolved_call(instruction, call.a));
             }
             lifter.push(out_block, std::move(call));
-            lifter.mark_partial("jump leaves the function; treated as a tail call");
+            lifter.mark_partial("jump leaves the function; treated as a tail call", "tail_call",
+                                instruction.address);
           }
           // A tail call to a function that does not return (G24-T3): nothing comes back to return.
           if (internal::end_block_at_no_return_call(analysis, out_block, lifter.pointer_width)) {
@@ -6323,7 +6401,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         lifter.flags_state = flags_before;
       }
       if (lifter.limit_reached()) {
-        lifter.mark_partial("statement limit reached");
+        lifter.mark_partial("statement limit reached", "statement_limit", instruction.address);
         break;
       }
     }
@@ -6371,6 +6449,7 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
   // the last block there is no fallthrough block, so add an explicit exit block
   // for the unknown path instead of emitting IR that cannot be rendered.
   if (lifter.out.blocks.back().statements.back().op == IrOp::CondBranch) {
+    const std::uint64_t branch_addr = lifter.out.blocks.back().statements.back().source_address;
     IrBlock exit_block;
     exit_block.address = lifter.blocks.back()->end_address;
     IrStatement statement;
@@ -6381,13 +6460,17 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
     exit_block.statements.push_back(std::move(statement));
     lifter.out.blocks.push_back(std::move(exit_block));
     lifter.out.partial = true;
-    lifter.note("conditional fallthrough leaves the function; exit path is unmodelled");
+    lifter.note("conditional fallthrough leaves the function; exit path is unmodelled",
+                "fallthrough_exit", branch_addr);
   }
   // The exit blocks of conditional tail calls, one per target: a call of the target, with its
   // inferred signature when it is a known function of the image, and a return of its result.
-  std::map<std::uint64_t, std::uint32_t> tail_exit_by_target;
-  // The targets whose exit call stays unresolved: each branch to one is a call site of the census.
-  std::set<std::uint64_t> unresolved_tail_targets;
+  enum class TailExitKind : std::uint8_t { Modelled, NoReturn, Known, Unresolved };
+  struct TailExitInfo {
+    std::uint32_t block = 0;
+    TailExitKind kind = TailExitKind::Unresolved;
+  };
+  std::map<std::uint64_t, TailExitInfo> tail_exit_by_target;
   for (const ConditionalTailCall& pending : conditional_tail_calls) {
     if (pending.block >= lifter.out.blocks.size() ||
         pending.statement >= lifter.out.blocks[pending.block].statements.size()) {
@@ -6404,36 +6487,21 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
       call.source_address = instruction.address;
       call.width = lifter.pointer_width;
       call.a = IrOperand::constant_value(target, lifter.pointer_width);
+      TailExitKind kind = TailExitKind::Unresolved;
       if (const LibcModel* model = lifter.modelled_call(call.a); model != nullptr) {
         lifter.resolve_model_call(call, *model);
-        const std::string note =
-            "a conditional jump to a C library function is lifted as a branch to a call of its "
-            "model, followed by a return";
-        if (std::find(lifter.out.notes.begin(), lifter.out.notes.end(), note) ==
-            lifter.out.notes.end()) {
-          lifter.note(note);
-        }
+        kind = TailExitKind::Modelled;
       } else if (const auto* prototype = internal::no_return_prototype(image, analysis, call.a)) {
         // A conditional tail call of a bound no-return import with a fixed prototype (G21-T5).
         internal::apply_no_return_prototype(image, call, *prototype);
+        kind = TailExitKind::NoReturn;
       } else if (const auto callee = lifter.known_callee(instruction)) {
         // A conditional tail call: the branch pushes no return address either (G21-T3).
         lifter.resolve_call_statement(call, *callee, 0);
-        const std::string note =
-            "a conditional jump to a known function is lifted as a branch to a call with its "
-            "inferred arguments and result, followed by a return";
-        if (std::find(lifter.out.notes.begin(), lifter.out.notes.end(), note) ==
-            lifter.out.notes.end()) {
-          lifter.note(note);
-        }
+        kind = TailExitKind::Known;
       } else {
-        unresolved_tail_targets.insert(target);
-        const std::string note = "conditional jump leaves the function; treated as a tail call";
         lifter.out.partial = true;
-        if (std::find(lifter.out.notes.begin(), lifter.out.notes.end(), note) ==
-            lifter.out.notes.end()) {
-          lifter.note(note);
-        }
+        kind = TailExitKind::Unresolved;
       }
       exit_block.statements.push_back(std::move(call));
       // A conditional tail call to a function that does not return (G24-T3): nothing comes back.
@@ -6445,17 +6513,41 @@ Result<IrFunction> lift_body(const BinaryImage& image, const AnalysisResult& ana
         tail.a = IrOperand::register_ref(lifter.return_register, lifter.pointer_width);
         exit_block.statements.push_back(std::move(tail));
       }
-      exit =
-          tail_exit_by_target.emplace(target, static_cast<std::uint32_t>(lifter.out.blocks.size()))
-              .first;
+      exit = tail_exit_by_target
+                 .emplace(target,
+                          TailExitInfo{static_cast<std::uint32_t>(lifter.out.blocks.size()), kind})
+                 .first;
       lifter.out.blocks.push_back(std::move(exit_block));
     }
-    if (unresolved_tail_targets.contains(target)) {
-      lifter.out.unresolved_calls.push_back(lifter.classify_unresolved_call(
-          instruction, IrOperand::constant_value(target, lifter.pointer_width)));
+    // Record each conditional branch site's own structured note even when multiple branches share
+    // the same deduplicated external exit block (#402).
+    switch (exit->second.kind) {
+      case TailExitKind::Modelled:
+        lifter.add_note_once(
+            "conditional_tail_call_model",
+            "a conditional jump to a C library function is lifted as a branch to a call of its "
+            "model, followed by a return",
+            instruction.address);
+        break;
+      case TailExitKind::Known:
+        lifter.add_note_once(
+            "conditional_tail_call_known",
+            "a conditional jump to a known function is lifted as a branch to a call with its "
+            "inferred arguments and result, followed by a return",
+            instruction.address);
+        break;
+      case TailExitKind::Unresolved:
+        lifter.add_note_once("conditional_tail_call",
+                             "conditional jump leaves the function; treated as a tail call",
+                             instruction.address);
+        lifter.out.unresolved_calls.push_back(lifter.classify_unresolved_call(
+            instruction, IrOperand::constant_value(target, lifter.pointer_width)));
+        break;
+      case TailExitKind::NoReturn:
+        break;
     }
     lifter.out.blocks[pending.block].statements[pending.statement].b =
-        IrOperand::block_ref(exit->second);
+        IrOperand::block_ref(exit->second.block);
   }
   const ReturnRegisters return_registers = image.architecture == Architecture::AArch64
                                                ? ReturnRegisters{"x0", "v0", true}
@@ -6560,7 +6652,8 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
     }
     if (ends_unreachable && !returns) {
       lifted.value().partial = true;
-      lifted.value().notes.push_back(
+      lifted.value().add_note(
+          "no_returning_path",
           "no path returns: every path ends in a call that does not return, so nothing is "
           "compared");
     }
@@ -6582,12 +6675,13 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
                       static_cast<unsigned long long>(range.start),
                       static_cast<unsigned long long>(range.end),
                       static_cast<unsigned long long>(range.landing_pad));
-        lifted.value().notes.push_back(text);
+        lifted.value().add_note("exception_handling", text);
         ++named;
       }
       if (function.exception_ranges.size() > named) {
-        lifted.value().notes.push_back(std::to_string(function.exception_ranges.size() - named) +
-                                       " more protected range(s) not listed");
+        lifted.value().add_note("exception_handling",
+                                std::to_string(function.exception_ranges.size() - named) +
+                                    " more protected range(s) not listed");
       }
       for (IrBlock& block : lifted.value().blocks) {
         for (IrStatement& statement : block.statements) {
@@ -6605,7 +6699,8 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
     }
     if (function.from_exception_handler) {
       lifted.value().partial = true;
-      lifted.value().notes.push_back(
+      lifted.value().add_note(
+          "exception_landing_pad",
           "entered as an exception landing pad; exception handling is not modelled");
     }
     name_call_targets(analysis, function, lifted.value());
@@ -6618,14 +6713,14 @@ Result<IrFunction> lift_function(const BinaryImage& image, const AnalysisResult&
     // pseudocode stays C; the note says what the function is.
     if (!function.import_name.empty() && is_c_identifier(function.import_name)) {
       lifted.value().name = function.import_name;
-      lifted.value().notes.push_back("import stub: jumps to the imported function " +
-                                     function.import_name + " through its GOT slot");
+      lifted.value().add_note("import_stub", "import stub: jumps to the imported function " +
+                                                 function.import_name + " through its GOT slot");
     } else if (!function.stub_target.empty() && is_c_identifier(function.stub_target)) {
       // A stub of a function the image defines itself (`own_fn@plt`) prints under that name too,
       // as its callers print it; it is not an import, so it gets no import note.
       lifted.value().name = function.stub_target;
-      lifted.value().notes.push_back("PLT stub: jumps to " + function.stub_target +
-                                     " through its GOT slot");
+      lifted.value().add_note(
+          "plt_stub", "PLT stub: jumps to " + function.stub_target + " through its GOT slot");
     }
   }
   return lifted;

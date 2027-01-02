@@ -1353,6 +1353,7 @@ std::optional<IrFunction> split_irreducible(const IrFunction& function, std::str
       out.name = function.name;
       out.partial = function.partial;
       out.notes = function.notes;
+      out.structured_notes = function.structured_notes;
       out.parameters = function.parameters;
       out.return_width = function.return_width;
       out.return_floating_point = function.return_floating_point;
@@ -2064,12 +2065,15 @@ struct Structurer {
             (!fb_active_.empty() &&
              (fallthrough == fb_active_.back()->header ||
               (fb_active_.back()->has_follow && fallthrough == fb_active_.back()->follow)));
+        const auto branch_addr = branch_address_of(block);
+        const auto cond_addrs = condition_addresses_of(block);
         if (join == count && taken != join && fallthrough != join && !fallthrough_is_edge) {
           // Both arms leave by return (or an edge): the taken arm is an `if` of its own and the
           // fall-through arm continues at this nesting level, so a chain of such tests stays flat.
           // Tagged as an `if` without an else: the taken arm never falls out, and the code after
           // the `}` is the fall-through.
-          line("if (" + condition_of(block, false) + ") {", 0, make_tag(LineKind::IfOpen, block));
+          line("if (" + condition_of(block, false) + ") {", branch_addr.value_or(0),
+               make_tag(LineKind::IfOpen, block), {}, branch_addr.has_value(), cond_addrs);
           ++indent_;
           emit_arm(taken, join);
           --indent_;
@@ -2081,20 +2085,23 @@ struct Structurer {
           continue;
         }
         if (taken == join) {
-          line("if (" + condition_of(block, true) + ") {", 0,
-               make_tag(LineKind::IfOpen, block, kNoBlock, true));
+          line("if (" + condition_of(block, true) + ") {", branch_addr.value_or(0),
+               make_tag(LineKind::IfOpen, block, kNoBlock, true), {}, branch_addr.has_value(),
+               cond_addrs);
           ++indent_;
           emit_arm(fallthrough, join);
           --indent_;
           line("}", 0, make_tag(LineKind::Close));
         } else if (fallthrough == join) {
-          line("if (" + condition_of(block, false) + ") {", 0, make_tag(LineKind::IfOpen, block));
+          line("if (" + condition_of(block, false) + ") {", branch_addr.value_or(0),
+               make_tag(LineKind::IfOpen, block), {}, branch_addr.has_value(), cond_addrs);
           ++indent_;
           emit_arm(taken, join);
           --indent_;
           line("}", 0, make_tag(LineKind::Close));
         } else {
-          line("if (" + condition_of(block, false) + ") {", 0, make_tag(LineKind::IfOpen, block));
+          line("if (" + condition_of(block, false) + ") {", branch_addr.value_or(0),
+               make_tag(LineKind::IfOpen, block), {}, branch_addr.has_value(), cond_addrs);
           ++indent_;
           emit_arm(taken, join);
           --indent_;
@@ -2124,19 +2131,50 @@ struct Structurer {
   }
 
  private:
+  [[nodiscard]] std::optional<std::uint64_t> branch_address_of(BlockId block) const {
+    if (block >= function_.blocks.size() || function_.blocks[block].statements.empty()) {
+      return std::nullopt;
+    }
+    const IrStatement& term = function_.blocks[block].statements.back();
+    if (term.source_address != 0 || function_.blocks[block].address == 0) {
+      return term.source_address;
+    }
+    return std::nullopt;
+  }
+
+  /// Address(es) of folded flag-producing comparison statements rendered inside `block`'s
+  /// branch condition (so notes like `post_call_read` / `sign_only_result_used` attach inline).
+  [[nodiscard]] std::vector<std::uint64_t> condition_addresses_of(BlockId block) const {
+    std::vector<std::uint64_t> out;
+    if (block >= function_.blocks.size() || function_.blocks[block].statements.size() < 2) {
+      return out;
+    }
+    const IrBlock& ir_block = function_.blocks[block];
+    const IrStatement* producer = flags_producer(ir_block, ir_block.statements.size() - 1);
+    if (producer != nullptr && (producer->source_address != 0 || ir_block.address == 0)) {
+      out.push_back(producer->source_address);
+    }
+    return out;
+  }
+
   void line(const std::string& text, std::uint64_t source_address = 0, LineTag tag = {},
-            std::vector<std::uint64_t> folded_addresses = {}) {
+            std::vector<std::uint64_t> folded_addresses = {},
+            std::optional<bool> explicit_has_address = std::nullopt,
+            std::vector<std::uint64_t> condition_addresses = {}) {
+    const bool has_addr = explicit_has_address.value_or(source_address != 0);
     if (text.empty()) {  // a marker: zero width, printed nowhere
-      lines_.push_back(
-          StructuredLine{std::string(), source_address, tag, std::move(folded_addresses)});
+      lines_.push_back(StructuredLine{std::string(), source_address, tag,
+                                      std::move(folded_addresses), has_addr,
+                                      std::move(condition_addresses)});
       return;
     }
     std::string indented(static_cast<std::size_t>(indent_) * 2, ' ');
     indented += text;
     out_ += indented;
     out_ += '\n';
-    lines_.push_back(
-        StructuredLine{std::move(indented), source_address, tag, std::move(folded_addresses)});
+    lines_.push_back(StructuredLine{std::move(indented), source_address, tag,
+                                    std::move(folded_addresses), has_addr,
+                                    std::move(condition_addresses)});
   }
 
   static std::uint64_t statement_key(BlockId block, std::size_t index) {
@@ -2174,12 +2212,14 @@ struct Structurer {
                                                 string_literals_, &body, index);
       if (body.statements[index].op == IrOp::Return && body.statements[index].unreachable) {
         // After a call that does not return (G24-T3): no text, but the block's end is tagged.
-        line("", body.statements[index].source_address, make_tag(LineKind::Return, block));
+        line("", body.statements[index].source_address, make_tag(LineKind::Return, block), {},
+             body.statements[index].source_address != 0 || body.address == 0);
         line_of_[statement_key(block, index)] = lines_.size() - 1;
       } else if (!text.empty()) {
         const LineKind kind =
             body.statements[index].op == IrOp::Return ? LineKind::Return : LineKind::Plain;
-        line(text, body.statements[index].source_address, make_tag(kind, block));
+        line(text, body.statements[index].source_address, make_tag(kind, block), {},
+             body.statements[index].source_address != 0 || body.address == 0);
         line_of_[statement_key(block, index)] = lines_.size() - 1;
       }
     }
@@ -2682,8 +2722,22 @@ struct Structurer {
       in_header_.insert(statement_key(plan.latch, i));
       step_addresses.push_back(latch_block.statements[i].source_address);
     }
+    std::vector<std::uint64_t> cond_addrs;
+    if (const auto guard_addr = branch_address_of(index); guard_addr.has_value()) {
+      cond_addrs.push_back(*guard_addr);
+    }
+    for (const std::uint64_t addr : condition_addresses_of(index)) {
+      cond_addrs.push_back(addr);
+    }
+    if (const auto latch_addr = branch_address_of(plan.latch); latch_addr.has_value()) {
+      cond_addrs.push_back(*latch_addr);
+    }
+    for (const std::uint64_t addr : condition_addresses_of(plan.latch)) {
+      cond_addrs.push_back(addr);
+    }
     line("for (" + init_text + "; " + condition + "; " + step_text + ") {", init_address,
-         guarded_for_tag(loop, plan), std::move(step_addresses));
+         guarded_for_tag(loop, plan), std::move(step_addresses),
+         plan.has_init && (init_address != 0 || guard_block.address == 0), std::move(cond_addrs));
     ++indent_;
     frames_.push_back(LoopFrame{loop.exit, 0});
     if (plan.latch == loop.header) {
@@ -2762,8 +2816,17 @@ struct Structurer {
       in_header_.insert(statement_key(plan.latch, i));
       step_addresses.push_back(latch_block.statements[i].source_address);
     }
+    std::vector<std::uint64_t> cond_addrs;
+    if (const auto latch_addr = branch_address_of(plan.latch); latch_addr.has_value()) {
+      cond_addrs.push_back(*latch_addr);
+    }
+    for (const std::uint64_t addr : condition_addresses_of(plan.latch)) {
+      cond_addrs.push_back(addr);
+    }
     line("for (" + init_text + "; " + condition + "; " + step_text + ") {", init_address,
-         guarded_for_tag(loop, plan), std::move(step_addresses));
+         guarded_for_tag(loop, plan), std::move(step_addresses),
+         plan.has_init && (init_address != 0 || function_.blocks[plan.preheader].address == 0),
+         std::move(cond_addrs));
     ++indent_;
     frames_.push_back(LoopFrame{loop.exit, 0});
     if (plan.latch == loop.header) {
@@ -2819,9 +2882,17 @@ struct Structurer {
       in_header_.insert(statement_key(plan.latch, index));
       step_addresses.push_back(latch_block.statements[index].source_address);
     }
+    std::vector<std::uint64_t> cond_addrs;
+    if (const auto header_addr = branch_address_of(loop.header); header_addr.has_value()) {
+      cond_addrs.push_back(*header_addr);
+    }
+    for (const std::uint64_t addr : condition_addresses_of(loop.header)) {
+      cond_addrs.push_back(addr);
+    }
     line("for (" + init_text + "; " + condition + "; " + step_text + ") {", init.source_address,
          make_tag(LineKind::ForOpen, loop.header, loop.exit, loop.negate_condition, true),
-         std::move(step_addresses));
+         std::move(step_addresses), init.source_address != 0 || preheader.address == 0,
+         std::move(cond_addrs));
     ++indent_;
     frames_.push_back(LoopFrame{loop.exit, 0});
     emit_range(loop.header + 1, loop.exit, loop.header);
@@ -3126,17 +3197,22 @@ struct Structurer {
   // temporary string or tag it built inline would take a slot in every level's frame (4 KiB per
   // level under Clang, which put the nesting bound over a 512 KiB stack).
   void if_open_line(BlockId block, bool negate) {
-    line("if (" + condition_of(block, negate) + ") {", 0,
-         make_tag(LineKind::IfOpen, block, kNoBlock, negate));
+    const auto addr = branch_address_of(block);
+    line("if (" + condition_of(block, negate) + ") {", addr.value_or(0),
+         make_tag(LineKind::IfOpen, block, kNoBlock, negate), {}, addr.has_value(),
+         condition_addresses_of(block));
   }
   void if_jump_line(BlockId block, LineKind jump, BlockId target) {
+    const auto addr = branch_address_of(block);
     line("if (" + condition_of(block, false) +
              (jump == LineKind::Break ? ") break;" : ") continue;"),
-         0, ifjump_tag(block, jump, target));
+         addr.value_or(0), ifjump_tag(block, jump, target), {}, addr.has_value(),
+         condition_addresses_of(block));
   }
   void switch_line(BlockId block, BlockId join, const IrOperand& selector) {
-    line("switch (" + render_operand(function_, selector, string_literals_) + ") {", 0,
-         make_tag(LineKind::SwitchOpen, block, join));
+    const auto addr = branch_address_of(block);
+    line("switch (" + render_operand(function_, selector, string_literals_) + ") {",
+         addr.value_or(0), make_tag(LineKind::SwitchOpen, block, join), {}, addr.has_value());
   }
   void case_line(std::uint64_t value) {
     char text[32];
@@ -3478,8 +3554,11 @@ struct Structurer {
           plan != for_plans_.end() && emit_counted_loop(loop, plan->second)) {
         return true;
       }
-      line("while (" + condition_of(loop.header, loop.negate_condition) + ") {", 0,
-           make_tag(LineKind::WhileOpen, loop.header, loop.exit, loop.negate_condition, true));
+      const auto header_addr = branch_address_of(loop.header);
+      line("while (" + condition_of(loop.header, loop.negate_condition) + ") {",
+           header_addr.value_or(0),
+           make_tag(LineKind::WhileOpen, loop.header, loop.exit, loop.negate_condition, true), {},
+           header_addr.has_value(), condition_addresses_of(loop.header));
       ++indent_;
       frames_.push_back(LoopFrame{loop.exit, 0});
       emit_range(first_body, loop.exit, loop.header);
@@ -3524,8 +3603,10 @@ struct Structurer {
     }
     frames_.pop_back();
     --indent_;
-    line("} while (" + condition_of(latch, loop.negate_condition) + ");", 0,
-         make_tag(LineKind::DoClose, latch, kNoBlock, loop.negate_condition));
+    const auto latch_addr = branch_address_of(latch);
+    line("} while (" + condition_of(latch, loop.negate_condition) + ");", latch_addr.value_or(0),
+         make_tag(LineKind::DoClose, latch, kNoBlock, loop.negate_condition), {},
+         latch_addr.has_value(), condition_addresses_of(latch));
     return true;
   }
 

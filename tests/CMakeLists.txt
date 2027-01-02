@@ -786,6 +786,7 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   donkey_ui_script(utf16 FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/utf16/utf16)
   # Inline data/array/string/undefined rows in Disassembly (G12-T2), cross-platform fixture.
   donkey_ui_script(default_layout)
+  donkey_ui_script(partial_notes FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/lea_stack_argument-x86_64)
   donkey_ui_script(data_inline FILE ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/strings/hello-x86_64)
   # The rename gesture (G12-T3) names main's parameter and a frame slot in the Decompiler.
   donkey_ui_script(rename)
@@ -1277,7 +1278,7 @@ set_tests_properties(cli.decompile_stack_argument_caller_passes_it PROPERTIES
 add_test(NAME cli.decompile_lea_stack_argument_caller_is_partial
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/calls/lea_stack_argument-x86_64)
 set_tests_properties(cli.decompile_lea_stack_argument_caller_is_partial PROPERTIES
-  PASS_REGULAR_EXPRESSION "// caller  \\[partial\\]\n// note: x86-64 subset[^\n]*\n// note: outgoing call arguments")
+  PASS_REGULAR_EXPRESSION "// caller  \\[partial\\]\n// note: x86-64 subset[^\n]*\n[^\n]*caller\\(.*outgoing call arguments")
 
 # G23-T4: a function with an Itanium LSDA protected range is Partial, its note marks the range,
 # and each call in it prints the landing pad it may unwind to. The fixture is a C++ AArch64 ELF
@@ -1947,7 +1948,7 @@ set_tests_properties(cli.functions_lists_import_stubs_by_name PROPERTIES
 add_test(NAME cli.decompile_prints_import_calls_by_name
          COMMAND donkey-cli decompile ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stubs/stubs_x86_64)
 set_tests_properties(cli.decompile_prints_import_calls_by_name PROPERTIES
-  PASS_REGULAR_EXPRESSION "\n    abort\\(\\).\n"
+  PASS_REGULAR_EXPRESSION "\n    abort\\(\\);(  /\\* note: [^\n]*\\*/)?\n"
   FAIL_REGULAR_EXPRESSION "sub_1060\\(|abort@plt\\(")
 add_test(NAME cli.xrefs_name_import_stubs
          COMMAND donkey-cli xrefs ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/stubs/stubs_x86_64 --json)
@@ -2015,7 +2016,7 @@ set_tests_properties(cli.decompile_notes_a_library_prototype PROPERTIES
   FIXTURES_REQUIRED typelib_db_applied
   # It opens the shared project database, so it runs alone with the cli.project_ tests.
   RESOURCE_LOCK donkey_cli_project_db
-  PASS_REGULAR_EXPRESSION "// note: library prototype \\(musl-libc 1.2.4\\): int puts\\(char \\*\\)")
+  PASS_REGULAR_EXPRESSION "// note: [^\n]*library prototype \\(musl-libc 1.2.4\\): int puts\\(char \\*\\)")
 
 # The musl library does not apply to a glibc program: its imports bind to libc.so.6 (the fixture
 # sysroot's stand-in), which the library does not describe. Nor to a program of another
@@ -2222,7 +2223,7 @@ set_tests_properties(cli.project_type_add_refuses_bit_fields_without_one_abi PRO
 add_test(NAME cli.decompile_json_lists_notes
          COMMAND donkey-cli decompile ${DONKEY_MUSL_PROGRAM} --json --function 0x117e)
 set_tests_properties(cli.decompile_json_lists_notes PROPERTIES
-  PASS_REGULAR_EXPRESSION "\"notes\": \\[\"[^\"]+\"[^]]*\\], \"unsupported\": \\[[^]]*\\], \"unresolved_calls\": \\[[^]]*\\], \"pseudocode\": \"")
+  PASS_REGULAR_EXPRESSION "\"structured_notes\": \\[.*\"code\": \"call_args_unknown\".*\"address\": \"0x1186\".*\\], \"notes\": \\[\"[^\"]+\"[^]]*\\], \"unsupported\": \\[[^]]*\\], \"unresolved_calls\": \\[[^]]*\\], \"pseudocode\": \"")
 add_test(NAME cli.decompile_no_pseudocode
          COMMAND donkey-cli decompile ${DONKEY_MUSL_PROGRAM} --json --no-pseudocode --function 0x117e)
 set_tests_properties(cli.decompile_no_pseudocode PROPERTIES

@@ -2575,7 +2575,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
     if (lifted) {
       if (const auto note = library_prototype_notes.find(function.address);
           note != library_prototype_notes.end()) {
-        lifted.value().notes.push_back(note->second);
+        lifted.value().add_note("library_prototype", note->second);
       }
       if (const auto found = user_names.find(function.address); found != user_names.end()) {
         auto applied = apply_user_local_names(lifted.value(), found->second);
@@ -2666,6 +2666,25 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         notes += (n == 0 ? "" : ", ") + quote(lifted.value().notes[n]);
       }
       notes += "]";
+      std::string structured_notes = "[";
+      std::set<std::string> structured_texts;
+      std::size_t structured_count = 0;
+      for (const IrNote& sn : lifted.value().structured_notes) {
+        structured_texts.insert(sn.text);
+        structured_notes += (structured_count++ == 0 ? "" : ", ") + std::string("{\"code\": ") +
+                            quote(sn.code) + ", \"text\": " + quote(sn.text);
+        if (sn.address.has_value()) {
+          structured_notes += ", \"address\": " + quote(hex(*sn.address));
+        }
+        structured_notes += "}";
+      }
+      for (const std::string& note : lifted.value().notes) {
+        if (!structured_texts.contains(note)) {
+          structured_notes += (structured_count++ == 0 ? "" : ", ") +
+                              std::string("{\"code\": \"note\", \"text\": ") + quote(note) + "}";
+        }
+      }
+      structured_notes += "]";
       // The text of each distinct Unsupported statement ("rol rdx, cl", "syscall"): an
       // instruction that is not lifted makes the function Partial without a note of its own.
       std::string unsupported = "[";
@@ -2717,7 +2736,8 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
              ", \"signature_inferred\": " + (lifted.value().signature_inferred ? "true" : "false") +
              ", \"indirect_calls\": " + indirect_calls_json(lifted.value()) +
              ", \"blocks\": " + std::to_string(lifted.value().blocks.size()) +
-             ", \"structure\": " + structure_json(lifted.value()) + ", \"notes\": " + notes +
+             ", \"structure\": " + structure_json(lifted.value()) +
+             ", \"structured_notes\": " + structured_notes + ", \"notes\": " + notes +
              ", \"unsupported\": " + unsupported + ", \"unresolved_calls\": " + unresolved;
       if (request.no_pseudocode) {
         out += "}";
@@ -2730,7 +2750,7 @@ int command_decompile(const std::vector<std::string_view>& arguments) {
         out +=
             "        {\"line\": " + std::to_string(li + 1) +
             ", \"text\": " + quote(pc.lines[li].text) + ", \"source_address\": " +
-            (pc.lines[li].source_address != 0 ? quote(hex(pc.lines[li].source_address)) : "null") +
+            (pc.lines[li].has_source_address ? quote(hex(pc.lines[li].source_address)) : "null") +
             "}";
       }
       out += pc.lines.empty() ? "]}" : "\n      ]}";
@@ -4989,7 +5009,7 @@ int command_export(const std::vector<std::string_view>& arguments) {
     if (lifted) {
       if (const auto note = library_prototype_notes.find(function->address);
           note != library_prototype_notes.end()) {
-        lifted.value().notes.push_back(note->second);
+        lifted.value().add_note("library_prototype", note->second);
       }
       if (const auto found = user_names.find(function->address); found != user_names.end()) {
         auto applied = apply_user_local_names(lifted.value(), found->second);
