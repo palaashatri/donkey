@@ -1493,10 +1493,12 @@ bool UiScriptRunner::execute(const Command& c, UiTestHost& host) {
       fail(c, "unknown panel '" + panel + "' (expected Disassembly or Decompiler)");
       return true;
     }
+    int w = 0;
+    int h = 0;
+    SDL_GetWindowSize(host.window, &w, &h);
+    log_.push_back(panel + " visible rows at " + std::to_string(w) + "x" + std::to_string(h) +
+                   ": " + std::to_string(got));
     if (got < want) {
-      int w = 0;
-      int h = 0;
-      SDL_GetWindowSize(host.window, &w, &h);
       fail(c, panel + " shows " + std::to_string(got) + " visible rows at " + std::to_string(w) +
                   "x" + std::to_string(h) + ", wanted at least " + std::to_string(want));
     }

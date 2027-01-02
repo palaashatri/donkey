@@ -36,6 +36,7 @@ struct DisassemblyCache {
   const Document* document = nullptr;
   std::weak_ptr<const Annotations> annotations_owner;
   std::string filter;
+  std::uint64_t max_address = 0;
   std::vector<std::uint32_t> indices;
   std::vector<DisasmDataRow> data_rows;
   /// Merged sorted rows when `data_rows` is non-empty; empty otherwise so instruction-only views
@@ -68,6 +69,7 @@ void rebuild(const Document& document, const UiState& state, DisassemblyCache& c
   cache.document = &document;
   cache.annotations_owner = state.annotations_owner;
   cache.filter = state.disassembly_filter;
+  cache.max_address = 0;
   cache.indices.clear();
   cache.data_rows.clear();
   cache.rows.clear();
@@ -79,6 +81,7 @@ void rebuild(const Document& document, const UiState& state, DisassemblyCache& c
   cache.indices.reserve(instructions.size());
   char address[32];
   for (std::uint32_t i = 0; i < instructions.size(); ++i) {
+    cache.max_address = std::max(cache.max_address, instructions[i].address);
     if (!cache.filter.empty()) {
       std::snprintf(address, sizeof(address), "%llx",
                     static_cast<unsigned long long>(instructions[i].address));
@@ -102,6 +105,7 @@ void rebuild(const Document& document, const UiState& state, DisassemblyCache& c
             [](const auto& a, const auto& b) { return a.first < b.first; });
   cache.data_rows.reserve(sorted.size());
   for (const auto& [addr, raw_text] : sorted) {
+    cache.max_address = std::max(cache.max_address, addr);
     std::uint64_t element_size = 0;
     std::uint64_t count = 0;
     StringEncoding encoding = StringEncoding::None;
@@ -274,6 +278,9 @@ void disassembly(const Document& document, UiState& state) {
                         instructions.size(), cache.data_rows.size());
   }
 
+  // Measure the height remaining below the filter input and row-count text before entering the
+  // scrollable table child window.
+  const float table_avail_height = std::max(0.0f, ImGui::GetContentRegionAvail().y);
   const ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
                                 ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV;
   if (!ImGui::BeginTable("##disasm", 5, flags)) {
@@ -281,8 +288,10 @@ void disassembly(const Document& document, UiState& state) {
     return;
   }
   ImGui::TableSetupScrollFreeze(0, 1);
+  const std::string max_addr_sample = "[*] " + components::format_address(std::max<std::uint64_t>(
+                                                   cache.max_address, 0xffffffffULL));
   ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed,
-                          ImGui::CalcTextSize("[*] 0x000000000").x);
+                          ImGui::CalcTextSize(max_addr_sample.c_str()).x);
   ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 0.85f);
   ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 3.1f);
   ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 1.15f);
@@ -295,9 +304,13 @@ void disassembly(const Document& document, UiState& state) {
   // When the selection changes elsewhere (Go to, Functions, Xrefs, Data, history),
   // bring its row into view; clicks inside this table do not jump.
   const float row_height = ImGui::GetTextLineHeightWithSpacing();
-  const float body_height = std::max(0.0f, ImGui::GetWindowHeight() - ImGui::GetFrameHeight());
+  const float cell_pad_y = ImGui::GetStyle().CellPadding.y * 2.0f;
+  const float header_height = ImGui::GetTextLineHeight() + cell_pad_y + 1.0f;
+  const float row_step = std::max(row_height, ImGui::GetTextLineHeight() + cell_pad_y);
+  const float table_height = std::min(table_avail_height, ImGui::GetWindowHeight());
+  const float body_height = std::max(0.0f, table_height - header_height);
   state.disasm_visible_rows =
-      row_height > 0.0f ? static_cast<int>(std::floor(body_height / row_height)) : 0;
+      row_step > 0.0f ? static_cast<int>(std::floor(body_height / row_step)) : 0;
   if (state.follow_selection &&
       state.selected_address != state.followed(SynchronisedView::Disassembly)) {
     std::size_t found_row = total_rows;
