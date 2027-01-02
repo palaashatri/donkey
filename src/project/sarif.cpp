@@ -445,13 +445,16 @@ Result<SarifDocument> import_sarif(std::string_view json_text, const SarifLimits
 
   std::size_t effective_uri_budget = limits.max_resolved_uri_bytes;
   if (effective_uri_budget == 0) {
-    std::size_t scaled = 0;
-    if (!checked::mul_overflow(json_text.size(), std::size_t{4}, scaled)) {
-      scaled = std::max<std::size_t>(scaled, 1U * 1024U * 1024U);
+    constexpr std::uint64_t kMinUriBudget = 1U * 1024U * 1024U;
+    const std::uint64_t max_bytes_u64 = static_cast<std::uint64_t>(limits.max_bytes);
+    std::uint64_t scaled = 0;
+    if (!checked::mul_overflow(static_cast<std::uint64_t>(json_text.size()), std::uint64_t{4},
+                               scaled)) {
+      scaled = std::max<std::uint64_t>(scaled, kMinUriBudget);
     } else {
-      scaled = limits.max_bytes;
+      scaled = max_bytes_u64;
     }
-    effective_uri_budget = std::min<std::size_t>(limits.max_bytes, scaled);
+    effective_uri_budget = static_cast<std::size_t>(std::min<std::uint64_t>(max_bytes_u64, scaled));
   }
   std::size_t resolved_uri_bytes = 0;
 
@@ -510,7 +513,14 @@ Result<SarifDocument> import_sarif(std::string_view json_text, const SarifLimits
                 return Diagnostic::make(Status::InvalidInput, "sarif.bad_artifact_index",
                                         "SARIF artifactLocation.index is invalid or out of range");
               }
-              auto assigned = assign_uri(artifact_uris[static_cast<std::size_t>(*idx.value())]);
+              const std::string& resolved_uri =
+                  artifact_uris[static_cast<std::size_t>(*idx.value())];
+              if (resolved_uri.empty() && *idx.value() != 0) {
+                return Diagnostic::make(
+                    Status::InvalidInput, "sarif.missing_artifact_uri",
+                    "SARIF artifactLocation.index references an artifact without a URI");
+              }
+              auto assigned = assign_uri(resolved_uri);
               if (!assigned) {
                 return assigned.diagnostic();
               }

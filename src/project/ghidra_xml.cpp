@@ -18,19 +18,31 @@ std::string hex_u64(std::uint64_t value) {
   return buf;
 }
 
-std::string xml_escape(std::string_view text, bool in_attr = false) {
-  std::string out;
-  out.reserve(text.size());
+bool has_invalid_xml_char(std::string_view text) noexcept {
   for (std::size_t i = 0; i < text.size(); ++i) {
     const char ch = text[i];
     const auto b = static_cast<unsigned char>(ch);
-    // Strip UTF-8 encodings of XML 1.0 forbidden noncharacters U+FFFE and U+FFFF.
+    if (b < 0x20U && ch != '\t' && ch != '\n' && ch != '\r') {
+      return true;
+    }
+    // XML 1.0 forbids U+FFFE (EF BF BE) and U+FFFF (EF BF BF).
     if (b == 0xEFU && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xBFU &&
         (static_cast<unsigned char>(text[i + 2]) == 0xBEU ||
          static_cast<unsigned char>(text[i + 2]) == 0xBFU)) {
-      i += 2;
-      continue;
+      return true;
     }
+  }
+  return false;
+}
+
+Result<std::string> xml_escape(std::string_view text, bool in_attr = false) {
+  if (has_invalid_xml_char(text)) {
+    return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_char",
+                            "text contains characters that XML 1.0 cannot represent");
+  }
+  std::string out;
+  out.reserve(text.size());
+  for (char ch : text) {
     switch (ch) {
       case '&':
         out += "&amp;";
@@ -57,9 +69,6 @@ std::string xml_escape(std::string_view text, bool in_attr = false) {
         out += in_attr ? "&#13;" : "\r";
         break;
       default:
-        if (b < 0x20U) {
-          continue;  // Strip invalid XML 1.0 control bytes.
-        }
         out.push_back(ch);
         break;
     }
@@ -86,23 +95,6 @@ bool is_ws(char ch) {
 bool is_name_char(char ch) {
   return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
          ch == '_' || ch == '-' || ch == ':' || ch == '.';
-}
-
-bool has_invalid_xml_char(std::string_view text) noexcept {
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    const char ch = text[i];
-    const auto b = static_cast<unsigned char>(ch);
-    if (b < 0x20U && ch != '\t' && ch != '\n' && ch != '\r') {
-      return true;
-    }
-    // XML 1.0 forbids U+FFFE (EF BF BE) and U+FFFF (EF BF BF).
-    if (b == 0xEFU && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xBFU &&
-        (static_cast<unsigned char>(text[i + 2]) == 0xBEU ||
-         static_cast<unsigned char>(text[i + 2]) == 0xBFU)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 Result<std::string> xml_unescape(std::string_view raw) {
@@ -183,7 +175,7 @@ std::string_view find_attr(const std::map<std::string, std::string>& attrs, cons
 
 }  // namespace
 
-std::string export_ghidra_xml(const AnnotationBundle& bundle) {
+Result<std::string> export_ghidra_xml(const AnnotationBundle& bundle) {
   std::vector<const Annotation*> functions;
   std::vector<const Annotation*> renames;
   std::vector<const Annotation*> comments;
@@ -221,41 +213,64 @@ std::string export_ghidra_xml(const AnnotationBundle& bundle) {
   std::sort(comments.begin(), comments.end(), by_addr_text);
   std::sort(bookmarks.begin(), bookmarks.end(), by_addr_text);
 
+  auto image_path = xml_escape(bundle.image.path, true);
+  if (!image_path) {
+    return image_path.diagnostic();
+  }
+  auto tool_version = xml_escape(bundle.tool_version, true);
+  if (!tool_version) {
+    return tool_version.diagnostic();
+  }
+
   std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  out += "<PROGRAM NAME=\"" + xml_escape(bundle.image.path, true) + "\" IMAGE_BASE=\"" +
+  out += "<PROGRAM NAME=\"" + image_path.value() + "\" IMAGE_BASE=\"" +
          hex_u64(bundle.image.image_base) + "\">\n";
-  out += "  <INFO_SOURCE TOOL=\"donkey\" VERSION=\"" + xml_escape(bundle.tool_version, true) +
-         "\"/>\n";
+  out += "  <INFO_SOURCE TOOL=\"donkey\" VERSION=\"" + tool_version.value() + "\"/>\n";
 
   out += "  <FUNCTIONS>\n";
   for (const Annotation* fn : functions) {
     const auto rename = rename_by_addr.find(fn->address);
     const std::string_view fn_name =
         rename != rename_by_addr.end() ? std::string_view{rename->second} : std::string_view{};
-    out += "    <FUNCTION ENTRY_POINT=\"" + hex_u64(fn->address) + "\" NAME=\"" +
-           xml_escape(fn_name, true) + "\"/>\n";
+    auto esc_name = xml_escape(fn_name, true);
+    if (!esc_name) {
+      return esc_name.diagnostic();
+    }
+    out += "    <FUNCTION ENTRY_POINT=\"" + hex_u64(fn->address) + "\" NAME=\"" + esc_name.value() +
+           "\"/>\n";
   }
   out += "  </FUNCTIONS>\n";
 
   out += "  <SYMBOL_TABLE>\n";
   for (const Annotation* sym : renames) {
-    out += "    <SYMBOL ADDRESS=\"" + hex_u64(sym->address) + "\" NAME=\"" +
-           xml_escape(sym->text, true) + "\" TYPE=\"Function\"/>\n";
+    auto esc_name = xml_escape(sym->text, true);
+    if (!esc_name) {
+      return esc_name.diagnostic();
+    }
+    out += "    <SYMBOL ADDRESS=\"" + hex_u64(sym->address) + "\" NAME=\"" + esc_name.value() +
+           "\" TYPE=\"Function\"/>\n";
   }
   out += "  </SYMBOL_TABLE>\n";
 
   out += "  <COMMENTS>\n";
   for (const Annotation* cmt : comments) {
+    auto esc_text = xml_escape(cmt->text);
+    if (!esc_text) {
+      return esc_text.diagnostic();
+    }
     out += "    <COMMENT ADDRESS=\"" + hex_u64(cmt->address) + "\" TYPE=\"end-of-line\">" +
-           xml_escape(cmt->text) + "</COMMENT>\n";
+           esc_text.value() + "</COMMENT>\n";
   }
   out += "  </COMMENTS>\n";
 
   out += "  <BOOKMARKS>\n";
   for (const Annotation* bm : bookmarks) {
+    auto esc_desc = xml_escape(bm->text, true);
+    if (!esc_desc) {
+      return esc_desc.diagnostic();
+    }
     out += "    <BOOKMARK ADDRESS=\"" + hex_u64(bm->address) +
-           "\" TYPE=\"Note\" CATEGORY=\"Donkey\" DESCRIPTION=\"" + xml_escape(bm->text, true) +
-           "\"/>\n";
+           "\" TYPE=\"Note\" CATEGORY=\"Donkey\" DESCRIPTION=\"" + esc_desc.value() + "\"/>\n";
   }
   out += "  </BOOKMARKS>\n";
   out += "</PROGRAM>\n";

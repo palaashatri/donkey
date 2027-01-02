@@ -18,13 +18,15 @@ TEST(GhidraXml, RoundTripsDeterministicSubsetWithEscaping) {
   bundle.annotations.push_back({AnnotationKind::Comment, 0x401010, "a < b && c > d \"ok\" 'q'"});
   bundle.annotations.push_back({AnnotationKind::Bookmark, 0x401020, "check & verify"});
 
-  const std::string xml1 = export_ghidra_xml(bundle);
-  const std::string xml2 = export_ghidra_xml(bundle);
-  EXPECT_EQ(xml1, xml2);
-  EXPECT_EQ(xml1.find("NAME=\"remove\""), std::string::npos);
-  EXPECT_NE(xml1.find("TYPE=\"end-of-line\""), std::string::npos);
+  const auto xml1 = export_ghidra_xml(bundle);
+  const auto xml2 = export_ghidra_xml(bundle);
+  ASSERT_TRUE(xml1.has_value()) << xml1.diagnostic().message;
+  ASSERT_TRUE(xml2.has_value()) << xml2.diagnostic().message;
+  EXPECT_EQ(xml1.value(), xml2.value());
+  EXPECT_EQ(xml1.value().find("NAME=\"remove\""), std::string::npos);
+  EXPECT_NE(xml1.value().find("TYPE=\"end-of-line\""), std::string::npos);
 
-  auto parsed = parse_ghidra_xml(xml1);
+  auto parsed = parse_ghidra_xml(xml1.value());
   ASSERT_TRUE(parsed.has_value()) << parsed.diagnostic().message;
   EXPECT_EQ(parsed.value().image.path, bundle.image.path);
   EXPECT_EQ(parsed.value().image.image_base, bundle.image.image_base);
@@ -87,10 +89,11 @@ TEST(GhidraXml, HandlesHexAddressesWhitespaceEntitiesUtf8AndRawLessThan) {
   EXPECT_EQ(parsed.value().annotations[2].address, 0x004010cdu);
   EXPECT_EQ(parsed.value().annotations[3].text, "first\nsecond\tthird\rend");
 
-  const std::string exported = export_ghidra_xml(parsed.value());
-  EXPECT_NE(exported.find("&#10;"), std::string::npos);
-  EXPECT_NE(exported.find("&#9;"), std::string::npos);
-  EXPECT_NE(exported.find("&#13;"), std::string::npos);
+  const auto exported = export_ghidra_xml(parsed.value());
+  ASSERT_TRUE(exported.has_value()) << exported.diagnostic().message;
+  EXPECT_NE(exported.value().find("&#10;"), std::string::npos);
+  EXPECT_NE(exported.value().find("&#9;"), std::string::npos);
+  EXPECT_NE(exported.value().find("&#13;"), std::string::npos);
 
   EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"a<b\"/>").has_value());
   EXPECT_TRUE(parse_ghidra_xml("<PROGRAM NAME=\"a&lt;b\"/>").has_value());
@@ -114,9 +117,29 @@ TEST(GhidraXml, HandlesHexAddressesWhitespaceEntitiesUtf8AndRawLessThan) {
   const auto supp = parse_ghidra_xml("<PROGRAM NAME=\"&#x1F600;\"/>");
   ASSERT_TRUE(supp.has_value()) << supp.diagnostic().message;
   EXPECT_EQ(supp.value().image.path, "\xF0\x9F\x98\x80");
-  const auto supp_roundtrip = parse_ghidra_xml(export_ghidra_xml(supp.value()));
+  const auto supp_xml = export_ghidra_xml(supp.value());
+  ASSERT_TRUE(supp_xml.has_value()) << supp_xml.diagnostic().message;
+  const auto supp_roundtrip = parse_ghidra_xml(supp_xml.value());
   ASSERT_TRUE(supp_roundtrip.has_value()) << supp_roundtrip.diagnostic().message;
   EXPECT_EQ(supp_roundtrip.value().image.path, "\xF0\x9F\x98\x80");
+
+  // Exporting text with XML 1.0 unrepresentable characters must fail rather than silently drop
+  // characters.
+  AnnotationBundle bad_fffe;
+  bad_fffe.image.path = "sample.elf";
+  bad_fffe.annotations.push_back({AnnotationKind::Comment, 0x401000,
+                                  "A\xEF\xBF\xBE"
+                                  "B"});
+  const auto bad_fffe_res = export_ghidra_xml(bad_fffe);
+  ASSERT_FALSE(bad_fffe_res.has_value());
+  EXPECT_EQ(bad_fffe_res.diagnostic().code, "ghidra_xml.bad_char");
+
+  AnnotationBundle bad_ctrl;
+  bad_ctrl.image.path = "sample.elf";
+  bad_ctrl.annotations.push_back({AnnotationKind::Bookmark, 0x401000, "ctrl\x01char"});
+  const auto bad_ctrl_res = export_ghidra_xml(bad_ctrl);
+  ASSERT_FALSE(bad_ctrl_res.has_value());
+  EXPECT_EQ(bad_ctrl_res.diagnostic().code, "ghidra_xml.bad_char");
 }
 
 }  // namespace

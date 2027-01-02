@@ -5708,7 +5708,7 @@ int command_project(const std::vector<std::string_view>& arguments) {
       const std::filesystem::path abs_bin =
           std::filesystem::absolute(std::filesystem::path(binary), abs_ec);
       if (!abs_ec && !abs_bin.empty()) {
-        binary = abs_bin.lexically_normal().string();
+        binary = abs_bin.string();
       }
     }
     LoadedBinary loaded;
@@ -6752,19 +6752,38 @@ int command_project(const std::vector<std::string_view>& arguments) {
       return usage_error("output path must not be empty");
     }
     const std::filesystem::path out_fs{out_path};
-    for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
-      const std::filesystem::path db_cand{database + suffix};
-      std::error_code ec;
-      const bool both_exist =
-          std::filesystem::exists(out_fs, ec) && std::filesystem::exists(db_cand, ec);
-      if (both_exist && std::filesystem::equivalent(out_fs, db_cand, ec) && !ec) {
-        return usage_error("output path must not overwrite the project database or its sidecars");
+    std::vector<std::string> db_bases;
+    db_bases.push_back(database);
+    {
+      std::error_code res_ec;
+      std::filesystem::path resolved =
+          std::filesystem::canonical(std::filesystem::path(database), res_ec);
+      if (res_ec || resolved.empty()) {
+        res_ec.clear();
+        resolved = std::filesystem::weakly_canonical(std::filesystem::path(database), res_ec);
       }
-      std::error_code wc_ec;
-      const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
-      const auto cb = std::filesystem::weakly_canonical(db_cand, wc_ec);
-      if (!wc_ec && ca == cb) {
-        return usage_error("output path must not overwrite the project database or its sidecars");
+      if (!res_ec && !resolved.empty()) {
+        const std::string resolved_str = resolved.string();
+        if (resolved_str != database) {
+          db_bases.push_back(resolved_str);
+        }
+      }
+    }
+    for (const std::string& base : db_bases) {
+      for (const char* suffix : {"", "-wal", "-shm", "-journal"}) {
+        const std::filesystem::path db_cand{base + suffix};
+        std::error_code ec;
+        const bool both_exist =
+            std::filesystem::exists(out_fs, ec) && std::filesystem::exists(db_cand, ec);
+        if (both_exist && std::filesystem::equivalent(out_fs, db_cand, ec) && !ec) {
+          return usage_error("output path must not overwrite the project database or its sidecars");
+        }
+        std::error_code wc_ec;
+        const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
+        const auto cb = std::filesystem::weakly_canonical(db_cand, wc_ec);
+        if (!wc_ec && ca == cb) {
+          return usage_error("output path must not overwrite the project database or its sidecars");
+        }
       }
     }
 

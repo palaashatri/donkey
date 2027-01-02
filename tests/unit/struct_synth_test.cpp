@@ -2,7 +2,10 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
 #include <vector>
+
+#include "donkey/project/cdecl.h"
 
 namespace donkey {
 namespace {
@@ -122,6 +125,84 @@ TEST(StructSynth, ExcludesBooleanTypesEnforcesGapRepresentabilityAndRejectsTagCo
   ASSERT_FALSE(mid_fail.has_value());
   EXPECT_EQ(mid_fail.diagnostic().code, "struct_synth.unrepresentable_gap");
   EXPECT_EQ(table.size(), before_gap);
+}
+
+TEST(StructSynth, AvoidsShadowedTypedefScalarAndRoundTripsThroughCdecl) {
+  // An existing typedef `uint64_t` with 4-byte alignment must not be selected when synthesizing
+  // a naturally 8-byte-aligned field: the fallback must pick `unsigned long long` so reparsing
+  // the printed fields reproduces the exact layout (offset 8, size 16).
+  TypeTable base;
+  TypeDefinition misaligned_u64;
+  misaligned_u64.id = base.next_id();
+  misaligned_u64.kind = TypeKind::Integer;
+  misaligned_u64.name = "uint64_t";
+  misaligned_u64.typedef_named = true;
+  misaligned_u64.size = 8;
+  misaligned_u64.alignment = 4;
+  misaligned_u64.is_signed = false;
+  base.put(misaligned_u64);
+
+  TypeTable synth = base;
+  StructSynthOptions no_pad;
+  no_pad.insert_gap_padding = false;
+  const std::vector<ObservedFieldAccess> accesses = {{0, 1, "a"}, {8, 8, "b"}};
+  auto res = synthesize_struct_type(synth, "shadow_test", accesses, no_pad);
+  ASSERT_TRUE(res.has_value()) << res.diagnostic().message;
+  EXPECT_EQ(res.value().size, 16u);
+
+  const TypeDefinition* st = synth.find(res.value().struct_id);
+  ASSERT_NE(st, nullptr);
+  ASSERT_EQ(st->fields.size(), 2u);
+  std::string decl = "struct shadow_test { ";
+  for (const TypeField& f : st->fields) {
+    decl += c_declaration(synth, f.type, f.name) + "; ";
+  }
+  decl += "};";
+  EXPECT_NE(decl.find("unsigned long long b;"), std::string::npos) << decl;
+
+  auto reparsed = parse_c_declarations(decl, base);
+  ASSERT_TRUE(reparsed.has_value()) << reparsed.diagnostic().message;
+  const TypeDefinition* reparsed_st = nullptr;
+  for (const TypeDefinition& d : reparsed.value()) {
+    if (d.kind == TypeKind::Struct && d.name == "shadow_test") {
+      reparsed_st = &d;
+      break;
+    }
+  }
+  ASSERT_NE(reparsed_st, nullptr);
+  EXPECT_EQ(reparsed_st->size, 16u);
+  ASSERT_EQ(reparsed_st->fields.size(), 2u);
+  EXPECT_EQ(reparsed_st->fields[0].offset, 0u);
+  EXPECT_EQ(reparsed_st->fields[1].offset, 8u);
+
+  // Normal compatible `typedef unsigned char uint8_t;` round-trips cleanly.
+  TypeTable normal_td;
+  auto td_parsed = parse_c_declarations("typedef unsigned char uint8_t;", normal_td);
+  ASSERT_TRUE(td_parsed.has_value()) << td_parsed.diagnostic().message;
+  for (const TypeDefinition& d : td_parsed.value()) {
+    normal_td.put(d);
+  }
+  const std::vector<ObservedFieldAccess> small_acc = {{0, 1, "x"}, {4, 4, "y"}};
+  auto normal_res = synthesize_struct_type(normal_td, "normal_s", small_acc, no_pad);
+  ASSERT_TRUE(normal_res.has_value()) << normal_res.diagnostic().message;
+  EXPECT_EQ(normal_res.value().size, 8u);
+
+  // If both `uint64_t` and `unsigned long long` are shadowed/incompatible, fail cleanly without
+  // mutating `table`.
+  TypeTable blocked = base;
+  TypeDefinition misaligned_ull;
+  misaligned_ull.id = blocked.next_id();
+  misaligned_ull.kind = TypeKind::Integer;
+  misaligned_ull.name = "unsigned long long";
+  misaligned_ull.size = 8;
+  misaligned_ull.alignment = 4;
+  misaligned_ull.is_signed = false;
+  blocked.put(misaligned_ull);
+  const std::size_t blocked_before = blocked.size();
+  auto fail = synthesize_struct_type(blocked, "blocked_s", accesses, no_pad);
+  ASSERT_FALSE(fail.has_value());
+  EXPECT_EQ(fail.diagnostic().code, "struct_synth.scalar_conflict");
+  EXPECT_EQ(blocked.size(), blocked_before);
 }
 
 }  // namespace

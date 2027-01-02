@@ -63,23 +63,115 @@ bool is_boolean_type_name(std::string_view name) noexcept {
   return name == "_Bool" || name == "bool";
 }
 
-TypeId ensure_uint_type(TypeTable& table, std::uint64_t width) {
+const TypeDefinition* resolve_typedef_chain(const TypeTable& table, TypeId id) noexcept {
+  const TypeDefinition* cur = table.find(id);
+  for (unsigned hops = 0; cur != nullptr && cur->kind == TypeKind::Typedef && hops < 64U; ++hops) {
+    cur = table.find(cur->target);
+  }
+  if (cur != nullptr && cur->kind == TypeKind::Typedef) {
+    return nullptr;
+  }
+  return cur;
+}
+
+bool is_compatible_uint(const TypeDefinition* def, std::uint64_t width) noexcept {
+  return def != nullptr && def->kind == TypeKind::Integer && !def->is_signed &&
+         !is_boolean_type_name(def->name) && def->size == width &&
+         (def->alignment == 0 || def->alignment == width);
+}
+
+bool is_builtin_keyword_spelling(std::string_view name) noexcept {
+  return name.find(' ') != std::string_view::npos || is_c_keyword(name);
+}
+
+std::string_view builtin_uint_spelling(std::uint64_t width) noexcept {
+  switch (width) {
+    case 1:
+      return "unsigned char";
+    case 2:
+      return "unsigned short";
+    case 4:
+      return "unsigned int";
+    default:
+      return "unsigned long long";
+  }
+}
+
+bool scalar_name_resolves_cleanly(const TypeTable& table, std::string_view name,
+                                  std::uint64_t width, bool keyword_spelling) noexcept {
   for (const TypeDefinition& def : table.list()) {
-    if (def.kind == TypeKind::Integer && !def.is_signed && !def.local && !def.typedef_named &&
-        !def.name.empty() && !is_boolean_type_name(def.name) && def.size == width &&
-        (def.alignment == 0 || def.alignment == width)) {
+    if (def.local) {
+      continue;
+    }
+    if (!keyword_spelling) {
+      if (def.kind == TypeKind::Enum) {
+        for (const TypeEnumerator& enumerator : def.enumerators) {
+          if (enumerator.name == name) {
+            return false;
+          }
+        }
+      }
+      if (def.kind == TypeKind::Function && !def.typedef_named && def.name == name) {
+        return false;
+      }
+      if ((def.typedef_named || def.kind == TypeKind::Typedef) && def.name == name) {
+        const TypeDefinition* resolved = resolve_typedef_chain(table, def.id);
+        if (!is_compatible_uint(resolved, width)) {
+          return false;
+        }
+      }
+    }
+    if (!def.typedef_named && def.kind == TypeKind::Integer && def.name == name) {
+      if (!is_compatible_uint(&def, width)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+Result<TypeId> ensure_uint_type(TypeTable& table, std::uint64_t width) {
+  for (const TypeDefinition& def : table.list()) {
+    if (!def.local && !def.typedef_named && !def.name.empty() && is_compatible_uint(&def, width) &&
+        scalar_name_resolves_cleanly(table, def.name, width,
+                                     is_builtin_keyword_spelling(def.name))) {
       return def.id;
     }
   }
-  TypeDefinition def;
-  def.id = table.next_id();
-  def.kind = TypeKind::Integer;
-  def.name = "uint" + std::to_string(width * 8) + "_t";
-  def.provenance = TypeProvenance::Inferred;
-  def.size = width;
-  def.is_signed = false;
-  table.put(def);
-  return def.id;
+  const std::string fixed_name = "uint" + std::to_string(width * 8) + "_t";
+  if (scalar_name_resolves_cleanly(table, fixed_name, width, false)) {
+    for (const TypeDefinition& def : table.list()) {
+      if (!def.local && (def.typedef_named || def.kind == TypeKind::Typedef) &&
+          def.name == fixed_name &&
+          is_compatible_uint(resolve_typedef_chain(table, def.id), width)) {
+        return def.id;
+      }
+    }
+    TypeDefinition def;
+    def.id = table.next_id();
+    def.kind = TypeKind::Integer;
+    def.name = fixed_name;
+    def.provenance = TypeProvenance::Inferred;
+    def.size = width;
+    def.is_signed = false;
+    table.put(def);
+    return def.id;
+  }
+  const std::string builtin_name(builtin_uint_spelling(width));
+  if (scalar_name_resolves_cleanly(table, builtin_name, width, true)) {
+    TypeDefinition def;
+    def.id = table.next_id();
+    def.kind = TypeKind::Integer;
+    def.name = builtin_name;
+    def.provenance = TypeProvenance::Inferred;
+    def.size = width;
+    def.is_signed = false;
+    table.put(def);
+    return def.id;
+  }
+  return Diagnostic::make(Status::InvalidInput, "struct_synth.scalar_conflict",
+                          "cannot synthesize a " + std::to_string(width) +
+                              "-byte unsigned scalar without colliding with incompatible types");
 }
 
 TypeId ensure_byte_array(TypeTable& table, TypeId u8_id, std::uint64_t count,
@@ -189,24 +281,17 @@ Result<StructSynthResult> synthesize_struct_type(TypeTable& table, std::string_v
 
   // Stage all modifications into a copy so `table` is unchanged on any validation error.
   TypeTable staged = table;
-  const TypeId u8_id = ensure_uint_type(staged, 1);
-  const std::array<TypeId, 4> uint_ids = {
-      u8_id,
-      ensure_uint_type(staged, 2),
-      ensure_uint_type(staged, 4),
-      ensure_uint_type(staged, 8),
-  };
-  auto scalar_for_width = [&](std::uint8_t w) -> TypeId {
-    switch (w) {
-      case 1:
-        return uint_ids[0];
-      case 2:
-        return uint_ids[1];
-      case 4:
-        return uint_ids[2];
-      default:
-        return uint_ids[3];
+  std::map<std::uint64_t, TypeId> uint_ids;
+  auto scalar_for_width = [&](std::uint64_t w) -> Result<TypeId> {
+    if (const auto it = uint_ids.find(w); it != uint_ids.end()) {
+      return it->second;
     }
+    auto ensured = ensure_uint_type(staged, w);
+    if (!ensured) {
+      return ensured.diagnostic();
+    }
+    uint_ids.emplace(w, ensured.value());
+    return ensured.value();
   };
 
   std::map<std::uint64_t, TypeId> byte_array_cache;
@@ -237,11 +322,16 @@ Result<StructSynthResult> synthesize_struct_type(TypeTable& table, std::string_v
     const std::uint64_t field_align = aligned ? a.width : 1U;
     if (cursor < a.offset) {
       if (options.insert_gap_padding) {
+        auto u8 = scalar_for_width(1);
+        if (!u8) {
+          return u8.diagnostic();
+        }
         const std::uint64_t gap = a.offset - cursor;
         TypeField pad;
         pad.name = unique_name("pad_" + hex_offset(cursor));
         pad.offset = cursor;
-        pad.type = gap == 1 ? u8_id : ensure_byte_array(staged, u8_id, gap, byte_array_cache);
+        pad.type =
+            gap == 1 ? u8.value() : ensure_byte_array(staged, u8.value(), gap, byte_array_cache);
         st.fields.push_back(std::move(pad));
         ++padding_count;
         cursor = a.offset;
@@ -260,10 +350,18 @@ Result<StructSynthResult> synthesize_struct_type(TypeTable& table, std::string_v
     field.name = unique_name(a.name.empty() ? ("field_" + hex_offset(a.offset)) : a.name);
     field.offset = a.offset;
     if (aligned) {
-      field.type = scalar_for_width(a.width);
+      auto scalar = scalar_for_width(a.width);
+      if (!scalar) {
+        return scalar.diagnostic();
+      }
+      field.type = scalar.value();
       max_align = std::max<std::uint64_t>(max_align, a.width);
     } else {
-      field.type = ensure_byte_array(staged, u8_id, a.width, byte_array_cache);
+      auto u8 = scalar_for_width(1);
+      if (!u8) {
+        return u8.diagnostic();
+      }
+      field.type = ensure_byte_array(staged, u8.value(), a.width, byte_array_cache);
     }
     st.fields.push_back(std::move(field));
     cursor = a.offset + a.width;

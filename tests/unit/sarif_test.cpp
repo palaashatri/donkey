@@ -175,6 +175,13 @@ TEST(Sarif, TreatsSchemaMinusOneAsAbsentAndBoundsResolvedUriExpansion) {
   ASSERT_FALSE(tiny_uri.has_value());
   EXPECT_EQ(tiny_uri.status(), Status::ResourceLimit);
   EXPECT_EQ(tiny_uri.diagnostic().code, "sarif.uri_storage_limit");
+
+  // Nonzero artifact index pointing to a URI-less nested artifact must be rejected rather than
+  // silently collapsing into artifact 0 on re-export.
+  auto nested_no_uri = import_sarif(
+      R"({"version":"2.1.0","runs":[{"artifacts":[{"location":{"uri":"outer.bin"}},{"parentIndex":0,"offset":16}],"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":1},"region":{"byteOffset":4}}}]}]}]})");
+  ASSERT_FALSE(nested_no_uri.has_value());
+  EXPECT_EQ(nested_no_uri.diagnostic().code, "sarif.missing_artifact_uri");
 }
 
 }  // namespace

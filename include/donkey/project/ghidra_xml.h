@@ -18,8 +18,9 @@ struct GhidraXmlLimits {
 };
 
 /// Exports the portable annotation subset (`FunctionStart`, `Rename`, `Comment`, `Bookmark`)
-/// of `bundle` as deterministic Ghidra-compatible Program XML.
-[[nodiscard]] std::string export_ghidra_xml(const AnnotationBundle& bundle);
+/// of `bundle` as deterministic Ghidra-compatible Program XML. Returns `ghidra_xml.bad_char`
+/// if any exported text contains characters that XML 1.0 cannot represent.
+[[nodiscard]] Result<std::string> export_ghidra_xml(const AnnotationBundle& bundle);
 
 /// Parses a bounded subset of Ghidra Program XML (`<PROGRAM>`, `<FUNCTIONS>/<FUNCTION>`,
 /// `<SYMBOL_TABLE>/<SYMBOL>`, `<COMMENTS>/<COMMENT>`, `<BOOKMARKS>/<BOOKMARK>`) into an
