@@ -16,7 +16,7 @@ void print_usage() {
                "\n"
                "Usage:\n"
                "  donkey [<binary>] [--project <database>] [--renderer auto|gpu|software]\n"
-               "         [--exit-after-frames N] [--config-dir DIR] [--version]\n"
+               "         [--no-vsync] [--exit-after-frames N] [--config-dir DIR] [--version]\n"
                "         [--ui-script FILE [--ui-report FILE]]\n"
                "\n"
                "Opening a file or project only reads it; nothing is executed.\n");
@@ -51,6 +51,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "donkey: --renderer needs auto, gpu or software\n");
         return 2;
       }
+      continue;
+    }
+    if (argument == "--no-vsync") {
+      options.vsync = false;
       continue;
     }
     if (argument == "--project") {

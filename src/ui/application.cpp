@@ -365,8 +365,8 @@ int run(const AppOptions& options) {
   float scale_override = 0.0f;
   theme::apply(current_scale, initial_theme);
 
-  // Scripted runs measure frame cost, so they do not wait for vsync.
-  const bool vsync = !scripted;
+  // Scripted runs and --no-vsync measurements disable VSync so presentation does not throttle them.
+  const bool vsync = options.vsync && !scripted;
   init_backends(window, graphics, vsync);
 
   SDL_ShowWindow(window);

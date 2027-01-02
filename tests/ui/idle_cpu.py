@@ -149,7 +149,15 @@ def main(argv: list[str]) -> int:
             proc: subprocess.Popen[bytes] | None = None
             try:
                 proc = subprocess.Popen(
-                    [args.donkey, "--config-dir", config_dir, args.binary],
+                    [
+                        args.donkey,
+                        "--renderer",
+                        "software",
+                        "--no-vsync",
+                        "--config-dir",
+                        config_dir,
+                        args.binary,
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=stderr_file,
                 )

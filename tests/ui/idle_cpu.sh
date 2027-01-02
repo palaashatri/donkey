@@ -6,7 +6,7 @@
 set -eu
 config=$(mktemp -d)
 trap 'kill "$pid" 2>/dev/null || true; rm -rf "$config"' EXIT
-"$1" --config-dir "$config" "$2" >/dev/null 2>&1 &
+"$1" --renderer software --no-vsync --config-dir "$config" "$2" >/dev/null 2>&1 &
 pid=$!
 ticks() { awk '{ print $14 + $15 }' "/proc/$pid/stat"; }
 sleep 20
