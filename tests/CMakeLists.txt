@@ -1905,6 +1905,8 @@ add_test(NAME cli.project_export_symbols
                  -DDONKEY_CLI=$<TARGET_FILE:donkey-cli>
                  -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}
                  -DBINARY=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64
+                 -DBINARY32=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/isa/arm-a32.elf
+                 -DBINARY_BE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/isa/mips32be.elf
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli/project_export_symbols.cmake)
 add_test(NAME cli.coverage
          COMMAND ${CMAKE_COMMAND}
