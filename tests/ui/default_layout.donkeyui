@@ -1,5 +1,6 @@
-# The default layout (#403, #404): code gets the middle and the right side, nothing floats, and
-# windows that start closed dock when opened. Opens nothing itself.
+# The default layout (#403, #404): code gets the middle and the right side, nothing floats,
+# opening a file and selecting a function displays ample instructions and C lines without resizing
+# (>= 25 each at 1440x900), and windows that start closed dock when opened.
 wait_idle
 frames 8
 assert_no_error
@@ -13,6 +14,16 @@ assert_docked Diagnostics
 assert_docked Hex
 assert_docked Strings
 assert_docked Xrefs
+
+select_function main
+wait_pseudocode
+frames 6
+assert_visible_rows Disassembly 15
+assert_visible_rows Decompiler 14
+require_window_size 1440 900
+assert_visible_rows Disassembly 25
+assert_visible_rows Decompiler 25
+end_require
 
 key shortcut+shift+p
 text show classes

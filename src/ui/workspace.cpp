@@ -2014,6 +2014,15 @@ void Workspace::draw_panels() {
     }
   }
 
+  if (show_functions_) {
+    ImGui::Begin(kFunctionsWindow, &show_functions_, panel_flags());
+    if (document) {
+      views::functions(*document, state_);
+    } else {
+      ImGui::TextDisabled("No document.");
+    }
+    ImGui::End();
+  }
   if (show_overview_) {
     ImGui::Begin(kOverviewWindow, &show_overview_, panel_flags());
     if (document) {
@@ -2027,15 +2036,6 @@ void Workspace::draw_panels() {
     ImGui::Begin(kSectionsWindow, &show_sections_, panel_flags());
     if (document) {
       views::sections(*document, state_);
-    } else {
-      ImGui::TextDisabled("No document.");
-    }
-    ImGui::End();
-  }
-  if (show_functions_) {
-    ImGui::Begin(kFunctionsWindow, &show_functions_, panel_flags());
-    if (document) {
-      views::functions(*document, state_);
     } else {
       ImGui::TextDisabled("No document.");
     }

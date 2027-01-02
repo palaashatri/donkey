@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -1289,6 +1290,7 @@ void draw_emulate_panel(const Document& document, UiState& state, const Function
 void decompiler(const Document& document, UiState& state) {
   const Function* function = selected_function(document, state.selected_address);
   if (function == nullptr) {
+    state.decompiler_visible_rows = 0;
     ImGui::TextDisabled("No function seeds were discovered.");
     return;
   }
@@ -1330,9 +1332,9 @@ void decompiler(const Document& document, UiState& state) {
   ImGui::TextDisabled("%s", components::format_address(function->address).c_str());
   ImGui::SameLine();
   components::badge(state.pseudocode_status, components::status_color(state.pseudocode_status));
-  if (ImGui::IsItemHovered() &&
-      (!state.pseudocode_code.empty() || !state.pseudocode_function_notes.empty())) {
+  if (ImGui::IsItemHovered()) {
     ImGui::BeginTooltip();
+    ImGui::TextDisabled("Verified IR only; no string-formatted or model-generated code.");
     if (!state.pseudocode_code.empty()) {
       ImGui::TextUnformatted(state.pseudocode_code.c_str());
     }
@@ -1360,8 +1362,6 @@ void decompiler(const Document& document, UiState& state) {
   if (ImGui::SmallButton("Copy")) {
     ImGui::SetClipboardText(state.pseudocode_text.c_str());
   }
-  ImGui::SameLine();
-  ImGui::TextDisabled("verified IR only; no string-formatted or model-generated code");
   if (state.pseudocode_code.rfind("ir.local_", 0) == 0) {
     ImGui::TextDisabled("Local names or types refused (%s); showing the pseudocode without them.",
                         state.pseudocode_code.c_str());
@@ -1564,6 +1564,14 @@ void decompiler(const Document& document, UiState& state) {
       80.0f, emulate_open ? available * 0.55f : available - ImGui::GetFrameHeightWithSpacing());
   ImGui::BeginChild("##pseudocode", ImVec2(0.0f, pseudocode_height), ImGuiChildFlags_None,
                     ImGuiWindowFlags_HorizontalScrollbar);
+  {
+    const float row_h = ImGui::GetTextLineHeightWithSpacing();
+    const float scrollbar_h =
+        ImGui::GetScrollMaxX() > 0.0f ? ImGui::GetStyle().ScrollbarSize : 0.0f;
+    const float body_h = std::max(
+        0.0f, ImGui::GetWindowHeight() - scrollbar_h - 2.0f * ImGui::GetStyle().WindowPadding.y);
+    state.decompiler_visible_rows = row_h > 0.0f ? static_cast<int>(std::floor(body_h / row_h)) : 0;
+  }
   if (state.pseudocode_in_progress) {
     const std::string shown = shown_function_name(state, *function);
     ImGui::TextDisabled("Decompiling %s in background...", shown.c_str());

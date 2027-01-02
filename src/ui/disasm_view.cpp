@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
@@ -276,14 +277,16 @@ void disassembly(const Document& document, UiState& state) {
   const ImGuiTableFlags flags = ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
                                 ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV;
   if (!ImGui::BeginTable("##disasm", 5, flags)) {
+    state.disasm_visible_rows = 0;
     return;
   }
   ImGui::TableSetupScrollFreeze(0, 1);
-  ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-  ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-  ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 2.6f);
-  ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 1.1f);
-  ImGui::TableSetupColumn("Comment", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+  ImGui::TableSetupColumn("Address", ImGuiTableColumnFlags_WidthFixed,
+                          ImGui::CalcTextSize("[*] 0x000000000").x);
+  ImGui::TableSetupColumn("Bytes", ImGuiTableColumnFlags_WidthStretch, 0.85f);
+  ImGui::TableSetupColumn("Instruction", ImGuiTableColumnFlags_WidthStretch, 3.1f);
+  ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthStretch, 1.15f);
+  ImGui::TableSetupColumn("Comment", ImGuiTableColumnFlags_WidthStretch, 1.1f);
   ImGui::TableHeadersRow();
 
   const bool has_data = !cache.data_rows.empty();
@@ -292,6 +295,9 @@ void disassembly(const Document& document, UiState& state) {
   // When the selection changes elsewhere (Go to, Functions, Xrefs, Data, history),
   // bring its row into view; clicks inside this table do not jump.
   const float row_height = ImGui::GetTextLineHeightWithSpacing();
+  const float body_height = std::max(0.0f, ImGui::GetWindowHeight() - ImGui::GetFrameHeight());
+  state.disasm_visible_rows =
+      row_height > 0.0f ? static_cast<int>(std::floor(body_height / row_height)) : 0;
   if (state.follow_selection &&
       state.selected_address != state.followed(SynchronisedView::Disassembly)) {
     std::size_t found_row = total_rows;
