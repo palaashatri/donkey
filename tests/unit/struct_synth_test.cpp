@@ -67,5 +67,62 @@ TEST(StructSynth, HandlesUnalignedAccessAndRejectsBadInputsWithoutMutation) {
   EXPECT_EQ(table.size(), size_before);
 }
 
+TEST(StructSynth, ExcludesBooleanTypesEnforcesGapRepresentabilityAndRejectsTagConflicts) {
+  TypeTable table;
+  TypeDefinition bool_def;
+  bool_def.id = table.next_id();
+  bool_def.kind = TypeKind::Integer;
+  bool_def.name = "_Bool";
+  bool_def.size = 1;
+  bool_def.is_signed = false;
+  table.put(bool_def);
+
+  TypeDefinition cpp_bool;
+  cpp_bool.id = table.next_id();
+  cpp_bool.kind = TypeKind::Integer;
+  cpp_bool.name = "bool";
+  cpp_bool.size = 1;
+  cpp_bool.is_signed = false;
+  table.put(cpp_bool);
+
+  const std::vector<ObservedFieldAccess> byte_acc = {{0, 1, "raw_byte"}};
+  auto byte_res = synthesize_struct_type(table, "byte_holder", byte_acc);
+  ASSERT_TRUE(byte_res.has_value()) << byte_res.diagnostic().message;
+  const TypeDefinition* holder = table.find(byte_res.value().struct_id);
+  ASSERT_NE(holder, nullptr);
+  ASSERT_EQ(holder->fields.size(), 1u);
+  const std::string field_decl = c_declaration(table, holder->fields[0].type, "raw_byte");
+  EXPECT_EQ(field_decl, "uint8_t raw_byte");
+
+  // Reject conflicting visible struct tags without mutating table.
+  const std::size_t before_conflict = table.size();
+  auto conflict = synthesize_struct_type(table, "byte_holder", byte_acc);
+  ASSERT_FALSE(conflict.has_value());
+  EXPECT_EQ(conflict.diagnostic().code, "struct_synth.tag_conflict");
+  EXPECT_EQ(table.size(), before_conflict);
+
+  // insert_gap_padding = false accepts natural ABI alignment gaps, rejects unrepresentable gaps.
+  StructSynthOptions no_pad;
+  no_pad.insert_gap_padding = false;
+  const std::vector<ObservedFieldAccess> natural_gap = {{0, 1, "a"}, {4, 4, "b"}};
+  auto nat_ok = synthesize_struct_type(table, "natural_s", natural_gap, no_pad);
+  ASSERT_TRUE(nat_ok.has_value()) << nat_ok.diagnostic().message;
+  EXPECT_EQ(nat_ok.value().size, 8u);
+  EXPECT_EQ(nat_ok.value().padding_count, 0u);
+
+  const std::size_t before_gap = table.size();
+  const std::vector<ObservedFieldAccess> leading_gap = {{8, 4, "value"}};
+  auto gap_fail = synthesize_struct_type(table, "bad_gap", leading_gap, no_pad);
+  ASSERT_FALSE(gap_fail.has_value());
+  EXPECT_EQ(gap_fail.diagnostic().code, "struct_synth.unrepresentable_gap");
+  EXPECT_EQ(table.size(), before_gap);
+
+  const std::vector<ObservedFieldAccess> middle_gap = {{0, 4, "a"}, {8, 4, "b"}};
+  auto mid_fail = synthesize_struct_type(table, "bad_mid_gap", middle_gap, no_pad);
+  ASSERT_FALSE(mid_fail.has_value());
+  EXPECT_EQ(mid_fail.diagnostic().code, "struct_synth.unrepresentable_gap");
+  EXPECT_EQ(table.size(), before_gap);
+}
+
 }  // namespace
 }  // namespace donkey

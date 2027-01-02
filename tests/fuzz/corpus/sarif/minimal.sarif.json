@@ -1,0 +1,1 @@
+{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"donkey","version":"0.1.0"}},"artifacts":[{"location":{"uri":"sample.elf"}}],"results":[{"ruleId":"analysis.note","level":"warning","message":{"text":"seed"},"locations":[{"physicalLocation":{"artifactLocation":{"index":0},"region":{"byteOffset":16},"address":{"absoluteAddress":4198400}}}]}]}]}

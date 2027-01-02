@@ -16,6 +16,9 @@ struct SarifLimits {
   std::size_t max_bytes = 16U * 1024U * 1024U;
   std::size_t max_runs = 64;
   std::size_t max_results = 100'000;
+  /// Aggregate byte cap across all results' resolved `artifact_uri` strings during import.
+  /// When 0, defaults to `min(max_bytes, max(1 MiB, 4 * input_bytes))`.
+  std::size_t max_resolved_uri_bytes = 0;
 };
 
 struct SarifResult {

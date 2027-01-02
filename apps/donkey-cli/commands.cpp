@@ -52,6 +52,7 @@
 #include "donkey/binary/separate_debug.h"
 #include "donkey/binary/svd.h"
 #include "donkey/core/checked.h"
+#include "donkey/core/sha256.h"
 #include "donkey/core/status.h"
 #include "donkey/core/version.h"
 #include "donkey/debug/condition.h"
@@ -5701,7 +5702,15 @@ int command_project(const std::vector<std::string_view>& arguments) {
       return usage_error("project save needs a database path and a binary path");
     }
     const std::string database(positional[0]);
-    const std::string binary(positional[1]);
+    std::string binary(positional[1]);
+    {
+      std::error_code abs_ec;
+      const std::filesystem::path abs_bin =
+          std::filesystem::absolute(std::filesystem::path(binary), abs_ec);
+      if (!abs_ec && !abs_bin.empty()) {
+        binary = abs_bin.lexically_normal().string();
+      }
+    }
     LoadedBinary loaded;
     if (!load(binary, loaded, load_options)) {
       return kExitFailure;
@@ -6830,20 +6839,60 @@ int command_project(const std::vector<std::string_view>& arguments) {
         symbols.push_back(DebugSymbolInput{ann.address, 0, ann.text, "rename"});
       }
     }
-    if (!target_image.path.empty()) {
-      const std::filesystem::path src_fs{target_image.path};
+    auto matches_recorded_path = [&](const std::filesystem::path& candidate) -> bool {
       std::error_code ec;
       const bool both_exist =
-          std::filesystem::exists(out_fs, ec) && std::filesystem::exists(src_fs, ec);
-      bool same = both_exist && std::filesystem::equivalent(out_fs, src_fs, ec) && !ec;
-      if (!same) {
-        std::error_code wc_ec;
-        const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
-        const auto cb = std::filesystem::weakly_canonical(src_fs, wc_ec);
-        same = !wc_ec && ca == cb;
+          std::filesystem::exists(out_fs, ec) && std::filesystem::exists(candidate, ec);
+      if (both_exist && std::filesystem::equivalent(out_fs, candidate, ec) && !ec) {
+        return true;
+      }
+      std::error_code wc_ec;
+      const auto ca = std::filesystem::weakly_canonical(out_fs, wc_ec);
+      const auto cb = std::filesystem::weakly_canonical(candidate, wc_ec);
+      return !wc_ec && ca == cb;
+    };
+    if (!target_image.path.empty()) {
+      const std::filesystem::path src_fs{target_image.path};
+      bool same = matches_recorded_path(src_fs);
+      if (!same && src_fs.is_relative()) {
+        const std::filesystem::path db_dir = std::filesystem::path(database).parent_path();
+        if (!db_dir.empty()) {
+          same = matches_recorded_path(db_dir / src_fs);
+        }
       }
       if (same) {
         return usage_error("output path must not overwrite the recorded binary");
+      }
+    }
+    if (!target_image.sha256.empty()) {
+      std::error_code ex_ec;
+      if (std::filesystem::is_regular_file(out_fs, ex_ec) && !ex_ec) {
+        std::error_code sz_ec;
+        const std::uint64_t existing_size = std::filesystem::file_size(out_fs, sz_ec);
+        if (sz_ec || target_image.file_size == 0 || existing_size == target_image.file_size) {
+          std::ifstream existing_in(out_fs, std::ios::binary);
+          if (!existing_in) {
+            return usage_error(
+                "cannot read existing output path to verify against recorded binary");
+          }
+          Sha256 hasher;
+          std::array<char, 65536> buf{};
+          while (existing_in) {
+            existing_in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const std::streamsize n = existing_in.gcount();
+            if (n > 0) {
+              hasher.update(
+                  std::as_bytes(std::span<const char>(buf.data(), static_cast<std::size_t>(n))));
+            }
+          }
+          if (!existing_in.eof()) {
+            return usage_error(
+                "cannot read existing output path to verify against recorded binary");
+          }
+          if (Sha256::hex(hasher.finish()) == target_image.sha256) {
+            return usage_error("output path must not overwrite the recorded binary");
+          }
+        }
       }
     }
     auto exported = export_elf64_symbols(symbols, opts);

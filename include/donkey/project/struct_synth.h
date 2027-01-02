@@ -39,7 +39,9 @@ struct StructSynthResult {
 /// Synthesizes an ABI-valid `TypeKind::Struct` with `TypeProvenance::Inferred` from observed
 /// pointer+offset accesses and inserts it into `table` transactionally (rollback-safe: `table`
 /// is untouched if validation fails).
-/// - Rejects negative offsets, widths outside `{1, 2, 4, 8}`, invalid names, or overlapping spans.
+/// - Rejects negative offsets, widths outside `{1, 2, 4, 8}`, invalid names, conflicting visible
+///   tag names, overlapping spans, or gaps that cannot be represented in C layout when
+///   `insert_gap_padding` is false.
 /// - Coalesces exact duplicate `(offset, width)` accesses.
 /// - Uses byte arrays (`uint8_t[width]`, alignment 1) for unaligned accesses so `validate()`
 ///   holds without fabricating alignment.

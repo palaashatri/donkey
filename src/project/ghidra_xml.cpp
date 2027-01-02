@@ -21,8 +21,16 @@ std::string hex_u64(std::uint64_t value) {
 std::string xml_escape(std::string_view text, bool in_attr = false) {
   std::string out;
   out.reserve(text.size());
-  for (char ch : text) {
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
     const auto b = static_cast<unsigned char>(ch);
+    // Strip UTF-8 encodings of XML 1.0 forbidden noncharacters U+FFFE and U+FFFF.
+    if (b == 0xEFU && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xBFU &&
+        (static_cast<unsigned char>(text[i + 2]) == 0xBEU ||
+         static_cast<unsigned char>(text[i + 2]) == 0xBFU)) {
+      i += 2;
+      continue;
+    }
     switch (ch) {
       case '&':
         out += "&amp;";
@@ -81,9 +89,16 @@ bool is_name_char(char ch) {
 }
 
 bool has_invalid_xml_char(std::string_view text) noexcept {
-  for (char ch : text) {
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
     const auto b = static_cast<unsigned char>(ch);
     if (b < 0x20U && ch != '\t' && ch != '\n' && ch != '\r') {
+      return true;
+    }
+    // XML 1.0 forbids U+FFFE (EF BF BE) and U+FFFF (EF BF BF).
+    if (b == 0xEFU && i + 2 < text.size() && static_cast<unsigned char>(text[i + 1]) == 0xBFU &&
+        (static_cast<unsigned char>(text[i + 2]) == 0xBEU ||
+         static_cast<unsigned char>(text[i + 2]) == 0xBFU)) {
       return true;
     }
   }
@@ -132,7 +147,7 @@ Result<std::string> xml_unescape(std::string_view raw) {
       }
       const auto r = std::from_chars(digits.data(), digits.data() + digits.size(), cp, base);
       if (r.ec != std::errc{} || r.ptr != digits.data() + digits.size() || cp == 0 ||
-          cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU) ||
+          cp > 0x10FFFFU || (cp >= 0xD800U && cp <= 0xDFFFU) || cp == 0xFFFEU || cp == 0xFFFFU ||
           (cp < 0x20U && cp != '\t' && cp != '\n' && cp != '\r')) {
         return Diagnostic::make(Status::InvalidInput, "ghidra_xml.bad_entity",
                                 "unsupported or invalid numeric XML character reference");

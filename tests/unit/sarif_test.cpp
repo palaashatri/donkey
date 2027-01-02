@@ -121,5 +121,61 @@ TEST(Sarif, HandlesExponentOffsetsDefaultsArtifactIndexLevelOrderAndRegionOnly) 
   EXPECT_EQ(e1.value(), e2.value());
 }
 
+TEST(Sarif, TreatsSchemaMinusOneAsAbsentAndBoundsResolvedUriExpansion) {
+  // SARIF 2.1.0 uses -1 as "unknown/not set" for byteOffset, absoluteAddress, and
+  // artifactLocation.index; other negative values stay rejected.
+  const std::string minus_one =
+      R"({"version":"2.1.0","runs":[{"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":-1},"region":{"byteOffset":-1},"address":{"absoluteAddress":-1}}}]}]}]})";
+  auto ok = import_sarif(minus_one);
+  ASSERT_TRUE(ok.has_value()) << ok.diagnostic().message;
+  ASSERT_EQ(ok.value().results.size(), 1u);
+  EXPECT_TRUE(ok.value().results[0].artifact_uri.empty());
+  EXPECT_FALSE(ok.value().results[0].file_offset.has_value());
+  EXPECT_FALSE(ok.value().results[0].address.has_value());
+
+  auto neg_off = import_sarif(
+      R"({"version":"2.1.0","runs":[{"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"region":{"byteOffset":-2}}}]}]}]})");
+  ASSERT_FALSE(neg_off.has_value());
+  EXPECT_EQ(neg_off.diagnostic().code, "sarif.bad_number");
+
+  auto neg_addr = import_sarif(
+      R"({"version":"2.1.0","runs":[{"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"address":{"absoluteAddress":-2}}}]}]}]})");
+  ASSERT_FALSE(neg_addr.has_value());
+  EXPECT_EQ(neg_addr.diagnostic().code, "sarif.bad_number");
+
+  auto neg_idx = import_sarif(
+      R"({"version":"2.1.0","runs":[{"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":-2}}}]}]}]})");
+  ASSERT_FALSE(neg_idx.has_value());
+  EXPECT_EQ(neg_idx.diagnostic().code, "sarif.bad_artifact_index");
+
+  // Amplification guard: 200 results referencing one 64 KiB artifact URI would expand ~86 KiB
+  // input to >13 MiB without an aggregate resolved URI storage cap.
+  const std::string big_uri(65536, 'a');
+  std::string amp = R"({"version":"2.1.0","runs":[{"artifacts":[{"location":{"uri":")" + big_uri +
+                    R"("}}],"results":[)";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) {
+      amp += ',';
+    }
+    amp +=
+        R"({"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":0}}}]})";
+  }
+  amp += "]}]}";
+  auto amp_res = import_sarif(amp);
+  ASSERT_FALSE(amp_res.has_value());
+  EXPECT_EQ(amp_res.status(), Status::ResourceLimit);
+  EXPECT_EQ(amp_res.diagnostic().code, "sarif.uri_storage_limit");
+
+  // Explicit max_resolved_uri_bytes limit is honored.
+  SarifLimits custom;
+  custom.max_resolved_uri_bytes = 10;
+  auto tiny_uri = import_sarif(
+      R"({"version":"2.1.0","runs":[{"artifacts":[{"location":{"uri":"long_name.elf"}}],"results":[{"ruleId":"r","message":{"text":"m"},"locations":[{"physicalLocation":{"artifactLocation":{"index":0}}}]}]}]})",
+      custom);
+  ASSERT_FALSE(tiny_uri.has_value());
+  EXPECT_EQ(tiny_uri.status(), Status::ResourceLimit);
+  EXPECT_EQ(tiny_uri.diagnostic().code, "sarif.uri_storage_limit");
+}
+
 }  // namespace
 }  // namespace donkey

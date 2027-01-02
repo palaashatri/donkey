@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 
+#include "donkey/core/checked.h"
 #include "donkey/core/json.h"
 
 namespace donkey {
@@ -25,6 +26,74 @@ std::string format_hex(std::uint64_t value) {
   return std::string(buf);
 }
 
+bool parse_nonneg_decimal_or_exp(std::string_view text, std::uint64_t& out) {
+  if (text.empty()) {
+    return false;
+  }
+  const auto res = std::from_chars(text.data(), text.data() + text.size(), out, 10);
+  if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
+    return true;
+  }
+  const std::size_t exp_pos = text.find_first_of("eE");
+  const std::string_view mant = exp_pos == std::string_view::npos ? text : text.substr(0, exp_pos);
+  int exp_val = 0;
+  if (exp_pos != std::string_view::npos) {
+    std::string_view exp_str = text.substr(exp_pos + 1);
+    if (exp_str.empty()) {
+      return false;
+    }
+    if (exp_str[0] == '+') {
+      exp_str.remove_prefix(1);
+    }
+    const auto eres = std::from_chars(exp_str.data(), exp_str.data() + exp_str.size(), exp_val);
+    if (eres.ec != std::errc{} || eres.ptr != exp_str.data() + exp_str.size() || exp_val < -64 ||
+        exp_val > 64) {
+      return false;
+    }
+  }
+  if (mant.empty() || mant[0] == '-' || mant[0] == '+') {
+    return false;
+  }
+  std::string digits;
+  std::size_t frac = 0;
+  bool seen_dot = false;
+  for (char ch : mant) {
+    if (ch == '.' && !seen_dot) {
+      seen_dot = true;
+    } else if (ch >= '0' && ch <= '9') {
+      digits.push_back(ch);
+      if (seen_dot) {
+        ++frac;
+      }
+    } else {
+      return false;
+    }
+  }
+  if (digits.empty()) {
+    return false;
+  }
+  const std::int64_t shift = static_cast<std::int64_t>(exp_val) - static_cast<std::int64_t>(frac);
+  if (shift >= 0) {
+    digits.append(static_cast<std::size_t>(shift), '0');
+  } else {
+    const auto trim_len = static_cast<std::size_t>(-shift);
+    if (trim_len >= digits.size()) {
+      if (!std::all_of(digits.begin(), digits.end(), [](char c) { return c == '0'; })) {
+        return false;
+      }
+      digits = "0";
+    } else {
+      if (!std::all_of(digits.end() - static_cast<std::ptrdiff_t>(trim_len), digits.end(),
+                       [](char c) { return c == '0'; })) {
+        return false;
+      }
+      digits.resize(digits.size() - trim_len);
+    }
+  }
+  const auto f = std::from_chars(digits.data(), digits.data() + digits.size(), out, 10);
+  return f.ec == std::errc{} && f.ptr == digits.data() + digits.size();
+}
+
 Result<std::optional<std::uint64_t>> parse_optional_u64_checked(const JsonValue* value,
                                                                 const char* field_name) {
   if (value == nullptr) {
@@ -35,6 +104,21 @@ Result<std::optional<std::uint64_t>> parse_optional_u64_checked(const JsonValue*
                             std::string(field_name) + " must be a non-negative integer");
   }
   std::string_view text = value->text;
+  if (text.empty()) {
+    return Diagnostic::make(Status::InvalidInput, "sarif.bad_number",
+                            std::string(field_name) + " must not be empty");
+  }
+  // SARIF 2.1.0 uses numeric -1 to mean "unknown / not set" for byteOffset, absoluteAddress,
+  // and artifactLocation.index. Other negative values remain invalid.
+  if (value->is_number() && text[0] == '-') {
+    std::uint64_t magnitude = 0;
+    if (parse_nonneg_decimal_or_exp(text.substr(1), magnitude) && magnitude == 1U) {
+      return std::optional<std::uint64_t>{std::nullopt};
+    }
+    return Diagnostic::make(
+        Status::InvalidInput, "sarif.bad_number",
+        std::string(field_name) + " is not a valid non-negative 64-bit integer");
+  }
   int base = 10;
   if (value->is_string() && text.size() > 2 && text[0] == '0' &&
       (text[1] == 'x' || text[1] == 'X')) {
@@ -46,68 +130,18 @@ Result<std::optional<std::uint64_t>> parse_optional_u64_checked(const JsonValue*
                             std::string(field_name) + " must not be empty");
   }
   std::uint64_t parsed = 0;
-  const auto res = std::from_chars(text.data(), text.data() + text.size(), parsed, base);
-  if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
-    return std::optional<std::uint64_t>{parsed};
-  }
-  // Accept integral JSON number exponent forms (e.g. 1e3, 1.5e2) with exact u64 digit shifting.
-  if (value->is_number() && base == 10) {
-    const std::size_t exp_pos = text.find_first_of("eE");
-    if (exp_pos != std::string_view::npos) {
-      std::string_view mant = text.substr(0, exp_pos);
-      std::string_view exp_str = text.substr(exp_pos + 1);
-      if (!mant.empty() && mant[0] != '-' && mant[0] != '+' && !exp_str.empty()) {
-        if (exp_str[0] == '+') {
-          exp_str.remove_prefix(1);
-        }
-        int exp_val = 0;
-        const auto eres = std::from_chars(exp_str.data(), exp_str.data() + exp_str.size(), exp_val);
-        if (eres.ec == std::errc{} && eres.ptr == exp_str.data() + exp_str.size() &&
-            exp_val >= -64 && exp_val <= 64) {
-          std::string digits;
-          std::size_t frac = 0;
-          bool seen_dot = false;
-          bool ok = true;
-          for (char ch : mant) {
-            if (ch == '.' && !seen_dot) {
-              seen_dot = true;
-            } else if (ch >= '0' && ch <= '9') {
-              digits.push_back(ch);
-              if (seen_dot) {
-                ++frac;
-              }
-            } else {
-              ok = false;
-              break;
-            }
-          }
-          if (ok && !digits.empty()) {
-            const std::int64_t shift =
-                static_cast<std::int64_t>(exp_val) - static_cast<std::int64_t>(frac);
-            if (shift >= 0) {
-              digits.append(static_cast<std::size_t>(shift), '0');
-            } else {
-              const auto trim_len = static_cast<std::size_t>(-shift);
-              if (trim_len >= digits.size()) {
-                ok = std::all_of(digits.begin(), digits.end(), [](char c) { return c == '0'; });
-                digits = "0";
-              } else {
-                ok = std::all_of(digits.end() - static_cast<std::ptrdiff_t>(trim_len), digits.end(),
-                                 [](char c) { return c == '0'; });
-                digits.resize(digits.size() - trim_len);
-              }
-            }
-            if (ok && !digits.empty()) {
-              const auto f =
-                  std::from_chars(digits.data(), digits.data() + digits.size(), parsed, 10);
-              if (f.ec == std::errc{} && f.ptr == digits.data() + digits.size()) {
-                return std::optional<std::uint64_t>{parsed};
-              }
-            }
-          }
-        }
-      }
+  if (base == 16) {
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), parsed, 16);
+    if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
+      return std::optional<std::uint64_t>{parsed};
     }
+  } else if (value->is_string()) {
+    const auto res = std::from_chars(text.data(), text.data() + text.size(), parsed, 10);
+    if (res.ec == std::errc{} && res.ptr == text.data() + text.size()) {
+      return std::optional<std::uint64_t>{parsed};
+    }
+  } else if (parse_nonneg_decimal_or_exp(text, parsed)) {
+    return std::optional<std::uint64_t>{parsed};
   }
   return Diagnostic::make(Status::InvalidInput, "sarif.bad_number",
                           std::string(field_name) + " is not a valid non-negative 64-bit integer");
@@ -409,6 +443,18 @@ Result<SarifDocument> import_sarif(std::string_view json_text, const SarifLimits
                             "SARIF results array exceeds configured limit");
   }
 
+  std::size_t effective_uri_budget = limits.max_resolved_uri_bytes;
+  if (effective_uri_budget == 0) {
+    std::size_t scaled = 0;
+    if (!checked::mul_overflow(json_text.size(), std::size_t{4}, scaled)) {
+      scaled = std::max<std::size_t>(scaled, 1U * 1024U * 1024U);
+    } else {
+      scaled = limits.max_bytes;
+    }
+    effective_uri_budget = std::min<std::size_t>(limits.max_bytes, scaled);
+  }
+  std::size_t resolved_uri_bytes = 0;
+
   doc.results.reserve(results->items.size());
   for (const JsonValue& item : results->items) {
     if (!item.is_object()) {
@@ -435,19 +481,40 @@ Result<SarifDocument> import_sarif(std::string_view json_text, const SarifLimits
         r.message = text->text;
       }
     }
+    auto assign_uri = [&](std::string_view candidate) -> Result<void> {
+      if (candidate.size() > effective_uri_budget - resolved_uri_bytes) {
+        return Diagnostic::make(Status::ResourceLimit, "sarif.uri_storage_limit",
+                                "resolved SARIF artifact URIs exceed configured storage limit");
+      }
+      resolved_uri_bytes += candidate.size();
+      r.artifact_uri.assign(candidate.data(), candidate.size());
+      return Result<void>();
+    };
     if (const JsonValue* locs = item.find("locations");
         locs != nullptr && locs->is_array() && !locs->items.empty()) {
       if (const JsonValue* phys = locs->items.front().find("physicalLocation")) {
         if (const JsonValue* art = phys->find("artifactLocation")) {
           if (const JsonValue* uri = art->find("uri"); uri != nullptr && uri->is_string()) {
-            r.artifact_uri = uri->text;
+            auto assigned = assign_uri(uri->text);
+            if (!assigned) {
+              return assigned.diagnostic();
+            }
           } else if (const JsonValue* idx_val = art->find("index")) {
             auto idx = parse_optional_u64_checked(idx_val, "artifactLocation.index");
-            if (!idx || !idx.value().has_value() || idx.value().value() >= artifact_uris.size()) {
+            if (!idx) {
               return Diagnostic::make(Status::InvalidInput, "sarif.bad_artifact_index",
                                       "SARIF artifactLocation.index is invalid or out of range");
             }
-            r.artifact_uri = artifact_uris[static_cast<std::size_t>(*idx.value())];
+            if (idx.value().has_value()) {
+              if (idx.value().value() >= artifact_uris.size()) {
+                return Diagnostic::make(Status::InvalidInput, "sarif.bad_artifact_index",
+                                        "SARIF artifactLocation.index is invalid or out of range");
+              }
+              auto assigned = assign_uri(artifact_uris[static_cast<std::size_t>(*idx.value())]);
+              if (!assigned) {
+                return assigned.diagnostic();
+              }
+            }
           }
         }
         if (const JsonValue* region = phys->find("region")) {

@@ -59,9 +59,14 @@ std::string hex_offset(std::uint64_t value) {
   return buf;
 }
 
+bool is_boolean_type_name(std::string_view name) noexcept {
+  return name == "_Bool" || name == "bool";
+}
+
 TypeId ensure_uint_type(TypeTable& table, std::uint64_t width) {
   for (const TypeDefinition& def : table.list()) {
-    if (def.kind == TypeKind::Integer && !def.is_signed && def.size == width &&
+    if (def.kind == TypeKind::Integer && !def.is_signed && !def.local && !def.typedef_named &&
+        !def.name.empty() && !is_boolean_type_name(def.name) && def.size == width &&
         (def.alignment == 0 || def.alignment == width)) {
       return def.id;
     }
@@ -104,6 +109,18 @@ Result<StructSynthResult> synthesize_struct_type(TypeTable& table, std::string_v
   if (!is_valid_c_ident(struct_name)) {
     return Diagnostic::make(Status::InvalidInput, "struct_synth.invalid_name",
                             "struct name must be a valid C identifier (1..128 chars)");
+  }
+  for (const TypeDefinition& existing : table.list()) {
+    if (existing.local || existing.typedef_named) {
+      continue;
+    }
+    if ((existing.kind == TypeKind::Struct || existing.kind == TypeKind::Union ||
+         existing.kind == TypeKind::Enum) &&
+        existing.name == struct_name) {
+      return Diagnostic::make(
+          Status::InvalidInput, "struct_synth.tag_conflict",
+          "tag '" + std::string(struct_name) + "' already exists in the type table");
+    }
   }
   if (accesses.empty()) {
     return Diagnostic::make(Status::InvalidInput, "struct_synth.empty",
@@ -216,20 +233,33 @@ Result<StructSynthResult> synthesize_struct_type(TypeTable& table, std::string_v
   std::uint64_t max_align = 1;
   std::size_t padding_count = 0;
   for (const NormAccess& a : unique_accesses) {
-    if (options.insert_gap_padding && cursor < a.offset) {
-      const std::uint64_t gap = a.offset - cursor;
-      TypeField pad;
-      pad.name = unique_name("pad_" + hex_offset(cursor));
-      pad.offset = cursor;
-      pad.type = gap == 1 ? u8_id : ensure_byte_array(staged, u8_id, gap, byte_array_cache);
-      st.fields.push_back(std::move(pad));
-      ++padding_count;
-      cursor = a.offset;
+    const bool aligned = (a.offset % a.width) == 0;
+    const std::uint64_t field_align = aligned ? a.width : 1U;
+    if (cursor < a.offset) {
+      if (options.insert_gap_padding) {
+        const std::uint64_t gap = a.offset - cursor;
+        TypeField pad;
+        pad.name = unique_name("pad_" + hex_offset(cursor));
+        pad.offset = cursor;
+        pad.type = gap == 1 ? u8_id : ensure_byte_array(staged, u8_id, gap, byte_array_cache);
+        st.fields.push_back(std::move(pad));
+        ++padding_count;
+        cursor = a.offset;
+      } else {
+        std::uint64_t natural_offset = 0;
+        if (!checked::align_up(cursor, field_align, natural_offset) || natural_offset < a.offset) {
+          return Diagnostic::make(Status::InvalidInput, "struct_synth.unrepresentable_gap",
+                                  "gap before offset " + hex_offset(a.offset) +
+                                      " cannot be represented in C layout without "
+                                      "insert_gap_padding");
+        }
+        cursor = a.offset;
+      }
     }
     TypeField field;
     field.name = unique_name(a.name.empty() ? ("field_" + hex_offset(a.offset)) : a.name);
     field.offset = a.offset;
-    if ((a.offset % a.width) == 0) {
+    if (aligned) {
       field.type = scalar_for_width(a.width);
       max_align = std::max<std::uint64_t>(max_align, a.width);
     } else {

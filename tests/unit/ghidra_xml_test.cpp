@@ -94,6 +94,29 @@ TEST(GhidraXml, HandlesHexAddressesWhitespaceEntitiesUtf8AndRawLessThan) {
 
   EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"a<b\"/>").has_value());
   EXPECT_TRUE(parse_ghidra_xml("<PROGRAM NAME=\"a&lt;b\"/>").has_value());
+
+  // XML 1.0 forbids U+FFFE and U+FFFF; U+FFFD and supplementary plane characters stay accepted.
+  const auto fffe = parse_ghidra_xml("<PROGRAM NAME=\"&#xFFFE;\"/>");
+  ASSERT_FALSE(fffe.has_value());
+  EXPECT_EQ(fffe.diagnostic().code, "ghidra_xml.bad_entity");
+  const auto ffff = parse_ghidra_xml("<PROGRAM NAME=\"&#xFFFF;\"/>");
+  ASSERT_FALSE(ffff.has_value());
+  EXPECT_EQ(ffff.diagnostic().code, "ghidra_xml.bad_entity");
+  EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"&#65534;\"/>").has_value());
+  EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"&#65535;\"/>").has_value());
+  EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"\xEF\xBF\xBE\"/>").has_value());
+  EXPECT_FALSE(parse_ghidra_xml("<PROGRAM NAME=\"\xEF\xBF\xBF\"/>").has_value());
+
+  const auto fffd = parse_ghidra_xml("<PROGRAM NAME=\"&#xFFFD;\"/>");
+  ASSERT_TRUE(fffd.has_value()) << fffd.diagnostic().message;
+  EXPECT_EQ(fffd.value().image.path, "\xEF\xBF\xBD");
+
+  const auto supp = parse_ghidra_xml("<PROGRAM NAME=\"&#x1F600;\"/>");
+  ASSERT_TRUE(supp.has_value()) << supp.diagnostic().message;
+  EXPECT_EQ(supp.value().image.path, "\xF0\x9F\x98\x80");
+  const auto supp_roundtrip = parse_ghidra_xml(export_ghidra_xml(supp.value()));
+  ASSERT_TRUE(supp_roundtrip.has_value()) << supp_roundtrip.diagnostic().message;
+  EXPECT_EQ(supp_roundtrip.value().image.path, "\xF0\x9F\x98\x80");
 }
 
 }  // namespace
