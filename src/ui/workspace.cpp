@@ -206,6 +206,47 @@ void Workspace::stop_script_runner() {
   }
 }
 
+bool Workspace::has_background_activity() const {
+  if (state_.pseudocode_in_progress) {
+    return true;
+  }
+  if (state_.search) {
+    std::lock_guard<std::mutex> lock(state_.search->mutex);
+    if (state_.search->running) {
+      return true;
+    }
+  }
+  if (state_.diff) {
+    std::lock_guard<std::mutex> lock(state_.diff->mutex);
+    if (state_.diff->running) {
+      return true;
+    }
+  }
+  if (state_.emulate) {
+    std::lock_guard<std::mutex> lock(state_.emulate->mutex);
+    if (state_.emulate->running) {
+      return true;
+    }
+  }
+  if (state_.script_runner && state_.script_runner->running()) {
+    return true;
+  }
+  if (pending_ui_actions_ && pending_ui_actions_->size() != 0) {
+    return true;
+  }
+  if (state_.patch_export) {
+    std::lock_guard<std::mutex> lock(state_.patch_export->mutex);
+    if (!state_.patch_export->done) {
+      return true;
+    }
+  }
+  if (const auto controller = state_.existing_debug_controller();
+      controller && controller->active()) {
+    return true;
+  }
+  return false;
+}
+
 void Workspace::drain_pending_ui_actions() {
   if (!pending_ui_actions_) {
     return;

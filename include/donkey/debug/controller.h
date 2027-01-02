@@ -76,6 +76,8 @@ class DebugController {
   void read_memory(std::uint64_t runtime_address, std::size_t size);
 
   [[nodiscard]] DebugSnapshot snapshot() const;
+  /// True while a command is queued or running on the worker, or the target is Running.
+  [[nodiscard]] bool active() const;
   [[nodiscard]] DebugCapabilities capabilities() const noexcept { return capabilities_; }
 
   /// Block until a snapshot satisfies `predicate` or `timeout_ms` passes.

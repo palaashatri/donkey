@@ -723,8 +723,14 @@ if(DONKEY_BUILD_UI AND DONKEY_UI_SMOKE_TEST)
   set_tests_properties(ui.smoke_loads_pe ui.smoke_loads_macho ui.smoke_software_renderer
                        PROPERTIES TIMEOUT 120)
 
-  # An idle window must not keep drawing (#401). Reads /proc, so Linux only.
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  # An idle window must not keep drawing (#401): measured across Linux, macOS and Windows.
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME ui.idle_cpu
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/ui/idle_cpu.py
+                     $<TARGET_FILE:donkey>
+                     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 40)
+    set_tests_properties(ui.idle_cpu PROPERTIES TIMEOUT 120)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME ui.idle_cpu
              COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/ui/idle_cpu.sh $<TARGET_FILE:donkey>
                      ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/binaries/tiny-elf-x86_64 40)

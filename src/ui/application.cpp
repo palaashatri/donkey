@@ -424,8 +424,10 @@ int run(const AppOptions& options) {
         break;
       }
     }
-    const int wait_ms = frame_wait_ms(quiet_frames, state.session.busy(),
-                                      scripted || options.exit_after_frames != 0);
+    const bool session_busy = state.session.busy();
+    const bool background_active = state.workspace.has_background_activity();
+    const int wait_ms = frame_wait_ms(
+        quiet_frames, session_busy, scripted || options.exit_after_frames != 0, background_active);
     if (wait_ms > 0) {
       SDL_WaitEventTimeout(nullptr, wait_ms);
     }
@@ -478,7 +480,8 @@ int run(const AppOptions& options) {
           break;
       }
     }
-    quiet_frames = had_event ? 0 : quiet_frames + (quiet_frames <= kQuietFramesBeforeWait);
+    quiet_frames =
+        (had_event || session_busy) ? 0 : quiet_frames + (quiet_frames <= kQuietFramesBeforeWait);
     if (device_lost && !recreate_graphics()) {
       fatal(window, "Donkey lost its graphics device and could not recreate it", SDL_GetError());
       exit_code = 1;

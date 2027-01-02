@@ -48,6 +48,11 @@ DebugSnapshot DebugController::snapshot() const {
   return snapshot_;
 }
 
+bool DebugController::active() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return snapshot_.busy || snapshot_.state == SessionState::Running || !queue_.empty();
+}
+
 bool DebugController::wait_until(const std::function<bool(const DebugSnapshot&)>& predicate,
                                  int timeout_ms) {
   std::unique_lock<std::mutex> lock(mutex_);
